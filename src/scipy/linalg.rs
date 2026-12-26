@@ -444,6 +444,30 @@ fn solve_core(
             )));
         }
     };
+    if let (
+        crate::_src::host_array::HostStorage::F32(a_f32),
+        crate::_src::host_array::HostStorage::F32(b_f32),
+    ) = (matrix.storage(), rhs_array.storage())
+    {
+        use faer::linalg::solvers::Solve;
+        let ma = linalg_adapter::mat_ref_from_row_major_f32(a_f32, n, n);
+        let mb = linalg_adapter::mat_ref_from_row_major_f32(b_f32, n, columns);
+        let sol = if transposed {
+            ma.transpose().partial_piv_lu().solve(mb)
+        } else {
+            ma.partial_piv_lu().solve(mb)
+        };
+        let mut out = Vec::with_capacity(n * columns);
+        for r in 0..n {
+            for c in 0..columns {
+                out.push(sol[(r, c)]);
+            }
+        }
+        return Ok(Arc::new(
+            HostArray::from_storage(out_shape, crate::_src::host_array::HostStorage::F32(out))
+                .expect("solve f32 shape matches"),
+        ) as CoreIrValue);
+    }
     let data = float_data(matrix);
     let rhs = float_data(rhs_array);
     let output = if transposed {
@@ -550,6 +574,23 @@ fn det_core(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
         };
         return Ok(Arc::new(
             HostArray::from_storage(batch, storage).expect("det result shape matches buffer"),
+        ) as CoreIrValue);
+    }
+    if let crate::_src::host_array::HostStorage::F32(data) = matrix.storage() {
+        let block_size = n * n;
+        let blocks = if block_size == 0 {
+            batch.iter().product()
+        } else {
+            data.len() / block_size
+        };
+        let mut determinants = Vec::with_capacity(blocks);
+        for block in 0..blocks {
+            let block_data = &data[block * block_size..(block + 1) * block_size];
+            determinants.push(linalg_adapter::mat_ref_from_row_major_f32(block_data, n, n).determinant());
+        }
+        return Ok(Arc::new(
+            HostArray::from_storage(batch, crate::_src::host_array::HostStorage::F32(determinants))
+                .expect("det f32 shape matches buffer"),
         ) as CoreIrValue);
     }
     let data = float_data(matrix);

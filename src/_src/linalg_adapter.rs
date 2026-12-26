@@ -4,6 +4,17 @@
 //! downstream modules avoid hand-writing factorizations or thread pools.
 
 use faer::linalg::solvers::{DenseSolveCore, Solve};
+
+/// Adaptive parallelism threshold (matches OpenBLAS/MKL): stay sequential for small
+/// matrices instead of waking the Rayon pool, scale out only when the work is large.
+#[inline]
+pub(crate) fn linalg_par(n: usize) -> faer::Par {
+    if n < 512 {
+        faer::Par::Seq
+    } else {
+        faer::get_global_parallelism()
+    }
+}
 use faer::{Mat, Side};
 
 /// Zero-copy `faer::MatRef<'_, f64>` view over a row-major slice `[rows, cols]`.
@@ -40,21 +51,33 @@ pub fn mat_to_row_major(mat: faer::MatRef<'_, f64>) -> Vec<f64> {
 pub fn matmul(a: &[f64], m: usize, k: usize, b: &[f64], n: usize) -> Vec<f64> {
     let ma = mat_ref_from_row_major(a, m, k);
     let mb = mat_ref_from_row_major(b, k, n);
-    let mc = ma * mb;
-    mat_to_row_major(mc.as_ref())
+    let mut out = vec![0.0_f64; m * n];
+    let mc = faer::MatMut::from_column_major_slice_mut(&mut out, n, m).transpose_mut();
+    faer::linalg::matmul::matmul(
+        mc,
+        faer::Accum::Replace,
+        ma,
+        mb,
+        1.0_f64,
+        linalg_par(m.max(k).max(n)),
+    );
+    out
 }
 
 /// Matrix multiply `A (m x k) * B (k x n)` natively in `f32` via `faer`.
 pub fn matmul_f32(a: &[f32], m: usize, k: usize, b: &[f32], n: usize) -> Vec<f32> {
     let ma = mat_ref_from_row_major_f32(a, m, k);
     let mb = mat_ref_from_row_major_f32(b, k, n);
-    let mc = ma * mb;
-    let mut out = Vec::with_capacity(m * n);
-    for i in 0..m {
-        for j in 0..n {
-            out.push(mc[(i, j)]);
-        }
-    }
+    let mut out = vec![0.0_f32; m * n];
+    let mc = faer::MatMut::from_column_major_slice_mut(&mut out, n, m).transpose_mut();
+    faer::linalg::matmul::matmul(
+        mc,
+        faer::Accum::Replace,
+        ma,
+        mb,
+        1.0_f32,
+        linalg_par(m.max(k).max(n)),
+    );
     out
 }
 

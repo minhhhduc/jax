@@ -128,6 +128,59 @@ fn output_real(
     HostArray::from_storage(shape.to_vec(), storage).map_err(host_error)
 }
 
+fn axis_transform_f32(values: &mut [Complex32], shape: &[usize], axis: usize, inverse: bool) {
+    let axis_len = shape[axis];
+    if axis_len == 0 {
+        return;
+    }
+    let inner: usize = shape[axis + 1..].iter().product();
+    let stride = inner.max(1);
+    let outer = values.len() / (axis_len * stride);
+    thread_local! {
+        static PLANNER32: std::cell::RefCell<FftPlanner<f32>> =
+            std::cell::RefCell::new(FftPlanner::<f32>::new());
+    }
+    let transform = PLANNER32.with(|planner| {
+        let mut planner = planner.borrow_mut();
+        if inverse {
+            planner.plan_fft_inverse(axis_len)
+        } else {
+            planner.plan_fft_forward(axis_len)
+        }
+    });
+    if stride == 1 {
+        for block in 0..outer {
+            let slice = &mut values[block * axis_len..(block + 1) * axis_len];
+            transform.process(slice);
+            if inverse {
+                let scale = 1.0_f32 / axis_len as f32;
+                for value in slice {
+                    *value *= scale;
+                }
+            }
+        }
+        return;
+    }
+    let mut line = vec![Complex32::new(0.0, 0.0); axis_len];
+    for block in 0..outer {
+        for lane in 0..stride {
+            for index in 0..axis_len {
+                line[index] = values[block * axis_len * stride + index * stride + lane];
+            }
+            transform.process(&mut line);
+            if inverse {
+                let scale = 1.0_f32 / axis_len as f32;
+                for value in &mut line {
+                    *value *= scale;
+                }
+            }
+            for index in 0..axis_len {
+                values[block * axis_len * stride + index * stride + lane] = line[index];
+            }
+        }
+    }
+}
+
 fn axis_transform(values: &mut [Complex64], shape: &[usize], axis: usize, inverse: bool) {
     let axis_len = shape[axis];
     if axis_len == 0 {
@@ -277,6 +330,85 @@ pub fn fft(
     let start = input.shape().len() - k;
     let complex_output_dtype = complex_dtype(input.dtype());
     let real_output_dtype = real_dtype(input.dtype());
+    if real_output_dtype == DType::Float32 {
+        let (mut values, mut shape, complex_output): (Vec<Complex32>, Vec<usize>, bool) =
+            match fft_type {
+                FftType::FFT | FftType::IFFT => {
+                    let converted = input.cast(complex_output_dtype).map_err(host_error)?;
+                    let vals = match converted.storage() {
+                        HostStorage::C64(v) => v.clone(),
+                        _ => return Err(value_error("expected complex64 FFT input")),
+                    };
+                    (vals, input.shape().to_vec(), true)
+                }
+                FftType::RFFT => {
+                    let converted = input.cast(real_output_dtype).map_err(host_error)?;
+                    let vals = match converted.storage() {
+                        HostStorage::F32(v) => v.iter().map(|&r| Complex32::new(r, 0.0)).collect(),
+                        _ => return Err(value_error("expected float32 RFFT input")),
+                    };
+                    (vals, input.shape().to_vec(), true)
+                }
+                FftType::IRFFT => {
+                    let converted = input.cast(complex_output_dtype).map_err(host_error)?;
+                    let src = match converted.storage() {
+                        HostStorage::C64(v) => v,
+                        _ => return Err(value_error("expected complex64 IRFFT input")),
+                    };
+                    let mut shape = input.shape().to_vec();
+                    let last = shape.len() - 1;
+                    let fft_length = fft_lengths[k - 1];
+                    shape[last] = fft_length;
+                    let half = input.shape()[last];
+                    let stride = half.max(1);
+                    let lines = src.len() / stride;
+                    let mut expanded = vec![Complex32::new(0.0, 0.0); lines * fft_length];
+                    for line in 0..lines {
+                        let source = &src[line * stride..(line + 1) * stride];
+                        let copy_len = half.min(fft_length);
+                        expanded[line * fft_length..line * fft_length + copy_len]
+                            .copy_from_slice(&source[..copy_len]);
+                        let mirror_end = if fft_length.is_multiple_of(2) {
+                            copy_len.saturating_sub(1)
+                        } else {
+                            copy_len
+                        };
+                        for index in 1..mirror_end {
+                            expanded[line * fft_length + fft_length - index] =
+                                expanded[line * fft_length + index].conj();
+                        }
+                    }
+                    (expanded, shape, false)
+                }
+            };
+        let inverse = matches!(fft_type, FftType::IFFT | FftType::IRFFT);
+        for axis in start..shape.len() {
+            axis_transform_f32(&mut values, &shape, axis, inverse);
+        }
+        if fft_type == FftType::RFFT {
+            let fft_length = fft_lengths[k - 1];
+            let last = shape.len() - 1;
+            shape[last] = fft_length / 2 + 1;
+            let half = shape[last];
+            let lines = values.len() / fft_length.max(1);
+            let mut out = vec![Complex32::new(0.0, 0.0); lines * half];
+            for line in 0..lines {
+                out[line * half..(line + 1) * half]
+                    .copy_from_slice(&values[line * fft_length..line * fft_length + half]);
+            }
+            values = out;
+        }
+        let result = if complex_output {
+            HostArray::from_storage(shape, HostStorage::C64(values)).map_err(host_error)?
+        } else {
+            HostArray::from_storage(
+                shape,
+                HostStorage::F32(values.into_iter().map(|v| v.re).collect()),
+            )
+            .map_err(host_error)?
+        };
+        return Ok(Arc::new(result) as CoreIrValue);
+    }
     let (mut values, mut shape, complex_output) = match fft_type {
         FftType::FFT | FftType::IFFT => {
             let converted = input.cast(complex_output_dtype).map_err(host_error)?;
