@@ -1345,14 +1345,17 @@ fn compute_svd(
     full_matrices: bool,
 ) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
     let mat = linalg_adapter::mat_from_row_major(matrix, m, n);
-    let svd = if full_matrices {
-        mat.svd().expect("faer svd converges")
-    } else {
-        mat.thin_svd().expect("faer thin_svd converges")
-    };
-    let u = linalg_adapter::mat_to_row_major(svd.U());
+    let svd = mat.svd().expect("faer svd converges");
     let s_diag = svd.S().column_vector();
     let s: Vec<f64> = (0..s_diag.nrows()).map(|i| s_diag[i]).collect();
+    let u_mat = svd.U();
+    let u_cols = if full_matrices { m } else { s.len() };
+    let mut u = Vec::with_capacity(m * u_cols);
+    for row in 0..m {
+        for col in 0..u_cols {
+            u.push(u_mat[(row, col)]);
+        }
+    }
     let v = svd.V();
     let vh_rows = if full_matrices { n } else { s.len() };
     let mut vh = Vec::with_capacity(vh_rows * n);
@@ -1364,31 +1367,78 @@ fn compute_svd(
     (u, s, vh)
 }
 
+/// Host SVD primitive eval: returns `[s, u, vt]` (or `[s]` when `!compute_uv`).
+pub(crate) fn svd_host(
+    input: &HostArray,
+    full_matrices: bool,
+    compute_uv: bool,
+) -> Result<Vec<HostArray>, CoreIrError> {
+    let shape = input.shape().to_vec();
+    if shape.len() < 2 {
+        return Err(value_error(format!(
+            "Input 0 to svd must have rank at least 2, but got shape={shape:?}"
+        )));
+    }
+    let m = shape[shape.len() - 2];
+    let n = shape[shape.len() - 1];
+    let k = m.min(n);
+    let batch_shape = &shape[..shape.len() - 2];
+    let batch_count: usize = batch_shape.iter().product();
+    let dtype = input.dtype();
+    let real_dtype = if matches!(dtype, DType::Complex64 | DType::Complex128) {
+        return Err(value_error(
+            "svd host eval for complex dtypes is not implemented yet",
+        ));
+    } else {
+        match dtype {
+            DType::Float32 | DType::Float64 => dtype,
+            other => {
+                return Err(value_error(format!(
+                    "svd does not accept dtype {other:?}"
+                )))
+            }
+        }
+    };
+    let data = float_data(input);
+    let u_cols = if full_matrices { m } else { k };
+    let vt_rows = if full_matrices { n } else { k };
+    let mut all_u = Vec::with_capacity(batch_count * m * u_cols);
+    let mut all_s = Vec::with_capacity(batch_count * k);
+    let mut all_vt = Vec::with_capacity(batch_count * vt_rows * n);
+    for block in 0..batch_count {
+        let block_data = &data[block * m * n..(block + 1) * m * n];
+        let (u, s, vt) = compute_svd(block_data, m, n, full_matrices);
+        all_u.extend(u);
+        all_s.extend(s);
+        all_vt.extend(vt);
+    }
+    let mut s_shape = batch_shape.to_vec();
+    s_shape.push(k);
+    let s_array = host_from_f64(all_s, &s_shape, real_dtype)?;
+    if !compute_uv {
+        return Ok(vec![s_array]);
+    }
+    let mut u_shape = batch_shape.to_vec();
+    u_shape.push(m);
+    u_shape.push(u_cols);
+    let mut vt_shape = batch_shape.to_vec();
+    vt_shape.push(vt_rows);
+    vt_shape.push(n);
+    Ok(vec![
+        s_array,
+        host_from_f64(all_u, &u_shape, dtype)?,
+        host_from_f64(all_vt, &vt_shape, dtype)?,
+    ])
+}
+
 fn svd_core(
     a: &CoreIrValue,
     full_matrices: bool,
     compute_uv: bool,
 ) -> Result<(Option<CoreIrValue>, CoreIrValue, Option<CoreIrValue>), CoreIrError> {
-    let matrix = host(a)?;
-    let shape = matrix.shape().to_vec();
-    if shape.len() != 2 {
-        return Err(value_error("svd supports 2-dimensional inputs"));
-    }
-    let (m, n) = (shape[0], shape[1]);
-    let k = m.min(n);
-    let data = float_data(matrix);
-    let (u, s, vh) = compute_svd(&data, m, n, full_matrices);
-    let s_array = build(s, &[k], matrix.dtype());
-    if !compute_uv {
-        return Ok((None, s_array, None));
-    }
-    let u_cols = if full_matrices { m } else { k };
-    let vh_rows = if full_matrices { n } else { k };
-    Ok((
-        Some(build(u, &[m, u_cols], matrix.dtype())),
-        s_array,
-        Some(build(vh, &[vh_rows, n], matrix.dtype())),
-    ))
+    // Python `jax/_src/scipy/linalg.py::_svd` over `lax.linalg.svd`.
+    let promoted = crate::_src::numpy::linalg::promote_inexact(a)?;
+    crate::_src::lax::linalg::svd(&promoted, full_matrices, compute_uv)
 }
 
 fn matmul_flat(left: &[f64], right: &[f64], m: usize, k: usize, n: usize) -> Vec<f64> {

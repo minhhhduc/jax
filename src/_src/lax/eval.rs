@@ -1194,6 +1194,25 @@ fn eval_lax_primitive(
             let outputs = crate::scipy::linalg::eigh_host(&arrays[0], lower)?;
             Ok(EvalOutput::Multiple(outputs.into_iter().map(as_value).collect()))
         }
+        "svd" => {
+            require_args(arrays, 1, name)?;
+            let get_bool = |key: &str| -> bool {
+                params
+                    .read()
+                    .ok()
+                    .and_then(|g| {
+                        g.get(key).and_then(|v| {
+                            (&**v as &dyn std::any::Any).downcast_ref::<bool>().copied()
+                        })
+                    })
+                    .unwrap_or(true)
+            };
+            let full_matrices = get_bool("full_matrices");
+            let compute_uv = get_bool("compute_uv");
+            let outputs =
+                crate::scipy::linalg::svd_host(&arrays[0], full_matrices, compute_uv)?;
+            Ok(EvalOutput::Multiple(outputs.into_iter().map(as_value).collect()))
+        }
         "fft" => {
             require_args(arrays, 1, name)?;
             let fft_type = params

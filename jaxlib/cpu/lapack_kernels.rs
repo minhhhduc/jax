@@ -708,6 +708,271 @@ unsafe fn eigh_handler(
     }
 }
 
+type GesddRealFn = unsafe extern "C" fn(
+    *const c_char,
+    *const i32,
+    *const i32,
+    *mut c_void,
+    *const i32,
+    *mut c_void,
+    *mut c_void,
+    *const i32,
+    *mut c_void,
+    *const i32,
+    *mut c_void,
+    *const i32,
+    *mut i32,
+    *mut i32,
+);
+type GesddComplexFn = unsafe extern "C" fn(
+    *const c_char,
+    *const i32,
+    *const i32,
+    *mut c_void,
+    *const i32,
+    *mut c_void,
+    *mut c_void,
+    *const i32,
+    *mut c_void,
+    *const i32,
+    *mut c_void,
+    *const i32,
+    *mut c_void,
+    *mut i32,
+    *mut i32,
+);
+
+unsafe fn svd_handler(
+    frame_ptr: *mut XLA_FFI_CallFrame,
+    prefix: &str,
+    elem_size: usize,
+    complex: bool,
+) -> FfiResult {
+    let frame = unsafe { &*frame_ptr };
+    let api = frame.api;
+    let Some(x) = (unsafe { arg_buffer(frame, 0) }) else {
+        return invalid_argument(api, "svd expects operand 0");
+    };
+    let Some(x_out) = (unsafe { ret_buffer(frame, 0) }) else {
+        return invalid_argument(api, "svd expects result 0");
+    };
+    let Some(s_out) = (unsafe { ret_buffer(frame, 1) }) else {
+        return invalid_argument(api, "svd expects result 1 (s)");
+    };
+    let Some(u_out) = (unsafe { ret_buffer(frame, 2) }) else {
+        return invalid_argument(api, "svd expects result 2 (u)");
+    };
+    let Some(vt_out) = (unsafe { ret_buffer(frame, 3) }) else {
+        return invalid_argument(api, "svd expects result 3 (vt)");
+    };
+    let Some(info_out) = (unsafe { ret_buffer(frame, 4) }) else {
+        return invalid_argument(api, "svd expects result 4 (info)");
+    };
+    let x = unsafe { &*x };
+    let x_out_buf = unsafe { &*x_out };
+    let s_buf = unsafe { &*s_out };
+    let u_buf = unsafe { &*u_out };
+    let vt_buf = unsafe { &*vt_out };
+    let info_buf = unsafe { &*info_out };
+    let dims = unsafe { buffer_dims(x) };
+    if dims.len() < 2 {
+        return invalid_argument(api, "svd expects a matrix operand");
+    }
+    let m = dims[dims.len() - 2] as usize;
+    let n = dims[dims.len() - 1] as usize;
+    let k = m.min(n);
+    let batch: usize = dims[..dims.len() - 2].iter().product();
+    let numel = unsafe { buffer_numel(x) };
+    if x.data != x_out_buf.data && numel > 0 {
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                x.data as *const u8,
+                x_out_buf.data as *mut u8,
+                numel * elem_size,
+            );
+        }
+    }
+    if m == 0 || n == 0 {
+        return std::ptr::null_mut();
+    }
+    let mode = unsafe { attr_u8(frame, "mode", b'A') } as c_char;
+    let real_elem = if matches!(prefix, "s" | "c") { 4 } else { 8 };
+    let m_i32 = m as i32;
+    let n_i32 = n as i32;
+    let lda = m_i32;
+    let ldu = m_i32;
+    let ldvt = if mode == b'A' as c_char {
+        n as i32
+    } else {
+        k as i32
+    };
+    let u_dims = unsafe { buffer_dims(u_buf) };
+    let u_rows = u_dims[u_dims.len() - 2] as usize;
+    let u_cols = u_dims[u_dims.len() - 1] as usize;
+    let vt_dims = unsafe { buffer_dims(vt_buf) };
+    let vt_rows = vt_dims[vt_dims.len() - 2] as usize;
+    let vt_cols = vt_dims[vt_dims.len() - 1] as usize;
+    let u_step = u_rows * u_cols * elem_size;
+    let vt_step = vt_rows * vt_cols * elem_size;
+    let x_step = m * n * elem_size;
+    let s_step = k * real_elem;
+    let info_data = info_buf.data as *mut i32;
+    let iwork_size = 8 * k.max(1);
+    let rwork_size = if complex {
+        if mode != b'N' as c_char {
+            let min_dim = k as i64;
+            let max_dim = m.max(n) as i64;
+            (5 * min_dim * min_dim + 5 * min_dim)
+                .max(2 * max_dim * min_dim + 2 * min_dim * min_dim + min_dim)
+                as usize
+        } else {
+            7 * k
+        }
+    } else {
+        0
+    };
+
+    if !complex {
+        let Some(symbol) = lapack_symbol(&format!("{prefix}gesdd_")) else {
+            return unimplemented(api, "LAPACK gesdd is not available (set RUST_JAX_LAPACK_LIB)");
+        };
+        let routine: GesddRealFn = unsafe { std::mem::transmute(symbol) };
+        let mut qwork: [u128; 2] = [0, 0];
+        let lwork: i32 = -1;
+        let mut info: i32 = 0;
+        unsafe {
+            routine(
+                &mode,
+                &m_i32,
+                &n_i32,
+                std::ptr::null_mut(),
+                &lda,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &ldu,
+                std::ptr::null_mut(),
+                &ldvt,
+                qwork.as_mut_ptr() as *mut c_void,
+                &lwork,
+                std::ptr::null_mut(),
+                &mut info,
+            );
+        }
+        if info != 0 {
+            return invalid_argument(api, "gesdd workspace query failed");
+        }
+        let optimal_lwork = if real_elem == 4 {
+            unsafe { *(qwork.as_ptr() as *const f32) as f64 }
+        } else {
+            unsafe { *(qwork.as_ptr() as *const f64) }
+        }
+        .max(1.0)
+        .ceil() as usize;
+        let mut work = vec![0u128; (optimal_lwork * elem_size).div_ceil(16).max(1)];
+        let mut iwork = vec![0i32; iwork_size.max(1)];
+        for index in 0..batch {
+            let x_ptr =
+                unsafe { (x_out_buf.data as *mut u8).add(index * x_step) } as *mut c_void;
+            let s_ptr = unsafe { (s_buf.data as *mut u8).add(index * s_step) } as *mut c_void;
+            let u_ptr = unsafe { (u_buf.data as *mut u8).add(index * u_step) } as *mut c_void;
+            let vt_ptr = unsafe { (vt_buf.data as *mut u8).add(index * vt_step) } as *mut c_void;
+            let lwork_v = optimal_lwork as i32;
+            let mut info: i32 = 0;
+            unsafe {
+                routine(
+                    &mode,
+                    &m_i32,
+                    &n_i32,
+                    x_ptr,
+                    &lda,
+                    s_ptr,
+                    u_ptr,
+                    &ldu,
+                    vt_ptr,
+                    &ldvt,
+                    work.as_mut_ptr() as *mut c_void,
+                    &lwork_v,
+                    iwork.as_mut_ptr(),
+                    &mut info,
+                );
+                *info_data.add(index) = info;
+            }
+        }
+        std::ptr::null_mut()
+    } else {
+        let Some(symbol) = lapack_symbol(&format!("{prefix}gesdd_")) else {
+            return unimplemented(api, "LAPACK gesdd is not available (set RUST_JAX_LAPACK_LIB)");
+        };
+        let routine: GesddComplexFn = unsafe { std::mem::transmute(symbol) };
+        let mut qwork: [u128; 2] = [0, 0];
+        let lwork: i32 = -1;
+        let mut info: i32 = 0;
+        unsafe {
+            routine(
+                &mode,
+                &m_i32,
+                &n_i32,
+                std::ptr::null_mut(),
+                &lda,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &ldu,
+                std::ptr::null_mut(),
+                &ldvt,
+                qwork.as_mut_ptr() as *mut c_void,
+                &lwork,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut info,
+            );
+        }
+        if info != 0 {
+            return invalid_argument(api, "gesdd complex workspace query failed");
+        }
+        let optimal_lwork = if real_elem == 4 {
+            unsafe { *(qwork.as_ptr() as *const f32) as f64 }
+        } else {
+            unsafe { *(qwork.as_ptr() as *const f64) }
+        }
+        .max(1.0)
+        .ceil() as usize;
+        let mut work = vec![0u128; (optimal_lwork * elem_size).div_ceil(16).max(1)];
+        let mut rwork =
+            vec![0u128; (rwork_size * real_elem).div_ceil(16).max(1)];
+        let mut iwork = vec![0i32; iwork_size.max(1)];
+        for index in 0..batch {
+            let x_ptr =
+                unsafe { (x_out_buf.data as *mut u8).add(index * x_step) } as *mut c_void;
+            let s_ptr = unsafe { (s_buf.data as *mut u8).add(index * s_step) } as *mut c_void;
+            let u_ptr = unsafe { (u_buf.data as *mut u8).add(index * u_step) } as *mut c_void;
+            let vt_ptr = unsafe { (vt_buf.data as *mut u8).add(index * vt_step) } as *mut c_void;
+            let lwork_v = optimal_lwork as i32;
+            let mut info: i32 = 0;
+            unsafe {
+                routine(
+                    &mode,
+                    &m_i32,
+                    &n_i32,
+                    x_ptr,
+                    &lda,
+                    s_ptr,
+                    u_ptr,
+                    &ldu,
+                    vt_ptr,
+                    &ldvt,
+                    work.as_mut_ptr() as *mut c_void,
+                    &lwork_v,
+                    rwork.as_mut_ptr() as *mut c_void,
+                    iwork.as_mut_ptr(),
+                    &mut info,
+                );
+                *info_data.add(index) = info;
+            }
+        }
+        std::ptr::null_mut()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Exported typed handlers
 // ---------------------------------------------------------------------------
@@ -822,6 +1087,28 @@ eigh_handlers!(
     (lapack_zheevd_ffi, "z", 16, true),
 );
 
+macro_rules! svd_handlers {
+    ($(($name:ident, $prefix:literal, $elem:expr, $complex:expr)),* $(,)?) => {
+        $(
+            unsafe extern "C" fn $name(
+                frame: *mut XLA_FFI_CallFrame,
+            ) -> *mut XLA_FFI_Error {
+                if unsafe { answer_metadata_query(&*frame) } {
+                    return std::ptr::null_mut();
+                }
+                unsafe { svd_handler(frame, $prefix, $elem, $complex) }
+            }
+        )*
+    };
+}
+
+svd_handlers!(
+    (lapack_sgesdd_ffi, "s", 4, false),
+    (lapack_dgesdd_ffi, "d", 8, false),
+    (lapack_cgesdd_ffi, "c", 8, true),
+    (lapack_zgesdd_ffi, "z", 16, true),
+);
+
 /// Implemented CPU LAPACK handlers, by custom-call target name.
 const HANDLERS: &[(&str, XLA_FFI_Handler)] = &[
     ("lapack_spotrf_ffi", lapack_spotrf_ffi),
@@ -844,6 +1131,10 @@ const HANDLERS: &[(&str, XLA_FFI_Handler)] = &[
     ("lapack_dsyevd_ffi", lapack_dsyevd_ffi),
     ("lapack_cheevd_ffi", lapack_cheevd_ffi),
     ("lapack_zheevd_ffi", lapack_zheevd_ffi),
+    ("lapack_sgesdd_ffi", lapack_sgesdd_ffi),
+    ("lapack_dgesdd_ffi", lapack_dgesdd_ffi),
+    ("lapack_cgesdd_ffi", lapack_cgesdd_ffi),
+    ("lapack_zgesdd_ffi", lapack_zgesdd_ffi),
 ];
 
 // ---------------------------------------------------------------------------

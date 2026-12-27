@@ -15,7 +15,7 @@ use super::super::core::{
 use super::super::dtypes::DType;
 
 pub use crate::numpy::linalg::{det, inv, matrix_power, norm, solve};
-pub use crate::scipy::linalg::{solve_triangular, svd};
+pub use crate::scipy::linalg::solve_triangular;
 
 /// Source `cholesky_p`: primitive for Cholesky factorization.
 pub fn cholesky_p() -> &'static PrimitiveRef {
@@ -43,6 +43,132 @@ fn real_basetype(dtype: DType) -> DType {
         DType::Complex64 => DType::Float32,
         DType::Complex128 => DType::Float64,
         other => other,
+    }
+}
+
+/// Source `svd_p`: singular value decomposition returning `(s, u, vt)`
+/// (or `(s,)` when `compute_uv=False`).
+pub fn svd_p() -> &'static PrimitiveRef {
+    static SVD_P: LazyLock<PrimitiveRef> = LazyLock::new(|| {
+        let primitive = Primitive::new("svd");
+        primitive.set_multiple_results(true);
+        primitive.def_abstract_eval(Arc::new(
+            |args: &[CoreIrValue], params: &JaxprParams| {
+                if args.len() != 1 {
+                    return Err(CoreIrError::Source(type_error("svd expects exactly 1 operand")));
+                }
+                let aval = super::lax::value_as_aval(&args[0])?;
+                let comparison = aval.comparison().ok_or_else(|| {
+                    CoreIrError::Source(type_error("svd requires a shaped array"))
+                })?;
+                if !matches!(
+                    comparison.dtype,
+                    DType::Float32 | DType::Float64 | DType::Complex64 | DType::Complex128
+                ) {
+                    return Err(CoreIrError::Source(type_error(format!(
+                        "svd does not accept dtype {:?}",
+                        comparison.dtype
+                    ))));
+                }
+                let shape = &comparison.shape;
+                if shape.len() < 2 {
+                    return Err(CoreIrError::Source(type_error(format!(
+                        "Input 0 to svd must have rank at least 2, but got shape={shape:?}"
+                    ))));
+                }
+                let guard = params.read().ok();
+                let get_bool = |key: &str, default: bool| -> bool {
+                    guard
+                        .as_ref()
+                        .and_then(|g| g.get(key))
+                        .and_then(|v| (&**v as &dyn std::any::Any).downcast_ref::<bool>().copied())
+                        .unwrap_or(default)
+                };
+                let full_matrices = get_bool("full_matrices", true);
+                let compute_uv = get_bool("compute_uv", true);
+                let batch = &shape[..shape.len() - 2];
+                let m = shape[shape.len() - 2].clone();
+                let n = shape[shape.len() - 1].clone();
+                let k = m.clone().min(n.clone());
+                let mut s_shape: Vec<BigInt> = batch.to_vec();
+                s_shape.push(k.clone());
+                let s_aval = AbstractValueRef::new(ShapedArray::new(
+                    s_shape,
+                    real_basetype(comparison.dtype),
+                    false,
+                ));
+                if !compute_uv {
+                    let outputs: Vec<CoreIrValue> =
+                        vec![Arc::new(s_aval) as CoreIrValue];
+                    return Ok(Arc::new(JaxprTuple::new(outputs)) as CoreIrValue);
+                }
+                let u_cols = if full_matrices { m.clone() } else { k.clone() };
+                let vt_rows = if full_matrices { n.clone() } else { k };
+                let mut u_shape: Vec<BigInt> = batch.to_vec();
+                u_shape.push(m);
+                u_shape.push(u_cols);
+                let mut vt_shape: Vec<BigInt> = batch.to_vec();
+                vt_shape.push(vt_rows);
+                vt_shape.push(n);
+                let u_aval = AbstractValueRef::new(ShapedArray::new(
+                    u_shape,
+                    comparison.dtype,
+                    false,
+                ));
+                let vt_aval = AbstractValueRef::new(ShapedArray::new(
+                    vt_shape,
+                    comparison.dtype,
+                    false,
+                ));
+                let outputs: Vec<CoreIrValue> = vec![
+                    Arc::new(s_aval) as CoreIrValue,
+                    Arc::new(u_aval) as CoreIrValue,
+                    Arc::new(vt_aval) as CoreIrValue,
+                ];
+                Ok(Arc::new(JaxprTuple::new(outputs)) as CoreIrValue)
+            },
+        ));
+        PrimitiveRef::new(primitive)
+    });
+    &SVD_P
+}
+
+/// `lax.linalg.svd(x, full_matrices, compute_uv)`: returns `(u, s, vt)` with
+/// `None` for the vector outputs when `compute_uv` is false.
+pub fn svd(
+    x: &CoreIrValue,
+    full_matrices: bool,
+    compute_uv: bool,
+) -> Result<(Option<CoreIrValue>, CoreIrValue, Option<CoreIrValue>), CoreIrError> {
+    let mut params = indexmap::IndexMap::new();
+    params.insert("full_matrices".to_owned(), Arc::new(full_matrices) as CoreIrValue);
+    params.insert("compute_uv".to_owned(), Arc::new(compute_uv) as CoreIrValue);
+    let params: JaxprParams = Arc::new(std::sync::RwLock::new(params));
+    let outputs = crate::_src::numpy::lax_numpy::apply_multi(
+        svd_p(),
+        std::slice::from_ref(x),
+        params,
+    )?;
+    if compute_uv {
+        if outputs.len() != 3 {
+            return Err(CoreIrError::Source(shape_error(format!(
+                "svd returned {} results but three were expected",
+                outputs.len()
+            ))));
+        }
+        Ok((
+            Some(outputs[1].clone()),
+            outputs[0].clone(),
+            Some(outputs[2].clone()),
+        ))
+    } else {
+        if outputs.len() != 1 {
+            return Err(CoreIrError::Source(shape_error(format!(
+                "svd returned {} results but one was expected",
+                outputs.len()
+            ))));
+        }
+        Ok((None, outputs[0].clone(), None))
     }
 }
 
