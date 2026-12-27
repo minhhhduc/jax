@@ -287,7 +287,7 @@ fn index_grids(rows: usize, columns: usize) -> Result<(CoreIrValue, CoreIrValue)
 
 fn zeros_like_array(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let shape = host_shape(x)?;
-    zeros(&shape, host_array(x)?.dtype())
+    zeros(&shape, value_dtype(x)?)
 }
 
 pub fn reshape(x: &CoreIrValue, new_shape: &[isize]) -> Result<CoreIrValue, CoreIrError> {

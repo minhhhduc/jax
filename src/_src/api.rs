@@ -41,7 +41,10 @@ use crate::_src::interpreters::ad::{self, AdProvider, UndefinedPrimal};
 use crate::_src::interpreters::batching::{
     self, AxisData, BatchDim, BatchProvider, OutAxisDest,
 };
-use crate::_src::interpreters::mlir::lower_jaxpr_to_stablehlo_with_consts;
+use crate::_src::interpreters::mlir::{
+    lower_jaxpr_to_stablehlo_with_consts, lower_jaxpr_to_stablehlo_with_consts_for_platform,
+    lowering_platform_for_name,
+};
 use crate::_src::interpreters::partial_eval::{
     self, DceProvider, DynamicJaxprTrace, DynamicJaxprTracer, PartialEvalRuntime,
     PartialEvalValueProvider, trace_to_jaxpr_dynamic,
@@ -938,8 +941,15 @@ impl<F: JaxCallable> JitFn<F> {
                 let in_avals: Vec<ShapedArray> = args.iter().map(|a| a.shaped_array()).collect();
                 let (jaxpr, consts) = self.trace(&in_avals)?;
                 let module_name = self.options.module_name.as_deref().unwrap_or("jit_fn");
+                let platform =
+                    lowering_platform_for_name(&client.platform().unwrap_or_default());
                 let (mlir_text, remaining_const_indices) =
-                    lower_jaxpr_to_stablehlo_with_consts(module_name, &jaxpr, &consts)?;
+                    lower_jaxpr_to_stablehlo_with_consts_for_platform(
+                        module_name,
+                        &jaxpr,
+                        &consts,
+                        platform,
+                    )?;
                 let executable = match self.options.compile_options {
                     Some(opts) => compile_stablehlo_with_options(client, &mlir_text, opts),
                     None => compile_stablehlo(client, &mlir_text, &[]),

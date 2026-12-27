@@ -45,7 +45,7 @@ fn inexact_dtype(dtype: DType) -> DType {
     }
 }
 
-fn promote_inexact(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+pub(crate) fn promote_inexact(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     // Dtype-driven so it works for host arrays, native buffers and tracers (the previous
     // version required a HostArray, which is why `jnp.linalg.cholesky` could not run on a
     // device). Promotion follows Python's `to_inexact_dtype` + `canonicalize_dtype`.
@@ -926,7 +926,7 @@ pub fn cholesky(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     // handles tracing, device compilation and the host kernel, so no host-only branch.
     // Python promotes the operand to an inexact dtype before factorising.
     let promoted = promote_inexact(a)?;
-    crate::_src::lax::linalg::cholesky_prim(&promoted, true)
+    crate::_src::lax::linalg::cholesky(&promoted, true)
 }
 
 

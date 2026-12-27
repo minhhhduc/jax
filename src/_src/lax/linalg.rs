@@ -13,7 +13,7 @@ use super::super::core::{
 };
 
 pub use crate::numpy::linalg::{det, inv, matrix_power, norm, solve};
-pub use crate::scipy::linalg::{cholesky, eigh, lu, qr, solve_triangular, svd};
+pub use crate::scipy::linalg::{eigh, lu, qr, solve_triangular, svd};
 
 /// Source `cholesky_p`: primitive for Cholesky factorization.
 pub fn cholesky_p() -> &'static PrimitiveRef {
@@ -71,6 +71,67 @@ pub fn cholesky_prim(
     // `apply` binds into an active trace, compiles through StableHLO on a device, and
     // otherwise runs the host kernel — one entry point for every operand kind.
     crate::_src::numpy::lax_numpy::apply(cholesky_p(), std::slice::from_ref(a), params)
+}
+
+/// `lax.linalg.cholesky(x, symmetrize_input=True)`: symmetrize (when requested), bind
+/// `cholesky_p` with `lower=True`, then mask to the lower triangle (`jax/_src/lax/linalg.py`).
+pub fn cholesky(
+    x: &super::super::core::CoreIrValue,
+    symmetrize_input: bool,
+) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
+    let input = if symmetrize_input {
+        symmetrize(x)?
+    } else {
+        x.clone()
+    };
+    let factor = cholesky_prim(&input, true)?;
+    crate::_src::numpy::lax_numpy::tril(&factor, 0)
+}
+
+/// `(x + x^H) / 2` over the last two axes.
+pub fn symmetrize(
+    x: &super::super::core::CoreIrValue,
+) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
+    let hermitian = conj_last_two(x)?;
+    let sum = crate::_src::numpy::ufuncs::add(x, &hermitian)?;
+    let dtype = crate::_src::numpy::lax_numpy::value_dtype(x)?;
+    let real = crate::_src::dtypes::to_inexact_dtype(dtype);
+    let real_two = linalg_scalar(2.0, real)?;
+    let two = if matches!(dtype, crate::_src::dtypes::DType::Complex64 | crate::_src::dtypes::DType::Complex128)
+    {
+        super::lax::complex(&real_two, &linalg_scalar(0.0, real)?)?
+    } else {
+        real_two
+    };
+    crate::_src::numpy::lax_numpy::binary(crate::_src::lax::lax::div_p(), &sum, &two)
+}
+
+/// Conjugate transpose of the last two axes (`_H` in `jax/_src/lax/linalg.py`).
+pub fn conj_last_two(
+    x: &super::super::core::CoreIrValue,
+) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
+    let transposed = crate::_src::numpy::lax_numpy::matrix_transpose(x)?;
+    crate::_src::numpy::ufuncs::conj(&transposed)
+}
+
+/// Rank-0 constant of a real `dtype`.
+fn linalg_scalar(
+    value: f64,
+    dtype: crate::_src::dtypes::DType,
+) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
+    use crate::_src::host_array::{HostArray, HostStorage};
+    let storage = if matches!(dtype, crate::_src::dtypes::DType::Float64) {
+        HostStorage::F64(vec![value])
+    } else {
+        HostStorage::F32(vec![value as f32])
+    };
+    let array = HostArray::from_storage(Vec::new(), storage).map_err(|error| {
+        super::super::core::CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ValueError,
+            error.to_string(),
+        ))
+    })?;
+    Ok(Arc::new(array) as super::super::core::CoreIrValue)
 }
 
 /// Bind `triangular_solve_p` preserving all solver options.

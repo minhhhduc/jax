@@ -10,7 +10,7 @@ use std::any::Any;
 use num_bigint::BigInt;
 
 use crate::_src::core::{value_error, 
-    AbstractValueRef, Atom, CoreIrError, CoreIrValue, Jaxpr, JaxprEqn, SourceError,
+    AbstractValueRef, Atom, CoreIrError, CoreIrValue, Jaxpr, JaxprEqn, ShapedArray, SourceError,
     SourceErrorClass, Var,
 };
 use crate::_src::dtypes::DType;
@@ -661,6 +661,22 @@ fn complex_component_type(ty: &str) -> String {
 }
 
 
+/// Lowering target: CPU adds the LAPACK FFI custom calls (`jax/_src/lax/linalg.py` CPU
+/// lowerings); other targets keep the portable StableHLO operations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoweringPlatform {
+    Generic,
+    Cpu,
+}
+
+pub fn lowering_platform_for_name(name: &str) -> LoweringPlatform {
+    if name.eq_ignore_ascii_case("cpu") || name.eq_ignore_ascii_case("host") {
+        LoweringPlatform::Cpu
+    } else {
+        LoweringPlatform::Generic
+    }
+}
+
 /// Lower a nested jaxpr (cond branch, while cond/body) into its own line buffer and return the
 /// `stablehlo.return` operands.
 fn lower_region(
@@ -669,6 +685,7 @@ fn lower_region(
     outer_env: &[(crate::_src::core::Var, String)],
     lines: &mut Vec<String>,
     next_ssa: &mut usize,
+    platform: LoweringPlatform,
 ) -> Result<Vec<(String, String)>, CoreIrError> {
     let mut env = outer_env.to_vec();
     // Region-local constants (`constvars`) become literal constants in the region.
@@ -701,7 +718,7 @@ fn lower_region(
     }
     let eqns = jaxpr.eqns().read().expect("eqns lock poisoned").clone();
     for eqn in eqns {
-        emit_eqn(&eqn, &mut env, lines, next_ssa)?;
+        emit_eqn(&eqn, &mut env, lines, next_ssa, platform)?;
     }
     let mut returns = Vec::new();
     for atom in jaxpr.outvars().read().expect("outvars lock poisoned").clone() {
@@ -736,11 +753,52 @@ fn indent_lines(lines: &[String]) -> String {
         .join("\n")
 }
 
+
+/// `_column_major_matrix_layout(dim)` from `jax/_src/lax/linalg.py`.
+fn column_major_matrix_layout(dim: usize) -> Vec<i64> {
+    let mut layout = Vec::with_capacity(dim);
+    if dim >= 2 {
+        layout.push(dim as i64 - 2);
+        layout.push(dim as i64 - 1);
+        for d in (0..dim.saturating_sub(2)).rev() {
+            layout.push(d as i64);
+        }
+    } else {
+        for d in 0..dim {
+            layout.push(d as i64);
+        }
+    }
+    layout
+}
+
+/// XLA's default row-major layout: minor_to_major descending.
+fn row_major_layout(rank: usize) -> Vec<i64> {
+    (0..rank).rev().map(|d| d as i64).collect()
+}
+
+/// MLIR text for an `operand_layouts`/`result_layouts` entry.
+fn layout_attr_text(layout: &[i64]) -> String {
+    let rank = layout.len();
+    if rank == 0 {
+        "dense<> : tensor<0xindex>".to_owned()
+    } else if rank == 1 {
+        format!("dense<{}> : tensor<1xindex>", layout[0])
+    } else {
+        let values = layout
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("dense<[{values}]> : tensor<{rank}xindex>")
+    }
+}
+
 fn emit_eqn(
     eqn: &JaxprEqn,
     env: &mut Vec<(Var, String)>,
     body: &mut Vec<String>,
     next_ssa: &mut usize,
+    platform: LoweringPlatform,
 ) -> Result<(), CoreIrError> {
     let name = eqn.primitive().name().map_err(CoreIrError::Source)?;
     let invars = eqn.invars().read().expect("invars lock poisoned").clone();
@@ -919,6 +977,7 @@ fn emit_eqn(
                 env,
                 &mut taken_lines,
                 next_ssa,
+                platform,
             )?;
             let mut other_lines = Vec::new();
             let other = lower_region(
@@ -927,6 +986,7 @@ fn emit_eqn(
                 env,
                 &mut other_lines,
                 next_ssa,
+                platform,
             )?;
             // `"stablehlo.return"` takes a function type, so the operand list is parenthesized.
             let taken_sig = format!(
@@ -986,6 +1046,7 @@ fn emit_eqn(
                 env,
                 &mut cond_lines,
                 next_ssa,
+                platform,
             )?;
             let mut body_lines = Vec::new();
             let body_result = lower_region(
@@ -994,6 +1055,7 @@ fn emit_eqn(
                 env,
                 &mut body_lines,
                 next_ssa,
+                platform,
             )?;
             let predicate = cond_result
                 .first()
@@ -1680,9 +1742,151 @@ fn emit_eqn(
             if invars.len() != 1 {
                 return Err(value_error("cholesky expects 1 operand"));
             }
-            let (arg, _) = resolve_atom(&invars[0], env, body, next_ssa)?;
+            let (arg, aty) = resolve_atom(&invars[0], env, body, next_ssa)?;
             let lower = extract_bool(eqn, "lower", true)?;
-            format!("    {out_name} = stablehlo.cholesky {arg}, lower = {lower} : {out_ty}")
+            let dtype = outvars[0]
+                .aval()
+                .comparison()
+                .map(|comparison| comparison.dtype)
+                .ok_or_else(|| value_error("cholesky output must be a shaped array"))?;
+            if platform == LoweringPlatform::Cpu
+                && matches!(
+                    dtype,
+                    DType::Float32 | DType::Float64 | DType::Complex64 | DType::Complex128
+                )
+            {
+                // Python CPU lowering (`jax/_src/lax/linalg.py::_cholesky_cpu_lowering`):
+                // `stablehlo.custom_call @lapack_<p>potrf_ffi` aliasing the operand, then NaN
+                // where the LAPACK `info` is non-zero.
+                let (dims, _) = parse_tensor_type(&aty)?;
+                let rank = dims.len();
+                if rank < 2 {
+                    return Err(value_error("cholesky operand must have rank >= 2"));
+                }
+                let shape: Vec<usize> = dims.iter().map(|&d| d.max(0) as usize).collect();
+                let batch_rank = rank - 2;
+                let batch_shape = &shape[..batch_rank];
+                let prefix = match dtype {
+                    DType::Float32 => 's',
+                    DType::Float64 => 'd',
+                    DType::Complex64 => 'c',
+                    _ => 'z',
+                };
+                let target = format!("lapack_{prefix}potrf_ffi");
+                let uplo: u8 = if lower { b'L' } else { b'U' };
+                let column_layout = column_major_matrix_layout(rank);
+                let operand_layout = layout_attr_text(&column_layout);
+                let result0_layout = layout_attr_text(&column_layout);
+                let info_shape: Vec<BigInt> =
+                    batch_shape.iter().map(|&d| BigInt::from(d)).collect();
+                let info_aval = AbstractValueRef::new(ShapedArray::new(
+                    info_shape,
+                    DType::Int32,
+                    false,
+                ));
+                let info_ty = aval_to_ir_type(&info_aval)?;
+                let info_layout = layout_attr_text(&row_major_layout(batch_rank));
+                let mut lines: Vec<String> = Vec::new();
+                let call_result = format!("%v{}", *next_ssa);
+                *next_ssa += 1;
+                lines.push(format!(
+                    "    {call_result}:2 = stablehlo.custom_call @{target}({arg}) {{backend_config = \"\", mhlo.backend_config = {{uplo = {uplo} : ui8}}, mhlo.frontend_attributes = {{num_batch_dims = \"{batch_rank}\"}}, operand_layouts = [{operand_layout}], output_operand_aliases = [#stablehlo.output_operand_alias<output_tuple_indices = [0], operand_index = 0, operand_tuple_indices = []>], result_layouts = [{result0_layout}, {info_layout}]}} : ({aty}) -> ({out_ty}, {info_ty})"
+                ));
+                let info_ref = format!("{call_result}#1");
+                let result_ref = format!("{call_result}#0");
+                let zero = format!("%v{}", *next_ssa);
+                *next_ssa += 1;
+                lines.push(format!(
+                    "    {zero} = stablehlo.constant dense<0> : tensor<i32>"
+                ));
+                let info_pred_ty = {
+                    let mut pred_shape: Vec<BigInt> =
+                        batch_shape.iter().map(|&d| BigInt::from(d)).collect();
+                    let _ = &mut pred_shape;
+                    aval_to_ir_type(&AbstractValueRef::new(ShapedArray::new(
+                        pred_shape,
+                        DType::Bool,
+                        false,
+                    )))?
+                };
+                let zero_operand = if batch_rank == 0 {
+                    zero.clone()
+                } else {
+                    let b = format!("%v{}", *next_ssa);
+                    *next_ssa += 1;
+                    lines.push(format!(
+                        "    {b} = stablehlo.broadcast_in_dim {zero}, dims = [] : (tensor<i32>) -> {info_ty}"
+                    ));
+                    b
+                };
+                let ok = format!("%v{}", *next_ssa);
+                *next_ssa += 1;
+                lines.push(format!(
+                    "    {ok} = stablehlo.compare EQ, {info_ref}, {zero_operand}, SIGNED : ({info_ty}, {info_ty}) -> {info_pred_ty}"
+                ));
+                // Broadcast the batch predicate to `batch_shape + [1, 1]`.
+                let mut select_pred_shape: Vec<BigInt> =
+                    batch_shape.iter().map(|&d| BigInt::from(d)).collect();
+                select_pred_shape.push(BigInt::from(1));
+                select_pred_shape.push(BigInt::from(1));
+                let select_pred_ty = aval_to_ir_type(&AbstractValueRef::new(ShapedArray::new(
+                    select_pred_shape,
+                    DType::Bool,
+                    false,
+                )))?;
+                let batch_dims_attr = (0..batch_rank)
+                    .map(|d| d.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let ok_select = format!("%v{}", *next_ssa);
+                *next_ssa += 1;
+                lines.push(format!(
+                    "    {ok_select} = stablehlo.broadcast_in_dim {ok}, dims = [{batch_dims_attr}] : ({info_pred_ty}) -> {select_pred_ty}"
+                ));
+                let nan_literal = match dtype {
+                    DType::Float32 => "0x7FC00000".to_owned(),
+                    DType::Float64 => "0x7FF8000000000000".to_owned(),
+                    DType::Complex64 => "(0x7FC00000,0x7FC00000)".to_owned(),
+                    _ => "(0x7FF8000000000000,0x7FF8000000000000)".to_owned(),
+                };
+                let scalar_ty = aval_to_ir_type(&AbstractValueRef::new(ShapedArray::new(
+                    Vec::new(),
+                    dtype,
+                    false,
+                )))?;
+                let nan = format!("%v{}", *next_ssa);
+                *next_ssa += 1;
+                lines.push(format!(
+                    "    {nan} = stablehlo.constant dense<{nan_literal}> : {scalar_ty}"
+                ));
+                let nan_broadcast = format!("%v{}", *next_ssa);
+                *next_ssa += 1;
+                lines.push(format!(
+                    "    {nan_broadcast} = stablehlo.broadcast_in_dim {nan}, dims = [] : ({scalar_ty}) -> {out_ty}"
+                ));
+                let out_pred_ty = aval_to_ir_type(&AbstractValueRef::new(ShapedArray::new(
+                    shape.iter().map(|&d| BigInt::from(d)).collect(),
+                    DType::Bool,
+                    false,
+                )))?;
+                let out_dims_attr = (0..rank).map(|d| d.to_string()).collect::<Vec<_>>().join(", ");
+                let ok_out = if out_pred_ty == select_pred_ty {
+                    ok_select
+                } else {
+                    let b = format!("%v{}", *next_ssa);
+                    *next_ssa += 1;
+                    lines.push(format!(
+                        "    {b} = stablehlo.broadcast_in_dim {ok_select}, dims = [{out_dims_attr}] : ({select_pred_ty}) -> {out_pred_ty}"
+                    ));
+                    b
+                };
+                lines.push(format!(
+                    "    {out_name} = stablehlo.select {ok_out}, {result_ref}, {nan_broadcast} : {out_pred_ty}, {out_ty}"
+                ));
+                lines.join("\n")
+            } else {
+                format!("    {out_name} = stablehlo.cholesky {arg}, lower = {lower} : {out_ty}")
+            }
         }
         "triangular_solve" => {
             if invars.len() != 2 {
@@ -2212,6 +2416,21 @@ pub fn lower_jaxpr_to_stablehlo_with_consts(
     jaxpr: &Jaxpr,
     consts: &[CoreIrValue],
 ) -> Result<(String, Vec<usize>), CoreIrError> {
+    lower_jaxpr_to_stablehlo_with_consts_for_platform(
+        module_name,
+        jaxpr,
+        consts,
+        LoweringPlatform::Generic,
+    )
+}
+
+/// Lower a [`Jaxpr`] for a specific platform (CPU uses the LAPACK FFI custom calls).
+pub fn lower_jaxpr_to_stablehlo_with_consts_for_platform(
+    module_name: &str,
+    jaxpr: &Jaxpr,
+    consts: &[CoreIrValue],
+    platform: LoweringPlatform,
+) -> Result<(String, Vec<usize>), CoreIrError> {
     if module_name.is_empty() {
         return Err(value_error("StableHLO module name must not be empty"));
     }
@@ -2257,7 +2476,7 @@ pub fn lower_jaxpr_to_stablehlo_with_consts(
     let mut next_ssa = 0usize;
     let eqns = jaxpr.eqns().read().expect("eqns lock poisoned").clone();
     for eqn in eqns {
-        emit_eqn(&eqn, &mut env, &mut body, &mut next_ssa)?;
+        emit_eqn(&eqn, &mut env, &mut body, &mut next_ssa, platform)?;
     }
 
     let mut ret_vals: Vec<String> = Vec::new();

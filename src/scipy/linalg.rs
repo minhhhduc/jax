@@ -407,10 +407,28 @@ fn lu_decompose(matrix: &[f64], m: usize, n: usize) -> (Vec<f64>, Vec<usize>, f6
     (lu, perm, sign)
 }
 
+fn prom_clone(v: &CoreIrValue) -> CoreIrValue {
+    CoreIrValue::clone(v)
+}
+
 /// `jax.scipy.linalg.cholesky`.
 fn cholesky_core(a: &CoreIrValue, lower: bool) -> Result<CoreIrValue, CoreIrError> {
     if crate::_src::api::is_traced_value(a) {
-        return crate::_src::lax::linalg::cholesky_prim(a, lower);
+        // Python `jax/_src/scipy/linalg.py::_cholesky`: promote, factor
+        // `a` (lower) or `conj(a^T)` (upper) through `lax.linalg.cholesky(symmetrize_input=False)`,
+        // and conjugate-transpose the factor back for the upper form.
+        let promoted = crate::_src::numpy::linalg::promote_inexact(a)?;
+        let input = if lower {
+            prom_clone(&promoted)
+        } else {
+            crate::_src::lax::linalg::conj_last_two(&promoted)?
+        };
+        let factor = crate::_src::lax::linalg::cholesky(&input, false)?;
+        return if lower {
+            Ok(factor)
+        } else {
+            crate::_src::lax::linalg::conj_last_two(&factor)
+        };
     }
     let array = host(a)?;
     let (batch, n, m) = matrix_shape(array)?;

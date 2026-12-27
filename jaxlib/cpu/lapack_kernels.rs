@@ -1,0 +1,418 @@
+//! Port of `jaxlib/cpu/lapack_kernels.cc` / `lapack_kernels.h`: the CPU LAPACK FFI handlers.
+//!
+//! Each handler has the XLA FFI typed signature `XLA_FFI_Error* (XLA_FFI_CallFrame*)` and is
+//! registered with the PJRT plugin through the FFI extension (`PJRT_FFI_Register_Handler`). The
+//! kernels call the LAPACK routines that scipy's `cython_lapack` exposes (`scipy_*` symbols in
+//! the bundled OpenBLAS), so CPU execution uses the same LAPACK implementation Python JAX uses.
+
+use crate::ffi_c_api::*;
+use std::ffi::{CString, c_char, c_void};
+use std::sync::{LazyLock, OnceLock};
+
+// ---------------------------------------------------------------------------
+// LAPACK library resolution
+// ---------------------------------------------------------------------------
+
+struct LapackLibrary {
+    #[cfg_attr(not(unix), allow(dead_code))]
+    handle: *mut c_void,
+}
+
+// SAFETY: the handle is a process-wide dlopen handle used only for dlsym lookups.
+unsafe impl Send for LapackLibrary {}
+unsafe impl Sync for LapackLibrary {}
+
+static LAPACK: LazyLock<Option<LapackLibrary>> = LazyLock::new(|| {
+    #[cfg(unix)]
+    {
+        for candidate in candidate_paths() {
+            let Ok(path_c) = CString::new(candidate.as_str()) else {
+                continue;
+            };
+            let handle = unsafe {
+                crate::pjrt_loader::dlopen(
+                    path_c.as_ptr(),
+                    crate::pjrt_loader::RTLD_NOW | crate::pjrt_loader::RTLD_LOCAL,
+                )
+            };
+            if !handle.is_null() {
+                return Some(LapackLibrary { handle });
+            }
+        }
+        None
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+});
+
+#[cfg(unix)]
+fn candidate_paths() -> Vec<String> {
+    let mut paths = Vec::new();
+    if let Some(explicit) = std::env::var_os("RUST_JAX_LAPACK_LIB") {
+        paths.push(explicit.to_string_lossy().into_owned());
+    }
+    paths.push("liblapack.so.3".to_string());
+    paths.push("libopenblas.so.0".to_string());
+    // Locate the OpenBLAS bundled with scipy the same way Python's jaxlib does by asking
+    // scipy for the kernels: scan `scipy.libs` directories near the local Python installs.
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(home) = std::env::var_os("HOME") {
+        roots.push(std::path::PathBuf::from(&home).join(".local/lib"));
+    }
+    if let Some(venv) = std::env::var_os("VIRTUAL_ENV") {
+        roots.push(std::path::PathBuf::from(venv).join("lib"));
+    }
+    roots.push(std::path::PathBuf::from("/usr/lib"));
+    roots.push(std::path::PathBuf::from("/usr/local/lib"));
+    for root in roots {
+        collect_openblas_candidates(&root, &mut paths, 0);
+    }
+    paths
+}
+
+#[cfg(unix)]
+fn collect_openblas_candidates(dir: &std::path::Path, out: &mut Vec<String>, depth: usize) {
+    if depth > 3 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if path.is_dir() {
+            if name.starts_with("python") || name == "site-packages" || name == "scipy.libs" {
+                collect_openblas_candidates(&path, out, depth + 1);
+            }
+        } else if name.starts_with("libscipy_openblas") && name.ends_with(".so") {
+            out.push(path.to_string_lossy().into_owned());
+        } else if name.starts_with("libopenblas") && name.ends_with(".so") {
+            out.push(path.to_string_lossy().into_owned());
+        } else if name.starts_with("liblapack.so") {
+            out.push(path.to_string_lossy().into_owned());
+        }
+    }
+}
+
+fn lapack_library() -> Option<&'static LapackLibrary> {
+    LAPACK.as_ref()
+}
+
+#[cfg(unix)]
+fn lapack_symbol(base: &str) -> Option<*mut c_void> {
+    let library = lapack_library()?;
+    for candidate in [format!("scipy_{base}"), base.to_string()] {
+        let Ok(name) = CString::new(candidate) else {
+            continue;
+        };
+        let ptr = unsafe { crate::pjrt_loader::dlsym(library.handle, name.as_ptr()) };
+        if !ptr.is_null() {
+            return Some(ptr);
+        }
+    }
+    None
+}
+
+#[cfg(not(unix))]
+fn lapack_symbol(_base: &str) -> Option<*mut c_void> {
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Handler plumbing
+// ---------------------------------------------------------------------------
+
+fn invalid_argument(api: *const XLA_FFI_Api, message: &str) -> FfiResult {
+    let text = CString::new(message).unwrap_or_default();
+    unsafe { error_create(api, ERR_INVALID_ARGUMENT, &text) }
+}
+
+fn unimplemented(api: *const XLA_FFI_Api, message: &str) -> FfiResult {
+    let text = CString::new(message).unwrap_or_default();
+    unsafe { error_create(api, ERR_UNIMPLEMENTED, &text) }
+}
+
+type PotrfFn = unsafe extern "C" fn(*const c_char, *const i32, *mut c_void, *const i32, *mut i32);
+type GetrfFn =
+    unsafe extern "C" fn(*const i32, *const i32, *mut c_void, *const i32, *mut i32, *mut i32);
+
+unsafe fn cholesky_handler(
+    frame_ptr: *mut XLA_FFI_CallFrame,
+    prefix: &str,
+    elem_size: usize,
+) -> FfiResult {
+    let frame = unsafe { &*frame_ptr };
+    let api = frame.api;
+    let Some(x) = (unsafe { arg_buffer(frame, 0) }) else {
+        return invalid_argument(api, "potrf expects operand 0");
+    };
+    let Some(out) = (unsafe { ret_buffer(frame, 0) }) else {
+        return invalid_argument(api, "potrf expects result 0");
+    };
+    let Some(info) = (unsafe { ret_buffer(frame, 1) }) else {
+        return invalid_argument(api, "potrf expects result 1 (info)");
+    };
+    let x = unsafe { &*x };
+    let x_out = unsafe { &*out };
+    let info_buf = unsafe { &*info };
+    let dims = unsafe { buffer_dims(x) };
+    if dims.len() < 2 {
+        return invalid_argument(api, "potrf expects a matrix operand");
+    }
+    let n = dims[dims.len() - 1];
+    if dims[dims.len() - 2] != n {
+        return invalid_argument(api, "potrf expects a square matrix");
+    }
+    let batch: usize = dims[..dims.len() - 2].iter().product();
+    let uplo = unsafe { attr_u8(frame, "uplo", b'L') } as c_char;
+    // The output aliases the operand; copy when XLA has not aliased the buffer.
+    let numel = unsafe { buffer_numel(x) };
+    if x.data != x_out.data && numel > 0 {
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                x.data as *const u8,
+                x_out.data as *mut u8,
+                numel * elem_size,
+            );
+        }
+    }
+    let Some(symbol) = lapack_symbol(&format!("{prefix}potrf_")) else {
+        return unimplemented(api, "LAPACK potrf is not available (set RUST_JAX_LAPACK_LIB)");
+    };
+    let routine: PotrfFn = unsafe { std::mem::transmute(symbol) };
+    let n_i32 = n as i32;
+    let lda = n_i32;
+    let info_data = info_buf.data as *mut i32;
+    let block = n * n * elem_size;
+    for index in 0..batch {
+        let mut info_value: i32 = 0;
+        let matrix = unsafe { (x_out.data as *mut u8).add(index * block) } as *mut c_void;
+        unsafe { routine(&uplo, &n_i32, matrix, &lda, &mut info_value) };
+        unsafe { *info_data.add(index) = info_value };
+    }
+    std::ptr::null_mut()
+}
+
+unsafe fn lu_handler(
+    frame_ptr: *mut XLA_FFI_CallFrame,
+    prefix: &str,
+    elem_size: usize,
+) -> FfiResult {
+    let frame = unsafe { &*frame_ptr };
+    let api = frame.api;
+    let Some(x) = (unsafe { arg_buffer(frame, 0) }) else {
+        return invalid_argument(api, "getrf expects operand 0");
+    };
+    let Some(out) = (unsafe { ret_buffer(frame, 0) }) else {
+        return invalid_argument(api, "getrf expects result 0");
+    };
+    let Some(pivots) = (unsafe { ret_buffer(frame, 1) }) else {
+        return invalid_argument(api, "getrf expects result 1 (ipiv)");
+    };
+    let Some(info) = (unsafe { ret_buffer(frame, 2) }) else {
+        return invalid_argument(api, "getrf expects result 2 (info)");
+    };
+    let x = unsafe { &*x };
+    let x_out = unsafe { &*out };
+    let pivots_buf = unsafe { &*pivots };
+    let info_buf = unsafe { &*info };
+    let dims = unsafe { buffer_dims(x) };
+    if dims.len() < 2 {
+        return invalid_argument(api, "getrf expects a matrix operand");
+    }
+    let rows = dims[dims.len() - 2];
+    let cols = dims[dims.len() - 1];
+    let batch: usize = dims[..dims.len() - 2].iter().product();
+    let numel = unsafe { buffer_numel(x) };
+    if x.data != x_out.data && numel > 0 {
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                x.data as *const u8,
+                x_out.data as *mut u8,
+                numel * elem_size,
+            );
+        }
+    }
+    let Some(symbol) = lapack_symbol(&format!("{prefix}getrf_")) else {
+        return unimplemented(api, "LAPACK getrf is not available (set RUST_JAX_LAPACK_LIB)");
+    };
+    let routine: GetrfFn = unsafe { std::mem::transmute(symbol) };
+    let m_i32 = rows as i32;
+    let n_i32 = cols as i32;
+    let lda = m_i32.max(1);
+    let pivot_step = rows.min(cols);
+    let info_data = info_buf.data as *mut i32;
+    let pivot_data = pivots_buf.data as *mut i32;
+    let block = rows * cols * elem_size;
+    for index in 0..batch {
+        let mut info_value: i32 = 0;
+        if rows > 0 && cols > 0 {
+            let matrix = unsafe { (x_out.data as *mut u8).add(index * block) } as *mut c_void;
+            let local_pivots = unsafe { pivot_data.add(index * pivot_step) };
+            unsafe { routine(&m_i32, &n_i32, matrix, &lda, local_pivots, &mut info_value) };
+        }
+        unsafe { *info_data.add(index) = info_value };
+    }
+    std::ptr::null_mut()
+}
+
+// ---------------------------------------------------------------------------
+// Exported typed handlers
+// ---------------------------------------------------------------------------
+
+macro_rules! cholesky_handlers {
+    ($(($name:ident, $prefix:literal, $elem:expr)),* $(,)?) => {
+        $(
+            unsafe extern "C" fn $name(
+                frame: *mut XLA_FFI_CallFrame,
+            ) -> *mut XLA_FFI_Error {
+                if unsafe { answer_metadata_query(&*frame) } {
+                    return std::ptr::null_mut();
+                }
+                unsafe { cholesky_handler(frame, $prefix, $elem) }
+            }
+        )*
+    };
+}
+
+macro_rules! lu_handlers {
+    ($(($name:ident, $prefix:literal, $elem:expr)),* $(,)?) => {
+        $(
+            unsafe extern "C" fn $name(
+                frame: *mut XLA_FFI_CallFrame,
+            ) -> *mut XLA_FFI_Error {
+                if unsafe { answer_metadata_query(&*frame) } {
+                    return std::ptr::null_mut();
+                }
+                unsafe { lu_handler(frame, $prefix, $elem) }
+            }
+        )*
+    };
+}
+
+cholesky_handlers!(
+    (lapack_spotrf_ffi, "s", 4),
+    (lapack_dpotrf_ffi, "d", 8),
+    (lapack_cpotrf_ffi, "c", 8),
+    (lapack_zpotrf_ffi, "z", 16),
+);
+
+lu_handlers!(
+    (lapack_sgetrf_ffi, "s", 4),
+    (lapack_dgetrf_ffi, "d", 8),
+    (lapack_cgetrf_ffi, "c", 8),
+    (lapack_zgetrf_ffi, "z", 16),
+);
+
+/// Implemented CPU LAPACK handlers, by custom-call target name.
+const HANDLERS: &[(&str, XLA_FFI_Handler)] = &[
+    ("lapack_spotrf_ffi", lapack_spotrf_ffi),
+    ("lapack_dpotrf_ffi", lapack_dpotrf_ffi),
+    ("lapack_cpotrf_ffi", lapack_cpotrf_ffi),
+    ("lapack_zpotrf_ffi", lapack_zpotrf_ffi),
+    ("lapack_sgetrf_ffi", lapack_sgetrf_ffi),
+    ("lapack_dgetrf_ffi", lapack_dgetrf_ffi),
+    ("lapack_cgetrf_ffi", lapack_cgetrf_ffi),
+    ("lapack_zgetrf_ffi", lapack_zgetrf_ffi),
+];
+
+// ---------------------------------------------------------------------------
+// PJRT FFI extension registration
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+struct PjrtExtensionBase {
+    struct_size: usize,
+    type_id: i32,
+    next: *mut PjrtExtensionBase,
+}
+
+#[repr(C)]
+struct PjrtFfiRegisterHandlerArgs {
+    struct_size: usize,
+    target_name: *const c_char,
+    target_name_size: usize,
+    handler: *mut c_void,
+    platform_name: *const c_char,
+    platform_name_size: usize,
+    traits: u32,
+}
+
+type PjrtFfiRegisterHandler = unsafe extern "C" fn(*mut PjrtFfiRegisterHandlerArgs) -> *mut c_void;
+
+/// `PJRT_Extension_Type_FFI` in the pinned PJRT C API.
+const PJRT_EXTENSION_TYPE_FFI: i32 = 5;
+
+static REGISTERED: OnceLock<bool> = OnceLock::new();
+
+/// Register the implemented CPU LAPACK FFI handlers with the plugin's FFI extension.
+///
+/// The FFI extension is found through the `extension_start` chain of the plugin's `PJRT_Api`
+/// (`PJRT_Extension_Type_FFI = 5`), then `PJRT_FFI_Register_Handler` is called for each target
+/// with platform `Host` (the XLA CPU platform name).
+pub fn register_cpu_handlers(api: *const crate::pjrt_c_api::PJRT_Api) -> Result<(), String> {
+    if api.is_null() {
+        return Err("null PJRT API".to_owned());
+    }
+    let already = *REGISTERED.get_or_init(|| {
+        let api_ref = unsafe { &*api };
+        let mut extension = api_ref.extension_start as *mut PjrtExtensionBase;
+        let mut ffi_extension: Option<*mut PjrtExtensionBase> = None;
+        let mut guard = 0;
+        while !extension.is_null() && guard < 64 {
+            let ext = unsafe { &*extension };
+            if ext.type_id == PJRT_EXTENSION_TYPE_FFI {
+                ffi_extension = Some(extension);
+                break;
+            }
+            extension = ext.next;
+            guard += 1;
+        }
+        let Some(ffi_extension) = ffi_extension else {
+            return false;
+        };
+        let ext = unsafe { &*ffi_extension };
+        if ext.struct_size < 48 {
+            return false;
+        }
+        // PJRT_FFI_Extension = base (24 bytes) + type_register + user_data_add + register_handler.
+        let words = ffi_extension as *const usize;
+        let register_ptr = unsafe { *words.add(5) };
+        if register_ptr == 0 {
+            return false;
+        }
+        let register_handler: PjrtFfiRegisterHandler = unsafe { std::mem::transmute(register_ptr) };
+        let platform = "Host";
+        for (name, handler) in HANDLERS {
+            let mut args = PjrtFfiRegisterHandlerArgs {
+                // `PJRT_DEFINE_STRUCT_TRAITS(..., traits)` = offsetof(traits) + sizeof(traits)
+                // = 48 + 4, without the trailing alignment padding of the C struct.
+                struct_size: 52,
+                target_name: name.as_ptr() as *const c_char,
+                target_name_size: name.len(),
+                handler: *handler as *mut c_void,
+                platform_name: platform.as_ptr() as *const c_char,
+                platform_name_size: platform.len(),
+                traits: 0,
+            };
+            let error = unsafe { register_handler(&mut args) };
+            if !error.is_null() {
+                return false;
+            }
+        }
+        true
+    });
+    if already {
+        Ok(())
+    } else {
+        Err("PJRT FFI extension could not register the LAPACK handlers".to_owned())
+    }
+}
+
+/// Whether a LAPACK implementation could be located in this process.
+pub fn lapack_available() -> bool {
+    lapack_library().is_some()
+}
