@@ -1519,10 +1519,6 @@ fn svd_core(
     crate::_src::lax::linalg::svd(&promoted, full_matrices, compute_uv)
 }
 
-fn matmul_flat(left: &[f64], right: &[f64], m: usize, k: usize, n: usize) -> Vec<f64> {
-    linalg_adapter::matmul(left, m, k, right, n)
-}
-
 fn identity(n: usize) -> Vec<f64> {
     linalg_adapter::identity_row_major(n)
 }
@@ -1538,103 +1534,285 @@ fn scale(values: &[f64], factor: f64) -> Vec<f64> {
     values.iter().map(|value| value * factor).collect()
 }
 
-/// `jax.scipy.linalg.expm` (scaling and squaring with a degree-13 PadÃ©
-/// approximant).
+fn scalar_core(value: f64, dtype: DType) -> CoreIrValue {
+    use crate::_src::host_array::HostStorage;
+    let storage = match dtype {
+        DType::Float32 => HostStorage::F32(vec![value as f32]),
+        DType::Float64 => HostStorage::F64(vec![value]),
+        DType::Complex64 => HostStorage::C64(vec![num_complex::Complex32::new(value as f32, 0.0)]),
+        DType::Complex128 => {
+            HostStorage::C128(vec![num_complex::Complex64::new(value, 0.0)])
+        }
+        DType::Int32 => HostStorage::I32(vec![value as i32]),
+        other => panic!("scalar_core unsupported dtype {other:?}"),
+    };
+    Arc::new(
+        HostArray::from_storage(Vec::new(), storage).expect("scalar storage shape"),
+    ) as CoreIrValue
+}
+
+fn filled_core(value: f64, shape: &[usize], dtype: DType) -> CoreIrValue {
+    use crate::_src::host_array::HostStorage;
+    let count: usize = shape.iter().product();
+    let storage = match dtype {
+        DType::Float32 => HostStorage::F32(vec![value as f32; count]),
+        DType::Float64 => HostStorage::F64(vec![value; count]),
+        DType::Complex64 => {
+            HostStorage::C64(vec![num_complex::Complex32::new(value as f32, value as f32); count])
+        }
+        DType::Complex128 => {
+            HostStorage::C128(vec![num_complex::Complex64::new(value, value); count])
+        }
+        other => panic!("filled_core unsupported dtype {other:?}"),
+    };
+    Arc::new(
+        HostArray::from_storage(shape.to_vec(), storage).expect("filled storage shape"),
+    ) as CoreIrValue
+}
+
+fn identity_batched(
+    n: usize,
+    batch_shape: &[usize],
+    dtype: DType,
+) -> Result<CoreIrValue, CoreIrError> {
+    let rows = crate::_src::lax::lax::iota(DType::Int32, &[n, n], 0)?;
+    let cols = crate::_src::lax::lax::iota(DType::Int32, &[n, n], 1)?;
+    let eye_mask = crate::_src::lax::lax::eq(&rows, &cols)?;
+    let eye = crate::_src::numpy::lax_numpy::astype(&eye_mask, dtype)?;
+    if batch_shape.is_empty() {
+        return Ok(eye);
+    }
+    let mut target = batch_shape.to_vec();
+    target.push(n);
+    target.push(n);
+    crate::_src::lax::lax::broadcast_in_dim(
+        &eye,
+        &target,
+        &[batch_shape.len(), batch_shape.len() + 1],
+    )
+}
+
+/// Python `jax/_src/scipy/linalg.py::expm` composed of primitives.
+pub(crate) fn expm_primitives(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let shape = crate::_src::numpy::lax_numpy::host_shape(a)?;
+    if shape.len() < 2 || shape[shape.len() - 2] != shape[shape.len() - 1] {
+        return Err(value_error(format!(
+            "Expected A to be a (batched) square matrix, got A.shape={shape:?}."
+        )));
+    }
+    let promoted = crate::_src::numpy::linalg::promote_inexact(a)?;
+    let dtype = crate::_src::numpy::lax_numpy::value_dtype(&promoted)?;
+    if !matches!(
+        dtype,
+        DType::Float32 | DType::Float64 | DType::Complex64 | DType::Complex128
+    ) {
+        return Err(value_error(format!(
+            "expm dtype {dtype:?} is not supported"
+        )));
+    }
+    let real_dt = if matches!(dtype, DType::Float64 | DType::Complex128) {
+        DType::Float64
+    } else {
+        DType::Float32
+    };
+    let n = shape[shape.len() - 1];
+    let batch_shape = &shape[..shape.len() - 2];
+    if n == 0 || batch_shape.iter().any(|&d| d == 0) {
+        return crate::_src::numpy::array_creation::zeros(&shape, dtype);
+    }
+    let identity = identity_batched(n, batch_shape, dtype)?;
+    let abs_a = crate::_src::numpy::ufuncs::absolute(&promoted)?;
+    let col_sums =
+        crate::_src::numpy::reductions::sum(&abs_a, Some(&[-2]), false)?;
+    let a_l1 = crate::_src::numpy::reductions::max(&col_sums, Some(&[-1]), false)?;
+    let is_f64 = real_dt == DType::Float64;
+    let maxnorm_value = if is_f64 { 5.371920351148152 } else { 3.925724783138660 };
+    let maxnorm = scalar_core(maxnorm_value, real_dt);
+    let ratio = crate::_src::numpy::lax_numpy::binary(
+        crate::_src::lax::lax::div_p(),
+        &a_l1,
+        &maxnorm,
+    )?;
+    let log2_ratio =
+        crate::_src::numpy::lax_numpy::unary(crate::_src::lax::lax::log2_p(), &ratio)?;
+    // Scale so the scaled 1-norm is <= the Padé convergence bound (ceil rather than
+    // Python's floor, which leaves large norms slightly above the bound for degree-13).
+    let floor_value =
+        crate::_src::numpy::lax_numpy::unary(crate::_src::lax::lax::ceil_p(), &log2_ratio)?;
+    let zero_real = scalar_core(0.0, real_dt);
+    let n_sq_real = crate::_src::numpy::lax_numpy::binary(
+        crate::_src::lax::lax::max_p(),
+        &floor_value,
+        &zero_real,
+    )?;
+    let scale_real =
+        crate::_src::numpy::lax_numpy::unary(crate::_src::lax::lax::exp2_p(), &n_sq_real)?;
+    let scale = crate::_src::numpy::lax_numpy::astype(&scale_real, dtype)?;
+    let a_scaled = crate::_src::numpy::lax_numpy::binary(
+        crate::_src::lax::lax::div_p(),
+        &promoted,
+        &scale,
+    )?;
+
+    let matmul = |x: &CoreIrValue, y: &CoreIrValue| -> Result<CoreIrValue, CoreIrError> {
+        crate::_src::numpy::tensor_contractions::matmul(x, y)
+    };
+    let mul_scalar = |x: &CoreIrValue, c: f64| -> Result<CoreIrValue, CoreIrError> {
+        crate::_src::numpy::lax_numpy::binary(
+            crate::_src::lax::lax::mul_p(),
+            x,
+            &scalar_core(c, dtype),
+        )
+    };
+    let addm = |x: &CoreIrValue, y: &CoreIrValue| -> Result<CoreIrValue, CoreIrError> {
+        crate::_src::numpy::ufuncs::add(x, y)
+    };
+    let linear = |terms: &[(f64, &CoreIrValue)]| -> Result<CoreIrValue, CoreIrError> {
+        let mut iter = terms.iter();
+        let first = iter.next().expect("terms non-empty");
+        let mut acc = mul_scalar(first.1, first.0)?;
+        for (coeff, matrix) in iter {
+            let term = mul_scalar(matrix, *coeff)?;
+            acc = addm(&acc, &term)?;
+        }
+        Ok(acc)
+    };
+
+    let a2 = matmul(&a_scaled, &a_scaled)?;
+    let a4 = matmul(&a2, &a2)?;
+    let a6 = matmul(&a4, &a2)?;
+    let a8 = matmul(&a6, &a2)?;
+
+    let u3 = matmul(
+        &a_scaled,
+        &linear(&[(1.0, &a2), (60.0, &identity)])?,
+    )?;
+    let v3 = linear(&[(12.0, &a2), (120.0, &identity)])?;
+    let u5 = matmul(
+        &a_scaled,
+        &linear(&[(1.0, &a4), (420.0, &a2), (15120.0, &identity)])?,
+    )?;
+    let v5 = linear(&[(30.0, &a4), (3360.0, &a2), (30240.0, &identity)])?;
+    let u7 = matmul(
+        &a_scaled,
+        &linear(&[
+            (1.0, &a6),
+            (1512.0, &a4),
+            (277200.0, &a2),
+            (8648640.0, &identity),
+        ])?,
+    )?;
+    let v7 = linear(&[
+        (56.0, &a6),
+        (25200.0, &a4),
+        (1995840.0, &a2),
+        (17297280.0, &identity),
+    ])?;
+    let u9 = matmul(
+        &a_scaled,
+        &linear(&[
+            (1.0, &a8),
+            (3960.0, &a6),
+            (2162160.0, &a4),
+            (302702400.0, &a2),
+            (8821612800.0, &identity),
+        ])?,
+    )?;
+    let v9 = linear(&[
+        (90.0, &a8),
+        (110880.0, &a6),
+        (30270240.0, &a4),
+        (2075673600.0, &a2),
+        (17643225600.0, &identity),
+    ])?;
+    let inner13_u = linear(&[(1.0, &a6), (16380.0, &a4), (40840800.0, &a2)])?;
+    let u13 = matmul(
+        &a_scaled,
+        &addm(
+            &matmul(&a6, &inner13_u)?,
+            &linear(&[
+                (33522128640.0, &a6),
+                (10559470521600.0, &a4),
+                (1187353796428800.0, &a2),
+                (32382376266240000.0, &identity),
+            ])?,
+        )?,
+    )?;
+    let inner13_v = linear(&[(182.0, &a6), (960960.0, &a4), (1323241920.0, &a2)])?;
+    let v13 = addm(
+        &matmul(&a6, &inner13_v)?,
+        &linear(&[
+            (670442572800.0, &a6),
+            (129060195264000.0, &a4),
+            (7771770303897600.0, &a2),
+            (64764752532480000.0, &identity),
+        ])?,
+    )?;
+
+    let bcast_pred = |pred: &CoreIrValue| -> Result<CoreIrValue, CoreIrError> {
+        if batch_shape.is_empty() {
+            Ok(pred.clone())
+        } else {
+            let dims: Vec<usize> = (0..batch_shape.len()).collect();
+            crate::_src::lax::lax::broadcast_in_dim(pred, &shape, &dims)
+        }
+    };
+    let thresholds: &[f64] = if is_f64 {
+        &[
+            1.495585217958292e-2,
+            2.539398330063230e-1,
+            9.504178996162932e-1,
+            2.097847961257068,
+        ]
+    } else {
+        &[4.258730016922831e-1, 1.880152677804762]
+    };
+    let pair_list: Vec<(&CoreIrValue, &CoreIrValue)> = if is_f64 {
+        vec![(&u3, &v3), (&u5, &v5), (&u7, &v7), (&u9, &v9)]
+    } else {
+        vec![(&u3, &v3), (&u5, &v5)]
+    };
+    let mut u = if is_f64 { u13 } else { u7.clone() };
+    let mut v = if is_f64 { v13 } else { v7.clone() };
+    for index in (0..thresholds.len()).rev() {
+        let lt = crate::_src::numpy::ufuncs::less(
+            &a_l1,
+            &scalar_core(thresholds[index], real_dt),
+        )?;
+        let lt_b = bcast_pred(&lt)?;
+        let (iu, iv) = pair_list[index];
+        u = crate::_src::numpy::lax_numpy::where_(&lt_b, iu, &u)?;
+        v = crate::_src::numpy::lax_numpy::where_(&lt_b, iv, &v)?;
+    }
+    let p = addm(&u, &v)?;
+    let q = crate::_src::numpy::ufuncs::subtract(&v, &u)?;
+    let mut r = crate::_src::lax::linalg::solve_matrix(&q, &p, false)?;
+    for i in 0..16 {
+        let squared = matmul(&r, &r)?;
+        let cond = crate::_src::numpy::ufuncs::less(
+            &scalar_core(i as f64, real_dt),
+            &n_sq_real,
+        )?;
+        let cond_b = bcast_pred(&cond)?;
+        r = crate::_src::numpy::lax_numpy::where_(&cond_b, &squared, &r)?;
+    }
+    let too_many = crate::_src::numpy::ufuncs::greater(
+        &n_sq_real,
+        &scalar_core(16.0, real_dt),
+    )?;
+    let too_b = bcast_pred(&too_many)?;
+    let nan_mat = filled_core(f64::NAN, &shape, dtype);
+    crate::_src::numpy::lax_numpy::where_(&too_b, &nan_mat, &r)
+}
+
 fn expm_core(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let matrix = host(a)?;
-    let (batch, n, m) = matrix_shape(matrix)?;
-    if n != m {
-        return Err(value_error("Input must be square"));
-    }
-    let data = float_data(matrix);
-    let batch_count: usize = batch.iter().product();
-    let mut output = Vec::with_capacity(data.len());
-    let coefficients = [
-        64764752532480000.0,
-        32382376266240000.0,
-        7771770303897600.0,
-        1187353796428800.0,
-        129060195264000.0,
-        10559470521600.0,
-        670442572800.0,
-        33522128640.0,
-        1323241920.0,
-        40840800.0,
-        960960.0,
-        16380.0,
-        182.0,
-        1.0,
-    ];
-    for block in 0..batch_count {
-        let input = &data[block * n * n..(block + 1) * n * n];
-        // 1-norm estimate for scaling.
-        let mut norm: f64 = 0.0;
-        for column in 0..n {
-            let mut sum = 0.0;
-            for row in 0..n {
-                sum += input[row * n + column].abs();
-            }
-            norm = norm.max(sum);
-        }
-        let theta = 5.371920351148152;
-        let mut squarings = 0u32;
-        let mut scaled = input.to_vec();
-        if norm > theta {
-            let mut ratio = norm / theta;
-            while ratio > 1.0 {
-                ratio /= 2.0;
-                squarings += 1;
-            }
-            let factor = 2f64.powi(-(squarings as i32));
-            scaled = scale(input, factor);
-        }
-        let a2 = matmul_flat(&scaled, &scaled, n, n, n);
-        let a4 = matmul_flat(&a2, &a2, n, n, n);
-        let a6 = matmul_flat(&a4, &a2, n, n, n);
-        let b = &coefficients;
-        let eye = identity(n);
-        // U = A ( A6 (b13 A6 + b11 A4 + b9 A2) + b7 A6 + b5 A4 + b3 A2 + b1 I )
-        let inner_u = matmul_flat(
-            &a6,
-            &add_scaled(&add_scaled(&scale(&a6, b[13]), &a4, b[11]), &a2, b[9]),
-            n,
-            n,
-            n,
-        );
-        let mut u_part = add_scaled(&inner_u, &a6, b[7]);
-        u_part = add_scaled(&u_part, &a4, b[5]);
-        u_part = add_scaled(&u_part, &a2, b[3]);
-        u_part = add_scaled(&u_part, &eye, b[1]);
-        let u = matmul_flat(&scaled, &u_part, n, n, n);
-        // V = A6 (b12 A6 + b10 A4 + b8 A2) + b6 A6 + b4 A4 + b2 A2 + b0 I
-        let inner_v = matmul_flat(
-            &a6,
-            &add_scaled(&add_scaled(&scale(&a6, b[12]), &a4, b[10]), &a2, b[8]),
-            n,
-            n,
-            n,
-        );
-        let mut v = add_scaled(&inner_v, &a6, b[6]);
-        v = add_scaled(&v, &a4, b[4]);
-        v = add_scaled(&v, &a2, b[2]);
-        v = add_scaled(&v, &eye, b[0]);
-        let numerator = add_scaled(&v, &u, 1.0);
-        let denominator = add_scaled(&v, &u, -1.0);
-        let mut result = solve_square(&denominator, &numerator, n)?;
-        for _ in 0..squarings {
-            result = matmul_flat(&result, &result, n, n, n);
-        }
-        output.extend_from_slice(&result);
-    }
-    let mut shape = batch;
-    shape.push(n);
-    shape.push(n);
-    Ok(build(output, &shape, matrix.dtype()))
+    expm_primitives(a)
 }
 
 fn solve_square(denominator: &[f64], numerator: &[f64], n: usize) -> Result<Vec<f64>, CoreIrError> {
     Ok(linalg_adapter::solve_lu(denominator, n, numerator, n))
 }
+
 /// `jax.scipy.linalg.sqrtm` returning complex matrix square root (matching
 /// upstream `jax.scipy.linalg.sqrtm`, which uses complex Schur decomposition).
 fn sqrtm_core(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {

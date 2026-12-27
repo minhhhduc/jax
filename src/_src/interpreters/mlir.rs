@@ -2365,11 +2365,8 @@ fn emit_eqn(
                         emit_broadcast_if_needed(on_false, &fty, &target, body, next_ssa)?;
                     let (on_true, tty) =
                         emit_broadcast_if_needed(on_true, &tty, &target, body, next_ssa)?;
-                    let (which, pty) = if wshape.is_empty() {
-                        (which, pty)
-                    } else {
-                        emit_broadcast_if_needed(which, &pty, &target, body, next_ssa)?
-                    };
+                    let (which, pty) =
+                        emit_broadcast_if_needed(which, &pty, &target, body, next_ssa)?;
                     if pty == tty {
                         format!("    {out_name} = stablehlo.select {which}, {on_true}, {on_false} : {tty}")
                     } else {
@@ -3144,7 +3141,7 @@ fn emit_eqn(
             let scaled = format!("%v{}", *next_ssa);
             *next_ssa += 1;
             format!(
-                "    {constant} = stablehlo.constant dense<1.4426950408889634> : {aty}\n    {scaled} = stablehlo.multiply {arg}, {constant} : {aty}\n    {out_name} = stablehlo.exponential {scaled} : {out_ty}"
+                "    {constant} = stablehlo.constant dense<0.6931471805599453> : {aty}\n    {scaled} = stablehlo.multiply {arg}, {constant} : {aty}\n    {out_name} = stablehlo.exponential {scaled} : {out_ty}"
             )
         }
         "log2" => {
