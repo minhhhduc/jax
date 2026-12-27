@@ -10,86 +10,117 @@ use crate::_src::host_array::{
 };
 
 
-fn take_fill_default(dtype: DType) -> Num {
-    match dtype {
-        DType::Float32 | DType::Float64 => Num::F(f64::NAN),
-        DType::Complex64 | DType::Complex128 => Num::C(f64::NAN, f64::NAN),
-        DType::Int8 => Num::I(i8::MIN as i128),
-        DType::Int16 => Num::I(i16::MIN as i128),
-        DType::Int32 => Num::I(i32::MIN as i128),
-        DType::Int64 => Num::I(i64::MIN as i128),
-        DType::Uint8 => Num::U(u8::MAX as u128),
-        DType::Uint16 => Num::U(u16::MAX as u128),
-        DType::Uint32 => Num::U(u32::MAX as u128),
-        DType::Uint64 => Num::U(u64::MAX as u128),
-        DType::Bool => Num::I(1),
-        _ => Num::I(0),
-    }
-}
 
 pub fn take(
     x: &CoreIrValue,
     indices: &[i64],
     axis: Option<isize>,
 ) -> Result<CoreIrValue, CoreIrError> {
+    // Take along one axis with Python's `mode='fill'` semantics: out-of-bounds indices read a
+    // fill value (NaN for inexact dtypes, zero otherwise). Built from transpose + gather + where
+    // so it works for traced and device arrays, not just host buffers.
     let source = match axis {
         Some(_) => x.clone(),
         None => ravel(x)?,
     };
-    let arr = host_array(&source)?;
-    let in_shape = arr.shape().to_vec();
+    let in_shape = crate::_src::lax::eval::host_shape(&source)?;
     let rank = in_shape.len();
-    let axis = match axis {
+    let axis_index = match axis {
         Some(axis) => canonicalize_axis(axis, rank)?,
         None => 0,
     };
-    let axis_size = in_shape[axis] as i128;
-    let in_values = storage_to_nums(arr.storage());
-    let in_strides = row_major_strides(&in_shape);
-    let mut out_shape = in_shape.clone();
-    out_shape[axis] = indices.len();
-    let out_size: usize = out_shape.iter().product();
-    let fill = take_fill_default(arr.dtype());
-    let normalized: Vec<Option<usize>> = indices
-        .iter()
-        .map(|&idx| {
-            let mut v = i128::from(idx);
-            if v < 0 {
-                v += axis_size;
-            }
-            if v >= 0 && v < axis_size {
-                Some(v as usize)
-            } else {
-                None
-            }
-        })
-        .collect();
-    let mut out = Vec::with_capacity(out_size);
-    for flat in 0..out_size {
-        let mut remainder = flat;
-        let mut src = 0usize;
-        let mut missing = false;
-        for dim in (0..out_shape.len()).rev() {
-            let size = out_shape[dim];
-            let coord = if size == 0 { 0 } else { remainder % size };
-            remainder /= size.max(1);
-            if dim == axis {
-                match normalized[coord] {
-                    Some(c) => src += c * in_strides[dim],
-                    None => {
-                        missing = true;
-                        break;
-                    }
-                }
-            } else {
-                src += coord * in_strides[dim];
-            }
+    let axis_size = in_shape[axis_index];
+    let mut clipped: Vec<i32> = Vec::with_capacity(indices.len());
+    let mut in_bounds: Vec<bool> = Vec::with_capacity(indices.len());
+    for &raw in indices {
+        let mut value = raw;
+        if value < 0 {
+            value += axis_size as i64;
         }
-        out.push(if missing { fill } else { in_values[src] });
+        if value >= 0 && (value as usize) < axis_size {
+            clipped.push(value as i32);
+            in_bounds.push(true);
+        } else {
+            clipped.push(0);
+            in_bounds.push(false);
+        }
     }
-    let result = HostArray::from_storage(out_shape, nums_to_storage(&out, arr.dtype()))
+    let mut out_shape = in_shape.clone();
+    out_shape[axis_index] = indices.len();
+    if indices.is_empty() {
+        return super::array_creation::zeros(&out_shape, super::lax_numpy::value_dtype(&source)?);
+    }
+    let mut perm: Vec<usize> = vec![axis_index];
+    perm.extend((0..rank).filter(|&dim| dim != axis_index));
+    let moved = crate::_src::lax::lax::transpose(&source, &perm)?;
+    let mut slice_sizes = vec![1usize];
+    for &dim in perm.iter().skip(1) {
+        slice_sizes.push(in_shape[dim]);
+    }
+    let index = std::sync::Arc::new(
+        crate::_src::host_array::HostArray::from_vec_i32(clipped)
+            .reshape(&[indices.len() as isize, 1])
+            .map_err(|error| shape_error(error.to_string()))?,
+    ) as CoreIrValue;
+    let gathered = crate::_src::lax::lax::gather(
+        &moved,
+        &index,
+        crate::_src::lax::lax::GatherDimensionNumbers {
+            offset_dims: (1..rank).collect(),
+            collapsed_slice_dims: vec![0],
+            start_index_map: vec![0],
+            operand_batching_dims: Vec::new(),
+            start_indices_batching_dims: Vec::new(),
+        },
+        &slice_sizes,
+        crate::_src::lax::lax::GatherScatterMode::Clip,
+    )?;
+    let mut mask_shape = vec![1usize; rank];
+    mask_shape[0] = indices.len();
+    let mask = crate::_src::numpy::lax_numpy::reshape(
+        &(std::sync::Arc::new(crate::_src::host_array::HostArray::from_vec_bool(in_bounds))
+            as CoreIrValue),
+        &mask_shape.iter().map(|&dim| dim as isize).collect::<Vec<_>>(),
+    )?;
+    let dtype = super::lax_numpy::value_dtype(&source)?;
+    let fill = take_fill_scalar(dtype)?;
+    let filled = super::lax_numpy::where_(&mask, &gathered, &fill)?;
+    let mut inverse = vec![0usize; rank];
+    for (position, &dim) in perm.iter().enumerate() {
+        inverse[dim] = position;
+    }
+    crate::_src::lax::lax::transpose(&filled, &inverse)
+}
+
+
+/// Python's `take` fill default: NaN for inexact, signed min, unsigned max, True for bool.
+fn take_fill_scalar(dtype: DType) -> Result<CoreIrValue, CoreIrError> {
+    use crate::_src::host_array::{HostArray, HostStorage};
+    use num_complex::{Complex32, Complex64};
+    let storage = match dtype {
+        DType::Float32 | DType::Float16 | DType::Bfloat16 => HostStorage::F32(vec![f32::NAN]),
+        DType::Float64 => HostStorage::F64(vec![f64::NAN]),
+        DType::Complex64 => HostStorage::C64(vec![Complex32::new(f32::NAN, f32::NAN)]),
+        DType::Complex128 => HostStorage::C128(vec![Complex64::new(f64::NAN, f64::NAN)]),
+        DType::Bool => HostStorage::Bool(vec![true]),
+        DType::Int8 => HostStorage::I8(vec![i8::MIN]),
+        DType::Int16 => HostStorage::I16(vec![i16::MIN]),
+        DType::Int32 => HostStorage::I32(vec![i32::MIN]),
+        DType::Int64 => HostStorage::I64(vec![i64::MIN]),
+        DType::Uint8 => HostStorage::U8(vec![u8::MAX]),
+        DType::Uint16 => HostStorage::U16(vec![u16::MAX]),
+        DType::Uint32 => HostStorage::U32(vec![u32::MAX]),
+        DType::Uint64 => HostStorage::U64(vec![u64::MAX]),
+        other => {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::NotImplementedError,
+                format!("jnp.take fill is not implemented for {other}"),
+            )))
+        }
+    };
+    let array = HostArray::from_storage(Vec::new(), storage)
         .map_err(|error| shape_error(error.to_string()))?;
-    Ok(std::sync::Arc::new(result) as CoreIrValue)
+    Ok(std::sync::Arc::new(array) as CoreIrValue)
 }
 
 /// `jnp.take_along_axis`.

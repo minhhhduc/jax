@@ -588,3 +588,26 @@ fn gpu_jit_cond_and_while() {
     assert_device_platform(&looped, "while");
     assert_close_f32(&looped.as_f32_vec().unwrap(), &[192.0], 1e-6, "while");
 }
+
+#[test]
+fn gpu_jit_take() {
+    if !has_plugin() {
+        return;
+    }
+    clear_caches();
+    let f = jit(|args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
+        Ok(vec![jnp::take(&args[0], &[0, -1, 5], Some(0))?])
+    });
+    let x = device_put_default(
+        &HostArray::from_vec_f32(vec![10., 20., 30.])
+            .reshape(&[3, 1])
+            .unwrap(),
+    )
+    .unwrap();
+    let value = f.call1(&x).unwrap();
+    value.block_until_ready().unwrap();
+    assert_device_platform(&value, "take");
+    let values = value.as_f32_vec().unwrap();
+    assert_eq!(&values[..2], &[10.0, 30.0]);
+    assert!(values[2].is_nan(), "out-of-bounds take should fill with NaN");
+}
