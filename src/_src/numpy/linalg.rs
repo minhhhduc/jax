@@ -49,15 +49,22 @@ fn inexact_dtype(dtype: DType) -> DType {
 }
 
 fn promote_inexact(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let array = host(a)?;
-    let target = inexact_dtype(array.dtype());
-    if array.dtype() == target {
+    // Dtype-driven so it works for host arrays, native buffers and tracers (the previous
+    // version required a HostArray, which is why `jnp.linalg.cholesky` could not run on a
+    // device). Promotion follows Python's `to_inexact_dtype` + `canonicalize_dtype`.
+    let dtype = crate::_src::numpy::lax_numpy::value_dtype(a)?;
+    let target = if crate::_src::dtypes::is_inexact(dtype) {
+        dtype
+    } else {
+        crate::_src::dtypes::canonicalize_dtype(
+            &crate::_src::abstract_arrays::dtype_config(),
+            crate::_src::dtypes::to_inexact_dtype(dtype),
+        )
+    };
+    if dtype == target {
         return Ok(Arc::clone(a));
     }
-    let cast = array
-        .cast(target)
-        .map_err(|e| value_error(e.to_string()))?;
-    Ok(Arc::new(cast) as CoreIrValue)
+    crate::_src::numpy::lax_numpy::astype(a, target)
 }
 
 fn common_inexact_dtype(lhs: DType, rhs: DType) -> DType {
@@ -941,8 +948,9 @@ fn matmul(lhs: &CoreIrValue, rhs: &CoreIrValue) -> Result<CoreIrValue, CoreIrErr
 pub fn cholesky(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     // Python: `jnp.linalg.cholesky` is `lax.linalg.cholesky` (lower triangle). The primitive
     // handles tracing, device compilation and the host kernel, so no host-only branch.
-    let raw = crate::_src::lax::linalg::cholesky_prim(a, true)?;
-    Ok(raw)
+    // Python promotes the operand to an inexact dtype before factorising.
+    let promoted = promote_inexact(a)?;
+    crate::_src::lax::linalg::cholesky_prim(&promoted, true)
 }
 
 

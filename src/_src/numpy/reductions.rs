@@ -204,8 +204,21 @@ fn cumulative(
         Some(_) => x.clone(),
         None => ravel(x)?,
     };
+    // Python: an integer/bool operand accumulates in the platform integer (`dtypes.int_`),
+    // i.e. int32 with x64 off and int64 with x64 on; a bool input is not accumulated as bool.
+    let source_dt = value_dtype(&source)?;
+    let dtype = dtype.or_else(|| {
+        (!crate::_src::dtypes::is_inexact(source_dt) && source_dt != DType::Bool)
+            .then_some(source_dt)
+            .filter(|_| false)
+            .or_else(|| (source_dt == DType::Bool).then(|| {
+                crate::_src::dtypes::default_int_dtype(
+                    &crate::_src::abstract_arrays::dtype_config(),
+                )
+            }))
+    });
     let source = match dtype {
-        Some(target) if target != host_array(&source)?.dtype() => astype(&source, target)?,
+        Some(target) if target != source_dt => astype(&source, target)?,
         _ => source,
     };
     let rank = host_shape(&source)?.len();
