@@ -676,3 +676,25 @@ fn gpu_jit_rankdata() {
         "rankdata",
     );
 }
+
+#[test]
+fn gpu_jit_mode() {
+    if !has_plugin() {
+        return;
+    }
+    clear_caches();
+    let f = jit(|args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
+        let m = jax::scipy::stats::mode(&args[0], Some(1), "propagate", false).unwrap();
+        Ok(vec![m.mode])
+    });
+    let x = device_put_default(
+        &HostArray::from_vec_i32(vec![2, 3, 1, 1, 2, 1])
+            .reshape(&[3, 2])
+            .unwrap(),
+    )
+    .unwrap();
+    let value = f.call1(&x).unwrap();
+    value.block_until_ready().unwrap();
+    assert_device_platform(&value, "mode");
+    assert_eq!(value.to_host().unwrap().storage(), &HostStorage::I32(vec![2, 1, 1]));
+}
