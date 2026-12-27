@@ -1165,6 +1165,11 @@ fn eval_lax_primitive(
                 .ok_or_else(|| provider_error("cholesky host eval did not return a host array"))?;
             single(out_host)
         }
+        "lu" => {
+            require_args(arrays, 1, name)?;
+            let outputs = crate::scipy::linalg::lu_host(&arrays[0])?;
+            Ok(EvalOutput::Multiple(outputs.into_iter().map(as_value).collect()))
+        }
         "fft" => {
             require_args(arrays, 1, name)?;
             let fft_type = params

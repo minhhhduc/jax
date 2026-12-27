@@ -9,11 +9,13 @@ use std::sync::{Arc, LazyLock};
 use num_bigint::BigInt;
 
 use super::super::core::{
-    AbstractValueRef, Primitive, PrimitiveRef, ShapedArray, SourceError, SourceErrorClass,
+    AbstractValueRef, CoreIrError, CoreIrValue, JaxprParams, JaxprTuple, Primitive, PrimitiveRef,
+    ShapedArray, SourceError, SourceErrorClass,
 };
+use super::super::dtypes::DType;
 
 pub use crate::numpy::linalg::{det, inv, matrix_power, norm, solve};
-pub use crate::scipy::linalg::{eigh, lu, qr, solve_triangular, svd};
+pub use crate::scipy::linalg::{eigh, qr, solve_triangular, svd};
 
 /// Source `cholesky_p`: primitive for Cholesky factorization.
 pub fn cholesky_p() -> &'static PrimitiveRef {
@@ -34,6 +36,63 @@ pub fn cholesky_p() -> &'static PrimitiveRef {
         PrimitiveRef::new(primitive)
     });
     &CHOLESKY_P
+}
+
+/// Source `lu_p`: LU decomposition returning `(lu, pivots, permutation)`.
+pub fn lu_p() -> &'static PrimitiveRef {
+    static LU_P: LazyLock<PrimitiveRef> = LazyLock::new(|| {
+        let primitive = Primitive::new("lu");
+        primitive.set_multiple_results(true);
+        primitive.def_abstract_eval(Arc::new(
+            |args: &[CoreIrValue], _params: &JaxprParams| {
+                if args.len() != 1 {
+                    return Err(CoreIrError::Source(type_error("lu expects exactly 1 operand")));
+                }
+                let aval = super::lax::value_as_aval(&args[0])?;
+                let comparison = aval.comparison().ok_or_else(|| {
+                    CoreIrError::Source(type_error("lu requires a shaped array"))
+                })?;
+                if !matches!(
+                    comparison.dtype,
+                    DType::Float32 | DType::Float64 | DType::Complex64 | DType::Complex128
+                ) {
+                    return Err(CoreIrError::Source(type_error(format!(
+                        "lu does not accept dtype {:?}",
+                        comparison.dtype
+                    ))));
+                }
+                let shape = &comparison.shape;
+                if shape.len() < 2 {
+                    return Err(CoreIrError::Source(type_error(format!(
+                        "Input 0 to lu must have rank at least 2, but got shape={shape:?}"
+                    ))));
+                }
+                let m = shape[shape.len() - 2].clone();
+                let n = shape[shape.len() - 1].clone();
+                let k = m.clone().min(n);
+                let mut pivot_shape: Vec<BigInt> = shape[..shape.len() - 2].to_vec();
+                pivot_shape.push(k);
+                let mut perm_shape: Vec<BigInt> = shape[..shape.len() - 2].to_vec();
+                perm_shape.push(m);
+                let outputs: Vec<CoreIrValue> = vec![
+                    Arc::new(aval.clone()) as CoreIrValue,
+                    Arc::new(AbstractValueRef::new(ShapedArray::new(
+                        pivot_shape,
+                        DType::Int32,
+                        false,
+                    ))) as CoreIrValue,
+                    Arc::new(AbstractValueRef::new(ShapedArray::new(
+                        perm_shape,
+                        DType::Int32,
+                        false,
+                    ))) as CoreIrValue,
+                ];
+                Ok(Arc::new(JaxprTuple::new(outputs)) as CoreIrValue)
+            },
+        ));
+        PrimitiveRef::new(primitive)
+    });
+    &LU_P
 }
 
 /// Source `triangular_solve_p`: primitive for triangular linear solve.
@@ -71,6 +130,25 @@ pub fn cholesky_prim(
     // `apply` binds into an active trace, compiles through StableHLO on a device, and
     // otherwise runs the host kernel — one entry point for every operand kind.
     crate::_src::numpy::lax_numpy::apply(cholesky_p(), std::slice::from_ref(a), params)
+}
+
+/// `lax.linalg.lu(x)` (`jax/_src/lax/linalg.py`): binds `lu_p`, returning
+/// `(packed LU, 0-based pivots, permutation)`.
+pub fn lu(
+    x: &CoreIrValue,
+) -> Result<(CoreIrValue, CoreIrValue, CoreIrValue), CoreIrError> {
+    let outputs = crate::_src::numpy::lax_numpy::apply_multi(
+        lu_p(),
+        std::slice::from_ref(x),
+        JaxprParams::default(),
+    )?;
+    if outputs.len() != 3 {
+        return Err(CoreIrError::Source(shape_error(format!(
+            "lu returned {} results but three were expected",
+            outputs.len()
+        ))));
+    }
+    Ok((outputs[0].clone(), outputs[1].clone(), outputs[2].clone()))
 }
 
 /// `lax.linalg.cholesky(x, symmetrize_input=True)`: symmetrize (when requested), bind

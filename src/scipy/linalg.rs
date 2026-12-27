@@ -348,6 +348,57 @@ fn build(values: Vec<f64>, shape: &[usize], dtype: DType) -> CoreIrValue {
     ) as CoreIrValue
 }
 
+/// Host implementation of `lu_p`: returns `(packed LU, 0-based pivots, permutation)`.
+pub(crate) fn lu_host(input: &HostArray) -> Result<Vec<HostArray>, CoreIrError> {
+    let shape = input.shape().to_vec();
+    if shape.len() < 2 {
+        return Err(value_error(format!(
+            "Input 0 to lu must have rank at least 2, but got shape={shape:?}"
+        )));
+    }
+    let m = shape[shape.len() - 2];
+    let n = shape[shape.len() - 1];
+    let k = m.min(n);
+    let batch_shape = &shape[..shape.len() - 2];
+    let batch_count: usize = batch_shape.iter().product();
+    if !matches!(input.dtype(), DType::Float32 | DType::Float64) {
+        return Err(value_error(format!(
+            "lu host eval requires a float matrix, got {:?}",
+            input.dtype()
+        )));
+    }
+    let data = float_data(input);
+    let mut packed = Vec::with_capacity(batch_count * m * n);
+    let mut pivots = Vec::with_capacity(batch_count * k);
+    let mut perms = Vec::with_capacity(batch_count * m);
+    for block in 0..batch_count {
+        let block_data = &data[block * m * n..(block + 1) * m * n];
+        let (lu, perm, swaps, _sign) = lu_decompose(block_data, m, n);
+        packed.extend(lu);
+        pivots.extend(swaps.iter().map(|&p| p as i32));
+        perms.extend(perm.iter().map(|&p| p as i32));
+    }
+    let mut piv_shape = batch_shape.to_vec();
+    piv_shape.push(k);
+    let mut perm_shape = batch_shape.to_vec();
+    perm_shape.push(m);
+    let packed_storage = match input.dtype() {
+        DType::Float64 => crate::_src::host_array::HostStorage::F64(packed),
+        _ => crate::_src::host_array::HostStorage::F32(
+            packed.into_iter().map(|v| v as f32).collect(),
+        ),
+    };
+    let packed_array = HostArray::from_storage(shape, packed_storage)
+        .map_err(|e| value_error(e.to_string()))?;
+    Ok(vec![
+        packed_array,
+        HostArray::from_storage(piv_shape, crate::_src::host_array::HostStorage::I32(pivots))
+            .map_err(|e| value_error(e.to_string()))?,
+        HostArray::from_storage(perm_shape, crate::_src::host_array::HostStorage::I32(perms))
+            .map_err(|e| value_error(e.to_string()))?,
+    ])
+}
+
 fn matrix_shape(array: &HostArray) -> Result<(Vec<usize>, usize, usize), CoreIrError> {
     let shape = array.shape().to_vec();
     if shape.len() < 2 {
@@ -370,9 +421,10 @@ fn cholesky_lower(matrix: &[f64], n: usize) -> Option<Vec<f64>> {
 /// ponytail: hand-written because `jax.scipy.linalg.lu` accepts rectangular
 /// `[m, n]` and faer 0.24's `partial_piv_lu` is square-only. Use faer's
 /// `PartialPivLu` (through `linalg_adapter`) if rectangular `lu` leaves scope.
-fn lu_decompose(matrix: &[f64], m: usize, n: usize) -> (Vec<f64>, Vec<usize>, f64) {
+fn lu_decompose(matrix: &[f64], m: usize, n: usize) -> (Vec<f64>, Vec<usize>, Vec<usize>, f64) {
     let mut lu = matrix.to_vec();
     let mut perm: Vec<usize> = (0..m).collect();
+    let mut swaps: Vec<usize> = Vec::with_capacity(m.min(n));
     let mut sign = 1.0;
     let steps = m.min(n);
     for column in 0..steps {
@@ -385,6 +437,7 @@ fn lu_decompose(matrix: &[f64], m: usize, n: usize) -> (Vec<f64>, Vec<usize>, f6
                 pivot = row;
             }
         }
+        swaps.push(pivot);
         if pivot != column {
             for k in 0..n {
                 lu.swap(column * n + k, pivot * n + k);
@@ -404,7 +457,7 @@ fn lu_decompose(matrix: &[f64], m: usize, n: usize) -> (Vec<f64>, Vec<usize>, f6
             }
         }
     }
-    (lu, perm, sign)
+    (lu, perm, swaps, sign)
 }
 
 fn prom_clone(v: &CoreIrValue) -> CoreIrValue {
@@ -792,93 +845,64 @@ fn det_core(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     Ok(build(determinants, &batch, matrix.dtype()))
 }
 
+/// Python `jax/_src/scipy/linalg.py::_lu` composition over `lax.linalg.lu`.
+fn lu_decompose_components(
+    a: &CoreIrValue,
+) -> Result<(CoreIrValue, CoreIrValue, CoreIrValue), CoreIrError> {
+    let promoted = crate::_src::numpy::linalg::promote_inexact(a)?;
+    let shape = crate::_src::numpy::lax_numpy::host_shape(&promoted)?;
+    let rank = shape.len();
+    if rank < 2 {
+        return Err(value_error("Input must be at least 2-dimensional"));
+    }
+    let m = shape[rank - 2];
+    let n = shape[rank - 1];
+    let k = m.min(n);
+    let dtype = crate::_src::numpy::lax_numpy::value_dtype(&promoted)?;
+    let (lu, _pivots, permutation) = crate::_src::lax::linalg::lu(&promoted)?;
+
+    // p[i, j] = (permutation[j] == i), vectorized over batch dims.
+    let batch_shape = &shape[..rank - 2];
+    let mut p_shape = batch_shape.to_vec();
+    p_shape.push(m);
+    p_shape.push(m);
+    let rows = crate::_src::lax::lax::iota(DType::Int32, &p_shape, rank - 2)?;
+    let mut perm_dims: Vec<usize> = (0..rank - 2).collect();
+    perm_dims.push(rank - 1);
+    let perm_b =
+        crate::_src::lax::lax::broadcast_in_dim(&permutation, &p_shape, &perm_dims)?;
+    let p_mask = crate::_src::lax::lax::eq(&rows, &perm_b)?;
+    let p = crate::_src::numpy::lax_numpy::astype(&p_mask, dtype)?;
+
+    // l = tril(lu, -1)[..., :k] + eye(m, k)
+    let lower = crate::_src::numpy::lax_numpy::tril(&lu, -1)?;
+    let mut l_limits = shape.clone();
+    l_limits[rank - 1] = k;
+    let l_tril = crate::_src::lax::lax::slice(&lower, &vec![0usize; rank], &l_limits, None)?;
+    let eye_rows = crate::_src::lax::lax::iota(DType::Int32, &[m, k], 0)?;
+    let eye_cols = crate::_src::lax::lax::iota(DType::Int32, &[m, k], 1)?;
+    let eye_mask = crate::_src::lax::lax::eq(&eye_rows, &eye_cols)?;
+    let eye = crate::_src::numpy::lax_numpy::astype(&eye_mask, dtype)?;
+    let l = crate::_src::numpy::lax_numpy::binary(crate::_src::lax::lax::add_p(), &l_tril, &eye)?;
+
+    // u = triu(lu)[..., :k, :]
+    let upper = crate::_src::numpy::lax_numpy::triu(&lu, 0)?;
+    let mut u_limits = shape.clone();
+    u_limits[rank - 2] = k;
+    let u = crate::_src::lax::lax::slice(&upper, &vec![0usize; rank], &u_limits, None)?;
+    Ok((p, l, u))
+}
+
 fn lu_core(a: &CoreIrValue) -> Result<(CoreIrValue, CoreIrValue, CoreIrValue), CoreIrError> {
-    let parts = lu_parts(a)?;
-    Ok((parts.p, parts.l, parts.u))
+    let (p, l, u) = lu_decompose_components(a)?;
+    let real_p = crate::_src::numpy::ufuncs::real(&p)?;
+    Ok((real_p, l, u))
 }
 
 fn lu_permute_l_core(a: &CoreIrValue) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
-    let parts = lu_parts(a)?;
-    let (product, product_shape, dtype) = parts.product;
-    Ok((build(product, &product_shape, dtype), parts.u))
-}
-
-struct LuParts {
-    p: CoreIrValue,
-    l: CoreIrValue,
-    u: CoreIrValue,
-    product: (Vec<f64>, Vec<usize>, DType),
-}
-
-/// Split LU into `P`, `L`, `U` and the `P @ L` product used by `permute_l`.
-fn lu_parts(a: &CoreIrValue) -> Result<LuParts, CoreIrError> {
-    let matrix = host(a)?;
-    let (batch, m, n) = matrix_shape(matrix)?;
-    let data = float_data(matrix);
-    let k = m.min(n);
-    let batch_count: usize = batch.iter().product();
-    let mut permutations = Vec::with_capacity(batch_count * m * m);
-    let mut lowers = Vec::with_capacity(batch_count * m * k);
-    let mut uppers = Vec::with_capacity(batch_count * k * n);
-    for block in 0..batch_count {
-        let block_data = &data[block * m * n..(block + 1) * m * n];
-        let (packed, perm, _sign) = lu_decompose(block_data, m, n);
-        for row in 0..m {
-            for &pivot_row in perm.iter().take(m) {
-                permutations.push(f64::from(u8::from(pivot_row == row)));
-            }
-        }
-        for row in 0..m {
-            for column in 0..k {
-                lowers.push(if row > column {
-                    packed[row * n + column]
-                } else if row == column {
-                    1.0
-                } else {
-                    0.0
-                });
-            }
-        }
-        for row in 0..k {
-            for column in 0..n {
-                uppers.push(if row <= column {
-                    packed[row * n + column]
-                } else {
-                    0.0
-                });
-            }
-        }
-    }
-    let dtype = matrix.dtype();
-    let mut p_shape = batch.clone();
-    p_shape.push(m);
-    p_shape.push(m);
-    let mut l_shape = batch.clone();
-    l_shape.push(m);
-    l_shape.push(k);
-    let mut u_shape = batch;
-    u_shape.push(k);
-    u_shape.push(n);
-    // `P @ L` per batch block.
-    let mut product = Vec::with_capacity(batch_count * m * k);
-    for block in 0..batch_count {
-        for row in 0..m {
-            for column in 0..k {
-                let mut sum = 0.0;
-                for inner in 0..m {
-                    sum += permutations[block * m * m + row * m + inner]
-                        * lowers[block * m * k + inner * k + column];
-                }
-                product.push(sum);
-            }
-        }
-    }
-    Ok(LuParts {
-        p: build(permutations, &p_shape, dtype),
-        l: build(lowers, &l_shape, dtype),
-        u: build(uppers, &u_shape, dtype),
-        product: (product, l_shape, dtype),
-    })
+    let (p, l, u) = lu_decompose_components(a)?;
+    let pl = crate::_src::numpy::tensor_contractions::matmul(&p, &l)?;
+    Ok((pl, u))
 }
 
 /// Symmetric eigendecomposition with Jacobi rotations.

@@ -60,13 +60,12 @@ fn cholesky_solve_inv_and_det() {
     let upper = linalg::cholesky(&a, false).unwrap();
     close(&data(&upper), &[2.0, 0.5, 0.0, 2.75f64.sqrt()]);
 
-    // Not positive definite -> NaN like XLA's Cholesky.
+    // Not positive definite -> lower triangle NaN and upper triangle zero, like
+    // XLA's Cholesky (`_replace_not_ok_with_nan` followed by `_tril`).
     let bad = f64_arr(&[2, 2], vec![1.0, 2.0, 2.0, 1.0]);
-    assert!(
-        data(&linalg::cholesky(&bad, true).unwrap())
-            .iter()
-            .all(|value| value.is_nan())
-    );
+    let bad_out = data(&linalg::cholesky(&bad, true).unwrap());
+    assert!(bad_out[0].is_nan() && bad_out[2].is_nan() && bad_out[3].is_nan());
+    assert_eq!(bad_out[1], 0.0);
 
     // Solve A x = b for A = [[4, 1], [1, 3]]: x = (1/11) * [19, 23].
     let b = f64_arr(&[2, 1], vec![9.0, 8.0]);

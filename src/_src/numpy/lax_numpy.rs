@@ -74,6 +74,18 @@ pub(crate) fn apply(
     Ok(out.pop().expect("one result"))
 }
 
+/// Variant of [`apply`] for `multiple_results` primitives (`prim.bind` returning a tuple).
+pub(crate) fn apply_multi(
+    primitive: &PrimitiveRef,
+    args: &[CoreIrValue],
+    parameters: JaxprParams,
+) -> Result<Vec<CoreIrValue>, CoreIrError> {
+    if let Some(result) = crate::_src::api::primitive_values(primitive, args, &parameters) {
+        return result;
+    }
+    eval_primitive_host(primitive, args, parameters)
+}
+
 pub(crate) fn unary(primitive: &PrimitiveRef, x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     apply(primitive, std::slice::from_ref(x), JaxprParams::default())
 }
