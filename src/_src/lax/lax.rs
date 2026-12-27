@@ -2617,7 +2617,7 @@ pub fn rev(
     operand: &super::super::core::CoreIrValue,
     dimensions: &[usize],
 ) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
-    bind_host(
+    crate::_src::numpy::lax_numpy::apply(
         rev_p(),
         std::slice::from_ref(operand),
         host_params(vec![("dimensions", usizes(dimensions))]),
