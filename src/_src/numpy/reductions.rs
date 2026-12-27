@@ -183,6 +183,9 @@ pub fn any(
     axis: Option<&[isize]>,
     keepdims: bool,
 ) -> Result<CoreIrValue, CoreIrError> {
+    if is_dynamic_tracer(x) {
+        return trace_reduce(x, axis, keepdims, lax::reduce_or);
+    }
     reduce_with(x, axis, keepdims, HostArray::any)
 }
 
@@ -191,6 +194,9 @@ pub fn all(
     axis: Option<&[isize]>,
     keepdims: bool,
 ) -> Result<CoreIrValue, CoreIrError> {
+    if is_dynamic_tracer(x) {
+        return trace_reduce(x, axis, keepdims, lax::reduce_and);
+    }
     reduce_with(x, axis, keepdims, HostArray::all)
 }
 

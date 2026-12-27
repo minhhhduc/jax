@@ -650,3 +650,29 @@ fn gpu_jit_nonzero() {
     let host = value.to_host().unwrap();
     assert_eq!(host.storage(), &HostStorage::I32(vec![0, 1, 1, 9]));
 }
+
+#[test]
+fn gpu_jit_rankdata() {
+    if !has_plugin() {
+        return;
+    }
+    clear_caches();
+    let f = jit(|args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
+        Ok(vec![jax::scipy::stats::rankdata(&args[0], "average", Some(1))?])
+    });
+    let x = device_put_default(
+        &HostArray::from_vec_f32(vec![2., 3., 1., 1., 2., 1.])
+            .reshape(&[3, 2])
+            .unwrap(),
+    )
+    .unwrap();
+    let value = f.call1(&x).unwrap();
+    value.block_until_ready().unwrap();
+    assert_device_platform(&value, "rankdata");
+    assert_close_f32(
+        &value.as_f32_vec().unwrap(),
+        &[1.0, 2.0, 1.5, 1.5, 2.0, 1.0],
+        1e-6,
+        "rankdata",
+    );
+}

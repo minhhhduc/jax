@@ -379,10 +379,24 @@ fn host_predicate(
 }
 
 pub fn isnan(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    // Traced/device path: `x != x` is exactly "not equal to itself", which is true only for NaN.
+    if super::lax_numpy::is_dynamic_tracer(x) {
+        return super::lax_numpy::binary(crate::_src::lax::lax::ne_p(), x, x);
+    }
     host_predicate(x, crate::_src::host_array::UnOp::IsNan)
 }
 
 pub fn isinf(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    if super::lax_numpy::is_dynamic_tracer(x) {
+        let dtype = super::lax_numpy::value_dtype(x)?;
+        let inf = float_scalar_for(x, f64::INFINITY)?;
+        let _ = dtype;
+        return super::lax_numpy::binary(
+            crate::_src::lax::lax::eq_p(),
+            &absolute(x)?,
+            &inf,
+        );
+    }
     host_predicate(x, crate::_src::host_array::UnOp::IsInf)
 }
 

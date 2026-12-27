@@ -123,6 +123,35 @@ fn take_fill_scalar(dtype: DType) -> Result<CoreIrValue, CoreIrError> {
     Ok(std::sync::Arc::new(array) as CoreIrValue)
 }
 
+
+/// `invert_permutation` (Python's `jnp.empty_like(i).at[i].set(jnp.arange(i.size, i.dtype))`).
+/// Duplicate or out-of-range entries are scattered as-is (clip / last write wins).
+pub fn invert_permutation(indices: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let shape = crate::_src::lax::eval::host_shape(indices)?;
+    let size = shape.iter().product::<usize>();
+    let dtype = super::lax_numpy::value_dtype(indices)?;
+    let zeros = super::lax_numpy::binary(
+        crate::_src::lax::lax::sub_p(),
+        &crate::_src::lax::lax::iota(dtype, &[size], 0)?,
+        &crate::_src::lax::lax::iota(dtype, &[size], 0)?,
+    )?;
+    let updates = crate::_src::lax::lax::iota(dtype, &[size], 0)?;
+    let scatter_indices = super::lax_numpy::reshape(indices, &[size as isize, 1])?;
+    crate::_src::lax::lax::scatter(
+        &zeros,
+        &scatter_indices,
+        &updates,
+        &crate::_src::lax::lax::ScatterDimensionNumbers {
+            update_window_dims: Vec::new(),
+            inserted_window_dims: vec![0],
+            scatter_dims_to_operand_dims: vec![0],
+            operand_batching_dims: Vec::new(),
+            scatter_indices_batching_dims: Vec::new(),
+        },
+        crate::_src::lax::lax::GatherScatterMode::Clip,
+    )
+}
+
 /// `jnp.take_along_axis`.
 ///
 /// `mode` is `"fill"` (default; out-of-bounds reads produce the fill value,

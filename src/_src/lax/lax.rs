@@ -1958,6 +1958,22 @@ pub fn reduce_sum(
     bind_reduce_op(reduce_sum_p(), operand, axes)
 }
 
+/// `lax.reduce_or`.
+pub fn reduce_or(
+    operand: &super::super::core::CoreIrValue,
+    axes: &[usize],
+) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
+    bind_reduce_op(reduce_or_p(), operand, axes)
+}
+
+/// `lax.reduce_and`.
+pub fn reduce_and(
+    operand: &super::super::core::CoreIrValue,
+    axes: &[usize],
+) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
+    bind_reduce_op(reduce_and_p(), operand, axes)
+}
+
 /// `lax.reduce_max`.
 pub fn reduce_max(
     operand: &super::super::core::CoreIrValue,

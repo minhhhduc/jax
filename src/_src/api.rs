@@ -4011,6 +4011,102 @@ fn register_standard_batching_rules() {
         );
     }
 
+    // sort batching: sort along `dimension` of the unbatched lanes; inserting the batch dim at
+    // the front shifts non-negative dimensions by one (negative dims count from the end).
+    batching::register_primitive_batcher(
+        &lax::sort_p().as_primitive().expect("sort"),
+        Arc::new(move |parent, vals, dims, params, provider| {
+            let mapped: Vec<Option<usize>> = dims.iter().map(|d| d.as_axis()).collect();
+            let Some(front) = mapped.iter().flatten().next().copied() else {
+                let out = batching::bind_batch_primitive_with_parent(
+                    parent,
+                    lax::sort_p(),
+                    vals,
+                    params,
+                    provider,
+                )?;
+                let n = if lax::sort_p()
+                    .as_primitive()
+                    .expect("sort")
+                    .multiple_results()
+                {
+                    batching::unpack_multi_values(&out)?.len()
+                } else {
+                    1
+                };
+                return Ok((out, vec![BatchDim::NotMapped; n]));
+            };
+            if mapped.iter().flatten().any(|axis| *axis != front) {
+                return Err(value_error(
+                    "sort batching requires every operand on the same batch axis",
+                ));
+            }
+            let mut moved = Vec::with_capacity(vals.len());
+            for (value, dim) in vals.iter().zip(dims.iter()) {
+                moved.push(if dim.is_not_mapped() {
+                    Arc::clone(value)
+                } else {
+                    batching::bdim_at_front(parent, Arc::clone(value), dim, 0, None, provider)?
+                });
+            }
+            // Python broadcasts unmapped operands (e.g. a constant index vector) to the batched
+            // prototype shape, deleting the batch dimension from the target dims.
+            let prototype_shape = provider.shape(&moved[mapped
+                .iter()
+                .position(|axis| axis.is_some())
+                .expect("at least one mapped operand")])?;
+            let target_dims: Vec<usize> = (1..prototype_shape.len()).collect();
+            for (value, dim) in moved.iter_mut().zip(dims.iter()) {
+                if dim.is_not_mapped() {
+                    *value = lax::broadcast_in_dim(value, &prototype_shape, &target_dims)?;
+                }
+            }
+            let dimension = lax::param_int(params, "dimension")
+                .map_err(CoreIrError::Source)?
+                .and_then(|value| isize::try_from(value).ok())
+                .unwrap_or(-1);
+            let stable = params
+                .read()
+                .expect("params lock poisoned")
+                .get("is_stable")
+                .and_then(|value| {
+                    (&**value as &dyn std::any::Any)
+                        .downcast_ref::<bool>()
+                        .copied()
+                })
+                .unwrap_or(true);
+            let num_keys = lax::param_int(params, "num_keys")
+                .map_err(CoreIrError::Source)?
+                .and_then(|value| usize::try_from(value).ok())
+                .unwrap_or(1);
+            let shifted = if dimension >= 0 {
+                dimension + 1
+            } else {
+                dimension
+            };
+            let new_params = make_params(vec![
+                (
+                    "dimension",
+                    Arc::new(num_bigint::BigInt::from(shifted)) as CoreIrValue,
+                ),
+                ("is_stable", Arc::new(stable) as CoreIrValue),
+                (
+                    "num_keys",
+                    Arc::new(num_bigint::BigInt::from(num_keys)) as CoreIrValue,
+                ),
+            ]);
+            let out = batching::bind_batch_primitive_with_parent(
+                parent,
+                lax::sort_p(),
+                &moved,
+                &new_params,
+                provider,
+            )?;
+            let n = batching::unpack_multi_values(&out)?.len();
+            Ok((out, vec![BatchDim::Axis(0); n]))
+        }),
+    );
+
     // select_n batching
     batching::register_primitive_batcher(
         &lax::select_p().as_primitive().expect("select_n"),
