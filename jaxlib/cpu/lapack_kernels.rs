@@ -476,6 +476,238 @@ unsafe fn orgqr_handler(
     std::ptr::null_mut()
 }
 
+type SyevdFn = unsafe extern "C" fn(
+    *const c_char,
+    *const c_char,
+    *const i32,
+    *mut c_void,
+    *const i32,
+    *mut c_void,
+    *mut c_void,
+    *const i32,
+    *mut i32,
+    *const i32,
+    *mut i32,
+);
+type HeevdFn = unsafe extern "C" fn(
+    *const c_char,
+    *const c_char,
+    *const i32,
+    *mut c_void,
+    *const i32,
+    *mut c_void,
+    *mut c_void,
+    *const i32,
+    *mut c_void,
+    *const i32,
+    *mut i32,
+    *const i32,
+    *mut i32,
+);
+
+unsafe fn eigh_handler(
+    frame_ptr: *mut XLA_FFI_CallFrame,
+    prefix: &str,
+    elem_size: usize,
+    complex: bool,
+) -> FfiResult {
+    let frame = unsafe { &*frame_ptr };
+    let api = frame.api;
+    let Some(x) = (unsafe { arg_buffer(frame, 0) }) else {
+        return invalid_argument(api, "eigh expects operand 0");
+    };
+    let Some(v_out) = (unsafe { ret_buffer(frame, 0) }) else {
+        return invalid_argument(api, "eigh expects result 0");
+    };
+    let Some(w_out) = (unsafe { ret_buffer(frame, 1) }) else {
+        return invalid_argument(api, "eigh expects result 1 (eigenvalues)");
+    };
+    let Some(info_out) = (unsafe { ret_buffer(frame, 2) }) else {
+        return invalid_argument(api, "eigh expects result 2 (info)");
+    };
+    let x = unsafe { &*x };
+    let v_buf = unsafe { &*v_out };
+    let w_buf = unsafe { &*w_out };
+    let info_buf = unsafe { &*info_out };
+    let dims = unsafe { buffer_dims(x) };
+    if dims.len() < 2 || dims[dims.len() - 2] != dims[dims.len() - 1] {
+        return invalid_argument(api, "eigh expects square matrices");
+    }
+    let n = dims[dims.len() - 1] as usize;
+    let batch: usize = dims[..dims.len() - 2].iter().product();
+    let numel = unsafe { buffer_numel(x) };
+    if x.data != v_buf.data && numel > 0 {
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                x.data as *const u8,
+                v_buf.data as *mut u8,
+                numel * elem_size,
+            );
+        }
+    }
+    if n == 0 {
+        return std::ptr::null_mut();
+    }
+    let jobz = b'V' as c_char;
+    let uplo = unsafe { attr_u8(frame, "uplo", b'L') } as c_char;
+    let n_i32 = n as i32;
+    let lda = n_i32;
+    let real_elem = if matches!(prefix, "s" | "c") { 4 } else { 8 };
+    let info_data = info_buf.data as *mut i32;
+
+    if !complex {
+        let Some(symbol) = lapack_symbol(&format!("{prefix}syevd_")) else {
+            return unimplemented(api, "LAPACK syevd is not available (set RUST_JAX_LAPACK_LIB)");
+        };
+        let routine: SyevdFn = unsafe { std::mem::transmute(symbol) };
+        let mut qwork: [u128; 2] = [0, 0];
+        let mut qiwork: i32 = 0;
+        let lwork: i32 = -1;
+        let liwork: i32 = -1;
+        let mut info: i32 = 0;
+        unsafe {
+            routine(
+                &jobz,
+                &uplo,
+                &n_i32,
+                v_buf.data as *mut c_void,
+                &lda,
+                w_buf.data as *mut c_void,
+                qwork.as_mut_ptr() as *mut c_void,
+                &lwork,
+                &mut qiwork,
+                &liwork,
+                &mut info,
+            );
+        }
+        if info != 0 {
+            return invalid_argument(api, "syevd workspace query failed");
+        }
+        let optimal_lwork = if real_elem == 4 {
+            unsafe { *(qwork.as_ptr() as *const f32) as f64 }
+        } else {
+            unsafe { *(qwork.as_ptr() as *const f64) }
+        }
+        .max(1.0)
+        .ceil() as usize;
+        let optimal_liwork = qiwork.max(1) as usize;
+        let mut work =
+            vec![0u128; (optimal_lwork * elem_size).div_ceil(16).max(1)];
+        let mut iwork = vec![0i32; optimal_liwork.max(1)];
+        let v_step = n * n * elem_size;
+        let w_step = n * real_elem;
+        for index in 0..batch {
+            let v_ptr =
+                unsafe { (v_buf.data as *mut u8).add(index * v_step) } as *mut c_void;
+            let w_ptr =
+                unsafe { (w_buf.data as *mut u8).add(index * w_step) } as *mut c_void;
+            let lwork_v = optimal_lwork as i32;
+            let liwork_v = optimal_liwork as i32;
+            let mut info: i32 = 0;
+            unsafe {
+                routine(
+                    &jobz,
+                    &uplo,
+                    &n_i32,
+                    v_ptr,
+                    &lda,
+                    w_ptr,
+                    work.as_mut_ptr() as *mut c_void,
+                    &lwork_v,
+                    iwork.as_mut_ptr(),
+                    &liwork_v,
+                    &mut info,
+                );
+                *info_data.add(index) = info;
+            }
+        }
+        std::ptr::null_mut()
+    } else {
+        let Some(symbol) = lapack_symbol(&format!("{prefix}heevd_")) else {
+            return unimplemented(api, "LAPACK heevd is not available (set RUST_JAX_LAPACK_LIB)");
+        };
+        let routine: HeevdFn = unsafe { std::mem::transmute(symbol) };
+        let mut qwork: [u128; 2] = [0, 0];
+        let mut qrwork: [u128; 2] = [0, 0];
+        let mut qiwork: i32 = 0;
+        let lwork: i32 = -1;
+        let lrwork: i32 = -1;
+        let liwork: i32 = -1;
+        let mut info: i32 = 0;
+        unsafe {
+            routine(
+                &jobz,
+                &uplo,
+                &n_i32,
+                v_buf.data as *mut c_void,
+                &lda,
+                w_buf.data as *mut c_void,
+                qwork.as_mut_ptr() as *mut c_void,
+                &lwork,
+                qrwork.as_mut_ptr() as *mut c_void,
+                &lrwork,
+                &mut qiwork,
+                &liwork,
+                &mut info,
+            );
+        }
+        if info != 0 {
+            return invalid_argument(api, "heevd workspace query failed");
+        }
+        let optimal_lwork = if real_elem == 4 {
+            unsafe { *(qwork.as_ptr() as *const f32) as f64 }
+        } else {
+            unsafe { *(qwork.as_ptr() as *const f64) }
+        }
+        .max(1.0)
+        .ceil() as usize;
+        let optimal_lrwork = if real_elem == 4 {
+            unsafe { *(qrwork.as_ptr() as *const f32) as f64 }
+        } else {
+            unsafe { *(qrwork.as_ptr() as *const f64) }
+        }
+        .max(1.0)
+        .ceil() as usize;
+        let optimal_liwork = qiwork.max(1) as usize;
+        let mut work =
+            vec![0u128; (optimal_lwork * elem_size).div_ceil(16).max(1)];
+        let mut rwork =
+            vec![0u128; (optimal_lrwork * real_elem).div_ceil(16).max(1)];
+        let mut iwork = vec![0i32; optimal_liwork.max(1)];
+        let v_step = n * n * elem_size;
+        let w_step = n * real_elem;
+        for index in 0..batch {
+            let v_ptr =
+                unsafe { (v_buf.data as *mut u8).add(index * v_step) } as *mut c_void;
+            let w_ptr =
+                unsafe { (w_buf.data as *mut u8).add(index * w_step) } as *mut c_void;
+            let lwork_v = optimal_lwork as i32;
+            let lrwork_v = optimal_lrwork as i32;
+            let liwork_v = optimal_liwork as i32;
+            let mut info: i32 = 0;
+            unsafe {
+                routine(
+                    &jobz,
+                    &uplo,
+                    &n_i32,
+                    v_ptr,
+                    &lda,
+                    w_ptr,
+                    work.as_mut_ptr() as *mut c_void,
+                    &lwork_v,
+                    rwork.as_mut_ptr() as *mut c_void,
+                    &lrwork_v,
+                    iwork.as_mut_ptr(),
+                    &liwork_v,
+                    &mut info,
+                );
+                *info_data.add(index) = info;
+            }
+        }
+        std::ptr::null_mut()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Exported typed handlers
 // ---------------------------------------------------------------------------
@@ -568,6 +800,28 @@ orgqr_handlers!(
     (lapack_zungqr_ffi, "zungqr_", 16, "z"),
 );
 
+macro_rules! eigh_handlers {
+    ($(($name:ident, $prefix:literal, $elem:expr, $complex:expr)),* $(,)?) => {
+        $(
+            unsafe extern "C" fn $name(
+                frame: *mut XLA_FFI_CallFrame,
+            ) -> *mut XLA_FFI_Error {
+                if unsafe { answer_metadata_query(&*frame) } {
+                    return std::ptr::null_mut();
+                }
+                unsafe { eigh_handler(frame, $prefix, $elem, $complex) }
+            }
+        )*
+    };
+}
+
+eigh_handlers!(
+    (lapack_ssyevd_ffi, "s", 4, false),
+    (lapack_dsyevd_ffi, "d", 8, false),
+    (lapack_cheevd_ffi, "c", 8, true),
+    (lapack_zheevd_ffi, "z", 16, true),
+);
+
 /// Implemented CPU LAPACK handlers, by custom-call target name.
 const HANDLERS: &[(&str, XLA_FFI_Handler)] = &[
     ("lapack_spotrf_ffi", lapack_spotrf_ffi),
@@ -586,6 +840,10 @@ const HANDLERS: &[(&str, XLA_FFI_Handler)] = &[
     ("lapack_dorgqr_ffi", lapack_dorgqr_ffi),
     ("lapack_cungqr_ffi", lapack_cungqr_ffi),
     ("lapack_zungqr_ffi", lapack_zungqr_ffi),
+    ("lapack_ssyevd_ffi", lapack_ssyevd_ffi),
+    ("lapack_dsyevd_ffi", lapack_dsyevd_ffi),
+    ("lapack_cheevd_ffi", lapack_cheevd_ffi),
+    ("lapack_zheevd_ffi", lapack_zheevd_ffi),
 ];
 
 // ---------------------------------------------------------------------------

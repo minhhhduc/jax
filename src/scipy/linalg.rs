@@ -730,6 +730,67 @@ fn prom_clone(v: &CoreIrValue) -> CoreIrValue {
     CoreIrValue::clone(v)
 }
 
+/// Host `eigh` primitive: returns `(v, w)` with eigenvalues ascending.
+pub(crate) fn eigh_host(
+    input: &HostArray,
+    lower: bool,
+) -> Result<Vec<HostArray>, CoreIrError> {
+    let shape = input.shape().to_vec();
+    if shape.len() < 2 || shape[shape.len() - 2] != shape[shape.len() - 1] {
+        return Err(value_error(format!(
+            "Argument to eigh must have shape [..., n, n], got {shape:?}"
+        )));
+    }
+    let n = shape[shape.len() - 1];
+    let batch_shape = &shape[..shape.len() - 2];
+    let batch_count: usize = batch_shape.iter().product();
+    let dtype = input.dtype();
+    let (w_dtype, v_storage_values, w_values) = match dtype {
+        DType::Float32 | DType::Float64 => {
+            let data = float_data(input);
+            let mut vectors = Vec::with_capacity(batch_count * n * n);
+            let mut values = Vec::with_capacity(batch_count * n);
+            for block in 0..batch_count {
+                let raw = &data[block * n * n..(block + 1) * n * n];
+                let mut symmetric = vec![0.0f64; n * n];
+                for row in 0..n {
+                    for column in 0..n {
+                        let value = if row == column || (row > column) == lower {
+                            raw[row * n + column]
+                        } else {
+                            raw[column * n + row]
+                        };
+                        symmetric[row * n + column] = value;
+                    }
+                }
+                let (eigenvalues, eigenvectors) = symmetric_eigen(&symmetric, n);
+                values.extend(eigenvalues);
+                vectors.extend(eigenvectors);
+            }
+            let w_shape_data = (dtype, vectors, values);
+            (dtype, w_shape_data.1, w_shape_data.2)
+        }
+        DType::Complex64 | DType::Complex128 => {
+            return Err(value_error(
+                "eigh host eval for complex dtypes is not implemented yet",
+            ));
+        }
+        other => {
+            return Err(value_error(format!(
+                "eigh does not accept dtype {other:?}"
+            )));
+        }
+    };
+    let mut v_shape = batch_shape.to_vec();
+    v_shape.push(n);
+    v_shape.push(n);
+    let mut w_shape = batch_shape.to_vec();
+    w_shape.push(n);
+    let v = host_from_f64(v_storage_values, &v_shape, dtype)?;
+    let w = host_from_f64(w_values, &w_shape, w_dtype)?;
+    Ok(vec![v, w])
+}
+
 /// `jax.scipy.linalg.cholesky`.
 fn cholesky_core(a: &CoreIrValue, lower: bool) -> Result<CoreIrValue, CoreIrError> {
     if crate::_src::api::is_traced_value(a) {
@@ -1192,84 +1253,42 @@ fn eigh_core(
     lower: bool,
     eigvals_only: bool,
 ) -> Result<(CoreIrValue, Option<CoreIrValue>), CoreIrError> {
-    let matrix = host(a)?;
-    let (batch, n, m) = matrix_shape(matrix)?;
-    if n != m {
-        return Err(value_error("Input must be square"));
-    }
-    let data = float_data(matrix);
-    let batch_count: usize = batch.iter().product();
-    let mut eigenvalues = Vec::with_capacity(batch_count * n);
-    let mut eigenvectors = Vec::with_capacity(data.len());
-    let chol = match b {
-        Some(b) => {
-            let b_host = host(b)?;
-            let (b_batch, bn, bm) = matrix_shape(b_host)?;
-            if b_batch != batch || bn != n || bm != n {
-                return Err(value_error("eigh: b must have the same shape as a"));
-            }
-            Some(float_data(b_host))
+    let promoted = crate::_src::numpy::linalg::promote_inexact(a)?;
+    if let Some(b) = b {
+        // Python `_eigh_generalized` (type 1): C = L^-1 A L^-H, eigh(C),
+        // v = L^-H v_c. Right-side solves via transposes.
+        let (pa, pb) =
+            crate::_src::numpy::lax_numpy::promote_binary_args(&promoted, b)?;
+        let l = crate::_src::lax::linalg::cholesky(&pb, true)?;
+        let a_sym = crate::_src::lax::linalg::symmetrize(&pa)?;
+        let first = crate::_src::lax::linalg::triangular_solve_prim(
+            &l, &a_sym, true, false, false,
+        )?;
+        let first_t = crate::_src::numpy::lax_numpy::matrix_transpose(&first)?;
+        let y = crate::_src::lax::linalg::triangular_solve_prim(
+            &l, &first_t, true, false, false,
+        )?;
+        let c = crate::_src::numpy::lax_numpy::matrix_transpose(&y)?;
+        let (v, w) = crate::_src::lax::linalg::eigh(&c, lower, true)?;
+        if eigvals_only {
+            return Ok((w, None));
         }
-        None => None,
-    };
-    for block in 0..batch_count {
-        // Symmetrize using the requested triangle.
-        let raw = &data[block * n * n..(block + 1) * n * n];
-        let mut symmetric = vec![0.0; n * n];
-        for row in 0..n {
-            for column in 0..n {
-                // Diagonal entries are shared; the requested triangle is
-                // mirrored into the other one.
-                let value = if row == column || (row > column) == lower {
-                    raw[row * n + column]
-                } else {
-                    raw[column * n + row]
-                };
-                symmetric[row * n + column] = value;
-            }
-        }
-        let (values, vectors) = match &chol {
-            None => symmetric_eigen(&symmetric, n),
-            Some(chol_data) => {
-                let b_block = &chol_data[block * n * n..(block + 1) * n * n];
-                let mut b_matrix = vec![0.0; n * n];
-                for row in 0..n {
-                    for column in 0..n {
-                        b_matrix[row * n + column] = if row == column || (row > column) == lower {
-                            b_block[row * n + column]
-                        } else {
-                            b_block[column * n + row]
-                        };
-                    }
-                }
-                let l = cholesky_lower(&b_matrix, n)
-                    .ok_or_else(|| value_error("eigh: b must be positive definite"))?;
-                // C = L^-1 A L^-T.
-                let temp =
-                    linalg_adapter::solve_triangular(&l, n, &symmetric, n, true, false, false);
-                let temp_t = linalg_adapter::transpose_row_major(&temp, n, n);
-                let c_t = linalg_adapter::solve_triangular(&l, n, &temp_t, n, true, false, false);
-                let c_matrix = linalg_adapter::transpose_row_major(&c_t, n, n);
-                let (values, vectors_c) = symmetric_eigen(&c_matrix, n);
-                // v = L^-T v_c.
-                let vectors =
-                    linalg_adapter::solve_triangular(&l, n, &vectors_c, n, true, true, false);
-                (values, vectors)
-            }
-        };
-        eigenvalues.extend_from_slice(&values);
-        eigenvectors.extend_from_slice(&vectors);
+        let v_out = crate::_src::lax::linalg::triangular_solve_prim(
+            &l, &v, true, false, true,
+        )?;
+        return Ok((w, Some(v_out)));
     }
-    let mut w_shape = batch.clone();
-    w_shape.push(n);
-    let w = build(eigenvalues, &w_shape, matrix.dtype());
+    let shape = crate::_src::numpy::lax_numpy::host_shape(&promoted)?;
+    if shape.len() < 2 || shape[shape.len() - 2] != shape[shape.len() - 1] {
+        return Err(value_error(format!(
+            "Argument to symmetric eigendecomposition must have shape [..., n, n], got shape {shape:?}"
+        )));
+    }
+    let (v, w) = crate::_src::lax::linalg::eigh(&promoted, lower, true)?;
     if eigvals_only {
         return Ok((w, None));
     }
-    let mut v_shape = batch;
-    v_shape.push(n);
-    v_shape.push(n);
-    Ok((w, Some(build(eigenvectors, &v_shape, matrix.dtype()))))
+    Ok((w, Some(v)))
 }
 
 fn qr_core(

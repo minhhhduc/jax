@@ -1181,6 +1181,19 @@ fn eval_lax_primitive(
                 crate::scipy::linalg::householder_product_host(&arrays[0], &arrays[1])?;
             single(output)
         }
+        "eigh" => {
+            require_args(arrays, 1, name)?;
+            let lower = params
+                .read()
+                .ok()
+                .and_then(|g| {
+                    g.get("lower")
+                        .and_then(|v| (&**v as &dyn std::any::Any).downcast_ref::<bool>().copied())
+                })
+                .unwrap_or(true);
+            let outputs = crate::scipy::linalg::eigh_host(&arrays[0], lower)?;
+            Ok(EvalOutput::Multiple(outputs.into_iter().map(as_value).collect()))
+        }
         "fft" => {
             require_args(arrays, 1, name)?;
             let fft_type = params

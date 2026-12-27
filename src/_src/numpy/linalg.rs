@@ -130,23 +130,6 @@ fn build_complex(values: &[Complex64], shape: &[usize], dtype: DType) -> CoreIrV
         as CoreIrValue
 }
 
-fn symmetrize_last2(array: &HostArray) -> Result<CoreIrValue, CoreIrError> {
-    let shape = array.shape().to_vec();
-    let n = shape[shape.len() - 1];
-    let batch: usize = shape[..shape.len() - 2].iter().product();
-    let data = float_values(array);
-    let mut out = vec![0.0_f64; data.len()];
-    for b in 0..batch {
-        let base = b * n * n;
-        for r in 0..n {
-            for c in 0..n {
-                out[base + r * n + c] = 0.5 * (data[base + r * n + c] + data[base + c * n + r]);
-            }
-        }
-    }
-    Ok(build(&out, &shape, array.dtype()))
-}
-
 fn host(array: &CoreIrValue) -> Result<&HostArray, CoreIrError> {
     (&**array as &dyn std::any::Any)
         .downcast_ref::<HostArray>()
@@ -968,32 +951,29 @@ pub fn svd(
 
 /// `jnp.linalg.eigh`: Eigenvalues and eigenvectors of a symmetric/Hermitian matrix.
 pub fn eigh(a: &CoreIrValue) -> Result<(CoreIrValue, Option<CoreIrValue>), CoreIrError> {
-    let raw = host(a)?;
-    let shape = raw.shape();
+    let promoted = promote_inexact(a)?;
+    let shape = crate::_src::numpy::lax_numpy::host_shape(&promoted)?;
     if shape.len() < 2 || shape[shape.len() - 2] != shape[shape.len() - 1] {
         return Err(value_error(format!(
             "Argument to linalg.eigh must have shape [..., n, n], got {}.",
-            py_shape(shape)
+            py_shape(&shape)
         )));
     }
-    let promoted = promote_inexact(a)?;
-    let sym = symmetrize_last2(host(&promoted)?)?;
-    scipy_linalg::eigh(&sym, None, true, false)
+    let (v, w) = crate::_src::lax::linalg::eigh(&promoted, true, true)?;
+    Ok((w, Some(v)))
 }
 
 /// `jnp.linalg.eigvalsh`: Eigenvalues of a symmetric/Hermitian matrix.
 pub fn eigvalsh(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let raw = host(a)?;
-    let shape = raw.shape();
+    let promoted = promote_inexact(a)?;
+    let shape = crate::_src::numpy::lax_numpy::host_shape(&promoted)?;
     if shape.len() < 2 || shape[shape.len() - 2] != shape[shape.len() - 1] {
         return Err(value_error(format!(
             "Argument to linalg.eigh must have shape [..., n, n], got {}.",
-            py_shape(shape)
+            py_shape(&shape)
         )));
     }
-    let promoted = promote_inexact(a)?;
-    let sym = symmetrize_last2(host(&promoted)?)?;
-    let (w, _) = scipy_linalg::eigh(&sym, None, true, true)?;
+    let (_v, w) = crate::_src::lax::linalg::eigh(&promoted, true, true)?;
     Ok(w)
 }
 

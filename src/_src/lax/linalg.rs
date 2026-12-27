@@ -15,7 +15,7 @@ use super::super::core::{
 use super::super::dtypes::DType;
 
 pub use crate::numpy::linalg::{det, inv, matrix_power, norm, solve};
-pub use crate::scipy::linalg::{eigh, solve_triangular, svd};
+pub use crate::scipy::linalg::{solve_triangular, svd};
 
 /// Source `cholesky_p`: primitive for Cholesky factorization.
 pub fn cholesky_p() -> &'static PrimitiveRef {
@@ -36,6 +36,94 @@ pub fn cholesky_p() -> &'static PrimitiveRef {
         PrimitiveRef::new(primitive)
     });
     &CHOLESKY_P
+}
+
+fn real_basetype(dtype: DType) -> DType {
+    match dtype {
+        DType::Complex64 => DType::Float32,
+        DType::Complex128 => DType::Float64,
+        other => other,
+    }
+}
+
+/// Source `eigh_p`: Hermitian eigendecomposition returning `(v, w)`.
+pub fn eigh_p() -> &'static PrimitiveRef {
+    static EIGH_P: LazyLock<PrimitiveRef> = LazyLock::new(|| {
+        let primitive = Primitive::new("eigh");
+        primitive.set_multiple_results(true);
+        primitive.def_abstract_eval(Arc::new(
+            |args: &[CoreIrValue], _params: &JaxprParams| {
+                if args.len() != 1 {
+                    return Err(CoreIrError::Source(type_error("eigh expects exactly 1 operand")));
+                }
+                let aval = super::lax::value_as_aval(&args[0])?;
+                let comparison = aval.comparison().ok_or_else(|| {
+                    CoreIrError::Source(type_error("eigh requires a shaped array"))
+                })?;
+                if !matches!(
+                    comparison.dtype,
+                    DType::Float32 | DType::Float64 | DType::Complex64 | DType::Complex128
+                ) {
+                    return Err(CoreIrError::Source(type_error(format!(
+                        "eigh does not accept dtype {:?}",
+                        comparison.dtype
+                    ))));
+                }
+                let shape = &comparison.shape;
+                if shape.len() < 2 || shape[shape.len() - 2] != shape[shape.len() - 1] {
+                    return Err(CoreIrError::Source(shape_error(format!(
+                        "Argument to symmetric eigendecomposition must have shape [..., n, n], got shape {shape:?}"
+                    ))));
+                }
+                let n = shape[shape.len() - 1].clone();
+                let mut w_shape: Vec<BigInt> = shape[..shape.len() - 2].to_vec();
+                w_shape.push(n);
+                let w_aval = AbstractValueRef::new(ShapedArray::new(
+                    w_shape,
+                    real_basetype(comparison.dtype),
+                    false,
+                ));
+                let outputs: Vec<CoreIrValue> = vec![
+                    Arc::new(aval.clone()) as CoreIrValue,
+                    Arc::new(w_aval) as CoreIrValue,
+                ];
+                Ok(Arc::new(JaxprTuple::new(outputs)) as CoreIrValue)
+            },
+        ));
+        PrimitiveRef::new(primitive)
+    });
+    &EIGH_P
+}
+
+/// `lax.linalg.eigh(x, lower=True, symmetrize_input=True)`: returns `(v, w)`.
+pub fn eigh(
+    x: &CoreIrValue,
+    lower: bool,
+    symmetrize_input: bool,
+) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
+    let input = if symmetrize_input {
+        symmetrize(x)?
+    } else {
+        x.clone()
+    };
+    let mut params = indexmap::IndexMap::new();
+    params.insert(
+        "lower".to_owned(),
+        Arc::new(lower) as CoreIrValue,
+    );
+    let params: JaxprParams = Arc::new(std::sync::RwLock::new(params));
+    let outputs = crate::_src::numpy::lax_numpy::apply_multi(
+        eigh_p(),
+        std::slice::from_ref(&input),
+        params,
+    )?;
+    if outputs.len() != 2 {
+        return Err(CoreIrError::Source(shape_error(format!(
+            "eigh returned {} results but two were expected",
+            outputs.len()
+        ))));
+    }
+    Ok((outputs[0].clone(), outputs[1].clone()))
 }
 
 /// Source `geqrf_p`: Householder QR factorization returning `(packed_reflectors, taus)`.
