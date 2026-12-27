@@ -3,10 +3,12 @@
 use std::sync::Arc;
 
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
-use crate::_src::dtypes::DType;
-use crate::_src::host_array::{
-    num_to_f64, nums_to_storage, row_major_strides, storage_to_nums, HostArray, Num,
+use crate::_src::dtypes::{DType, DTypeKind};
+use crate::_src::host_array::HostArray;
+use crate::_src::lax::lax::{
+    add_p, floor_p, ge_p, lt_p, mul_p, round_p, sub_p,
 };
+use crate::_src::numpy::lax_numpy::{binary, unary, value_dtype};
 use crate::numpy::NumpyOperand;
 
 
@@ -27,18 +29,7 @@ fn not_implemented(message: impl Into<String>) -> CoreIrError {
     ))
 }
 
-fn host(array: &CoreIrValue) -> Result<&HostArray, CoreIrError> {
-    (&**array as &dyn std::any::Any)
-        .downcast_ref::<HostArray>()
-        .ok_or_else(|| value_error("expected a host array"))
-}
 
-fn to_f64_vec(array: &HostArray) -> Vec<f64> {
-    storage_to_nums(array.storage())
-        .into_iter()
-        .map(num_to_f64)
-        .collect()
-}
 
 fn fixed_index(index: isize, size: usize, mode: &str) -> Result<(usize, bool), CoreIrError> {
     let n = size as isize;
@@ -80,46 +71,7 @@ fn sample_1d(data: &[f64], index: isize, mode: &str, cval: f64) -> Result<f64, C
     Ok(if valid { data[index] } else { cval })
 }
 
-fn sample_nd(
-    data: &[f64],
-    shape: &[usize],
-    strides: &[usize],
-    indices: &[isize],
-    mode: &str,
-    cval: f64,
-) -> Result<f64, CoreIrError> {
-    let mut flat = 0usize;
-    for axis in 0..shape.len() {
-        let (index, valid) = fixed_index(indices[axis], shape[axis], mode)?;
-        if !valid {
-            return Ok(cval);
-        }
-        flat += index * strides[axis];
-    }
-    Ok(data[flat])
-}
 
-fn interpolate_nd(
-    axis: usize,
-    choices: &[Vec<(isize, f64)>],
-    indices: &mut [isize],
-    data: &[f64],
-    shape: &[usize],
-    strides: &[usize],
-    mode: &str,
-    cval: f64,
-) -> Result<f64, CoreIrError> {
-    if axis == choices.len() {
-        return Ok(sample_nd(data, shape, strides, indices, mode, cval)?);
-    }
-    let mut value = 0.0;
-    for &(index, weight) in &choices[axis] {
-        indices[axis] = index;
-        value +=
-            weight * interpolate_nd(axis + 1, choices, indices, data, shape, strides, mode, cval)?;
-    }
-    Ok(value)
-}
 
 /// `jax.scipy.ndimage.map_coordinates` for an N-D coordinate sequence.
 pub fn map_coordinates_nd<A: NumpyOperand>(
@@ -146,12 +98,15 @@ fn map_coordinates_nd_core(
     mode: &str,
     cval: f64,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let in_h = host(input)?;
-    if coordinates.len() != in_h.shape().len() {
+    // Port of `jax/_src/scipy/ndimage.py::_map_coordinates`: interpolate each axis into
+    // (index, weight) nodes, fix the indices for `mode`, gather every node combination from the
+    // input and combine with the weight products.
+    let input_shape = crate::_src::lax::eval::host_shape(input)?;
+    if coordinates.len() != input_shape.len() {
         return Err(value_error(format!(
             "coordinates must be a sequence of length input.ndim, but {} != {}",
             coordinates.len(),
-            in_h.shape().len()
+            input_shape.len()
         )));
     }
     validate_mode(mode)?;
@@ -160,91 +115,240 @@ fn map_coordinates_nd_core(
             "jax.scipy.ndimage.map_coordinates currently requires order<=1",
         ));
     }
-    if in_h.shape().contains(&0) {
+    if input_shape.contains(&0) {
         return Err(value_error("map_coordinates cannot sample an empty input"));
     }
-    let coordinate_arrays = coordinates
-        .iter()
-        .map(host)
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut coordinate_shape = Vec::new();
-    for array in &coordinate_arrays {
-        coordinate_shape = crate::_src::host_array::broadcast_shapes(&coordinate_shape, array.shape())
-            .map_err(|e| value_error(e.to_string()))?;
-    }
-    let is_int = matches!(
-        in_h.dtype(),
-        DType::Int8
-            | DType::Int16
-            | DType::Int32
-            | DType::Int64
-            | DType::Uint8
-            | DType::Uint16
-            | DType::Uint32
-            | DType::Uint64
-            | DType::Bool
+    let dtype = value_dtype(input)?;
+    let is_int = !matches!(
+        dtype.kind(),
+        DTypeKind::RealFloating | DTypeKind::ComplexFloating
     );
-    let effective_cval = if is_int && mode == "constant" {
-        if matches!(in_h.dtype(), DType::Bool) {
-            if cval != 0.0 { 1.0 } else { 0.0 }
+    let cval_array = ndimage_constant(dtype, cval)?;
+
+    // Broadcast every coordinate to the common coordinate shape, as advanced indexing does.
+    let mut coordinate_shape: Vec<usize> = Vec::new();
+    for coordinate in coordinates {
+        let shape = crate::_src::lax::eval::host_shape(coordinate)?;
+        coordinate_shape = crate::_src::host_array::broadcast_shapes(&coordinate_shape, &shape)
+            .map_err(|error| value_error(error.to_string()))?;
+    }
+    let coordinate_shape_i64: Vec<isize> =
+        coordinate_shape.iter().map(|&dim| dim as isize).collect();
+
+    // One `(index, weight, validity)` triple per interpolation node and axis.
+    struct Node {
+        index: CoreIrValue,
+        weight: CoreIrValue,
+        valid: Option<CoreIrValue>,
+    }
+    let mut axis_nodes: Vec<Vec<Node>> = Vec::with_capacity(coordinates.len());
+    for (coordinate, &size) in coordinates.iter().zip(input_shape.iter()) {
+        let coordinate = crate::_src::numpy::lax_numpy::broadcast_to(coordinate, &coordinate_shape)?;
+        let mut nodes = Vec::new();
+        if order == 0 {
+            let rounded = unary(round_p(), &coordinate)?;
+            let index = crate::_src::numpy::lax_numpy::astype(&rounded, DType::Int32)?;
+            let weight = ndimage_constant(value_dtype(&coordinate)?, 1.0)?;
+            nodes.push((index, weight));
         } else {
-            cval.trunc()
+            let lower = unary(floor_p(), &coordinate)?;
+            let upper_weight = binary(sub_p(), &coordinate, &lower)?;
+            let lower_weight = binary(
+                sub_p(),
+                &ndimage_constant(value_dtype(&coordinate)?, 1.0)?,
+                &upper_weight,
+            )?;
+            let lower_index = crate::_src::numpy::lax_numpy::astype(&lower, DType::Int32)?;
+            let upper_index = binary(
+                add_p(),
+                &lower_index,
+                &crate::_src::numpy::lax_numpy::astype(
+                    &ndimage_constant(DType::Int32, 1.0)?,
+                    DType::Int32,
+                )?,
+            )?;
+            nodes.push((lower_index, lower_weight));
+            nodes.push((upper_index, upper_weight));
         }
-    } else {
-        cval
-    };
-    let data = to_f64_vec(in_h);
-    let coordinate_values: Vec<Vec<f64>> = coordinate_arrays
-        .iter()
-        .map(|array| {
-            let bcast = array
-                .broadcast_to(&coordinate_shape)
-                .map_err(|e| value_error(e.to_string()))?;
-            Ok(to_f64_vec(&bcast))
-        })
-        .collect::<Result<Vec<_>, CoreIrError>>()?;
-    let strides = row_major_strides(in_h.shape());
-    let output_size = coordinate_shape.iter().product::<usize>();
-    let mut output = Vec::with_capacity(output_size);
-    for flat in 0..output_size {
-        let choices: Vec<Vec<(isize, f64)>> = coordinate_values
-            .iter()
-            .map(|values| {
-                let coordinate = values[flat];
-                if order == 0 {
-                    vec![(coordinate.round() as isize, 1.0)]
-                } else {
-                    let lower = coordinate.floor();
-                    let upper_weight = coordinate - lower;
-                    vec![
-                        (lower as isize, 1.0 - upper_weight),
-                        (lower as isize + 1, upper_weight),
-                    ]
-                }
-            })
-            .collect();
-        output.push(interpolate_nd(
-            0,
-            &choices,
-            &mut vec![0; in_h.shape().len()],
-            &data,
-            in_h.shape(),
-            &strides,
-            mode,
-            effective_cval,
-        )?);
+        let mut fixed = Vec::with_capacity(nodes.len());
+        for (index, weight) in nodes {
+            let valid = if mode == "constant" {
+                let zero = ndimage_constant(DType::Int32, 0.0)?;
+                let size_bound = ndimage_constant(DType::Int32, size as f64)?;
+                let lower_ok = binary(ge_p(), &index, &zero)?;
+                let upper_ok = binary(lt_p(), &index, &size_bound)?;
+                Some(crate::_src::numpy::ufuncs::logical_and(
+                    &lower_ok,
+                    &upper_ok,
+                )?)
+            } else {
+                None
+            };
+            let index = fix_index(index, size, mode)?;
+            fixed.push(Node {
+                index,
+                weight,
+                valid,
+            });
+        }
+        axis_nodes.push(fixed);
     }
-    let output_dtype = in_h.dtype();
+
+    // Cartesian product over the per-axis nodes (2^ndim for linear interpolation).
+    let mut combinations: Vec<Vec<usize>> = vec![Vec::new()];
+    for nodes in &axis_nodes {
+        let mut next = Vec::with_capacity(combinations.len() * nodes.len());
+        for prefix in &combinations {
+            for position in 0..nodes.len() {
+                let mut extended = prefix.clone();
+                extended.push(position);
+                next.push(extended);
+            }
+        }
+        combinations = next;
+    }
+
+    let mut terms: Vec<CoreIrValue> = Vec::with_capacity(combinations.len());
+    for combination in &combinations {
+        let mut stacked: Vec<CoreIrValue> = Vec::with_capacity(combination.len());
+        let mut weight = ndimage_constant(
+            value_dtype(&axis_nodes[0][combination[0]].weight)?,
+            1.0,
+        )?;
+        let mut all_valid: Option<CoreIrValue> = None;
+        for (dim, &position) in combination.iter().enumerate() {
+            let node = &axis_nodes[dim][position];
+            stacked.push(crate::_src::numpy::lax_numpy::expand_dims(
+                &node.index,
+                coordinate_shape.len() as isize,
+            )?);
+            weight = binary(mul_p(), &weight, &node.weight)?;
+            if let Some(valid) = &node.valid {
+                all_valid = Some(match all_valid {
+                    None => valid.clone(),
+                    Some(previous) => {
+                        crate::_src::numpy::ufuncs::logical_and(&previous, valid)?
+                    }
+                });
+            }
+        }
+        let index_vector =
+            crate::_src::lax::lax::concatenate(&stacked, coordinate_shape.len())?;
+        let gathered = gather_nodes(input, &index_vector)?;
+        let contribution = match all_valid {
+            Some(valid) => crate::_src::numpy::lax_numpy::where_(&valid, &gathered, &cval_array)?,
+            None => gathered,
+        };
+        let weight = crate::_src::numpy::lax_numpy::broadcast_to(&weight, &coordinate_shape)?;
+        terms.push(binary(mul_p(), &weight, &contribution)?);
+    }
+    let mut result = terms.remove(0);
+    for term in terms {
+        result = binary(add_p(), &result, &term)?;
+    }
+    let mut result = crate::_src::numpy::lax_numpy::reshape(&result, &coordinate_shape_i64)?;
     if is_int {
-        for value in &mut output {
-            *value = value.round();
-        }
+        result = unary(round_p(), &result)?;
     }
-    let nums: Vec<Num> = output.into_iter().map(Num::F).collect();
-    Ok(Arc::new(
-        HostArray::from_storage(coordinate_shape, nums_to_storage(&nums, output_dtype))
-            .expect("map_coordinates result shape matches buffer"),
-    ) as CoreIrValue)
+    crate::_src::numpy::lax_numpy::astype(&result, dtype)
+}
+
+/// Gather one element per index vector: `input_arr[indices]` for `indices` of shape `(..., n)`.
+fn gather_nodes(input: &CoreIrValue, index_vector: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let rank = crate::_src::lax::eval::host_shape(input)?.len();
+    crate::_src::lax::lax::gather(
+        input,
+        index_vector,
+        crate::_src::lax::lax::GatherDimensionNumbers {
+            offset_dims: Vec::new(),
+            collapsed_slice_dims: (0..rank).collect(),
+            start_index_map: (0..rank).collect(),
+            operand_batching_dims: Vec::new(),
+            start_indices_batching_dims: Vec::new(),
+        },
+        &vec![1usize; rank],
+        crate::_src::lax::lax::GatherScatterMode::Clip,
+    )
+}
+
+/// `_INDEX_FIXERS[mode]`: map an out-of-range index back into `[0, size)`.
+fn fix_index(index: CoreIrValue, size: usize, mode: &str) -> Result<CoreIrValue, CoreIrError> {
+    match mode {
+        "constant" => Ok(index),
+        "nearest" => crate::_src::numpy::lax_numpy::clip(
+            &index,
+            Some(&ndimage_constant(DType::Int32, 0.0)?),
+            Some(&ndimage_constant(DType::Int32, size as f64 - 1.0)?),
+        ),
+        "wrap" => crate::_src::numpy::ufuncs::remainder(
+            &index,
+            &ndimage_constant(DType::Int32, size as f64)?,
+        ),
+        "mirror" => {
+            let s = size - 1;
+            if s == 0 {
+                return crate::_src::numpy::ufuncs::multiply(
+                    &index,
+                    &ndimage_constant(DType::Int32, 0.0)?,
+                );
+            }
+            let shifted = binary(
+                add_p(),
+                &index,
+                &ndimage_constant(DType::Int32, s as f64)?,
+            )?;
+            let period = ndimage_constant(DType::Int32, (2 * s) as f64)?;
+            let wrapped = crate::_src::numpy::ufuncs::remainder(&shifted, &period)?;
+            let offset = binary(
+                sub_p(),
+                &wrapped,
+                &ndimage_constant(DType::Int32, s as f64)?,
+            )?;
+            crate::_src::numpy::ufuncs::absolute(&offset)
+        }
+        "reflect" => {
+            let doubled = binary(
+                add_p(),
+                &binary(
+                    mul_p(),
+                    &index,
+                    &ndimage_constant(DType::Int32, 2.0)?,
+                )?,
+                &ndimage_constant(DType::Int32, 1.0)?,
+            )?;
+            let mirrored = fix_index(doubled, 2 * size + 1, "mirror")?;
+            let shifted = binary(
+                sub_p(),
+                &mirrored,
+                &ndimage_constant(DType::Int32, 1.0)?,
+            )?;
+            crate::_src::numpy::ufuncs::floor_divide(
+                &shifted,
+                &ndimage_constant(DType::Int32, 2.0)?,
+            )
+        }
+        other => Err(not_implemented(format!(
+            "jax.scipy.ndimage.map_coordinates does not yet support mode {other}."
+        ))),
+    }
+}
+
+/// Rank-0 constant of `dtype`.
+fn ndimage_constant(dtype: DType, value: f64) -> Result<CoreIrValue, CoreIrError> {
+    let scalar: CoreIrValue = match dtype {
+        DType::Float64 => Arc::new(HostArray::from_vec_f64(vec![value])) as CoreIrValue,
+        DType::Int64 => Arc::new(HostArray::from_vec_i64(vec![value as i64])) as CoreIrValue,
+        DType::Int32 => Arc::new(HostArray::from_vec_i32(vec![value as i32])) as CoreIrValue,
+        DType::Bool => Arc::new(HostArray::from_vec_i32(vec![(value != 0.0) as i32]))
+            as CoreIrValue,
+        _ => Arc::new(HostArray::from_vec_f32(vec![value as f32])) as CoreIrValue,
+    };
+    let scalar = if matches!(dtype, DType::Bool) {
+        crate::_src::numpy::lax_numpy::astype(&scalar, DType::Bool)?
+    } else {
+        crate::_src::numpy::lax_numpy::astype(&scalar, dtype)?
+    };
+    crate::_src::numpy::lax_numpy::reshape(&scalar, &[])
 }
 
 /// `jax.scipy.ndimage.map_coordinates` compatibility wrapper for 1-D callers.

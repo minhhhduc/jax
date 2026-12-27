@@ -355,11 +355,11 @@ fn eval_lax_primitive(
             use num_complex::{Complex32, Complex64};
             let arr = &arrays[0];
             let storage = match arr.storage() {
-                HostStorage::F32(v) => HostStorage::F32(v.iter().map(|a| a.round_ties_even()).collect()),
-                HostStorage::F64(v) => HostStorage::F64(v.iter().map(|a| a.round_ties_even()).collect()),
+                HostStorage::F32(v) => HostStorage::F32(v.iter().map(|a: &f32| a.round()).collect()),
+                HostStorage::F64(v) => HostStorage::F64(v.iter().map(|a: &f64| a.round()).collect()),
                 HostStorage::C64(v) => HostStorage::C64(
                     v.iter()
-                        .map(|c| Complex32::new(c.re.round_ties_even(), c.im.round_ties_even()))
+                        .map(|c| Complex32::new(c.re.round(), c.im.round()))
                         .collect(),
                 ),
                 HostStorage::C128(v) => HostStorage::C128(

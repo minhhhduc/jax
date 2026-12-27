@@ -1056,7 +1056,7 @@ fn emit_eqn(
                 return Err(value_error("round expects 1 operand"));
             }
             let (arg, aty) = resolve_atom(&invars[0], env, body, next_ssa)?;
-            emit_unary_same_type("round_nearest_even", &out_name, &arg, &aty)
+            emit_unary_same_type("round_nearest_afz", &out_name, &arg, &aty)
         }
         "reduce_precision" => {
             if invars.len() != 1 {
