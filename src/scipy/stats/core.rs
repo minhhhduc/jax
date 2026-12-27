@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
 use crate::_src::host_array::{
-    num_to_f64, nums_to_storage, row_major_strides, storage_to_nums, HostArray, HostStorage, Num,
+    num_to_f64, nums_to_storage, storage_to_nums, HostArray, HostStorage, Num,
 };
 use crate::_src::scipy::stats::promote_args_inexact;
 
@@ -481,115 +481,59 @@ fn sem_core(
     nan_policy: &str,
     keepdims: bool,
 ) -> Result<CoreIrValue, CoreIrError> {
+    // Port of `jax/_src/scipy/stats/_core.py::sem`: std / sqrt(size) ("propagate") or
+    // nanstd / sqrt(non-nan count) ("omit"), all built from reductions.
     if !matches!(nan_policy, "propagate" | "omit") {
         return Err(value_error(format!("{nan_policy} is not supported")));
     }
     let promoted = promote_args_inexact(&[a])?;
-    let array = host(&promoted[0])?;
-    let shape = array.shape().to_vec();
-    let rank = shape.len();
-    let reduced: Vec<bool> = match axis {
-        None => vec![true; rank],
-        Some(axis) => {
-            let mut flags = vec![false; rank];
-            let index = canonical_axis(axis, rank)?;
-            flags[index] = true;
-            flags
-        }
-    };
-    let keep_shape: Vec<usize> = shape
-        .iter()
-        .enumerate()
-        .map(|(dim, &size)| if reduced[dim] { 1 } else { size })
-        .collect();
-    let input_strides = row_major_strides(&shape);
-    let output_strides = row_major_strides(&keep_shape);
-    let out_size: usize = keep_shape.iter().product();
-    let values: Vec<f64> = storage_to_nums(array.storage())
-        .into_iter()
-        .map(num_to_f64)
-        .collect();
-    let mut sums = vec![0.0f64; out_size];
-    let mut counts = vec![0.0f64; out_size];
-    for (flat, &value) in values.iter().enumerate() {
-        let out_flat = output_index(flat, &shape, &input_strides, &output_strides, &reduced);
-        let include = nan_policy == "propagate" || !value.is_nan();
-        if include {
-            sums[out_flat] += value;
-            counts[out_flat] += 1.0;
-        }
-    }
-    let means: Vec<f64> = sums
-        .iter()
-        .zip(counts.iter())
-        .map(|(&sum, &count)| if count == 0.0 { f64::NAN } else { sum / count })
-        .collect();
-    let mut squared = vec![0.0f64; out_size];
-    for (flat, &value) in values.iter().enumerate() {
-        let out_flat = output_index(flat, &shape, &input_strides, &output_strides, &reduced);
-        let include = nan_policy == "propagate" || !value.is_nan();
-        if include {
-            let delta = value - means[out_flat];
-            squared[out_flat] += delta * delta;
-        }
-    }
-    let mut results = Vec::with_capacity(out_size);
-    for index in 0..out_size {
-        let count = counts[index];
-        let variance = if count == 0.0 || count - ddof <= 0.0 {
-            f64::NAN
-        } else {
-            squared[index] / (count - ddof)
+    let b = &promoted[0];
+    let dtype = crate::_src::numpy::lax_numpy::value_dtype(b)?;
+    let axes = axis.map(|value| vec![value]);
+    let (denominator, deviations) = if nan_policy == "propagate" {
+        let shape = crate::_src::lax::eval::host_shape(b)?;
+        let size = match axis {
+            None => shape.iter().product::<usize>(),
+            Some(value) => {
+                shape[crate::_src::numpy::lax_numpy::canonicalize_axis(value, shape.len())?]
+            }
         };
-        results.push(variance.sqrt() / count.sqrt());
-    }
-    let output = if matches!(array.dtype(), DType::Float32) {
-        HostArray::from_vec_f32(results.into_iter().map(|value| value as f32).collect())
+        let size_scalar = stat_constant(dtype, size as f64)?;
+        (
+            crate::_src::numpy::lax_numpy::unary(crate::_src::lax::lax::sqrt_p(), &size_scalar)?,
+            crate::_src::numpy::reductions::std(b, axes.as_deref(), ddof, keepdims)?,
+        )
     } else {
-        HostArray::from_vec_f64(results)
+        let missing = crate::_src::numpy::ufuncs::isnan(b)?;
+        let zero = stat_constant(dtype, 0.0)?;
+        let one = stat_constant(dtype, 1.0)?;
+        let present = crate::_src::lax::lax::select(&missing, &zero, &one)?;
+        let count =
+            crate::_src::numpy::reductions::sum(&present, axes.as_deref(), keepdims)?;
+        (
+            crate::_src::numpy::lax_numpy::unary(
+                crate::_src::lax::lax::sqrt_p(),
+                &count,
+            )?,
+            crate::_src::numpy::reductions::nanstd(b, axes.as_deref(), ddof, keepdims)?,
+        )
     };
-    let reshaped = if keepdims {
-        output
-            .reshape(
-                &keep_shape
-                    .iter()
-                    .map(|&dim| dim as isize)
-                    .collect::<Vec<_>>(),
-            )
-            .map_err(|error| shape_error(error.to_string()))?
-    } else {
-        let target: Vec<isize> = shape
-            .iter()
-            .enumerate()
-            .filter(|(dim, _)| !reduced[*dim])
-            .map(|(_, &size)| size as isize)
-            .collect();
-        output
-            .reshape(&target)
-            .map_err(|error| shape_error(error.to_string()))?
-    };
-    Ok(Arc::new(reshaped) as CoreIrValue)
+    crate::_src::numpy::lax_numpy::binary(crate::_src::lax::lax::div_p(), &deviations, &denominator)
 }
 
-fn output_index(
-    flat: usize,
-    shape: &[usize],
-    input_strides: &[usize],
-    output_strides: &[usize],
-    reduced: &[bool],
-) -> usize {
-    let mut remainder = flat;
-    let mut out_flat = 0usize;
-    for dim in 0..shape.len() {
-        let stride = input_strides[dim];
-        let coordinate = remainder.checked_div(stride).unwrap_or(0);
-        remainder %= stride.max(1);
-        if !reduced[dim] {
-            out_flat += coordinate * output_strides[dim];
-        }
+/// Scalar constant of `dtype` used by the statistical formulas.
+fn stat_constant(dtype: DType, value: f64) -> Result<CoreIrValue, CoreIrError> {
+    // Rank-0 so the division keeps Python's scalar result for `axis=None`.
+    let scalar = if matches!(dtype, DType::Float64) {
+        HostArray::from_vec_f64(vec![value])
+    } else {
+        HostArray::from_vec_f32(vec![value as f32])
     }
-    out_flat
+    .reshape(&[])
+    .map_err(|error| shape_error(error.to_string()))?;
+    Ok(Arc::new(scalar) as CoreIrValue)
 }
+
 
 fn squeeze_axis(
     value: CoreIrValue,
