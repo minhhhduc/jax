@@ -1,25 +1,13 @@
 //! Port of `jax/_src/scipy/integrate.py` (`trapezoid`).
 
-use std::sync::Arc;
 
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue};
-use crate::_src::dtypes::DType;
-use crate::_src::host_array::{HostArray, Num, num_to_f64, nums_to_storage, storage_to_nums};
+use crate::_src::lax::eval::host_shape;
+use crate::_src::numpy::lax_numpy::canonicalize_axis;
 use crate::numpy::NumpyOperand;
 
 
-fn host(array: &CoreIrValue) -> Result<&HostArray, CoreIrError> {
-    (&**array as &dyn std::any::Any)
-        .downcast_ref::<HostArray>()
-        .ok_or_else(|| value_error("expected a host array"))
-}
 
-fn to_f64_vec(array: &HostArray) -> Vec<f64> {
-    storage_to_nums(array.storage())
-        .into_iter()
-        .map(num_to_f64)
-        .collect()
-}
 
 /// `jax.scipy.integrate.trapezoid` (composite trapezoidal rule along `axis`).
 pub fn trapezoid<Y: NumpyOperand + ?Sized>(
@@ -41,83 +29,96 @@ fn trapezoid_core(
     dx: f64,
     axis: isize,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let y_host = host(y)?;
-    let shape = y_host.shape().to_vec();
+    // Port of `jax/_src/scipy/integrate.py::trapezoid`: `sum(d * (y[1:] + y[:-1]) / 2, axis)`
+    // built from primitives, so it traces and compiles like Python instead of touching host
+    // arrays.
+    let shape = host_shape(y)?;
     if shape.is_empty() {
         return Err(value_error(
             "trapezoid requires an array with at least one axis",
         ));
     }
     let rank = shape.len();
-    let ax = if axis < 0 { rank as isize + axis } else { axis };
-    if ax < 0 || ax >= rank as isize {
-        return Err(value_error("axis is out of bounds"));
+    let ax = canonicalize_axis(axis, rank)?;
+    let n = shape[ax];
+    if n < 2 {
+        return Err(value_error("trapezoid requires at least 2 elements along axis"));
     }
-    let ax = ax as usize;
-    let len = shape[ax];
-    let y_vals = to_f64_vec(y_host);
-
-    let x_vals = if let Some(x_arr) = x {
-        let x_host = host(x_arr)?;
-        let xv = to_f64_vec(x_host);
-        let full_rank = x_host.shape() == shape.as_slice();
-        if x_host.shape() != [len] && !full_rank {
-            return Err(value_error(format!(
-                "x must be 1-D with length {len} or have y's shape {:?}, got shape {:?}",
-                shape,
-                x_host.shape()
-            )));
-        }
-        Some((xv, full_rank))
+    let dtype = crate::_src::numpy::lax_numpy::value_dtype(y)?;
+    let target = if crate::_src::dtypes::is_inexact(dtype) {
+        dtype
     } else {
-        None
+        crate::_src::dtypes::canonicalize_dtype(
+            &crate::_src::abstract_arrays::dtype_config(),
+            crate::_src::dtypes::to_inexact_dtype(dtype),
+        )
+    };
+    let y = if dtype == target {
+        CoreIrValue::clone(y)
+    } else {
+        crate::_src::numpy::lax_numpy::astype(y, target)?
     };
 
-    let mut out_shape = shape.clone();
-    out_shape.remove(ax);
-    let out_count: usize = out_shape.iter().product();
-    let strides = crate::_src::host_array::row_major_strides(&shape);
-    let kept_dims: Vec<usize> = (0..rank).filter(|&d| d != ax).collect();
-    let kept_shape: Vec<usize> = kept_dims.iter().map(|&d| shape[d]).collect();
-    let kept_strides = crate::_src::host_array::row_major_strides(&kept_shape);
+    let mut lower = shape.clone();
+    lower[ax] = n - 1;
+    let mut start_hi = vec![0usize; rank];
+    start_hi[ax] = 1;
+    let mut start_lo = vec![0usize; rank];
+    start_lo[ax] = 0;
+    let y_hi = crate::_src::lax::lax::slice(&y, &start_hi, &shape, None)?;
+    let y_lo = crate::_src::lax::lax::slice(&y, &start_lo, &lower, None)?;
+    let pair = crate::_src::numpy::lax_numpy::binary(
+        crate::_src::lax::lax::add_p(),
+        &y_hi,
+        &y_lo,
+    )?;
 
-    let mut out = vec![0.0; out_count];
-    if len >= 2 {
-        for (lane, slot) in out.iter_mut().enumerate() {
-            let mut base = 0usize;
-            let mut rem = lane;
-            for (pos, &dim) in kept_dims.iter().enumerate() {
-                let coord = rem.checked_div(kept_strides[pos]).unwrap_or(0);
-                rem %= kept_strides[pos].max(1);
-                base += coord * strides[dim];
-            }
-            let mut acc = 0.0;
-            for i in 0..(len - 1) {
-                let y0 = y_vals[base + i * strides[ax]];
-                let y1 = y_vals[base + (i + 1) * strides[ax]];
-                let step = match &x_vals {
-                    Some((xv, true)) => {
-                        xv[base + (i + 1) * strides[ax]] - xv[base + i * strides[ax]]
-                    }
-                    Some((xv, false)) => xv[i + 1] - xv[i],
-                    None => dx,
-                };
-                acc += 0.5 * (y0 + y1) * step;
-            }
-            *slot = acc;
+    let factor = match x {
+        None => {
+            let scalar = crate::_src::host_array::HostScalar::F64(dx);
+            let value = crate::_src::numpy::array_creation::full(&[], scalar)?;
+            crate::_src::numpy::lax_numpy::astype(&value, target)?
         }
-    }
-
-    let dtype = if matches!(y_host.dtype(), DType::Float64) {
-        DType::Float64
-    } else {
-        DType::Float32
+        Some(xv) => {
+            // scipy validates the spacing grid against `y`: a mismatched length is an error
+            // (Python would silently broadcast a 1-element difference).
+            let x_shape = host_shape(xv)?;
+            let x_len = if x_shape.len() == 1 { x_shape[0] } else { x_shape[ax] };
+            if x_len != n {
+                return Err(value_error(
+                    "trapezoid: x and y must have the same length along the integration axis",
+                ));
+            }
+            let d = crate::_src::numpy::indexing::diff(xv, 1, ax as isize, None, None)?;
+            let d = crate::_src::numpy::lax_numpy::astype(&d, target)?;
+            // Python reshapes a 1-D spacing to `[1, ..., n-1, ..., 1]` along `axis`.
+            let d_shape = host_shape(&d)?;
+            if d_shape.len() == 1 && rank > 1 {
+                let mut target_shape = vec![1isize; rank];
+                target_shape[ax] = (n - 1) as isize;
+                crate::_src::numpy::lax_numpy::reshape(&d, &target_shape)?
+            } else {
+                d
+            }
+        }
     };
-    let nums: Vec<Num> = out.into_iter().map(Num::F).collect();
-    Ok(Arc::new(
-        HostArray::from_storage(out_shape, nums_to_storage(&nums, dtype))
-            .expect("trapezoid result shape matches buffer"),
-    ) as CoreIrValue)
+    let scaled = crate::_src::numpy::lax_numpy::binary(
+        crate::_src::lax::lax::mul_p(),
+        &pair,
+        &factor,
+    )?;
+    // Python divides by two after the spacing product: `sum(d * (y1 + y2) / 2)`.
+    let half = crate::_src::numpy::array_creation::full(
+        &[],
+        crate::_src::host_array::HostScalar::F64(0.5),
+    )?;
+    let half = crate::_src::numpy::lax_numpy::astype(&half, target)?;
+    let halved = crate::_src::numpy::lax_numpy::binary(
+        crate::_src::lax::lax::mul_p(),
+        &scaled,
+        &half,
+    )?;
+    crate::_src::numpy::reductions::sum(&halved, Some(&[ax as isize]), false)
 }
 
 /// Composite Simpson's 1/3 rule on uniformly spaced samples `y` with step `dx`.
