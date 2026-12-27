@@ -496,23 +496,25 @@ pub fn select_p() -> &'static PrimitiveRef {
         utils::register_standard_abstract_eval(
             &primitive,
             "select_n",
+            // `select(pred, x, y)` broadcasts like `where`: the result shape is the broadcast
+            // of the predicate and the cases, not the shape of the first case.
+            |avals| utils::broadcasting_shape_rule("select_n", avals),
             |avals| {
-                let first = avals[1].comparison().ok_or_else(|| {
-                    SourceError::new(
-                        super::super::core::SourceErrorClass::TypeError,
-                        "select requires shaped avals",
-                    )
-                })?;
-                Ok(first.shape)
-            },
-            |avals| {
-                let first = avals[1].comparison().ok_or_else(|| {
-                    SourceError::new(
-                        super::super::core::SourceErrorClass::TypeError,
-                        "select requires shaped avals",
-                    )
-                })?;
-                Ok(first.dtype)
+                // The cases promote like `np.where`; a weak literal 0 does not narrow the result.
+                let mut dtype: Option<super::super::dtypes::DType> = None;
+                for aval in &avals[1..] {
+                    let comparison = aval.comparison().ok_or_else(|| {
+                        SourceError::new(
+                            super::super::core::SourceErrorClass::TypeError,
+                            "select requires shaped avals",
+                        )
+                    })?;
+                    dtype = Some(match dtype {
+                        None => comparison.dtype,
+                        Some(previous) => previous.max(comparison.dtype),
+                    });
+                }
+                Ok(dtype.expect("select has at least one case"))
             },
         );
         PrimitiveRef::new(primitive)
