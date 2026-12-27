@@ -83,7 +83,11 @@ pub(crate) fn binary(
     x: &CoreIrValue,
     y: &CoreIrValue,
 ) -> Result<CoreIrValue, CoreIrError> {
-    if is_dynamic_tracer(x) || is_dynamic_tracer(y) {
+    // Python's `lax.binary_op` promotes the operands to a common dtype before binding;
+    // without this the primitive rejects e.g. int32 + int64.
+    let (promoted_x, promoted_y) = promote_binary_args(x, y)?;
+    let (x, y) = (&promoted_x, &promoted_y);
+    {
         let x_shape = host_shape(x)?;
         let y_shape = host_shape(y)?;
         if x_shape != y_shape {
@@ -116,6 +120,31 @@ pub(crate) fn binary(
         }
     }
     apply(primitive, &[x.clone(), y.clone()], JaxprParams::default())
+}
+
+fn promote_binary_args(
+    x: &CoreIrValue,
+    y: &CoreIrValue,
+) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
+    let x_dt = value_dtype(x)?;
+    let y_dt = value_dtype(y)?;
+    if x_dt == y_dt {
+        return Ok((CoreIrValue::clone(x), CoreIrValue::clone(y)));
+    }
+    let cfg = crate::_src::abstract_arrays::dtype_config();
+    let inputs = [
+        crate::_src::dtypes::DTypeInput::Array(crate::_src::dtypes::ArrayDType::strong(x_dt)),
+        crate::_src::dtypes::DTypeInput::Array(crate::_src::dtypes::ArrayDType::strong(y_dt)),
+    ];
+    let (dtype, _) = crate::_src::dtypes::lattice_builtin_result_type(&cfg, &inputs)
+        .map_err(|e| CoreIrError::Source(crate::_src::core::SourceError::new(
+            crate::_src::core::SourceErrorClass::TypeError,
+            e.to_string(),
+        )))?;
+    let dtype = crate::_src::dtypes::canonicalize_dtype(&cfg, dtype);
+    let x = if x_dt == dtype { CoreIrValue::clone(x) } else { astype(x, dtype)? };
+    let y = if y_dt == dtype { CoreIrValue::clone(y) } else { astype(y, dtype)? };
+    Ok((x, y))
 }
 
 pub(crate) fn is_dynamic_tracer(value: &CoreIrValue) -> bool {
@@ -262,10 +291,27 @@ fn zeros_like_array(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
 }
 
 pub fn reshape(x: &CoreIrValue, new_shape: &[isize]) -> Result<CoreIrValue, CoreIrError> {
+    // NumPy/JAX allow one `-1` entry, inferred from the element count.
+    let mut sizes = new_shape.to_vec();
+    if let Some(index) = sizes.iter().position(|&d| d < 0) {
+        if sizes.iter().filter(|&&d| d < 0).count() > 1 {
+            return Err(shape_error(
+                "reshape can only specify one unknown dimension".to_owned(),
+            ));
+        }
+        let total: usize = host_shape(x)?.iter().product();
+        let known: usize = sizes.iter().filter(|&&d| d > 0).map(|&d| d as usize).product();
+        if known == 0 || total % known != 0 {
+            return Err(shape_error(format!(
+                "cannot reshape array of size {total} into shape {sizes:?}"
+            )));
+        }
+        sizes[index] = (total / known) as isize;
+    }
     apply(
         lax::reshape_p(),
         std::slice::from_ref(x),
-        params(vec![parameter("new_sizes", isize_tuple(new_shape))]),
+        params(vec![parameter("new_sizes", isize_tuple(&sizes))]),
     )
 }
 

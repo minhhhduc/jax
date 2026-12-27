@@ -629,7 +629,13 @@ fn emit_unary_same_type(op: &str, out: &str, arg: &str, ty: &str) -> String {
 }
 
 fn emit_unary_dialect(dialect: &str, op: &str, out: &str, arg: &str, ty: &str) -> String {
-    format!("    {out} = {dialect}.{op} {arg} : {ty}")
+    // Non-StableHLO dialects (chlo) must use the generic custom-operation form; the
+    // bare `chlo.asin %x : ty` spelling is not valid MLIR and fails to parse.
+    if dialect == "stablehlo" {
+        format!("    {out} = {dialect}.{op} {arg} : {ty}")
+    } else {
+        format!("    {out} = \"{dialect}.{op}\"({arg}) : ({ty}) -> {ty}")
+    }
 }
 
 fn extract_string(eqn: &JaxprEqn, key: &str) -> Result<String, CoreIrError> {
@@ -956,15 +962,13 @@ fn emit_eqn(
                 "log1p" => "log_plus_one",
                 "population_count" => "popcnt",
                 "erf" | "erfc" | "erf_inv" | "acos" | "acosh" | "asin" | "asinh"
-                | "atan" | "atanh" => {
-                    name.as_str()
-                }
+                | "atan" | "atanh" | "cosh" | "sinh" => name.as_str(),
                 other => other,
             };
             if matches!(
                 name.as_str(),
                 "erf" | "erfc" | "erf_inv" | "acos" | "acosh" | "asin" | "asinh" | "atan"
-                    | "atanh"
+                    | "atanh" | "cosh" | "sinh"
             ) {
                 emit_unary_dialect("chlo", op, &out_name, &arg, &aty)
             } else {
@@ -1477,8 +1481,26 @@ fn emit_eqn(
             };
             let axis = axes.first().copied().unwrap_or(0);
             let axes_str = format_i64_array(&axes);
+            let val_result = format!("%v{}", *next_ssa);
+            *next_ssa += 1;
+            let reduced: Vec<String> = dims
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| !axes.contains(&(*index as i64)))
+                .map(|(_, dim)| dim.to_string())
+                .collect();
+            let tensor_of = |elem: &str| {
+                if reduced.is_empty() {
+                    format!("tensor<{elem}>")
+                } else {
+                    format!("tensor<{}x{elem}>", reduced.join("x"))
+                }
+            };
+            let val_out_ty = tensor_of(elem_ty);
+            // A reduce over (values, indices) returns both: the tuple result type must list
+            // the reduced value tensor first and the index tensor second.
             format!(
-                "    {idx_name} = stablehlo.iota dim = {axis} : {idx_tensor_ty}\n    {val_init} = stablehlo.constant dense<{init_val}> : {scalar_val_ty}\n    {idx_init} = stablehlo.constant dense<0> : {scalar_idx_ty}\n    {out_name} = \"stablehlo.reduce\"({arg}, {idx_name}, {val_init}, {idx_init}) ({{\n    ^bb0(%v0: {scalar_val_ty}, %i0: {scalar_idx_ty}, %v1: {scalar_val_ty}, %i1: {scalar_idx_ty}):\n      %cmp = stablehlo.compare {cmp_dir}, %v0, %v1 : ({scalar_val_ty}, {scalar_val_ty}) -> tensor<i1>\n      %rv = stablehlo.select %cmp, %v0, %v1 : tensor<i1>, {scalar_val_ty}\n      %ri = stablehlo.select %cmp, %i0, %i1 : tensor<i1>, {scalar_idx_ty}\n      stablehlo.return %rv, %ri : {scalar_val_ty}, {scalar_idx_ty}\n    }}) {{dimensions = {axes_str}}} : ({aty}, {idx_tensor_ty}, {scalar_val_ty}, {scalar_idx_ty}) -> ({out_ty})"
+                "    {idx_name} = stablehlo.iota dim = {axis} : {idx_tensor_ty}\n    {val_init} = stablehlo.constant dense<{init_val}> : {scalar_val_ty}\n    {idx_init} = stablehlo.constant dense<0> : {scalar_idx_ty}\n    {val_result}, {out_name} = \"stablehlo.reduce\"({arg}, {idx_name}, {val_init}, {idx_init}) ({{\n    ^bb0(%arg_v0: {scalar_val_ty}, %arg_i0: {scalar_idx_ty}, %arg_v1: {scalar_val_ty}, %arg_i1: {scalar_idx_ty}):\n      %cmp = stablehlo.compare {cmp_dir}, %arg_v0, %arg_v1 : ({scalar_val_ty}, {scalar_val_ty}) -> tensor<i1>\n      %rv = stablehlo.select %cmp, %arg_v0, %arg_v1 : tensor<i1>, {scalar_val_ty}\n      %ri = stablehlo.select %cmp, %arg_i0, %arg_i1 : tensor<i1>, {scalar_idx_ty}\n      stablehlo.return %rv, %ri : {scalar_val_ty}, {scalar_idx_ty}\n    }}) {{dimensions = {axes_str}}} : ({aty}, {idx_tensor_ty}, {scalar_val_ty}, {scalar_idx_ty}) -> ({val_out_ty}, {out_ty})"
             )
         }
         "reduce_window_sum" | "reduce_window_max" | "reduce_window_min" => {
@@ -1520,6 +1542,63 @@ fn emit_eqn(
                 format_i64_array(&window_dilation),
                 format_i64_array(&dimensions),
                 format_i64_array(&strides),
+            )
+        }
+        "square" => {
+            if invars.len() != 1 {
+                return Err(value_error("square expects 1 operand"));
+            }
+            let (arg, aty) = resolve_atom(&invars[0], env, body, next_ssa)?;
+            format!("    {out_name} = stablehlo.multiply {arg}, {arg} : {aty}")
+        }
+        "squeeze" => {
+            if invars.len() != 1 {
+                return Err(value_error("squeeze expects 1 operand"));
+            }
+            let (arg, aty) = resolve_atom(&invars[0], env, body, next_ssa)?;
+            format!("    {out_name} = stablehlo.reshape {arg} : ({aty}) -> {out_ty}")
+        }
+        "slice" => {
+            if invars.len() != 1 {
+                return Err(value_error("slice expects 1 operand"));
+            }
+            let (arg, aty) = resolve_atom(&invars[0], env, body, next_ssa)?;
+            let start = extract_int_list(eqn, "start_indices")?;
+            let limit = extract_int_list(eqn, "limit_indices")?;
+            let strides = extract_int_list(eqn, "strides").unwrap_or_else(|_| vec![1; start.len()]);
+            let spec = start
+                .iter()
+                .zip(limit.iter())
+                .zip(strides.iter())
+                .map(|((s, l), st)| format!("{s}:{l}:{st}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("    {out_name} = stablehlo.slice {arg} [{spec}] : ({aty}) -> {out_ty}")
+        }
+        "exp2" => {
+            if invars.len() != 1 {
+                return Err(value_error("exp2 expects 1 operand"));
+            }
+            let (arg, aty) = resolve_atom(&invars[0], env, body, next_ssa)?;
+            let constant = format!("%v{}", *next_ssa);
+            *next_ssa += 1;
+            let scaled = format!("%v{}", *next_ssa);
+            *next_ssa += 1;
+            format!(
+                "    {constant} = stablehlo.constant dense<1.4426950408889634> : {aty}\n    {scaled} = stablehlo.multiply {arg}, {constant} : {aty}\n    {out_name} = stablehlo.exponential {scaled} : {out_ty}"
+            )
+        }
+        "log2" => {
+            if invars.len() != 1 {
+                return Err(value_error("log2 expects 1 operand"));
+            }
+            let (arg, aty) = resolve_atom(&invars[0], env, body, next_ssa)?;
+            let constant = format!("%v{}", *next_ssa);
+            *next_ssa += 1;
+            let logged = format!("%v{}", *next_ssa);
+            *next_ssa += 1;
+            format!(
+                "    {constant} = stablehlo.constant dense<0.6931471805599453> : {aty}\n    {logged} = stablehlo.log {arg} : {aty}\n    {out_name} = stablehlo.divide {logged}, {constant} : {out_ty}"
             )
         }
         "name" => {

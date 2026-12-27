@@ -583,8 +583,15 @@ fn call_jit<C: JaxCallable>(
     fun: &NaturalJit<C>,
     args: &[&Array],
 ) -> Result<Vec<Array>, CoreIrError> {
-    if DISABLE_JIT_DEPTH.with(|depth| depth.get() > 0)
-        || args.iter().any(|arg| arg.as_native().is_none())
+    // Same rule as `_src::api::JitFn::call_values`: fall back to eager evaluation only when
+    // there is no device buffer *and* no PJRT backend. Using "any host argument" instead made
+    // `jax::jit` skip compilation whenever a caller passed plain host arrays, while the
+    // `_src` jit path compiled the same call.
+    if DISABLE_JIT_DEPTH.with(|depth| depth.get() > 0) {
+        return call_values(&fun.fun, args);
+    }
+    if !args.iter().any(|arg| arg.as_native().is_some())
+        && core::default_cpu_backend().is_err()
     {
         return call_values(&fun.fun, args);
     }
