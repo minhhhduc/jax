@@ -2,11 +2,8 @@
 use super::core::uniform_f64;
 use super::prng::PrngKey;
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError};
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 fn shape_size(shape: &[usize]) -> Result<usize, CoreIrError> {
     shape.iter().try_fold(1usize, |size, &dim| {

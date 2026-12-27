@@ -1,15 +1,12 @@
 //! gRPC/REST request validation for the model-server example.
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError};
 
 pub const DEFAULT_PREDICTION_SERVICE_ADDR: &str = "localhost:8500";
 pub const DEFAULT_SERVING_BATCH_SIZE: usize = 1;
 pub const DEFAULT_COUNT_IMAGES: usize = 16;
 pub const DEFAULT_SIGNATURE_NAME: &str = "serving_default";
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Transport {

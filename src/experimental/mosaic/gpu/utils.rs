@@ -4,13 +4,10 @@
 use std::collections::HashSet;
 use std::ops::Range;
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError, SourceError, SourceErrorClass};
 use crate::_src::dtypes::{DType, DTypeKind};
 pub use crate::_src::pallas::helpers::{align_down, align_up, cdiv, is_power_of_2, next_power_of_2};
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 fn not_implemented(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(

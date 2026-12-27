@@ -24,16 +24,13 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, RwLock};
 
-use crate::_src::core::{
+use crate::_src::core::{value_error, 
     AbstractValueRef, CoreIrError, CoreIrValue, Jaxpr, ShapedArray, SourceError, SourceErrorClass,
 };
 use crate::_src::dtypes::DType;
 use crate::_src::effects::{self, EffectValue};
 use crate::_src::state::types::AbstractRef;
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 fn overflow_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::OverflowError, message))

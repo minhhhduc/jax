@@ -1,10 +1,7 @@
 //! Port of `jax/_src/export/serialization.py` (versioned export envelope).
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError};
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 /// Compatibility fallback used when an older export omitted its platform.
 pub fn get_platform_from_device_kind(device_kind: &str) -> Result<&'static str, CoreIrError> {

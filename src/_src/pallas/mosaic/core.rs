@@ -77,7 +77,7 @@ impl SideEffectType {
 // Memory spaces, accumulators and semaphores
 // ---------------------------------------------------------------------------
 
-use crate::_src::core::{
+use crate::_src::core::{value_error, 
     AbstractValueRef, CoreIrError, CoreIrValue, JaxprPpContext, ShapedArray, SourceError,
     SourceErrorClass,
 };
@@ -87,9 +87,6 @@ use crate::_src::pretty_printer::{self as pp, Doc};
 use crate::_src::state::types::Transform;
 use crate::_src::tpu_info::TpuInfo;
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 fn overflow_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::OverflowError, message))

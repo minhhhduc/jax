@@ -10,7 +10,7 @@ use std::sync::{Arc, LazyLock};
 
 use num_bigint::BigInt;
 
-use crate::_src::core::{
+use crate::_src::core::{value_error, 
     AbstractValueRef, CoreIrError, CoreIrValue, Jaxpr, JaxprParams, Primitive, PrimitiveRef,
     ShapedArray, SourceError, SourceErrorClass,
 };
@@ -27,9 +27,6 @@ fn type_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, message))
 }
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 fn shape_of(value: &CoreIrValue) -> Result<Vec<usize>, CoreIrError> {
     value_as_host_array(value).map(|array| array.shape().to_vec())

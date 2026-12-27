@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError, SourceError, SourceErrorClass};
 
 pub const MPMD_MAP_PRIMITIVE_NAME: &str = "mpmd_map";
 
@@ -49,9 +49,6 @@ use crate::_src::core::{
 use crate::_src::pallas::core::{MemorySpace as PallasMemorySpace, Mesh};
 use crate::_src::state::types::AbstractRef;
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 /// Source `_default_memory_space`: all meshes must agree on one space.
 pub fn default_memory_space(meshes: &[&dyn Mesh]) -> Result<PallasMemorySpace, CoreIrError> {

@@ -1,10 +1,7 @@
 //! Port of `jax/_src/lax/slicing.py` (1-D/N-D slicing index helpers).
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError};
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 /// Compute a clamped dynamic slice start index matching XLA `DynamicSlice`
 /// semantics: `clamp(start, 0, dim_size - slice_size)`.

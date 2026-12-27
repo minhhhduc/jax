@@ -476,8 +476,8 @@ fn call_scalar(op: &str, a: &[Array], params: &Value) -> Result<Array, String> {
         "any" => jnp::any(&a[0], Some(&[p_isize(params, "axis")]), false),
         "cumsum" => jnp::cumsum(&a[0], Some(p_isize(params, "axis")), None),
         "cumprod" => jnp::cumprod(&a[0], Some(p_isize(params, "axis")), None),
-        "argmax" => jnp::argmax(&a[0], Some(p_isize(params, "axis")), DType::Int32),
-        "argmin" => jnp::argmin(&a[0], Some(p_isize(params, "axis")), DType::Int32),
+        "argmax" => jnp::argmax(&a[0], Some(p_isize(params, "axis")), None),
+        "argmin" => jnp::argmin(&a[0], Some(p_isize(params, "axis")), None),
         // shape / layout
         "reshape" => jnp::reshape(&a[0], &p_isize_vec(params, "shape")),
         "transpose" => jnp::transpose(&a[0], None),
@@ -653,7 +653,11 @@ fn call_scalar(op: &str, a: &[Array], params: &Value) -> Result<Array, String> {
             None,
         ),
         "lax_select" => jl::select(&a[0], &a[1], &a[2]),
-        "lax_clamp" => jl::clamp(&jnp::scalar_f32(p_f64(params, "min") as f32), &a[0], &jnp::scalar_f32(p_f64(params, "max") as f32)),
+        "lax_clamp" => jl::clamp(
+            &jnp::scalar_f64(p_f64(params, "min")),
+            &a[0],
+            &jnp::scalar_f64(p_f64(params, "max")),
+        ),
         "lax_pad" => {
             let cfg: Vec<(isize, isize, isize)> = params["config"]
                 .as_array()
@@ -832,6 +836,13 @@ fn rel_tol(dtype: &str) -> f64 {
 #[test]
 fn array_public_parity_per_op_per_dtype() {
     let fx = fixture();
+    let fixture_x64 = fx["meta"]["x64"].as_bool().unwrap_or(false);
+    let runtime_x64 = jax::_src::abstract_arrays::dtype_config().enable_x64;
+    assert_eq!(
+        fixture_x64, runtime_x64,
+        "x64 mismatch: fixture was generated with jax_enable_x64={fixture_x64} but the runtime has {runtime_x64}. \
+         Run with JAX_ENABLE_X64={fixture_x64} (or regenerate the fixture) instead of comparing mismatched dtypes."
+    );
     let cases = fx["cases"].as_array().expect("cases");
     let mut groups: BTreeMap<(String, String), Vec<&Value>> = BTreeMap::new();
     for case in cases {
@@ -1059,4 +1070,153 @@ fn array_public_parity_per_op_per_dtype() {
         failures.join("\n  - ")
     );
 
+}
+
+/// Latency report against Python JAX numbers collected by `scratch/bench_final.py`.
+///
+/// Run explicitly: `cargo test --release --offline --test array_public_parity_metrics_test \
+///   -- --ignored --nocapture latency_report`.
+/// Uses min-of-N (N = 20) after 3 warmups so Windows scheduler noise does not dominate.
+#[test]
+#[ignore]
+fn latency_report() {
+    fn min_ms<F: FnMut()>(mut run: F) -> f64 {
+        for _ in 0..3 {
+            run();
+        }
+        let mut best = f64::INFINITY;
+        for _ in 0..20 {
+            let t0 = Instant::now();
+            run();
+            best = best.min(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        best
+    }
+
+    fn f32_array_of(data: Vec<f32>, shape: Vec<usize>) -> Array {
+        Array::from_host(HostArray::from_storage(shape, HostStorage::F32(data)).expect("host"))
+    }
+
+    let n = 65_536usize;
+    let x = f32_array_of(vec![0.37f32; n], vec![n]);
+    let y = f32_array_of(vec![1.11f32; n], vec![n]);
+    let m = 256usize;
+    let mut a = vec![0.0f32; m * m];
+    for r in 0..m {
+        for c in 0..m {
+            a[r * m + c] = if r == c { m as f32 } else { 0.25 };
+        }
+    }
+    let sq = f32_array_of(a.clone(), vec![m, m]);
+    let sq2 = f32_array_of(a, vec![m, m]);
+    let fft_in = f32_array_of(vec![0.5f32; 4096], vec![4096]);
+
+    let mut rows: Vec<(&str, f64)> = Vec::new();
+    rows.push(("softmax", min_ms(|| { nn::softmax(&x); })));
+    rows.push(("log_softmax", min_ms(|| { nn::log_softmax(&x); })));
+    rows.push(("log_sigmoid", min_ms(|| { nn::log_sigmoid(&x); })));
+    rows.push(("logsumexp", min_ms(|| { nn::logsumexp(&x); })));
+    rows.push(("scp_entr", min_ms(|| { scsp::entr(&x); })));
+    rows.push(("scp_xlogy", min_ms(|| { scsp::xlogy(&x, &y); })));
+    rows.push(("scp_xlog1py", min_ms(|| { scsp::xlog1py(&x, &y); })));
+    rows.push(("matmul_256", min_ms(|| { jnp::matmul(&sq, &sq2); })));
+    rows.push(("rfft_4096", min_ms(|| { nfft::rfft(&fft_in, None, "backward"); })));
+    let spectra = nfft::rfft(&fft_in, None, "backward");
+    rows.push(("irfft_4096", min_ms(|| { nfft::irfft(&spectra, None, "backward"); })));
+    rows.push(("inv_256", min_ms(|| { nla::inv(&sq); })));
+    rows.push(("det_256", min_ms(|| { nla::det(&sq); })));
+
+    println!("\nRUST_MS");
+    for (op, ms) in rows {
+        println!("{op},{ms:.6}");
+    }
+}
+
+/// Same latency report, but inputs live on a PJRT device so `jit`/fused ops compile and
+/// execute through StableHLO on XLA. Requires a plugin:
+/// `PJRT_CPU_PLUGIN_PATH=/opt/jax-pjrt/pjrt_c_api_cpu_plugin.so`.
+#[test]
+#[ignore]
+fn latency_report_xla() {
+    if std::env::var_os(jax::PJRT_CPU_PLUGIN_PATH_ENV).is_none() {
+        println!("SKIP: {}{} is not set", "PJRT plugin env ", jax::PJRT_CPU_PLUGIN_PATH_ENV);
+        return;
+    }
+
+    fn put(data: Vec<f32>, shape: Vec<usize>) -> Array {
+        let host = HostArray::from_storage(shape, HostStorage::F32(data)).expect("host");
+        jax::device_put_default(&host).expect("device_put")
+    }
+
+    fn timed<F: FnMut() -> Array>(mut run: F) -> (f64, f64, f64, f64) {
+        for _ in 0..3 {
+            let out = run();
+            out.block_until_ready().expect("ready");
+        }
+        let mut best = f64::INFINITY;
+        for _ in 0..20 {
+            let t0 = Instant::now();
+            let out = run();
+            out.block_until_ready().expect("ready");
+            best = best.min(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        let out = run();
+        out.block_until_ready().expect("ready");
+        let host = out.to_host().expect("to_host");
+        let values: Vec<f32> = match host.storage() {
+            HostStorage::F32(v) => v.clone(),
+            HostStorage::C64(v) => v.iter().map(|c| c.re).collect(),
+            other => panic!("unexpected dtype {:?}", other.dtype()),
+        };
+        let sum: f64 = values.iter().map(|v| *v as f64).sum();
+        let min = values.iter().cloned().fold(f32::INFINITY, f32::min) as f64;
+        let max = values.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
+        (best, sum, min, max)
+    }
+
+    let n = 65_536usize;
+    let x = put(vec![0.37f32; n], vec![n]);
+    let y = put(vec![1.11f32; n], vec![n]);
+    let m = 256usize;
+    let mut a = vec![0.0f32; m * m];
+    for r in 0..m {
+        for c in 0..m {
+            a[r * m + c] = if r == c { m as f32 } else { 0.25 };
+        }
+    }
+    let sq = put(a.clone(), vec![m, m]);
+    let sq2 = put(a, vec![m, m]);
+    let fft_in = put(vec![0.5f32; 4096], vec![4096]);
+
+    let mut rows: Vec<(&str, (f64, f64, f64, f64))> = Vec::new();
+    let mut host_only: Vec<&str> = Vec::new();
+    macro_rules! bench {
+        ($name:expr, $run:expr) => {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| timed($run))) {
+                Ok(result) => rows.push(($name, result)),
+                Err(_) => host_only.push($name),
+            }
+        };
+    }
+    bench!("softmax", || nn::softmax(&x));
+    bench!("log_softmax", || nn::log_softmax(&x));
+    bench!("log_sigmoid", || nn::log_sigmoid(&x));
+    bench!("logsumexp", || nn::logsumexp(&x));
+    bench!("scp_entr", || scsp::entr(&x));
+    bench!("scp_xlogy", || scsp::xlogy(&x, &y));
+    bench!("scp_xlog1py", || scsp::xlog1py(&x, &y));
+    bench!("matmul_256", || jnp::matmul(&sq, &sq2));
+    bench!("rfft_4096", || nfft::rfft(&fft_in, None, "backward"));
+    bench!("irfft_4096", || nfft::irfft(&fft_in, None, "backward"));
+    bench!("inv_256", || nla::inv(&sq));
+    bench!("det_256", || nla::det(&sq));
+
+    println!("\nRUST_XLA_MS,sum,min,max");
+    for (op, (ms, sum, min, max)) in rows {
+        println!("{op},{ms:.6},{sum:.6},{min:.6},{max:.6}");
+    }
+    println!("\nHOST_ONLY (wrapper still requires host arrays)");
+    for op in host_only {
+        println!("{op}");
+    }
 }

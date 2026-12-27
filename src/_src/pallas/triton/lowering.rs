@@ -18,12 +18,9 @@ pub struct LoweringResult {
     pub num_stages: usize,
 }
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError, SourceError, SourceErrorClass};
 use crate::_src::pallas::core::{BlockDim, GridMapping};
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 /// Source `_get_index_alignment`: per-dimension index alignment.
 pub fn get_index_alignment(block_shape: &[BlockDim]) -> Result<Vec<usize>, CoreIrError> {

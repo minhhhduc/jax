@@ -5,7 +5,7 @@ use std::sync::Arc;
 use num_complex::{Complex32, Complex64};
 
 use crate::_src::core::{CoreIrValue, SourceError, SourceErrorClass};
-use crate::_src::dtypes::{self, DType, DTypeKind};
+use crate::_src::dtypes::{self, DType};
 use crate::_src::host_array::{HostArray, HostStorage};
 use crate::_src::lax::lax;
 use crate::_src::numpy::lax_numpy::{host_shape, value_dtype};
@@ -22,10 +22,11 @@ fn scalar_of(dtype: DType, value: f64) -> Result<CoreIrValue, SourceError> {
         DType::Int32 => HostStorage::I32(vec![value as i32]),
         DType::Int16 => HostStorage::I16(vec![value as i16]),
         DType::Int8 => HostStorage::I8(vec![value as i8]),
-        DType::Uint64 => HostStorage::U64(vec![value as u64]),
-        DType::Uint32 => HostStorage::U32(vec![value as u32]),
-        DType::Uint16 => HostStorage::U16(vec![value as u16]),
-        DType::Uint8 => HostStorage::U8(vec![value as u8]),
+        // Unsigned literals wrap like numpy (`-1` -> 255 for uint8).
+        DType::Uint64 => HostStorage::U64(vec![(value as i128).rem_euclid(1i128 << 64) as u64]),
+        DType::Uint32 => HostStorage::U32(vec![(value as i128).rem_euclid(1i128 << 32) as u32]),
+        DType::Uint16 => HostStorage::U16(vec![(value as i128).rem_euclid(1i128 << 16) as u16]),
+        DType::Uint8 => HostStorage::U8(vec![(value as i128).rem_euclid(1i128 << 8) as u8]),
         DType::Bool => HostStorage::Bool(vec![value != 0.0]),
         _ => HostStorage::F32(vec![value as f32]),
     };
@@ -34,7 +35,9 @@ fn scalar_of(dtype: DType, value: f64) -> Result<CoreIrValue, SourceError> {
     Ok(Arc::new(array) as CoreIrValue)
 }
 
-fn promote_to_inexact(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
+/// `promote_dtypes_inexact`: bool and the small ints widen to float32 even with x64 enabled
+/// (Python's `logsumexp`/`soft_sign` use this path, unlike the weak-literal activations).
+fn promote_to_inexact_dtype(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
     let dt = value_dtype(x).map_err(source_error)?;
     let target = dtypes::to_inexact_dtype(dt);
     if dt == target {
@@ -42,6 +45,34 @@ fn promote_to_inexact(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
     } else {
         jnp::astype(x, target).map_err(source_error)
     }
+}
+
+fn promote_to_inexact(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
+    let dt = value_dtype(x).map_err(source_error)?;
+    // Python: bool is *weak* for these activations, so it takes the default float dtype
+    // (f32 with x64 off, f64 with x64 on) rather than `to_inexact_dtype(bool) == f32`.
+    let target = if dt == DType::Bool {
+        dtypes::default_float_dtype(&crate::_src::abstract_arrays::dtype_config())
+    } else {
+        dtypes::to_inexact_dtype(dt)
+    };
+    if dt == target {
+        Ok(Arc::clone(x))
+    } else {
+        jnp::astype(x, target).map_err(source_error)
+    }
+}
+
+/// Python promotes a weak float literal with the operand first: for int/bool inputs that
+/// yields the *default* float dtype (f32 with x64 off, f64 with x64 on), not
+/// `to_inexact_dtype`. Activations that multiply/compare with a float literal follow this.
+fn promote_default_inexact(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
+    let dt = value_dtype(x).map_err(source_error)?;
+    if dtypes::is_inexact(dt) {
+        return Ok(Arc::clone(x));
+    }
+    let target = dtypes::default_float_dtype(&crate::_src::abstract_arrays::dtype_config());
+    jnp::astype(x, target).map_err(source_error)
 }
 
 fn is_complex_dtype(dtype: DType) -> bool {
@@ -158,6 +189,14 @@ fn map_f64_inexact(x: &CoreIrValue, f: impl Fn(f64) -> f64) -> Result<CoreIrValu
 /// Rectified linear unit: `max(x, 0)` (propagates NaN; traced with custom JVP
 /// `select(x > 0, g, 0)` matching `jax/_src/nn/functions.py:103-105`).
 pub fn relu(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
+    // Python: `relu` is `max(x, 0)` with a weak integer zero, so bool becomes the platform
+    // integer dtype (int32/int64) instead of staying bool.
+    let x = if value_dtype(x).map_err(source_error)? == DType::Bool {
+        let target = dtypes::default_int_dtype(&crate::_src::abstract_arrays::dtype_config());
+        &jnp::astype(x, target).map_err(source_error)?
+    } else {
+        x
+    };
     let mut out = crate::_src::lax::eval::eval_primitive_host(
         lax::relu_p(),
         std::slice::from_ref(x),
@@ -174,7 +213,7 @@ pub fn relu(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
 
 /// Leaky ReLU: `x` if `x >= 0`, else `negative_slope * x`.
 pub fn leaky_relu(x: &CoreIrValue, negative_slope: f64) -> Result<CoreIrValue, SourceError> {
-    let x = promote_to_inexact(x)?;
+    let x = promote_default_inexact(x)?;
     let dt = value_dtype(&x).map_err(source_error)?;
     let zero = scalar_of(dt, 0.0)?;
     let slope = scalar_of(dt, negative_slope)?;
@@ -185,7 +224,7 @@ pub fn leaky_relu(x: &CoreIrValue, negative_slope: f64) -> Result<CoreIrValue, S
 
 /// Exponential linear unit: `x` if `x > 0`, else `alpha * (exp(x) - 1)`.
 pub fn elu(x: &CoreIrValue, alpha: f64) -> Result<CoreIrValue, SourceError> {
-    let x = promote_to_inexact(x)?;
+    let x = promote_default_inexact(x)?;
     let dt = value_dtype(&x).map_err(source_error)?;
     let zero = scalar_of(dt, 0.0)?;
     let alpha_v = scalar_of(dt, alpha)?;
@@ -308,7 +347,7 @@ pub fn softmax(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
 
 /// Continuously differentiable ELU: `max(x, 0) + min(0, alpha * (exp(x / alpha) - 1))`.
 pub fn celu(x: &CoreIrValue, alpha: f64) -> Result<CoreIrValue, SourceError> {
-    let x = promote_to_inexact(x)?;
+    let x = promote_default_inexact(x)?;
     let dt = value_dtype(&x).map_err(source_error)?;
     let zero = scalar_of(dt, 0.0)?;
     let alpha_v = scalar_of(dt, alpha)?;
@@ -340,7 +379,7 @@ pub fn mish(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
 
 /// Stable `logsumexp` over all axes (upstream default `axis=None`).
 pub fn logsumexp(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
-    let x = promote_to_inexact(x)?;
+    let x = promote_to_inexact_dtype(x)?;
     let dt = value_dtype(&x).map_err(source_error)?;
     let shape = host_shape(&x).map_err(source_error)?;
     if shape.iter().product::<usize>() == 0 {
@@ -395,7 +434,7 @@ pub fn identity(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
 
 /// `jax.nn.squareplus`: `0.5 * (x + sqrt(x^2 + b))`.
 pub fn squareplus(x: &CoreIrValue, b: f64) -> Result<CoreIrValue, SourceError> {
-    let x = promote_to_inexact(x)?;
+    let x = promote_default_inexact(x)?;
     let dt = value_dtype(&x).map_err(source_error)?;
     let zero = scalar_of(dt, 0.0)?;
     let half = scalar_of(dt, 0.5)?;
@@ -414,7 +453,7 @@ pub fn squareplus(x: &CoreIrValue, b: f64) -> Result<CoreIrValue, SourceError> {
 
 /// `jax.nn.sparse_plus`: piecewise smooth sparse ReLU approximation.
 pub fn sparse_plus(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
-    let x = promote_to_inexact(x)?;
+    let x = promote_default_inexact(x)?;
     let dt = value_dtype(&x).map_err(source_error)?;
     let neg_one = scalar_of(dt, -1.0)?;
     let zero = scalar_of(dt, 0.0)?;
@@ -431,7 +470,7 @@ pub fn sparse_plus(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
 
 /// `jax.nn.soft_sign`: `x / (|x| + 1)` (returns `±1` for `±inf`).
 pub fn soft_sign(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
-    let x = promote_to_inexact(x)?;
+    let x = promote_to_inexact_dtype(x)?;
     let dt = value_dtype(&x).map_err(source_error)?;
     let one = scalar_of(dt, 1.0)?;
     if is_complex_dtype(dt) {
@@ -454,7 +493,7 @@ pub fn soft_sign(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
 
 /// `jax.nn.sparse_sigmoid`: piecewise linear sigmoid clamped to `[0, 1]`.
 pub fn sparse_sigmoid(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
-    let x = promote_to_inexact(x)?;
+    let x = promote_default_inexact(x)?;
     let dt = value_dtype(&x).map_err(source_error)?;
     let half = scalar_of(dt, 0.5)?;
     let one = scalar_of(dt, 1.0)?;
@@ -465,33 +504,33 @@ pub fn sparse_sigmoid(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
 
 /// `jax.nn.hard_tanh`: clamp to `[-1, 1]`.
 pub fn hard_tanh(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
+    // Python: `where(x > 1, 1, where(x < -1, -1, x))`. The literals are weak ints, so the
+    // result keeps an integer/bool operand's integer dtype (bool widens to the default int,
+    // uint8/-1 wraps to 255).
     let dt = value_dtype(x).map_err(source_error)?;
-    match dt.kind() {
-        DTypeKind::UnsignedInteger => clamp_exact(0.0, x, 1.0),
-        DTypeKind::Bool => {
-            let x_i = jnp::astype(
-                x,
-                dtypes::canonicalize_dtype(
-                    &crate::_src::abstract_arrays::dtype_config(),
-                    DType::Int64,
-                ),
-            )
-            .map_err(source_error)?;
-            clamp_exact(-1.0, &x_i, 1.0)
-        }
-        _ => clamp_exact(-1.0, x, 1.0),
-    }
+    let target = if dt == DType::Bool {
+        dtypes::default_int_dtype(&crate::_src::abstract_arrays::dtype_config())
+    } else {
+        dt
+    };
+    let x = jnp::astype(x, target).map_err(source_error)?;
+    let one = scalar_of(target, 1.0)?;
+    let minus_one = scalar_of(target, -1.0)?;
+    let above = jnp::greater(&x, &one).map_err(source_error)?;
+    let below = jnp::less(&x, &minus_one).map_err(source_error)?;
+    let inner = where_aligned(&below, &minus_one, &x)?;
+    where_aligned(&above, &one, &inner)
 }
 
 /// `jax.nn.relu6`: clamp to `[0, 6]`.
 pub fn relu6(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
-    let x = promote_to_inexact(x)?;
+    let x = promote_default_inexact(x)?;
     clamp_exact(0.0, &x, 6.0)
 }
 
 /// `jax.nn.hard_sigmoid`: `relu6(x + 3) / 6`.
 pub fn hard_sigmoid(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
-    let x = promote_to_inexact(x)?;
+    let x = promote_default_inexact(x)?;
     let dt = value_dtype(&x).map_err(source_error)?;
     let three = scalar_of(dt, 3.0)?;
     let six = scalar_of(dt, 6.0)?;
@@ -501,7 +540,7 @@ pub fn hard_sigmoid(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
 
 /// `jax.nn.hard_silu`: `x * hard_sigmoid(x)`.
 pub fn hard_silu(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
-    let x = promote_to_inexact(x)?;
+    let x = promote_default_inexact(x)?;
     let hs = hard_sigmoid(&x)?;
     jnp::multiply(&x, &hs).map_err(source_error)
 }

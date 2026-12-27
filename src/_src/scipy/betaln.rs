@@ -47,11 +47,8 @@ pub fn betaln(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrErr
             "betaln does not support complex-valued inputs.",
         )));
     }
-    let dtype = if lhs.dtype() == DType::Float64 || rhs.dtype() == DType::Float64 {
-        DType::Float64
-    } else {
-        DType::Float32
-    };
+    // `promote_dtypes_inexact` widens int64/uint64 to float64.
+    let dtype = crate::_src::dtypes::to_inexact_dtype(lhs.dtype().max(rhs.dtype()));
     let lhs = lhs.cast(dtype).map_err(host_error)?;
     let rhs = rhs.cast(dtype).map_err(host_error)?;
     let result = lhs.zip_float(&rhs, scalar_betaln).map_err(host_error)?;

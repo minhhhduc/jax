@@ -21,13 +21,29 @@ fn scipy_qr_mode_contract_matches_source() {
 }
 
 fn data(value: &CoreIrValue) -> Vec<f64> {
-    let host = (&**value as &dyn Any)
-        .downcast_ref::<HostArray>()
-        .expect("expected HostArray");
+    let any = &**value as &dyn Any;
+    let host = if let Some(host) = any.downcast_ref::<HostArray>() {
+        host.clone()
+    } else if let Some(array) = any.downcast_ref::<jax::_src::array::Array>() {
+        array.to_host().unwrap()
+    } else {
+        panic!("expected host or device array");
+    };
     match host.storage() {
         HostStorage::F64(values) => values.clone(),
         HostStorage::F32(values) => values.iter().map(|&value| value as f64).collect(),
         other => panic!("expected float storage, got {other:?}"),
+    }
+}
+
+fn host_value(value: &CoreIrValue) -> HostArray {
+    let any = &**value as &dyn Any;
+    if let Some(host) = any.downcast_ref::<HostArray>() {
+        host.clone()
+    } else if let Some(array) = any.downcast_ref::<jax::_src::array::Array>() {
+        array.to_host().unwrap()
+    } else {
+        panic!("expected host or device array");
     }
 }
 
@@ -60,13 +76,12 @@ fn cholesky_solve_inv_and_det() {
     let upper = linalg::cholesky(&a, false).unwrap();
     close(&data(&upper), &[2.0, 0.5, 0.0, 2.75f64.sqrt()]);
 
-    // Not positive definite -> NaN like XLA's Cholesky.
+    // Not positive definite -> lower triangle NaN and upper triangle zero, like
+    // XLA's Cholesky (`_replace_not_ok_with_nan` followed by `_tril`).
     let bad = f64_arr(&[2, 2], vec![1.0, 2.0, 2.0, 1.0]);
-    assert!(
-        data(&linalg::cholesky(&bad, true).unwrap())
-            .iter()
-            .all(|value| value.is_nan())
-    );
+    let bad_out = data(&linalg::cholesky(&bad, true).unwrap());
+    assert!(bad_out[0].is_nan() && bad_out[2].is_nan() && bad_out[3].is_nan());
+    assert_eq!(bad_out[1], 0.0);
 
     // Solve A x = b for A = [[4, 1], [1, 3]]: x = (1/11) * [19, 23].
     let b = f64_arr(&[2, 1], vec![9.0, 8.0]);
@@ -161,8 +176,8 @@ fn eigh_and_qr_factorizations() {
     let tall = f64_arr(&[3, 2], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
     let (q, r) = linalg::qr(&tall, "economic", false).unwrap();
     let q = q.unwrap();
-    let host_q = (&*q as &dyn Any).downcast_ref::<HostArray>().unwrap();
-    let host_r = (&*r as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    let host_q = host_value(&q);
+    let host_r = host_value(&r);
     assert_eq!(host_q.shape(), &[3, 2]);
     assert_eq!(host_r.shape(), &[2, 2]);
     let product = matmul(&data(&q), &data(&r), 3, 2, 2);
@@ -225,7 +240,7 @@ fn svd_expm_and_sqrtm() {
     // sqrtm returns complex storage and squares back to the input for a positive definite matrix.
     let positive = f64_arr(&[2, 2], vec![4.0, 1.0, 1.0, 3.0]);
     let root_val = linalg::sqrtm(&positive).unwrap();
-    let root_host = (&*root_val as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    let root_host = host_value(&root_val);
     let root: Vec<f64> = match root_host.storage() {
         HostStorage::C128(values) => {
             assert!(values.iter().all(|c| c.im.abs() <= 1e-9));

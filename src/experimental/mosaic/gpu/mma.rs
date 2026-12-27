@@ -1,7 +1,7 @@
 //! Source translation of `jax/experimental/mosaic/gpu/mma.py`
 //! (`MMALayouts::for_shape` warp-tile selection and `ptx_dtype_str`).
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
 
 pub const MMA_WARPGROUP_SIZE: usize = 128;
@@ -184,9 +184,6 @@ pub fn validate_mma_dtype_contract(
     Ok(())
 }
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 use crate::experimental::mosaic::gpu::fragmented_array::{LayoutDim, Tiling};
 

@@ -1,190 +1,139 @@
 //! Port of `jax/_src/scipy/signal.py` (1-D `convolve` and `correlate`).
 
-use std::sync::Arc;
 
-use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
-use crate::_src::dtypes::DType;
-use crate::_src::host_array::{
-    HostArray, Num, num_to_f64, nums_to_storage, numpy_promote, python_shape, row_major_strides,
-    storage_to_nums,
-};
+use crate::_src::core::{value_error, CoreIrError, CoreIrValue};
+use crate::_src::lax::eval::host_shape;
 use crate::numpy::NumpyOperand;
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
-fn host(array: &CoreIrValue) -> Result<&HostArray, CoreIrError> {
-    (&**array as &dyn std::any::Any)
-        .downcast_ref::<HostArray>()
-        .ok_or_else(|| value_error("expected a host array"))
-}
 
-fn to_f64_vec(array: &HostArray) -> Vec<f64> {
-    storage_to_nums(array.storage())
-        .into_iter()
-        .map(num_to_f64)
-        .collect()
-}
 
-fn convolve_1d_full(a: &[f64], v: &[f64]) -> Vec<f64> {
-    let full_len = a.len() + v.len() - 1;
-    if a.len() * v.len() >= 1024 {
-        use num_complex::Complex64;
-        use rustfft::FftPlanner;
-
-        let fft_len = full_len.next_power_of_two();
-        let mut fa = vec![Complex64::new(0.0, 0.0); fft_len];
-        let mut fv = vec![Complex64::new(0.0, 0.0); fft_len];
-        for (i, &ai) in a.iter().enumerate() {
-            fa[i].re = ai;
-        }
-        for (j, &vj) in v.iter().enumerate() {
-            fv[j].re = vj;
-        }
-        let mut planner = FftPlanner::<f64>::new();
-        let fwd = planner.plan_fft_forward(fft_len);
-        fwd.process(&mut fa);
-        fwd.process(&mut fv);
-        for (ai, vj) in fa.iter_mut().zip(fv.iter()) {
-            *ai *= *vj;
-        }
-        planner.plan_fft_inverse(fft_len).process(&mut fa);
-        let inv_n = 1.0 / fft_len as f64;
-        fa.into_iter().take(full_len).map(|c| c.re * inv_n).collect()
-    } else {
-        let mut buf = vec![0.0; full_len];
-        for (i, &ai) in a.iter().enumerate() {
-            for (j, &vj) in v.iter().enumerate() {
-                buf[i + j] += ai * vj;
-            }
-        }
-        buf
-    }
-}
-
+/// Port of `jax/_src/scipy/signal.py::_convolve_nd`: promote, flip the kernel, pad by
+/// mode, run `conv_general_dilated`, and squeeze the synthetic batch/channel axes.
 fn convolve_nd(
     in1: &CoreIrValue,
     in2: &CoreIrValue,
     mode: &str,
-    flip_in2: bool,
 ) -> Result<CoreIrValue, CoreIrError> {
+    // Port of `jax/_src/scipy/signal.py::_convolve_nd`, step for step:
+    // promote -> (maybe swap so in1 is the larger) -> flip the kernel -> pad by mode ->
+    // conv_general_dilated -> drop the synthetic batch/channel axes.
     if !matches!(mode, "full" | "same" | "valid") {
         return Err(value_error("mode must be one of ['full', 'same', 'valid']"));
     }
-    let a_host = host(in1)?;
-    let b_host = host(in2)?;
-    let a_shape = a_host.shape();
-    let b_shape = b_host.shape();
-    if a_shape.len() != b_shape.len() {
-        return Err(value_error(
-            "in1 and in2 must have the same number of dimensions",
-        ));
+    let s1 = host_shape(in1)?;
+    let s2 = host_shape(in2)?;
+    if s1.len() != s2.len() {
+        return Err(value_error("in1 and in2 must have the same number of dimensions"));
     }
-    if a_host.size() == 0 || b_host.size() == 0 {
+    if s1.iter().product::<usize>() == 0 || s2.iter().product::<usize>() == 0 {
         return Err(value_error(format!(
             "zero-size arrays not supported in convolutions, got shapes {} and {}.",
-            python_shape(a_shape),
-            python_shape(b_shape),
+            python_tuple(&s1),
+            python_tuple(&s2)
         )));
     }
-    let no_swap = a_shape.iter().zip(b_shape).all(|(&s1, &s2)| s1 >= s2);
-    let swap = a_shape.iter().zip(b_shape).all(|(&s1, &s2)| s1 <= s2);
+    let (a, b) = promote_inexact_pair(in1, in2)?;
+    let no_swap = s1.iter().zip(s2.iter()).all(|(x, y)| x >= y);
+    let swap = s1.iter().zip(s2.iter()).all(|(x, y)| x <= y);
     if mode == "valid" && !(no_swap || swap) {
         return Err(value_error(
             "One input must be smaller than the other in every dimension.",
         ));
     }
-    let out_dtype =
-        numpy_promote(a_host.dtype(), b_host.dtype()).map_err(|e| value_error(e.to_string()))?;
-    let dtype = if matches!(out_dtype, DType::Float64) {
-        DType::Float64
+    let shape_o = s2.clone();
+    let (lhs, kernel_operand) = if swap {
+        (CoreIrValue::clone(&b), CoreIrValue::clone(&a))
     } else {
-        DType::Float32
+        (CoreIrValue::clone(&a), CoreIrValue::clone(&b))
     };
-    let a_vals = to_f64_vec(a_host);
-    let mut b_vals = to_f64_vec(b_host);
-    if flip_in2 {
-        b_vals.reverse();
+    let kernel_shape = host_shape(&kernel_operand)?;
+    // Correlation is convolution with `flip(conj(in2))`; `conv_general_dilated` computes
+    // correlation, so the kernel is flipped (and conjugated for correlate) exactly once.
+    // `conv_general_dilated` computes correlation, so the kernel is flipped here; `correlate`
+    // pre-flips the conjugated kernel, which is exactly Python's `convolve(in1, flip(conj(in2)))`.
+    let kernel = flip_all(&kernel_operand)?;
+    let padding: Vec<(isize, isize)> = match mode {
+        "valid" => vec![(0, 0); kernel_shape.len()],
+        "same" => kernel_shape
+            .iter()
+            .zip(shape_o.iter())
+            .map(|(s, s_o)| {
+                let lo = *s as isize - 1 - ((*s_o as isize - 1) / 2);
+                let hi = *s as isize - *s_o as isize + ((*s_o as isize - 1) / 2);
+                (lo, hi)
+            })
+            .collect(),
+        _ => kernel_shape
+            .iter()
+            .map(|s| (*s as isize - 1, *s as isize - 1))
+            .collect(),
+    };
+    let rank = kernel_shape.len();
+    let lhs_shape = host_shape(&lhs)?;
+    let mut lhs_batched = vec![1isize, 1];
+    lhs_batched.extend(lhs_shape.iter().map(|&d| d as isize));
+    let mut kernel_batched = vec![1isize, 1];
+    kernel_batched.extend(kernel_shape.iter().map(|&d| d as isize));
+    let lhs_nchw = crate::_src::numpy::lax_numpy::reshape(&lhs, &lhs_batched)?;
+    let kernel_nchw = crate::_src::numpy::lax_numpy::reshape(&kernel, &kernel_batched)?;
+    let strides = vec![1usize; rank];
+    let out = crate::_src::lax::convolution::conv_general_dilated(
+        &lhs_nchw,
+        &kernel_nchw,
+        &strides,
+        &crate::_src::lax::convolution::PaddingSpec::Explicit(&padding),
+        None,
+        None,
+        None,
+        1,
+        1,
+        None,
+    )?;
+    let out_shape = host_shape(&out)?;
+    let squeezed: Vec<isize> = out_shape[2..].iter().map(|&d| d as isize).collect();
+    crate::_src::numpy::lax_numpy::reshape(&out, &squeezed)
+}
+
+/// `(0,)` / `(3, 4)` — Python's `tuple.__repr__` for a shape.
+fn python_tuple(shape: &[usize]) -> String {
+    match shape {
+        [] => "()".to_string(),
+        [only] => format!("({only},)"),
+        _ => format!(
+            "({})",
+            shape
+                .iter()
+                .map(|d| d.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
     }
-    let ndim = a_shape.len();
-    let full_shape: Vec<usize> = a_shape
-        .iter()
-        .zip(b_shape)
-        .map(|(&s1, &s2)| s1 + s2 - 1)
-        .collect();
-    let full = if ndim == 1 {
-        convolve_1d_full(&a_vals, &b_vals)
-    } else {
-        let a_strides = row_major_strides(a_shape);
-        let b_strides = row_major_strides(b_shape);
-        let f_strides = row_major_strides(&full_shape);
-        let mut buf = vec![0.0; full_shape.iter().product()];
-        let mut a_coord = vec![0usize; ndim];
-        let mut b_coord = vec![0usize; ndim];
-        for (ai, &av) in a_vals.iter().enumerate() {
-            let mut rem = ai;
-            for d in 0..ndim {
-                a_coord[d] = rem / a_strides[d];
-                rem %= a_strides[d];
-            }
-            for (bi, &bv) in b_vals.iter().enumerate() {
-                let mut rem = bi;
-                let mut fi = 0usize;
-                for d in 0..ndim {
-                    b_coord[d] = rem / b_strides[d];
-                    rem %= b_strides[d];
-                    fi += (a_coord[d] + b_coord[d]) * f_strides[d];
-                }
-                buf[fi] += av * bv;
-            }
-        }
-        buf
-    };
-    let (out_shape, start): (Vec<usize>, Vec<usize>) = match mode {
-        "full" => (full_shape.clone(), vec![0; ndim]),
-        "same" => (
-            a_shape.to_vec(),
-            b_shape.iter().map(|&s2| (s2 - 1) / 2).collect(),
-        ),
-        "valid" => (
-            a_shape
-                .iter()
-                .zip(b_shape)
-                .map(|(&s1, &s2)| s1.max(s2) - s1.min(s2) + 1)
-                .collect(),
-            a_shape
-                .iter()
-                .zip(b_shape)
-                .map(|(&s1, &s2)| s1.min(s2) - 1)
-                .collect(),
-        ),
-        _ => unreachable!("mode validated above"),
-    };
-    let values = if mode == "full" {
-        full
-    } else {
-        let f_strides = row_major_strides(&full_shape);
-        let o_strides = row_major_strides(&out_shape);
-        let out_size: usize = out_shape.iter().product();
-        let mut out = Vec::with_capacity(out_size);
-        for oi in 0..out_size {
-            let mut rem = oi;
-            let mut fi = 0usize;
-            for d in 0..ndim {
-                let c = rem / o_strides[d];
-                rem %= o_strides[d];
-                fi += (start[d] + c) * f_strides[d];
-            }
-            out.push(full[fi]);
-        }
-        out
-    };
-    let nums: Vec<Num> = values.into_iter().map(Num::F).collect();
-    Ok(Arc::new(
-        HostArray::from_storage(out_shape, nums_to_storage(&nums, dtype))
-            .expect("convolve result shape matches buffer"),
-    ) as CoreIrValue)
+}
+
+fn flip_all(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let rank = host_shape(x)?.len();
+    let dims: Vec<usize> = (0..rank).collect();
+    crate::_src::lax::lax::rev(x, &dims)
+}
+
+
+/// Promote both operands to the common inexact dtype (Python's `promote_dtypes_inexact`).
+fn promote_inexact_pair(
+    lhs: &CoreIrValue,
+    rhs: &CoreIrValue,
+) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
+    let cfg = crate::_src::abstract_arrays::dtype_config();
+    let lhs_dt = crate::_src::numpy::lax_numpy::value_dtype(lhs)?;
+    let rhs_dt = crate::_src::numpy::lax_numpy::value_dtype(rhs)?;
+    let dt = crate::_src::dtypes::canonicalize_dtype(
+        &cfg,
+        crate::_src::dtypes::to_inexact_dtype(lhs_dt.max(rhs_dt)),
+    );
+    Ok((
+        crate::_src::numpy::lax_numpy::astype(lhs, dt)?,
+        crate::_src::numpy::lax_numpy::astype(rhs, dt)?,
+    ))
 }
 
 /// `jax.scipy.signal.convolve` (N-D host arrays).
@@ -193,7 +142,7 @@ pub fn convolve<A: NumpyOperand + ?Sized, B: NumpyOperand + ?Sized>(
     in2: &B,
     mode: &str,
 ) -> A::Output {
-    A::finish((|| convolve_nd(&in1.core_value()?, &in2.core_value()?, mode, false))())
+    A::finish((|| convolve_nd(&in1.core_value()?, &in2.core_value()?, mode))())
 }
 
 /// `jax.scipy.signal.correlate` (N-D host arrays).
@@ -202,7 +151,12 @@ pub fn correlate<A: NumpyOperand + ?Sized, B: NumpyOperand + ?Sized>(
     in2: &B,
     mode: &str,
 ) -> A::Output {
-    A::finish((|| convolve_nd(&in1.core_value()?, &in2.core_value()?, mode, true))())
+    A::finish((|| {
+        let a = in1.core_value()?;
+        let b = in2.core_value()?;
+        let kernel = flip_all(&crate::_src::numpy::ufuncs::conj(&b)?)?;
+        convolve_nd(&a, &kernel, mode)
+    })())
 }
 
 /// Linearly detrends a 1-D slice by subtracting its ordinary least-squares line.

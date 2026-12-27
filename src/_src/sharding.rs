@@ -4,13 +4,10 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError, SourceError, SourceErrorClass};
 use crate::_src::mesh::{AxisType, Mesh, MeshDevice};
 use crate::_src::partition_spec::{Partition, PartitionSpec};
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 fn validate_named_sharding_spec<D>(mesh: &Mesh<D>, spec: &PartitionSpec) -> Result<(), CoreIrError> {
     let mut seen = BTreeSet::new();

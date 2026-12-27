@@ -233,14 +233,13 @@ pub fn dot_product_attention<
 
 /// Public `jax.numpy.tanh` alias used by the source `jax.nn` facade.
 pub fn tanh<X: NnOperand + ?Sized>(x: &X) -> X::Output {
-    X::finish(x.core_value().and_then(|v| {
-        let host = (&*v as &dyn std::any::Any)
-            .downcast_ref::<crate::_src::host_array::HostArray>()
-            .ok_or_else(|| source_error("expected a host array"))?;
-        let result = crate::_src::lax_reference::tanh(host)
-            .map_err(|error| source_error(error.to_string()))?;
-        Ok(Arc::new(result) as CoreIrValue)
-    }))
+    X::finish(
+        x.core_value()
+            .and_then(|v| crate::_src::numpy::ufuncs::tanh(&v).map_err(|e| match e {
+                CoreIrError::Source(s) => s,
+                other => source_error(other.to_string()),
+            })),
+    )
 }
 
 /// Build the source scaled-dot quantization descriptor without touching a native kernel.

@@ -3,12 +3,9 @@
 use std::ops::AddAssign;
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc, RwLock};
 
-use crate::_src::core::{CoreIrError, MemorySpace, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError, MemorySpace};
 use crate::_src::state::indexing::DimIndexerInput;
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 /// Mutable array reference created by [`new_ref`] (source `core.Ref`).
 #[derive(Clone, Debug)]

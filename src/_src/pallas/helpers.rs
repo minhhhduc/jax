@@ -13,7 +13,7 @@
 
 use std::sync::Arc;
 
-use crate::_src::core::{
+use crate::_src::core::{value_error, 
     AbstractValueRef, CoreIrError, CoreIrValue, SourceError, SourceErrorClass,
 };
 use crate::_src::dtypes::DType;
@@ -21,9 +21,6 @@ use crate::_src::state::types::{RefTarget, SelectTransform, TransformedRef};
 
 pub use crate::_src::pallas::utils::{cdiv, next_power_of_2};
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 /// The three source `pl.kernel` call modes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

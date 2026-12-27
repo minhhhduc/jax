@@ -1,6 +1,6 @@
 //! `jax._src.random.threefry2x32` host kernel (threefry 2x32 hash).
 
-use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
 use crate::_src::host_array::{HostArray, HostStorage};
 
@@ -12,9 +12,6 @@ fn type_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, message))
 }
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 fn rotate_left(value: u32, distance: u32) -> u32 {
     value.rotate_left(distance)

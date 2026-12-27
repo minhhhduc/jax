@@ -3,12 +3,9 @@ pub use crate::_src::profiler::ProfileOptions;
 
 use std::collections::BTreeMap;
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError, SourceError, SourceErrorClass};
 use crate::experimental::mosaic::gpu::utils::{WARP_SIZE, WARPGROUP_SIZE};
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 fn overflow_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::OverflowError, message))

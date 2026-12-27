@@ -9,7 +9,7 @@ use std::sync::Arc;
 use indexmap::IndexMap;
 use num_bigint::BigInt;
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError, SourceError, SourceErrorClass};
 use crate::_src::dtypes::{DType, itemsize_bits};
 use crate::_src::indexing::{DimValue, Slice};
 use crate::_src::pallas::mosaic_gpu::core::{
@@ -115,9 +115,6 @@ impl ClusterDimension {
     }
 }
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 fn runtime_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::RuntimeError, message))

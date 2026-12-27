@@ -895,15 +895,21 @@ fn f64_values(array: &HostArray) -> Result<Vec<f64>, HostArrayError> {
 /// Source `div`: integer division truncating toward zero.
 pub fn div(lhs: &HostArray, rhs: &HostArray) -> Result<HostArray, HostArrayError> {
     if is_integer_dtype(lhs.dtype()) {
+        // XLA `divide` is truncating; a zero divisor yields all-ones (-1 signed, max unsigned).
+        let zero = HostArray::zeros(Vec::new(), rhs.dtype())?;
+        let divisor_zero = rhs.binary(&zero, BinOp::Equal)?;
         let quotient = lhs.binary(rhs, BinOp::FloorDivide)?;
         let signs_differ = sign(lhs)?.binary(&sign(rhs)?, BinOp::NotEqual)?;
         let remainder = lhs.binary(rhs, BinOp::Remainder)?;
-        let zero = HostArray::zeros(Vec::new(), remainder.dtype())?;
-        let has_remainder = remainder.binary(&zero, BinOp::NotEqual)?;
+        let remainder_zero = HostArray::zeros(Vec::new(), remainder.dtype())?;
+        let has_remainder = remainder.binary(&remainder_zero, BinOp::NotEqual)?;
         let adjust = signs_differ.binary(&has_remainder, BinOp::LogicalAnd)?;
         let one = HostArray::ones(Vec::new(), quotient.dtype())?.cast(quotient.dtype())?;
         let toward_zero = quotient.binary(&one, BinOp::Add)?;
-        return HostArray::where_select(&adjust, &toward_zero, &quotient);
+        let truncated = HostArray::where_select(&adjust, &toward_zero, &quotient)?;
+        let minus_one = HostArray::zeros(Vec::new(), quotient.dtype())?
+            .binary(&one, BinOp::Subtract)?;
+        return HostArray::where_select(&divisor_zero, &minus_one, &truncated);
     }
     let dtype = super::host_array::numpy_promote(lhs.dtype(), rhs.dtype())?;
     lhs.binary(rhs, BinOp::TrueDivide)?.cast(dtype)
@@ -911,6 +917,16 @@ pub fn div(lhs: &HostArray, rhs: &HostArray) -> Result<HostArray, HostArrayError
 
 /// Source `rem`: `sign(lhs) * remainder(abs(lhs), abs(rhs))`.
 pub fn rem(lhs: &HostArray, rhs: &HostArray) -> Result<HostArray, HostArrayError> {
+    if is_integer_dtype(lhs.dtype()) {
+        // XLA `remainder` with a zero divisor is the dividend itself.
+        let zero = HostArray::zeros(Vec::new(), rhs.dtype())?;
+        let divisor_zero = rhs.binary(&zero, BinOp::Equal)?;
+        let signs = lhs.unary(UnOp::Sign)?;
+        let left = lhs.unary(UnOp::Abs)?;
+        let right = rhs.unary(UnOp::Abs)?;
+        let usual = signs.binary(&left.binary(&right, BinOp::Remainder)?, BinOp::Multiply)?;
+        return HostArray::where_select(&divisor_zero, lhs, &usual);
+    }
     let signs = lhs.unary(UnOp::Sign)?;
     let left = lhs.unary(UnOp::Abs)?;
     let right = rhs.unary(UnOp::Abs)?;

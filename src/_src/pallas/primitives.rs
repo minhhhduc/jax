@@ -19,7 +19,7 @@ use std::sync::{Arc, LazyLock};
 
 use num_bigint::BigInt;
 
-use crate::_src::core::{
+use crate::_src::core::{value_error, 
     AbstractValueRef, CoreIrError, CoreIrValue, JaxprParams, Primitive, PrimitiveRef, ShapedArray,
     SourceError, SourceErrorClass,
 };
@@ -30,9 +30,6 @@ use crate::_src::state::types::{ReadEffect, Transform, WriteEffect};
 
 use super::core::{GridMappingDim, current_grid_env};
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 fn overflow_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::OverflowError, message))

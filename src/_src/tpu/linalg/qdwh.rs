@@ -3,15 +3,12 @@
 use std::any::Any;
 use std::sync::Arc;
 
-use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError, CoreIrValue};
 use crate::_src::dtypes::DType;
 use crate::_src::host_array::{HostArray, HostStorage, num_to_f64, storage_to_nums};
 use crate::_src::linalg_adapter;
 use crate::scipy::linalg;
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 fn host(value: &CoreIrValue) -> Result<&HostArray, CoreIrError> {
     (&**value as &dyn Any)

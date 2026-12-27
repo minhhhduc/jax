@@ -7,13 +7,10 @@ use jaxlib::pjrt_client::{PjrtClient, PjrtDevice};
 
 use crate::_src::api_util::rebase_donate_argnums;
 use crate::_src::compiler::{CompileOptions, CompilerError};
-use crate::_src::core::{CoreIrError, Inline, Jaxpr, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError, Inline, Jaxpr};
 use crate::_src::sharding::Sharding;
 use crate::_src::stages::{Compiled, Lowered};
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 /// Validate strict `pjit` sharding annotations against flattened aval shapes.
 /// `None` represents the source `UNSPECIFIED` sentinel.

@@ -401,6 +401,11 @@ impl<'api, 'owner> PjrtClientApi<'api, 'owner> {
             };
         }
         let client = NonNull::new(args.client).ok_or(PjrtClientError::NullClient)?;
+        // Register the CPU LAPACK FFI handlers with the plugin's FFI extension (a no-op on
+        // plugins without the extension or non-CPU platforms).
+        if let Err(error) = crate::cpu::lapack_kernels::register_cpu_handlers(api.as_ptr()) {
+            eprintln!("lapack FFI handler registration skipped: {error}");
+        }
         let owned_api = api.owned();
         // SAFETY: `owned_api` is a leased copy of the validated table and its
         // error slots remain live for the inner owner's whole lifetime.

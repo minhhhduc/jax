@@ -50,6 +50,19 @@ pub(crate) fn apply(
     args: &[CoreIrValue],
     parameters: JaxprParams,
 ) -> Result<CoreIrValue, CoreIrError> {
+    // Python parity: a primitive called with concrete operands compiles and runs through
+    // XLA (`apply_primitive` -> `jit(prim.bind)`), not a host kernel.
+    if let Some(result) = crate::_src::api::primitive_values(primitive, args, &parameters) {
+        let mut out = result?;
+        if out.len() != 1 {
+            return Err(shape_error(format!(
+                "{} returned {} results but one was expected",
+                primitive.name().map_err(CoreIrError::Source)?,
+                out.len()
+            )));
+        }
+        return Ok(out.pop().expect("one result"));
+    }
     let mut out = eval_primitive_host(primitive, args, parameters)?;
     if out.len() != 1 {
         return Err(shape_error(format!(
@@ -61,6 +74,18 @@ pub(crate) fn apply(
     Ok(out.pop().expect("one result"))
 }
 
+/// Variant of [`apply`] for `multiple_results` primitives (`prim.bind` returning a tuple).
+pub(crate) fn apply_multi(
+    primitive: &PrimitiveRef,
+    args: &[CoreIrValue],
+    parameters: JaxprParams,
+) -> Result<Vec<CoreIrValue>, CoreIrError> {
+    if let Some(result) = crate::_src::api::primitive_values(primitive, args, &parameters) {
+        return result;
+    }
+    eval_primitive_host(primitive, args, parameters)
+}
+
 pub(crate) fn unary(primitive: &PrimitiveRef, x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     apply(primitive, std::slice::from_ref(x), JaxprParams::default())
 }
@@ -70,7 +95,11 @@ pub(crate) fn binary(
     x: &CoreIrValue,
     y: &CoreIrValue,
 ) -> Result<CoreIrValue, CoreIrError> {
-    if is_dynamic_tracer(x) || is_dynamic_tracer(y) {
+    // Python's `lax.binary_op` promotes the operands to a common dtype before binding;
+    // without this the primitive rejects e.g. int32 + int64.
+    let (promoted_x, promoted_y) = promote_binary_args(x, y)?;
+    let (x, y) = (&promoted_x, &promoted_y);
+    {
         let x_shape = host_shape(x)?;
         let y_shape = host_shape(y)?;
         if x_shape != y_shape {
@@ -103,6 +132,31 @@ pub(crate) fn binary(
         }
     }
     apply(primitive, &[x.clone(), y.clone()], JaxprParams::default())
+}
+
+pub(crate) fn promote_binary_args(
+    x: &CoreIrValue,
+    y: &CoreIrValue,
+) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
+    let x_dt = value_dtype(x)?;
+    let y_dt = value_dtype(y)?;
+    if x_dt == y_dt {
+        return Ok((CoreIrValue::clone(x), CoreIrValue::clone(y)));
+    }
+    let cfg = crate::_src::abstract_arrays::dtype_config();
+    let inputs = [
+        crate::_src::dtypes::DTypeInput::Array(crate::_src::dtypes::ArrayDType::strong(x_dt)),
+        crate::_src::dtypes::DTypeInput::Array(crate::_src::dtypes::ArrayDType::strong(y_dt)),
+    ];
+    let (dtype, _) = crate::_src::dtypes::lattice_builtin_result_type(&cfg, &inputs)
+        .map_err(|e| CoreIrError::Source(crate::_src::core::SourceError::new(
+            crate::_src::core::SourceErrorClass::TypeError,
+            e.to_string(),
+        )))?;
+    let dtype = crate::_src::dtypes::canonicalize_dtype(&cfg, dtype);
+    let x = if x_dt == dtype { CoreIrValue::clone(x) } else { astype(x, dtype)? };
+    let y = if y_dt == dtype { CoreIrValue::clone(y) } else { astype(y, dtype)? };
+    Ok((x, y))
 }
 
 pub(crate) fn is_dynamic_tracer(value: &CoreIrValue) -> bool {
@@ -245,14 +299,31 @@ fn index_grids(rows: usize, columns: usize) -> Result<(CoreIrValue, CoreIrValue)
 
 fn zeros_like_array(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let shape = host_shape(x)?;
-    zeros(&shape, host_array(x)?.dtype())
+    zeros(&shape, value_dtype(x)?)
 }
 
 pub fn reshape(x: &CoreIrValue, new_shape: &[isize]) -> Result<CoreIrValue, CoreIrError> {
+    // NumPy/JAX allow one `-1` entry, inferred from the element count.
+    let mut sizes = new_shape.to_vec();
+    if let Some(index) = sizes.iter().position(|&d| d < 0) {
+        if sizes.iter().filter(|&&d| d < 0).count() > 1 {
+            return Err(shape_error(
+                "reshape can only specify one unknown dimension".to_owned(),
+            ));
+        }
+        let total: usize = host_shape(x)?.iter().product();
+        let known: usize = sizes.iter().filter(|&&d| d > 0).map(|&d| d as usize).product();
+        if known == 0 || total % known != 0 {
+            return Err(shape_error(format!(
+                "cannot reshape array of size {total} into shape {sizes:?}"
+            )));
+        }
+        sizes[index] = (total / known) as isize;
+    }
     apply(
         lax::reshape_p(),
         std::slice::from_ref(x),
-        params(vec![parameter("new_sizes", isize_tuple(new_shape))]),
+        params(vec![parameter("new_sizes", isize_tuple(&sizes))]),
     )
 }
 
@@ -610,7 +681,11 @@ pub fn argmax(
         Some(_) => x.clone(),
         None => ravel(x)?,
     };
-    let axis = axis.unwrap_or(0);
+    // Python normalises a negative axis against the operand rank before reducing.
+    let axis = match axis {
+        Some(axis) => canonicalize_axis(axis, host_shape(&source)?.len())? as isize,
+        None => 0,
+    };
     crate::_src::lax::lax::argmax(&source, axis, index_dtype)
 }
 
@@ -623,7 +698,10 @@ pub fn argmin(
         Some(_) => x.clone(),
         None => ravel(x)?,
     };
-    let axis = axis.unwrap_or(0);
+    let axis = match axis {
+        Some(axis) => canonicalize_axis(axis, host_shape(&source)?.len())? as isize,
+        None => 0,
+    };
     crate::_src::lax::lax::argmin(&source, axis, index_dtype)
 }
 
@@ -748,7 +826,7 @@ pub fn diag(x: &CoreIrValue, k: isize) -> Result<CoreIrValue, CoreIrError> {
             };
             // Pad the vector to `size` along the diagonal's axis so the
             // broadcast can stretch it across both dimensions.
-            let zero = zeros(&[], host_array(x)?.dtype())?;
+            let zero = zeros(&[], value_dtype(x)?)?;
             let padding = k.unsigned_abs() as isize;
             let (padded, dims) = if k >= 0 {
                 (pad(x, &[(0, padding)], &zero)?, vec![0])
@@ -756,36 +834,10 @@ pub fn diag(x: &CoreIrValue, k: isize) -> Result<CoreIrValue, CoreIrError> {
                 (pad(x, &[(0, padding)], &zero)?, vec![1])
             };
             let values = crate::_src::lax::lax::broadcast_in_dim(&padded, &[size, size], &dims)?;
-            let zeros_grid = zeros(&[size, size], host_array(x)?.dtype())?;
+            let zeros_grid = zeros(&[size, size], value_dtype(x)?)?;
             crate::_src::lax::lax::select(&mask, &values, &zeros_grid)
         }
-        2 => {
-            let (rows, columns) = (shape[0], shape[1]);
-            let length = if k >= 0 {
-                columns.saturating_sub(k as usize).min(rows)
-            } else {
-                let offset = k.unsigned_abs();
-                rows.saturating_sub(offset).min(columns)
-            };
-            if length == 0 {
-                return zeros(&[0], host_array(x)?.dtype());
-            }
-            let (row_start, column_start) = if k >= 0 {
-                (0, k as usize)
-            } else {
-                (k.unsigned_abs(), 0)
-            };
-            let trimmed = crate::_src::lax::lax::slice(
-                x,
-                &[row_start, column_start],
-                &[row_start + length, column_start + length],
-                None,
-            )?;
-            let mask = eye(length, DType::Bool)?;
-            let zeros_grid = zeros(&[length, length], host_array(x)?.dtype())?;
-            let masked = crate::_src::lax::lax::select(&mask, &trimmed, &zeros_grid)?;
-            sum(&masked, Some(&[1]), false)
-        }
+        2 => super::linalg::diagonal(x, k),
         _ => Err(shape_error("diag requires a 1-D or 2-D array")),
     }
 }

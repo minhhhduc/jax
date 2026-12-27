@@ -4,12 +4,9 @@ use std::collections::HashMap;
 
 use ndarray::{ArrayD, IxDyn};
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError};
 use crate::_src::host_array::row_major_strides;
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 fn expand_ellipsis(
     subscripts: &str,

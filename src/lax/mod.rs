@@ -1542,16 +1542,37 @@ where
     match or_panic(pred.as_concrete_bool()) {
         Some(true) => true_fun(operand),
         Some(false) => false_fun(operand),
+        // Python's `lax.cond` binds `cond_p` with `(false_jaxpr, true_jaxpr)` and an int32 index,
+        // so a traced predicate becomes real control flow instead of evaluating both branches.
         None => {
-            let p = pred.as_traced_array().expect("traced predicate array");
-            let t = true_fun(operand);
-            let f = false_fun(operand);
-            if t.ndim() == 0 {
-                select(p, &t, &f)
-            } else {
-                let p_bcast = broadcast_in_dim(p, t.shape(), &[]);
-                select(&p_bcast, &t, &f)
-            }
+            let predicate = pred.as_traced_array().expect("traced predicate array");
+            let pred_core = or_panic(predicate.to_core());
+            let operand_core = or_panic(operand.to_core());
+            let operand_aval = operand.shaped_array();
+            let mut true_fn = Some(true_fun);
+            let (true_jaxpr, _) = or_panic(crate::_src::api::trace_to_jaxpr(
+                move |args| {
+                    let fun = true_fn.take().expect("true branch traced once");
+                    let out = fun(&Array::from_core(args[0].clone())?);
+                    Ok(vec![out.to_core()?])
+                },
+                std::slice::from_ref(&operand_aval),
+            ));
+            let mut false_fn = Some(false_fun);
+            let (false_jaxpr, _) = or_panic(crate::_src::api::trace_to_jaxpr(
+                move |args| {
+                    let fun = false_fn.take().expect("false branch traced once");
+                    let out = fun(&Array::from_core(args[0].clone())?);
+                    Ok(vec![out.to_core()?])
+                },
+                std::slice::from_ref(&operand_aval),
+            ));
+            let outputs = or_panic(crate::_src::lax::lax::cond_on(
+                &pred_core,
+                std::slice::from_ref(&operand_core),
+                &[false_jaxpr, true_jaxpr],
+            ));
+            or_panic(Array::from_core(outputs.into_iter().next().expect("cond output")))
         }
     }
 }

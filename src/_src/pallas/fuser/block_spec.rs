@@ -2,14 +2,11 @@
 //! (`BlockIndexTransform`, the block-shape comparisons, and
 //! `_init_block_transforms`).
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError};
 use crate::_src::pallas::core::{
     BlockDim, BlockSpec, Buffered, MemorySpace, ref_block_shape as core_ref_block_shape,
 };
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 /// How a block value is consumed by a fuser equation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Ord, PartialOrd)]

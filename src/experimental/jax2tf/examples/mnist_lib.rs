@@ -1,6 +1,6 @@
 //! Contract metadata for the two JAX-to-TensorFlow MNIST examples.
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError};
 
 pub const TRAIN_BATCH_SIZE: usize = 128;
 pub const TEST_BATCH_SIZE: usize = 16;
@@ -9,9 +9,6 @@ pub const LAYER_SIZES: [usize; 4] = [784, 512, 512, 10];
 pub const PARAM_SCALE: f32 = 0.1;
 pub const STEP_SIZE: f32 = 0.001;
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DatasetSplit {

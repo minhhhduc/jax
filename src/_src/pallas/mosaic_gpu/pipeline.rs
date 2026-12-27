@@ -1,7 +1,7 @@
 //! Source translation of `jax/_src/pallas/mosaic_gpu/pipeline.py` block-shape
 //! helpers (`_get_block_size`, `_get_block_shape`, `_is_fully_in_bounds`).
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError, SourceError, SourceErrorClass};
 use crate::_src::pallas::core::BlockDim;
 
 fn not_implemented(message: impl Into<String>) -> CoreIrError {
@@ -11,9 +11,6 @@ fn not_implemented(message: impl Into<String>) -> CoreIrError {
     ))
 }
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 /// Frontend checks performed by `emit_pipeline` before native lowering.
 pub fn validate_emit_pipeline(

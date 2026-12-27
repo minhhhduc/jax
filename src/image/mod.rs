@@ -1,6 +1,6 @@
 //! Public `jax.image` namespace (`ResizeMethod`, 1-D/2-D `resize`).
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError};
 
 /// Names exported by the baseline `jax.image` facade.
 pub const IMAGE_PUBLIC_EXPORTS: &[&str] = &["resize", "ResizeMethod", "scale_and_translate"];
@@ -13,9 +13,6 @@ pub fn native_boundary(operation: &'static str) -> CoreIrError {
     CoreIrError::UnsupportedProvider { operation }
 }
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 /// Resizing interpolation method mirroring `jax.image.ResizeMethod`.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

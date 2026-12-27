@@ -1,10 +1,7 @@
 //! Front-end contract for `jax/_src/tpu/linalg/stack.py`.
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError};
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 /// Bounded functional stack. RustTree leaves are represented by one cloned Rust
 /// value; tree registration remains outside the native numerical boundary.

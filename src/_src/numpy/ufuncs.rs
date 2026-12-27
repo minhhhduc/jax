@@ -320,10 +320,12 @@ fn scalar_of_dtype(dtype: DType, val: f64) -> Result<CoreIrValue, CoreIrError> {
         DType::Int32 => HostStorage::I32(vec![val as i32]),
         DType::Int16 => HostStorage::I16(vec![val as i16]),
         DType::Int8 => HostStorage::I8(vec![val as i8]),
-        DType::Uint64 => HostStorage::U64(vec![val as u64]),
-        DType::Uint32 => HostStorage::U32(vec![val as u32]),
-        DType::Uint16 => HostStorage::U16(vec![val as u16]),
-        DType::Uint8 => HostStorage::U8(vec![val as u8]),
+        // Unsigned scalars wrap like numpy (`-1` -> 255 for uint8), so negative literals keep
+        // their two's-complement pattern instead of saturating to zero.
+        DType::Uint64 => HostStorage::U64(vec![(val as i128).rem_euclid(1i128 << 64) as u64]),
+        DType::Uint32 => HostStorage::U32(vec![(val as i128).rem_euclid(1i128 << 32) as u32]),
+        DType::Uint16 => HostStorage::U16(vec![(val as i128).rem_euclid(1i128 << 16) as u16]),
+        DType::Uint8 => HostStorage::U8(vec![(val as i128).rem_euclid(1i128 << 8) as u8]),
         _ => HostStorage::F32(vec![val as f32]),
     };
     let arr = HostArray::from_storage(vec![], storage).map_err(|e| shape_error(e.to_string()))?;
@@ -377,10 +379,24 @@ fn host_predicate(
 }
 
 pub fn isnan(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    // Traced/device path: `x != x` is exactly "not equal to itself", which is true only for NaN.
+    if super::lax_numpy::is_dynamic_tracer(x) {
+        return super::lax_numpy::binary(crate::_src::lax::lax::ne_p(), x, x);
+    }
     host_predicate(x, crate::_src::host_array::UnOp::IsNan)
 }
 
 pub fn isinf(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    if super::lax_numpy::is_dynamic_tracer(x) {
+        let dtype = super::lax_numpy::value_dtype(x)?;
+        let inf = float_scalar_for(x, f64::INFINITY)?;
+        let _ = dtype;
+        return super::lax_numpy::binary(
+            crate::_src::lax::lax::eq_p(),
+            &absolute(x)?,
+            &inf,
+        );
+    }
     host_predicate(x, crate::_src::host_array::UnOp::IsInf)
 }
 
@@ -423,13 +439,8 @@ pub fn hypot(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrErro
             "jnp.hypot is not well defined for complex-valued inputs. Please convert to real values first, such as by using abs(x)",
         )));
     }
-    let dtype = if matches!(left.dtype(), dtypes::DType::Float64)
-        || matches!(right.dtype(), dtypes::DType::Float64)
-    {
-        dtypes::DType::Float64
-    } else {
-        dtypes::DType::Float32
-    };
+    // `hypot` promotes with `to_inexact_dtype`, so int64/uint64 widen to float64.
+    let dtype = dtypes::to_inexact_dtype(left.dtype().max(right.dtype()));
     let shape = crate::_src::host_array::broadcast_shapes(left.shape(), right.shape())
         .map_err(|error| shape_error(error.to_string()))?;
     let left = left
@@ -748,86 +759,52 @@ pub fn mod_(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError
 
 /// `jnp.floor_divide`: largest integer less than or equal to the division of the inputs.
 pub fn floor_divide(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    // Python's `floor_divide`: promote_args_numeric (bool becomes the default int), then
+    // `lax.div` (truncating, all-ones on a zero divisor) adjusted down by one when the signs
+    // differ and a remainder exists. Unsigned integers skip the adjustment.
     if is_complex_dtype(value_dtype(x)?) || is_complex_dtype(value_dtype(y)?) {
         return Err(type_error(
             "floor_divide does not support complex-valued inputs",
         ));
     }
-    if !super::lax_numpy::is_dynamic_tracer(x) && !super::lax_numpy::is_dynamic_tracer(y) {
-        let left = host_array(x)?;
-        let right = host_array(y)?;
-        let is_signed_int = |dt: dtypes::DType| {
-            matches!(
-                dt,
-                dtypes::DType::Int8 | dtypes::DType::Int16 | dtypes::DType::Int32 | dtypes::DType::Int64
-            )
-        };
-        let is_unsigned_int = |dt: dtypes::DType| {
-            matches!(
-                dt,
-                dtypes::DType::Uint8
-                    | dtypes::DType::Uint16
-                    | dtypes::DType::Uint32
-                    | dtypes::DType::Uint64
-            )
-        };
-        if (is_signed_int(left.dtype()) && is_signed_int(right.dtype()))
-            || (is_unsigned_int(left.dtype()) && is_unsigned_int(right.dtype()))
-        {
-            use crate::_src::host_array::{HostArray, Num, broadcast_shapes, nums_to_storage, storage_to_nums};
-            let inputs = [
-                DTypeInput::Array(ArrayDType::strong(left.dtype())),
-                DTypeInput::Array(ArrayDType::strong(right.dtype())),
-            ];
-            let config = dtype_config();
-            let (dtype, _) = dtypes::lattice_builtin_result_type(&config, &inputs)
-                .map_err(|error| type_error(error.to_string()))?;
-            let dtype = dtypes::canonicalize_dtype(&config, dtype);
-            let shape = broadcast_shapes(left.shape(), right.shape())
-                .map_err(|error| shape_error(error.to_string()))?;
-            let left = left
-                .cast(dtype)
-                .map_err(|error| shape_error(error.to_string()))?
-                .broadcast_to(&shape)
-                .map_err(|error| shape_error(error.to_string()))?;
-            let right = right
-                .cast(dtype)
-                .map_err(|error| shape_error(error.to_string()))?
-                .broadcast_to(&shape)
-                .map_err(|error| shape_error(error.to_string()))?;
-            let values: Vec<Num> = storage_to_nums(left.storage())
-                .into_iter()
-                .zip(storage_to_nums(right.storage()))
-                .map(|(a, b)| match (a, b) {
-                    (Num::I(a), Num::I(b)) => {
-                        if b == 0 {
-                            Num::I(0)
-                        } else {
-                            let q = a.wrapping_div(b);
-                            let r = a.wrapping_rem(b);
-                            Num::I(if r != 0 && (r < 0) != (b < 0) {
-                                q.wrapping_sub(1)
-                            } else {
-                                q
-                            })
-                        }
-                    }
-                    (Num::U(a), Num::U(b)) => {
-                        if b == 0 {
-                            Num::U(0)
-                        } else {
-                            Num::U(a.wrapping_div(b))
-                        }
-                    }
-                    _ => unreachable!("integer dtype"),
-                })
-                .collect();
-            let out = HostArray::from_storage(shape, nums_to_storage(&values, dtype))
-                .map_err(|error| shape_error(error.to_string()))?;
-            return Ok(std::sync::Arc::new(out) as CoreIrValue);
+    let _cfg = dtype_config();
+    let bool_pair = value_dtype(x)? == dtypes::DType::Bool && value_dtype(y)? == dtypes::DType::Bool;
+    let (lhs, rhs) = if bool_pair {
+        // `promote_args_numeric` turns a bool pair into int32 (not the x64 default int).
+        let int_dtype = dtypes::to_numeric_dtype(dtypes::DType::Bool);
+        (
+            super::lax_numpy::astype(x, int_dtype)?,
+            super::lax_numpy::astype(y, int_dtype)?,
+        )
+    } else {
+        (
+            CoreIrValue::clone(x),
+            CoreIrValue::clone(y),
+        )
+    };
+    let dtype = value_dtype(&lhs)?;
+    match dtype.kind() {
+        dtypes::DTypeKind::UnsignedInteger => {
+            binary(crate::_src::lax::lax::div_p(), &lhs, &rhs)
         }
+        dtypes::DTypeKind::SignedInteger => {
+            let quotient = binary(crate::_src::lax::lax::div_p(), &lhs, &rhs)?;
+            let signs_differ = binary(
+                crate::_src::lax::lax::ne_p(),
+                &unary(crate::_src::lax::lax::sign_p(), &lhs)?,
+                &unary(crate::_src::lax::lax::sign_p(), &rhs)?,
+            )?;
+            let remainder = binary(crate::_src::lax::lax::rem_p(), &lhs, &rhs)?;
+            let zero = scalar_of_dtype(dtype, 0.0)?;
+            let has_remainder =
+                binary(crate::_src::lax::lax::ne_p(), &remainder, &zero)?;
+            let adjust = logical_and(&signs_differ, &has_remainder)?;
+            let one = scalar_of_dtype(dtype, 1.0)?;
+            let lowered = binary(crate::_src::lax::lax::sub_p(), &quotient, &one)?;
+            super::lax_numpy::where_(&adjust, &lowered, &quotient)
+        }
+        _ => floor(&divide(&lhs, &rhs)?),
     }
-    floor(&divide(x, y)?)
 }
 
 /// `jnp.fmod`: element-wise C-style remainder of division (sign of dividend),

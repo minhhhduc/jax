@@ -5,12 +5,9 @@ use std::sync::Arc;
 use nalgebra::{DMatrix, linalg::Schur};
 use num_complex::Complex64;
 
-use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError, CoreIrValue};
 use crate::_src::host_array::{HostArray, HostStorage, Num, storage_to_nums};
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 fn host(array: &CoreIrValue) -> Result<&HostArray, CoreIrError> {
     (&**array as &dyn std::any::Any)

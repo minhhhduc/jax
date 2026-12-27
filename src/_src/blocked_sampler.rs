@@ -9,12 +9,9 @@
 //! `usize` indices and reports that difference instead of guessing a traced
 //! path.
 
-use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::random::prng::PrngKey;
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 /// Number of blocks of `block_size` covering `total_size`.
 pub fn num_blocks(total_size: usize, block_size: usize) -> usize {

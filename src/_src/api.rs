@@ -26,7 +26,7 @@ use crate::_src::compiler::{
     CompileOptions, CompilerError, compile_jaxpr, compile_jaxpr_with_options, compile_stablehlo,
     compile_stablehlo_with_options,
 };
-use crate::_src::core::{
+use crate::_src::core::{value_error, 
     self, AbstractValue, AbstractValueRef, AvalComparison, CoreIrError, CoreIrValue,
     EvalOutput, Jaxpr, JaxprConstructionRuntime, JaxprEqn, JaxprEqnContext,
     JaxprEqnContextProvider, JaxprError, JaxprEvalProvider, JaxprParams, JaxprTuple, PrimitiveRef,
@@ -41,7 +41,10 @@ use crate::_src::interpreters::ad::{self, AdProvider, UndefinedPrimal};
 use crate::_src::interpreters::batching::{
     self, AxisData, BatchDim, BatchProvider, OutAxisDest,
 };
-use crate::_src::interpreters::mlir::lower_jaxpr_to_stablehlo_with_consts;
+use crate::_src::interpreters::mlir::{
+    lower_jaxpr_to_stablehlo_with_consts, lower_jaxpr_to_stablehlo_with_consts_for_platform,
+    lowering_platform_for_name,
+};
 use crate::_src::interpreters::partial_eval::{
     self, DceProvider, DynamicJaxprTrace, DynamicJaxprTracer, PartialEvalRuntime,
     PartialEvalValueProvider, trace_to_jaxpr_dynamic,
@@ -938,8 +941,15 @@ impl<F: JaxCallable> JitFn<F> {
                 let in_avals: Vec<ShapedArray> = args.iter().map(|a| a.shaped_array()).collect();
                 let (jaxpr, consts) = self.trace(&in_avals)?;
                 let module_name = self.options.module_name.as_deref().unwrap_or("jit_fn");
+                let platform =
+                    lowering_platform_for_name(&client.platform().unwrap_or_default());
                 let (mlir_text, remaining_const_indices) =
-                    lower_jaxpr_to_stablehlo_with_consts(module_name, &jaxpr, &consts)?;
+                    lower_jaxpr_to_stablehlo_with_consts_for_platform(
+                        module_name,
+                        &jaxpr,
+                        &consts,
+                        platform,
+                    )?;
                 let executable = match self.options.compile_options {
                     Some(opts) => compile_stablehlo_with_options(client, &mlir_text, opts),
                     None => compile_stablehlo(client, &mlir_text, &[]),
@@ -1125,6 +1135,13 @@ impl<F: JaxCallable> JaxCallable for JitFn<F> {
             .iter()
             .map(core_value_to_array)
             .collect::<Result<_, _>>()?;
+        // No PJRT plugin means there is no XLA to compile on: evaluate the body eagerly so
+        // callers keep the exact per-primitive numbers instead of failing on a missing backend.
+        if !arrays.iter().any(|array| matches!(array.device(), Ok(Some(_))))
+            && default_cpu_backend().is_err()
+        {
+            return self.fun.call_values(args);
+        }
         let refs: Vec<&Array> = arrays.iter().collect();
         let outputs = self.call(&refs)?;
         outputs
@@ -1133,6 +1150,115 @@ impl<F: JaxCallable> JaxCallable for JitFn<F> {
             .collect()
     }
 }
+
+
+// ---------------------------------------------------------------------------
+// Python parity: eager primitive dispatch is `jit(prim.bind)` with a cache,
+// mirroring `jax/_src/dispatch.py::apply_primitive` + `xla_primitive_callable`.
+// ---------------------------------------------------------------------------
+
+pub type PrimitiveBody = fn(&[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError>;
+
+thread_local! {
+    /// `jit(prim.bind)` per (primitive, params) — JAX's `xla_primitive_callable` cache.
+    static PRIMITIVE_JITS: RefCell<HashMap<String, JitFn<PrimitiveBody>>> =
+        RefCell::new(HashMap::new());
+    /// Primitive + params staged for the trace performed by [`primitive_values`].
+    static PENDING_PRIMITIVE: RefCell<Option<(PrimitiveRef, JaxprParams)>> =
+        const { RefCell::new(None) };
+}
+
+fn param_fingerprint(params: &JaxprParams) -> Option<String> {
+    fn render(value: &CoreIrValue) -> Option<String> {
+        let any = &**value as &dyn std::any::Any;
+        if let Some(tuple) = any.downcast_ref::<crate::_src::tree_util::RustTreeTuple>() {
+            let mut items = Vec::with_capacity(tuple.0.len());
+            for elem in &tuple.0 {
+                items.push(render(elem)?);
+            }
+            return Some(format!("({})", items.join(",")));
+        }
+        macro_rules! try_ty {
+            ($($ty:ty),+ $(,)?) => {
+                $(if let Some(v) = any.downcast_ref::<$ty>() {
+                    return Some(format!("{v:?}"));
+                })+
+            };
+        }
+        try_ty!(
+            i8, i16, i32, i64, isize, u8, u16, u32, u64, usize, f32, f64, bool, String,
+            num_bigint::BigInt,
+            crate::_src::dtypes::DType,
+            Vec<i64>, Vec<i32>, Vec<usize>, Vec<isize>, Vec<bool>, Vec<f64>, Vec<String>,
+            Vec<num_bigint::BigInt>,
+        );
+        None
+    }
+
+    let guard = params.read().ok()?;
+    let mut parts = Vec::with_capacity(guard.len());
+    for (key, value) in guard.iter() {
+        parts.push(format!("{key}={}", render(value)?));
+    }
+    parts.sort();
+    Some(parts.join(";"))
+}
+
+fn primitive_body(args: &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError> {
+    let (primitive, params) = PENDING_PRIMITIVE.with(|slot| {
+        slot.borrow()
+            .clone()
+            .ok_or_else(|| runtime_error("no primitive staged for tracing"))
+    })?;
+    crate::_src::lax::eval::eval_primitive_host(&primitive, args, params)
+}
+
+/// Compile and run one primitive through XLA exactly like Python's eager dispatch.
+/// `None` means inputs are traced (bind into the active trace instead).
+pub fn primitive_values(
+    primitive: &PrimitiveRef,
+    args: &[CoreIrValue],
+    params: &JaxprParams,
+) -> Option<Result<Vec<CoreIrValue>, CoreIrError>> {
+    if args.iter().any(is_traced_value) || is_jit_disabled() {
+        return None;
+    }
+    let has_device_arg = args.iter().any(|arg| {
+        (&**arg as &dyn Any)
+            .downcast_ref::<crate::_src::array::Array>()
+            .is_some_and(|arr| matches!(arr.device(), Ok(Some(_))))
+    });
+    if !has_device_arg
+        && crate::api::current_default_device().is_none()
+        && default_cpu_backend().is_err()
+    {
+        return None;
+    }
+    let name = primitive.name().ok()?;
+    let fingerprint = param_fingerprint(params)?;
+    let key = format!("{name}|{fingerprint}");
+    let entry = PRIMITIVE_JITS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        match cache.get(&key) {
+            Some(existing) => existing.clone(),
+            None => {
+                let created = jit(primitive_body as PrimitiveBody);
+                cache.insert(key.clone(), created.clone());
+                created
+            }
+        }
+    });
+    let prev = PENDING_PRIMITIVE.with(|slot| {
+        slot.borrow_mut()
+            .replace((primitive.clone(), params.clone()))
+    });
+    let result = entry.call_values(args);
+    PENDING_PRIMITIVE.with(|slot| {
+        *slot.borrow_mut() = prev;
+    });
+    Some(result)
+}
+
 
 // ---------------------------------------------------------------------------
 // `grad`, `value_and_grad`, `jvp`, `vjp`
@@ -3895,6 +4021,102 @@ fn register_standard_batching_rules() {
         );
     }
 
+    // sort batching: sort along `dimension` of the unbatched lanes; inserting the batch dim at
+    // the front shifts non-negative dimensions by one (negative dims count from the end).
+    batching::register_primitive_batcher(
+        &lax::sort_p().as_primitive().expect("sort"),
+        Arc::new(move |parent, vals, dims, params, provider| {
+            let mapped: Vec<Option<usize>> = dims.iter().map(|d| d.as_axis()).collect();
+            let Some(front) = mapped.iter().flatten().next().copied() else {
+                let out = batching::bind_batch_primitive_with_parent(
+                    parent,
+                    lax::sort_p(),
+                    vals,
+                    params,
+                    provider,
+                )?;
+                let n = if lax::sort_p()
+                    .as_primitive()
+                    .expect("sort")
+                    .multiple_results()
+                {
+                    batching::unpack_multi_values(&out)?.len()
+                } else {
+                    1
+                };
+                return Ok((out, vec![BatchDim::NotMapped; n]));
+            };
+            if mapped.iter().flatten().any(|axis| *axis != front) {
+                return Err(value_error(
+                    "sort batching requires every operand on the same batch axis",
+                ));
+            }
+            let mut moved = Vec::with_capacity(vals.len());
+            for (value, dim) in vals.iter().zip(dims.iter()) {
+                moved.push(if dim.is_not_mapped() {
+                    Arc::clone(value)
+                } else {
+                    batching::bdim_at_front(parent, Arc::clone(value), dim, 0, None, provider)?
+                });
+            }
+            // Python broadcasts unmapped operands (e.g. a constant index vector) to the batched
+            // prototype shape, deleting the batch dimension from the target dims.
+            let prototype_shape = provider.shape(&moved[mapped
+                .iter()
+                .position(|axis| axis.is_some())
+                .expect("at least one mapped operand")])?;
+            let target_dims: Vec<usize> = (1..prototype_shape.len()).collect();
+            for (value, dim) in moved.iter_mut().zip(dims.iter()) {
+                if dim.is_not_mapped() {
+                    *value = lax::broadcast_in_dim(value, &prototype_shape, &target_dims)?;
+                }
+            }
+            let dimension = lax::param_int(params, "dimension")
+                .map_err(CoreIrError::Source)?
+                .and_then(|value| isize::try_from(value).ok())
+                .unwrap_or(-1);
+            let stable = params
+                .read()
+                .expect("params lock poisoned")
+                .get("is_stable")
+                .and_then(|value| {
+                    (&**value as &dyn std::any::Any)
+                        .downcast_ref::<bool>()
+                        .copied()
+                })
+                .unwrap_or(true);
+            let num_keys = lax::param_int(params, "num_keys")
+                .map_err(CoreIrError::Source)?
+                .and_then(|value| usize::try_from(value).ok())
+                .unwrap_or(1);
+            let shifted = if dimension >= 0 {
+                dimension + 1
+            } else {
+                dimension
+            };
+            let new_params = make_params(vec![
+                (
+                    "dimension",
+                    Arc::new(num_bigint::BigInt::from(shifted)) as CoreIrValue,
+                ),
+                ("is_stable", Arc::new(stable) as CoreIrValue),
+                (
+                    "num_keys",
+                    Arc::new(num_bigint::BigInt::from(num_keys)) as CoreIrValue,
+                ),
+            ]);
+            let out = batching::bind_batch_primitive_with_parent(
+                parent,
+                lax::sort_p(),
+                &moved,
+                &new_params,
+                provider,
+            )?;
+            let n = batching::unpack_multi_values(&out)?.len();
+            Ok((out, vec![BatchDim::Axis(0); n]))
+        }),
+    );
+
     // select_n batching
     batching::register_primitive_batcher(
         &lax::select_p().as_primitive().expect("select_n"),
@@ -4308,7 +4530,7 @@ fn find_active_dynamic_trace(args: &[CoreIrValue]) -> Option<TraceRef<DynamicJax
     None
 }
 
-fn is_traced_value(val: &CoreIrValue) -> bool {
+pub(crate) fn is_traced_value(val: &CoreIrValue) -> bool {
     let any = &**val as &dyn Any;
     any.downcast_ref::<DynamicJaxprTracer>().is_some()
         || any.downcast_ref::<ad::JVPTracer>().is_some()
@@ -4528,9 +4750,6 @@ fn type_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, message))
 }
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 fn runtime_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::RuntimeError, message))

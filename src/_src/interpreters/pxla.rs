@@ -8,16 +8,13 @@ use jaxlib::pjrt_executable::PjrtLoadedExecutable;
 use num_bigint::BigInt;
 
 use crate::_src::array::Array;
-use crate::_src::core::{AbstractValueRef, CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, AbstractValueRef, CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dispatch::execute_compiled;
 use crate::_src::layout::Layout;
 use crate::_src::mesh::{Mesh, MeshDevice};
 use crate::_src::partition_spec::{KindUpdate, Partition, PartitionInput, PartitionSpec};
 use crate::_src::tree_util::RustTreeTuple;
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 fn type_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, message))

@@ -12,7 +12,10 @@ use jaxlib::pjrt_executable::{
 };
 
 use crate::_src::core::{CoreIrError, CoreIrValue, Jaxpr};
-use crate::_src::interpreters::mlir::lower_jaxpr_to_stablehlo_with_consts;
+use crate::_src::interpreters::mlir::{
+    lower_jaxpr_to_stablehlo_with_consts_for_platform,
+    lowering_platform_for_name,
+};
 
 const MLIR_FORMAT: &[u8] = b"mlir";
 const MAX_COMPILE_DIMENSION: usize = i32::MAX as usize;
@@ -539,6 +542,9 @@ pub fn compile_stablehlo(
     compile_options: &[u8],
 ) -> Result<PjrtLoadedExecutable, CompilerError> {
     validate_stablehlo_text(mlir_text)?;
+    if std::env::var_os("RUST_JAX_DUMP_STABLEHLO").is_some() {
+        eprintln!("--- stablehlo ---\n{mlir_text}\n--- end stablehlo ---");
+    }
     let program = PJRT_Program {
         struct_size: PJRT_PROGRAM_STRUCT_SIZE,
         extension_start: ptr::null_mut(),
@@ -581,7 +587,9 @@ pub fn compile_jaxpr_with_consts(
     consts: &[CoreIrValue],
     compile_options: &[u8],
 ) -> Result<(PjrtLoadedExecutable, Vec<usize>), CompilerError> {
-    let (mlir, remaining_consts) = lower_jaxpr_to_stablehlo_with_consts(module_name, jaxpr, consts)?;
+    let platform = lowering_platform_for_name(&client.platform().unwrap_or_default());
+    let (mlir, remaining_consts) =
+        lower_jaxpr_to_stablehlo_with_consts_for_platform(module_name, jaxpr, consts, platform)?;
     let executable = compile_stablehlo(client, &mlir, compile_options)?;
     Ok((executable, remaining_consts))
 }

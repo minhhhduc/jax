@@ -5,12 +5,9 @@
 
 use num_bigint::BigInt;
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError};
 use crate::_src::state::indexing::{DimIndexerInput, NDIndexer};
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 /// Source `jax.new_ref(init_val)` with eager defaults.
 pub fn array_ref<T>(init_val: T) -> Result<crate::_src::r#ref::Ref<T>, CoreIrError> {

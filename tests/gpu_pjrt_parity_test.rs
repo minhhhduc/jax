@@ -4,6 +4,8 @@
 use jax::_src::array::Array;
 use jax::_src::core::{CoreIrError, CoreIrValue};
 use jax::_src::host_array::{HostArray, HostStorage};
+use jax::_src::api::trace_to_jaxpr;
+use jax::_src::core::{Jaxpr, ShapedArray};
 use jax::_src::lax::lax;
 use jax::numpy::lax_numpy as jnp;
 use jax::{clear_caches, device_put_default, grad, jit, vmap};
@@ -450,5 +452,302 @@ fn gpu_heavy_matmul_and_batched_compute() {
     println!(
         "[heavy_vmap_grad {N}x{N} x30] total={vg_s:.2}s | {:.2} ms/iter",
         (vg_s / 30.0) * 1000.0
+    );
+}
+
+#[test]
+fn gpu_jit_gather_and_scatter() {
+    if !has_plugin() {
+        return;
+    }
+    clear_caches();
+    let gather_fn = jit(|args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
+        let indices = lax::iota(jax::_src::dtypes::DType::Int32, &[3, 1], 0)?;
+        let gathered = lax::gather(
+            &args[0],
+            &indices,
+            lax::GatherDimensionNumbers {
+                offset_dims: vec![],
+                collapsed_slice_dims: vec![0],
+                start_index_map: vec![0],
+                operand_batching_dims: vec![],
+                start_indices_batching_dims: vec![],
+            },
+            &[1],
+            lax::GatherScatterMode::PromiseInBounds,
+        )?;
+        Ok(vec![gathered])
+    });
+    let operand = device_put_default(&HostArray::from_vec_f32(vec![10., 20., 30.])).unwrap();
+    let gathered = gather_fn.call1(&operand).unwrap();
+    gathered.block_until_ready().unwrap();
+    assert_device_platform(&gathered, "gather");
+    assert_close_f32(
+        &gathered.as_f32_vec().unwrap(),
+        &[10.0, 20.0, 30.0],
+        1e-6,
+        "gather",
+    );
+
+    let scatter_fn = jit(|args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
+        let indices = lax::iota(jax::_src::dtypes::DType::Int32, &[3, 1], 0)?;
+        let operand = jnp::subtract(&args[0], &args[0])?;
+        let updates = lax::iota(jax::_src::dtypes::DType::Float32, &[3], 0)?;
+        let scattered = lax::scatter(
+            &operand,
+            &indices,
+            &updates,
+            &lax::ScatterDimensionNumbers {
+                update_window_dims: vec![],
+                inserted_window_dims: vec![0],
+                scatter_dims_to_operand_dims: vec![0],
+                operand_batching_dims: vec![],
+                scatter_indices_batching_dims: vec![],
+            },
+            lax::GatherScatterMode::Clip,
+        )?;
+        Ok(vec![scattered])
+    });
+    let target = device_put_default(&HostArray::from_vec_f32(vec![0., 0., 0.])).unwrap();
+    let scattered = scatter_fn.call1(&target).unwrap();
+    scattered.block_until_ready().unwrap();
+    assert_device_platform(&scattered, "scatter");
+    assert_close_f32(
+        &scattered.as_f32_vec().unwrap(),
+        &[0.0, 1.0, 2.0],
+        1e-6,
+        "scatter",
+    );
+}
+
+fn scalar_f32_aval() -> ShapedArray {
+    ShapedArray::new(
+        Vec::<num_bigint::BigInt>::new(),
+        jax::_src::dtypes::DType::Float32,
+        false,
+    )
+}
+
+fn multiplying_branch(factor: f32) -> Jaxpr {
+    let (jaxpr, _) = trace_to_jaxpr(
+        move |args| {
+            Ok(vec![jnp::multiply(
+                &args[0],
+                &jnp::array_from_f32(&[factor], &[])?,
+            )?])
+        },
+        &[scalar_f32_aval()],
+    )
+    .unwrap();
+    jaxpr
+}
+
+#[test]
+fn gpu_jit_cond_and_while() {
+    if !has_plugin() {
+        return;
+    }
+    clear_caches();
+    let false_jaxpr = multiplying_branch(10.0);
+    let true_jaxpr = multiplying_branch(100.0);
+    let cond_fn = jit(move |args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
+        let pred = jnp::greater(&args[0], &jnp::array_from_f32(&[0.0], &[])?)?;
+        lax::cond_on(
+            &pred,
+            std::slice::from_ref(&args[0]),
+            &[false_jaxpr.clone(), true_jaxpr.clone()],
+        )
+    });
+    for (input, expected) in [(-2.0f32, -20.0f32), (3.0, 300.0)] {
+        let arg = device_put_default(
+            &HostArray::from_vec_f32(vec![input]).reshape(&[]).unwrap(),
+        )
+        .unwrap();
+        let value = cond_fn.call1(&arg).unwrap();
+        value.block_until_ready().unwrap();
+        assert_device_platform(&value, "cond");
+        assert_close_f32(&value.as_f32_vec().unwrap(), &[expected], 1e-6, "cond");
+    }
+
+    let (cond_jaxpr, _) = trace_to_jaxpr(
+        |args| Ok(vec![jnp::less(&args[0], &jnp::array_from_f32(&[100.0], &[])?)?]),
+        &[scalar_f32_aval()],
+    )
+    .unwrap();
+    let (body_jaxpr, _) = trace_to_jaxpr(
+        |args| Ok(vec![jnp::multiply(&args[0], &jnp::array_from_f32(&[2.0], &[])?)?]),
+        &[scalar_f32_aval()],
+    )
+    .unwrap();
+    let while_fn = jit(move |args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
+        lax::while_loop(&cond_jaxpr, &body_jaxpr, 0, 0, std::slice::from_ref(&args[0]))
+    });
+    let start = device_put_default(&HostArray::from_vec_f32(vec![3.0]).reshape(&[]).unwrap()).unwrap();
+    let looped = while_fn.call1(&start).unwrap();
+    looped.block_until_ready().unwrap();
+    assert_device_platform(&looped, "while");
+    assert_close_f32(&looped.as_f32_vec().unwrap(), &[192.0], 1e-6, "while");
+}
+
+#[test]
+fn gpu_jit_take() {
+    if !has_plugin() {
+        return;
+    }
+    clear_caches();
+    let f = jit(|args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
+        Ok(vec![jnp::take(&args[0], &[0, -1, 5], Some(0))?])
+    });
+    let x = device_put_default(
+        &HostArray::from_vec_f32(vec![10., 20., 30.])
+            .reshape(&[3, 1])
+            .unwrap(),
+    )
+    .unwrap();
+    let value = f.call1(&x).unwrap();
+    value.block_until_ready().unwrap();
+    assert_device_platform(&value, "take");
+    let values = value.as_f32_vec().unwrap();
+    assert_eq!(&values[..2], &[10.0, 30.0]);
+    assert!(values[2].is_nan(), "out-of-bounds take should fill with NaN");
+}
+
+#[test]
+fn gpu_jit_cumsum() {
+    if !has_plugin() {
+        return;
+    }
+    clear_caches();
+    let f = jit(|args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
+        Ok(vec![jnp::cumsum(&args[0], Some(0), None)?])
+    });
+    let x = device_put_default(&HostArray::from_vec_f32(vec![1., 2., 3., 4.])).unwrap();
+    let value = f.call1(&x).unwrap();
+    value.block_until_ready().unwrap();
+    assert_device_platform(&value, "cumsum");
+    assert_close_f32(&value.as_f32_vec().unwrap(), &[1., 3., 6., 10.], 1e-6, "cumsum");
+}
+
+#[test]
+fn gpu_jit_nonzero() {
+    if !has_plugin() {
+        return;
+    }
+    clear_caches();
+    let f = jit(|args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
+        let parts = jnp::nonzero(&args[0], Some(4), Some(9))?;
+        Ok(vec![parts[0].clone()])
+    });
+    let x = device_put_default(
+        &HostArray::from_vec_f32(vec![0., 5., 0., 6., 0., 7.])
+            .reshape(&[2, 3])
+            .unwrap(),
+    )
+    .unwrap();
+    let value = f.call1(&x).unwrap();
+    value.block_until_ready().unwrap();
+    assert_device_platform(&value, "nonzero");
+    let host = value.to_host().unwrap();
+    assert_eq!(host.storage(), &HostStorage::I32(vec![0, 1, 1, 9]));
+}
+
+#[test]
+fn gpu_jit_rankdata() {
+    if !has_plugin() {
+        return;
+    }
+    clear_caches();
+    let f = jit(|args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
+        Ok(vec![jax::scipy::stats::rankdata(&args[0], "average", Some(1))?])
+    });
+    let x = device_put_default(
+        &HostArray::from_vec_f32(vec![2., 3., 1., 1., 2., 1.])
+            .reshape(&[3, 2])
+            .unwrap(),
+    )
+    .unwrap();
+    let value = f.call1(&x).unwrap();
+    value.block_until_ready().unwrap();
+    assert_device_platform(&value, "rankdata");
+    assert_close_f32(
+        &value.as_f32_vec().unwrap(),
+        &[1.0, 2.0, 1.5, 1.5, 2.0, 1.0],
+        1e-6,
+        "rankdata",
+    );
+}
+
+#[test]
+fn gpu_jit_mode() {
+    if !has_plugin() {
+        return;
+    }
+    clear_caches();
+    let f = jit(|args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
+        let m = jax::scipy::stats::mode(&args[0], Some(1), "propagate", false).unwrap();
+        Ok(vec![m.mode])
+    });
+    let x = device_put_default(
+        &HostArray::from_vec_i32(vec![2, 3, 1, 1, 2, 1])
+            .reshape(&[3, 2])
+            .unwrap(),
+    )
+    .unwrap();
+    let value = f.call1(&x).unwrap();
+    value.block_until_ready().unwrap();
+    assert_device_platform(&value, "mode");
+    assert_eq!(value.to_host().unwrap().storage(), &HostStorage::I32(vec![2, 1, 1]));
+}
+
+#[test]
+fn gpu_jit_cg() {
+    if !has_plugin() {
+        return;
+    }
+    clear_caches();
+    // Solve [[4,1],[1,3]] x = [1,2] entirely on device through the CG while loop.
+    let f = jit(|args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
+        let matrix = jnp::reshape(&args[0], &[2, 2])?;
+        let rhs = jnp::array_from_f32(&[1., 2.], &[2])?;
+        let (solution, _) = jax::scipy::sparse::linalg::cg(&matrix, &rhs, 1e-5, 0., Some(20)).unwrap();
+        Ok(vec![solution])
+    });
+    let packed = device_put_default(&HostArray::from_vec_f32(vec![4., 1., 1., 3.])).unwrap();
+    let value = f.call1(&packed).unwrap();
+    value.block_until_ready().unwrap();
+    assert_device_platform(&value, "cg");
+    assert_close_f32(
+        &value.as_f32_vec().unwrap(),
+        &[0.090_909_09, 0.636_363_6],
+        1e-5,
+        "cg",
+    );
+}
+
+#[test]
+fn gpu_jit_bicgstab() {
+    if !has_plugin() {
+        return;
+    }
+    clear_caches();
+    // Solve [[4,1,0],[1,3,1],[0,1,2]] x = [1,2,3] through the BiCGSTAB while loop.
+    let f = jit(|args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
+        let matrix = jnp::reshape(&args[0], &[3, 3])?;
+        let rhs = jnp::array_from_f32(&[1., 2., 3.], &[3])?;
+        let (solution, _) = jax::scipy::sparse::linalg::bicgstab(&matrix, &rhs, 1e-6, 0.0, Some(30)).unwrap();
+        Ok(vec![solution])
+    });
+    let packed = device_put_default(&HostArray::from_vec_f32(vec![
+        4., 1., 0., 1., 3., 1., 0., 1., 2.,
+    ]))
+    .unwrap();
+    let value = f.call1(&packed).unwrap();
+    value.block_until_ready().unwrap();
+    assert_device_platform(&value, "bicgstab");
+    assert_close_f32(
+        &value.as_f32_vec().unwrap(),
+        &[0.222_222_2, 0.111_111_1, 1.444_444_5],
+        1e-4,
+        "bicgstab",
     );
 }

@@ -1,6 +1,6 @@
 //! Source translation of `jax/_src/pallas/mosaic/pipeline.py` (slice calculations).
 
-use crate::_src::core::{CoreIrError, CoreIrValue, Jaxpr, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError, CoreIrValue, Jaxpr, SourceError, SourceErrorClass};
 use crate::_src::pallas::core::{BlockDim, BlockSpec, MemorySpace as PallasMemorySpace};
 use crate::_src::pallas::mosaic::core::{
     CoreType, GridDimensionSemantics, MemorySpace, MemorySpaceValue,
@@ -11,9 +11,6 @@ use crate::_src::tpu_info::Tiling;
 
 pub const MODULE_NAME: &str = "pipeline";
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 fn zero_division_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(

@@ -19,13 +19,10 @@ impl TraceScope {
     }
 }
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError, SourceError, SourceErrorClass};
 use crate::_src::dtypes::{DType, DTypeKind, itemsize_bits};
 use crate::_src::pallas::mosaic_gpu::lowering::LoweringSemantics;
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 fn zero_division_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(

@@ -1,29 +1,11 @@
 //! Port of `jax/_src/scipy/cluster/vq.py`.
 
-use std::sync::Arc;
 
-use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
-use crate::_src::dtypes::DType;
-use crate::_src::host_array::{
-    HostArray, HostStorage, Num, num_to_f64, numpy_promote, nums_to_storage, storage_to_nums,
-};
+use crate::_src::core::{value_error, CoreIrError, CoreIrValue};
+use crate::_src::lax::eval::host_shape;
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
-fn host(array: &CoreIrValue) -> Result<&HostArray, CoreIrError> {
-    (&**array as &dyn std::any::Any)
-        .downcast_ref::<HostArray>()
-        .ok_or_else(|| value_error("expected a host array"))
-}
 
-fn to_f64_vec(array: &HostArray) -> Vec<f64> {
-    storage_to_nums(array.storage())
-        .into_iter()
-        .map(num_to_f64)
-        .collect()
-}
 
 #[doc(hidden)]
 pub trait VqOperand: crate::numpy::NumpyOperand {
@@ -88,71 +70,75 @@ fn vq_with_options_core(
     code_book: &CoreIrValue,
     _check_finite: bool,
 ) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
-    let obs_host = host(obs)?;
-    let cb_host = host(code_book)?;
-    if obs_host.shape().len() != cb_host.shape().len() {
+    // Port of `jax/_src/scipy/cluster/vq.py::vq` built from primitives:
+    //   dist = ||obs[:, None] - code_book[None]||, code = argmin(dist, -1), dist_min = min(dist, -1)
+    let obs_shape = host_shape(obs)?;
+    let cb_shape = host_shape(code_book)?;
+    if obs_shape.len() != cb_shape.len() {
         return Err(value_error(
             "Observation and code_book should have the same rank",
         ));
     }
-    let (m, n, k) = match obs_host.shape().len() {
-        1 => (obs_host.shape()[0], 1usize, cb_host.shape()[0]),
-        2 => {
-            if obs_host.shape()[1] != cb_host.shape()[1] {
-                return Err(value_error(format!(
-                    "Observation feature size {} does not match code_book feature size {}",
-                    obs_host.shape()[1],
-                    cb_host.shape()[1]
-                )));
-            }
-            (obs_host.shape()[0], obs_host.shape()[1], cb_host.shape()[0])
-        }
-        _ => return Err(value_error("ndim different than 1 or 2 are not supported")),
-    };
-    if k == 0 {
-        return Err(value_error("code_book must not be empty"));
+    if obs_shape.len() > 2 {
+        return Err(value_error("ndim different than 1 or 2 are not supported"));
     }
-
-    let obs_vals = to_f64_vec(obs_host);
-    let cb_vals = to_f64_vec(cb_host);
-    let mut codes = Vec::with_capacity(m);
-    let mut dists = Vec::with_capacity(m);
-
-    for i in 0..m {
-        let mut best_code = 0i32;
-        let mut best_dist = f64::INFINITY;
-        for c in 0..k {
-            let mut sum_sq = 0.0;
-            for j in 0..n {
-                let diff = obs_vals[i * n + j] - cb_vals[c * n + j];
-                sum_sq += diff * diff;
-            }
-            let dist = sum_sq.sqrt();
-            if dist < best_dist {
-                best_dist = dist;
-                best_code = c as i32;
-            }
-        }
-        codes.push(best_code);
-        dists.push(Num::F(best_dist));
-    }
-
-    let promoted =
-        numpy_promote(obs_host.dtype(), cb_host.dtype()).map_err(|e| value_error(e.to_string()))?;
-    let dist_dtype = if matches!(promoted, DType::Float64) {
-        DType::Float64
+    let (obs, code_book) = promote_inexact_pair(obs, code_book)?;
+    let (obs2, cb2) = if obs_shape.len() == 1 {
+        (
+            crate::_src::numpy::lax_numpy::reshape(&obs, &[-1, 1])?,
+            crate::_src::numpy::lax_numpy::reshape(&code_book, &[-1, 1])?,
+        )
     } else {
-        DType::Float32
+        (obs, code_book)
     };
-    let codes_arr = Arc::new(
-        HostArray::from_storage(vec![m], HostStorage::I32(codes))
-            .expect("vq codes shape matches buffer"),
-    ) as CoreIrValue;
-    let dists_arr = Arc::new(
-        HostArray::from_storage(vec![m], nums_to_storage(&dists, dist_dtype))
-            .expect("vq dists shape matches buffer"),
-    ) as CoreIrValue;
-    Ok((codes_arr, dists_arr))
+    let obs_shape = host_shape(&obs2)?;
+    let cb_shape = host_shape(&cb2)?;
+    if obs_shape[1] != cb_shape[1] {
+        return Err(value_error(format!(
+            "Observation feature size {} does not match code_book feature size {}",
+            obs_shape[1], cb_shape[1]
+        )));
+    }
+    let (m, n) = (obs_shape[0], obs_shape[1]);
+    let k = cb_shape[0];
+    let obs3 = crate::_src::numpy::lax_numpy::reshape(&obs2, &[m as isize, 1, n as isize])?;
+    let cb3 = crate::_src::numpy::lax_numpy::reshape(&cb2, &[1, k as isize, n as isize])?;
+    let diff = crate::_src::numpy::lax_numpy::binary(
+        crate::_src::lax::lax::sub_p(),
+        &crate::_src::numpy::lax_numpy::broadcast_to(&obs3, &[m, k, n])?,
+        &crate::_src::numpy::lax_numpy::broadcast_to(&cb3, &[m, k, n])?,
+    )?;
+    let squared = crate::_src::numpy::lax_numpy::binary(
+        crate::_src::lax::lax::mul_p(),
+        &diff,
+        &diff,
+    )?;
+    let summed = crate::_src::numpy::reductions::sum(&squared, Some(&[-1]), false)?;
+    let dist = crate::_src::numpy::lax_numpy::unary(crate::_src::lax::lax::sqrt_p(), &summed)?;
+    let index_dtype =
+        crate::_src::dtypes::default_int_dtype(&crate::_src::abstract_arrays::dtype_config());
+    let codes = crate::_src::numpy::lax_numpy::argmin(&dist, Some(-1), index_dtype)?;
+    let dist_min = crate::_src::numpy::reductions::min(&dist, Some(&[-1]), false)?;
+    Ok((codes, dist_min))
+}
+
+/// Promote both operands to the common inexact dtype (Python's `promote_dtypes_inexact`).
+fn promote_inexact_pair(
+    lhs: &CoreIrValue,
+    rhs: &CoreIrValue,
+) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
+    let cfg = crate::_src::abstract_arrays::dtype_config();
+    let dt = crate::_src::dtypes::canonicalize_dtype(
+        &cfg,
+        crate::_src::dtypes::to_inexact_dtype(
+            crate::_src::numpy::lax_numpy::value_dtype(lhs)?
+                .max(crate::_src::numpy::lax_numpy::value_dtype(rhs)?),
+        ),
+    );
+    Ok((
+        crate::_src::numpy::lax_numpy::astype(lhs, dt)?,
+        crate::_src::numpy::lax_numpy::astype(rhs, dt)?,
+    ))
 }
 
 /// Normalizes each feature column of row-major `[n_obs, n_features]` by its std dev.

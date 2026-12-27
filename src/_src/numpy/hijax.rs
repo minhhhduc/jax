@@ -2,16 +2,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError, CoreIrValue};
 use crate::_src::dtypes::{DType, DTypeKind};
 
 use super::lax_numpy::host_array;
 
 pub use crate::_src::hijax::HiPrimitiveSpec;
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 /// Methods accepted by the source `SearchSorted` primitive.
 pub const SEARCH_SORTED_METHODS: &[&str] = &["compare_all", "scan", "scan_unrolled", "sort"];

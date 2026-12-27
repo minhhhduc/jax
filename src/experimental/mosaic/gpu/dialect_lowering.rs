@@ -1,7 +1,7 @@
 //! Source translation of `jax/experimental/mosaic/gpu/dialect_lowering.py`
 //! (`LoweringContext::check_collective`).
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError, SourceError, SourceErrorClass};
 use crate::experimental::mosaic::gpu::launch_context::{MemRefTransform, TileTransform};
 use crate::experimental::mosaic::gpu::layouts::{SwizzlingMode, TransformAttr};
 
@@ -34,9 +34,6 @@ impl LoweringContextState {
     }
 }
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 fn zero_division_error() -> CoreIrError {
     CoreIrError::Source(SourceError::new(

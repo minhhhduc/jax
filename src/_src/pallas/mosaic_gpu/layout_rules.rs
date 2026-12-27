@@ -5,13 +5,10 @@
 //! `mgpu_layout_rule`) need the Mosaic GPU dialect and are reported as
 //! provider boundaries.
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError, SourceError, SourceErrorClass};
 use crate::experimental::mosaic::gpu::fragmented_array::Tiling;
 use crate::experimental::mosaic::gpu::layouts::{FragmentedLayout, WarpOrLaneDim};
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 fn not_implemented(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(

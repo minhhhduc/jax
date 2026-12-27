@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, RwLock};
 
-use crate::_src::core::{
+use crate::_src::core::{value_error, 
     AbstractValueRef, CoreIrError, CoreIrValue, Jaxpr, JaxprParams, Primitive, PrimitiveRef,
     ShapedArray, SourceError, SourceErrorClass,
 };
@@ -21,9 +21,6 @@ use crate::_src::state::types::AbstractRef;
 
 use super::core::{Semaphore, BarrierSemaphore};
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 fn overflow_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::OverflowError, message))

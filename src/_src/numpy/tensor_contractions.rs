@@ -15,9 +15,6 @@ fn bind_dot_general(
     rhs: &CoreIrValue,
     dims: &DotDimensionNumbers,
 ) -> Result<CoreIrValue, CoreIrError> {
-    if !is_dynamic_tracer(lhs) && !is_dynamic_tracer(rhs) {
-        return lax::dot_general(lhs, rhs, dims);
-    }
     let pair = |a: &[usize], b: &[usize]| -> CoreIrValue {
         Arc::new(RustTreeTuple(vec![int_tuple(a), int_tuple(b)])) as CoreIrValue
     };

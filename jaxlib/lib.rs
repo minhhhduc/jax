@@ -32,6 +32,7 @@ pub mod mlir;
 pub mod mosaic;
 pub mod pjrt_buffer;
 pub mod pjrt_c_api;
+pub mod ffi_c_api;
 pub mod pjrt_client;
 pub mod pjrt_error;
 pub mod pjrt_event;

@@ -349,6 +349,28 @@ fn eval_lax_primitive(
             require_args(arrays, 1, name)?;
             single(reference::ceil(&arrays[0]).map_err(host_error)?)
         }
+        "round" => {
+            require_args(arrays, 1, name)?;
+            use super::super::host_array::HostStorage;
+            use num_complex::{Complex32, Complex64};
+            let arr = &arrays[0];
+            let storage = match arr.storage() {
+                HostStorage::F32(v) => HostStorage::F32(v.iter().map(|a: &f32| a.round()).collect()),
+                HostStorage::F64(v) => HostStorage::F64(v.iter().map(|a: &f64| a.round()).collect()),
+                HostStorage::C64(v) => HostStorage::C64(
+                    v.iter()
+                        .map(|c| Complex32::new(c.re.round(), c.im.round()))
+                        .collect(),
+                ),
+                HostStorage::C128(v) => HostStorage::C128(
+                    v.iter()
+                        .map(|c| Complex64::new(c.re.round_ties_even(), c.im.round_ties_even()))
+                        .collect(),
+                ),
+                other => other.clone(),
+            };
+            single(HostArray::from_storage(arr.shape().to_vec(), storage).map_err(host_error)?)
+        }
         "is_finite" => {
             require_args(arrays, 1, name)?;
             single(reference::is_finite(&arrays[0]).map_err(host_error)?)
@@ -1101,6 +1123,145 @@ fn eval_lax_primitive(
                     .map(|array| Arc::new(array) as CoreIrValue)
                     .collect(),
             ))
+        }
+        "triangular_solve" => {
+            require_args(arrays, 2, name)?;
+            let lower = params
+                .read()
+                .ok()
+                .and_then(|g| g.get("lower").and_then(|v| (&**v as &dyn std::any::Any).downcast_ref::<bool>().copied()))
+                .unwrap_or(true);
+            let unit_diagonal = params
+                .read()
+                .ok()
+                .and_then(|g| g.get("unit_diagonal").and_then(|v| (&**v as &dyn std::any::Any).downcast_ref::<bool>().copied()))
+                .unwrap_or(false);
+            let transpose_a = params
+                .read()
+                .ok()
+                .and_then(|g| g.get("transpose_a").and_then(|v| (&**v as &dyn std::any::Any).downcast_ref::<bool>().copied()))
+                .unwrap_or(false);
+            let out = crate::scipy::linalg::solve_triangular_host(
+                &arrays[0],
+                &arrays[1],
+                lower,
+                transpose_a,
+                unit_diagonal,
+            )?;
+            single(out)
+        }
+        "cholesky" => {
+            require_args(arrays, 1, name)?;
+            let input = Arc::new(arrays[0].clone()) as CoreIrValue;
+            let lower = params
+                .read()
+                .ok()
+                .and_then(|g| g.get("lower").and_then(|v| (&**v as &dyn std::any::Any).downcast_ref::<bool>().copied()))
+                .unwrap_or(true);
+            let out = crate::scipy::linalg::cholesky_host(&input, lower)?;
+            let out_host = (&*out as &dyn std::any::Any)
+                .downcast_ref::<HostArray>()
+                .cloned()
+                .ok_or_else(|| provider_error("cholesky host eval did not return a host array"))?;
+            single(out_host)
+        }
+        "lu" => {
+            require_args(arrays, 1, name)?;
+            let outputs = crate::scipy::linalg::lu_host(&arrays[0])?;
+            Ok(EvalOutput::Multiple(outputs.into_iter().map(as_value).collect()))
+        }
+        "geqp3" => {
+            require_args(arrays, 2, name)?;
+            let outputs =
+                crate::scipy::linalg::geqp3_host(&arrays[0], &arrays[1])?;
+            Ok(EvalOutput::Multiple(outputs.into_iter().map(as_value).collect()))
+        }
+        "geqrf" => {
+            require_args(arrays, 1, name)?;
+            let outputs = crate::scipy::linalg::geqrf_host(&arrays[0])?;
+            Ok(EvalOutput::Multiple(outputs.into_iter().map(as_value).collect()))
+        }
+        "householder_product" => {
+            require_args(arrays, 2, name)?;
+            let output =
+                crate::scipy::linalg::householder_product_host(&arrays[0], &arrays[1])?;
+            single(output)
+        }
+        "eigh" => {
+            require_args(arrays, 1, name)?;
+            let lower = params
+                .read()
+                .ok()
+                .and_then(|g| {
+                    g.get("lower")
+                        .and_then(|v| (&**v as &dyn std::any::Any).downcast_ref::<bool>().copied())
+                })
+                .unwrap_or(true);
+            let outputs = crate::scipy::linalg::eigh_host(&arrays[0], lower)?;
+            Ok(EvalOutput::Multiple(outputs.into_iter().map(as_value).collect()))
+        }
+        "schur" => {
+            require_args(arrays, 1, name)?;
+            let compute_vectors = params
+                .read()
+                .ok()
+                .and_then(|g| {
+                    g.get("compute_schur_vectors").and_then(|v| {
+                        (&**v as &dyn std::any::Any).downcast_ref::<bool>().copied()
+                    })
+                })
+                .unwrap_or(true);
+            let outputs = crate::scipy::linalg::schur_host(&arrays[0], compute_vectors)?;
+            Ok(EvalOutput::Multiple(outputs.into_iter().map(as_value).collect()))
+        }
+        "svd" => {
+            require_args(arrays, 1, name)?;
+            let get_bool = |key: &str| -> bool {
+                params
+                    .read()
+                    .ok()
+                    .and_then(|g| {
+                        g.get(key).and_then(|v| {
+                            (&**v as &dyn std::any::Any).downcast_ref::<bool>().copied()
+                        })
+                    })
+                    .unwrap_or(true)
+            };
+            let full_matrices = get_bool("full_matrices");
+            let compute_uv = get_bool("compute_uv");
+            let outputs =
+                crate::scipy::linalg::svd_host(&arrays[0], full_matrices, compute_uv)?;
+            Ok(EvalOutput::Multiple(outputs.into_iter().map(as_value).collect()))
+        }
+        "fft" => {
+            require_args(arrays, 1, name)?;
+            let fft_type = params
+                .read()
+                .ok()
+                .and_then(|g| {
+                    g.get("fft_type")
+                        .and_then(|v| (&**v as &dyn std::any::Any).downcast_ref::<String>().cloned())
+                })
+                .ok_or_else(|| provider_error("fft requires fft_type"))?;
+            let fft_type = super::fft::FftType::parse(&fft_type)?;
+            let fft_lengths: Vec<usize> = params
+                .read()
+                .ok()
+                .and_then(|g| {
+                    g.get("fft_length")
+                        .and_then(|v| (&**v as &dyn std::any::Any).downcast_ref::<Vec<i64>>().cloned())
+                })
+                .unwrap_or_default()
+                .into_iter()
+                .map(|v| v as usize)
+                .collect();
+            let input = Arc::new(arrays[0].clone()) as CoreIrValue;
+            let out = super::fft::fft_host_eval(&input, fft_type, &fft_lengths)?;
+            let out_host = (&*out as &dyn std::any::Any)
+                .downcast_ref::<HostArray>()
+                .cloned()
+                .ok_or_else(|| provider_error("fft host eval did not return a host array"))?;
+            single(out_host)
         }
         "reduce_window_sum" | "reduce_window_max" | "reduce_window_min" => {
             require_args(arrays, 1, name)?;

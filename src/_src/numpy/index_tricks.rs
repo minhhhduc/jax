@@ -1,10 +1,7 @@
 //! Port of `jax/_src/numpy/index_tricks.py` (`r_`, `c_`, `mgrid`-style helpers).
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError};
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 /// Concatenate 1-D slices end-to-end (mirrors `jnp.r_[a, b, ...]`).
 pub fn r_concat(slices: &[&[f64]]) -> Vec<f64> {

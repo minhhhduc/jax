@@ -1,10 +1,7 @@
 //! Port of `jax/experimental/sparse/linalg.py` (re-exporting `scipy::sparse::linalg`).
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError};
 use crate::_src::dtypes::DType;
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 /// Source defaults for `lobpcg_standard`.
 #[derive(Debug, Clone, Copy, PartialEq)]

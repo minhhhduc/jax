@@ -1,7 +1,7 @@
 //! Source translation of `jax/_src/pallas/mosaic/primitives.py`
 //! (`BITCAST_PRIMITIVE_NAME` and `repeat_reps`).
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError, SourceError, SourceErrorClass};
 
 pub const BITCAST_PRIMITIVE_NAME: &str = "bitcast";
 
@@ -27,9 +27,6 @@ pub fn repeat_reps(ndim: usize, repeats: usize, axis: isize) -> Result<Vec<usize
 use crate::_src::dtypes::{DType, DTypeKind, itemsize_bits};
 use crate::_src::pallas::mosaic::core::MemorySpace;
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 /// Source `bitcast`: canonicalizes and validates `dim` before tracing.
 pub fn canonicalize_bitcast_dim(ndim: usize, dim: isize) -> Result<usize, CoreIrError> {

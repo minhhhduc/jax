@@ -183,6 +183,9 @@ pub fn any(
     axis: Option<&[isize]>,
     keepdims: bool,
 ) -> Result<CoreIrValue, CoreIrError> {
+    if is_dynamic_tracer(x) {
+        return trace_reduce(x, axis, keepdims, lax::reduce_or);
+    }
     reduce_with(x, axis, keepdims, HostArray::any)
 }
 
@@ -191,6 +194,9 @@ pub fn all(
     axis: Option<&[isize]>,
     keepdims: bool,
 ) -> Result<CoreIrValue, CoreIrError> {
+    if is_dynamic_tracer(x) {
+        return trace_reduce(x, axis, keepdims, lax::reduce_and);
+    }
     reduce_with(x, axis, keepdims, HostArray::all)
 }
 
@@ -200,23 +206,163 @@ fn cumulative(
     dtype: Option<DType>,
     op: crate::_src::host_array::CumulativeOp,
 ) -> Result<CoreIrValue, CoreIrError> {
+    use crate::_src::host_array::{CumulativeOp, HostArray};
+    use crate::_src::lax::lax;
     let source = match axis {
         Some(_) => x.clone(),
         None => ravel(x)?,
     };
+    // Python: an integer/bool operand accumulates in the platform integer (`dtypes.int_`),
+    // i.e. int32 with x64 off and int64 with x64 on; a bool input is not accumulated as bool.
+    let source_dt = value_dtype(&source)?;
+    let dtype = dtype.or_else(|| {
+        (source_dt == DType::Bool).then(|| {
+            crate::_src::dtypes::default_int_dtype(
+                &crate::_src::abstract_arrays::dtype_config(),
+            )
+        })
+    });
     let source = match dtype {
-        Some(target) if target != host_array(&source)?.dtype() => astype(&source, target)?,
+        Some(target) if target != source_dt => astype(&source, target)?,
         _ => source,
     };
-    let rank = host_shape(&source)?.len();
-    let axis = match axis {
+    let in_shape = host_shape(&source)?;
+    let rank = in_shape.len();
+    let axis_index = match axis {
         Some(axis) => canonicalize_axis(axis, rank)?,
         None => 0,
     };
-    let array = host_array(&source)?
-        .cumulative(op, axis)
-        .map_err(|error| shape_error(error.to_string()))?;
-    Ok(std::sync::Arc::new(array) as CoreIrValue)
+    let n = in_shape[axis_index];
+    let rest: usize = in_shape.iter().product::<usize>() / n.max(1);
+    let dtype = value_dtype(&source)?;
+    // Move the scanned axis to the front and view the array as `(n, rest)`.
+    let mut perm: Vec<usize> = vec![axis_index];
+    perm.extend((0..rank).filter(|&dim| dim != axis_index));
+    let moved = lax::transpose(&source, &perm)?;
+    let flat = super::lax_numpy::reshape(&moved, &[n as isize, rest as isize])?;
+    let aval_i = crate::_src::core::ShapedArray::new(
+        Vec::new(),
+        DType::Int32,
+        false,
+    );
+    let aval_acc = crate::_src::core::ShapedArray::new(
+        vec![num_bigint::BigInt::from(rest)],
+        dtype,
+        false,
+    );
+    let aval_out = crate::_src::core::ShapedArray::new(
+        vec![
+            num_bigint::BigInt::from(n),
+            num_bigint::BigInt::from(rest),
+        ],
+        dtype,
+        false,
+    );
+    let aval_flat = crate::_src::core::ShapedArray::new(
+        vec![
+            num_bigint::BigInt::from(n),
+            num_bigint::BigInt::from(rest),
+        ],
+        dtype,
+        false,
+    );
+    let length = n as i64;
+    // `cond`: `i < n`
+    let (cond_jaxpr, _) = crate::_src::api::trace_to_jaxpr(
+        move |args| {
+            let bound: CoreIrValue = std::sync::Arc::new(
+                HostArray::from_vec_i32(vec![length as i32])
+                    .reshape(&[])
+                    .map_err(|error| shape_error(error.to_string()))?,
+            );
+            Ok(vec![super::lax_numpy::binary(lax::lt_p(), &args[0], &bound)?])
+        },
+        &[aval_i.clone(), aval_acc.clone(), aval_out.clone(), aval_flat.clone()],
+    )?;
+    // `body`: acc = acc (+|*) flat[i]; out[i] = acc; return (i + 1, acc, out, flat)
+    let (body_jaxpr, _) = crate::_src::api::trace_to_jaxpr(
+        move |args| {
+            let index = super::lax_numpy::reshape(&args[0], &[1, 1])?;
+            let row = lax::gather(
+                &args[3],
+                &index,
+                lax::GatherDimensionNumbers {
+                    offset_dims: vec![1],
+                    collapsed_slice_dims: vec![0],
+                    start_index_map: vec![0],
+                    operand_batching_dims: Vec::new(),
+                    start_indices_batching_dims: Vec::new(),
+                },
+                &[1, rest],
+                lax::GatherScatterMode::PromiseInBounds,
+            )?;
+            let row = super::lax_numpy::reshape(&row, &[rest as isize])?;
+            let updated = super::lax_numpy::binary(
+                match op {
+                    CumulativeOp::Sum => lax::add_p(),
+                    CumulativeOp::Prod => lax::mul_p(),
+                },
+                &args[1],
+                &row,
+            )?;
+            let next = lax::scatter(
+                &args[2],
+                &index,
+                &super::lax_numpy::reshape(&updated, &[1, rest as isize])?,
+                &lax::ScatterDimensionNumbers {
+                    update_window_dims: vec![1],
+                    inserted_window_dims: vec![0],
+                    scatter_dims_to_operand_dims: vec![0],
+                    operand_batching_dims: Vec::new(),
+                    scatter_indices_batching_dims: Vec::new(),
+                },
+                lax::GatherScatterMode::PromiseInBounds,
+            )?;
+            let one: CoreIrValue = std::sync::Arc::new(
+                HostArray::from_vec_i32(vec![1])
+                    .reshape(&[])
+                    .map_err(|error| shape_error(error.to_string()))?,
+            );
+            let counter = super::lax_numpy::binary(lax::add_p(), &args[0], &one)?;
+            Ok(vec![
+                counter,
+                updated,
+                next,
+                CoreIrValue::clone(&args[3]),
+            ])
+        },
+        &[aval_i, aval_acc.clone(), aval_out.clone(), aval_flat],
+    )?;
+    let initial_counter: CoreIrValue = std::sync::Arc::new(
+        HostArray::from_vec_i32(vec![0])
+            .reshape(&[])
+            .map_err(|error| shape_error(error.to_string()))?,
+    );
+    // The scan identity: 0 for a sum, 1 for a product.
+    let initial_acc = match op {
+        CumulativeOp::Sum => super::array_creation::zeros(&[rest], dtype)?,
+        CumulativeOp::Prod => super::array_creation::ones(&[rest], dtype)?,
+    };
+    let initial_out = super::array_creation::zeros(&[n, rest], dtype)?;
+    let outs = lax::while_loop(
+        &cond_jaxpr,
+        &body_jaxpr,
+        0,
+        0,
+        &[initial_counter, initial_acc, initial_out, flat],
+    )?;
+    let scanned = outs
+        .into_iter()
+        .nth(2)
+        .ok_or_else(|| crate::_src::core::value_error("cumulative scan lost its output"))?;
+    let mut scanned_shape: Vec<isize> = perm.iter().map(|&dim| in_shape[dim] as isize).collect();
+    scanned_shape[0] = n as isize;
+    let reshaped = super::lax_numpy::reshape(&scanned, &scanned_shape)?;
+    let mut inverse = vec![0usize; rank];
+    for (position, &dim) in perm.iter().enumerate() {
+        inverse[dim] = position;
+    }
+    lax::transpose(&reshaped, &inverse)
 }
 
 pub fn cumsum(

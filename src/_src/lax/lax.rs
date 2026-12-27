@@ -250,6 +250,7 @@ make_getter!(sqrt_p, SQRT_P, "sqrt", &[NUM], ResultKind::Input, true);
 make_getter!(cbrt_p, CBRT_P, "cbrt", &[NUM], ResultKind::Input, true);
 make_getter!(floor_p, FLOOR_P, "floor", &[NUM], ResultKind::Input, true);
 make_getter!(ceil_p, CEIL_P, "ceil", &[NUM], ResultKind::Input, true);
+make_getter!(round_p, ROUND_P, "round", &[NUM], ResultKind::Input, true);
 make_getter!(
     is_finite_p,
     IS_FINITE_P,
@@ -495,23 +496,25 @@ pub fn select_p() -> &'static PrimitiveRef {
         utils::register_standard_abstract_eval(
             &primitive,
             "select_n",
+            // `select(pred, x, y)` broadcasts like `where`: the result shape is the broadcast
+            // of the predicate and the cases, not the shape of the first case.
+            |avals| utils::broadcasting_shape_rule("select_n", avals),
             |avals| {
-                let first = avals[1].comparison().ok_or_else(|| {
-                    SourceError::new(
-                        super::super::core::SourceErrorClass::TypeError,
-                        "select requires shaped avals",
-                    )
-                })?;
-                Ok(first.shape)
-            },
-            |avals| {
-                let first = avals[1].comparison().ok_or_else(|| {
-                    SourceError::new(
-                        super::super::core::SourceErrorClass::TypeError,
-                        "select requires shaped avals",
-                    )
-                })?;
-                Ok(first.dtype)
+                // The cases promote like `np.where`; a weak literal 0 does not narrow the result.
+                let mut dtype: Option<super::super::dtypes::DType> = None;
+                for aval in &avals[1..] {
+                    let comparison = aval.comparison().ok_or_else(|| {
+                        SourceError::new(
+                            super::super::core::SourceErrorClass::TypeError,
+                            "select requires shaped avals",
+                        )
+                    })?;
+                    dtype = Some(match dtype {
+                        None => comparison.dtype,
+                        Some(previous) => previous.max(comparison.dtype),
+                    });
+                }
+                Ok(dtype.expect("select has at least one case"))
             },
         );
         PrimitiveRef::new(primitive)
@@ -1940,7 +1943,7 @@ fn bind_reduce_op(
     operand: &super::super::core::CoreIrValue,
     axes: &[usize],
 ) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
-    bind_host(
+    crate::_src::numpy::lax_numpy::apply(
         primitive,
         std::slice::from_ref(operand),
         host_params(vec![("axes", usizes(axes))]),
@@ -1953,6 +1956,22 @@ pub fn reduce_sum(
     axes: &[usize],
 ) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
     bind_reduce_op(reduce_sum_p(), operand, axes)
+}
+
+/// `lax.reduce_or`.
+pub fn reduce_or(
+    operand: &super::super::core::CoreIrValue,
+    axes: &[usize],
+) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
+    bind_reduce_op(reduce_or_p(), operand, axes)
+}
+
+/// `lax.reduce_and`.
+pub fn reduce_and(
+    operand: &super::super::core::CoreIrValue,
+    axes: &[usize],
+) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
+    bind_reduce_op(reduce_and_p(), operand, axes)
 }
 
 /// `lax.reduce_max`.
@@ -2028,7 +2047,7 @@ pub fn empty(
     shape: &[usize],
     dtype: DType,
 ) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
-    bind_host(
+    crate::_src::numpy::lax_numpy::apply(
         empty_p(),
         &[],
         host_params(vec![
@@ -2320,28 +2339,12 @@ fn signed(values: &[isize]) -> super::super::core::CoreIrValue {
     )) as super::super::core::CoreIrValue
 }
 
-fn bind_host(
-    primitive: &'static PrimitiveRef,
-    args: &[super::super::core::CoreIrValue],
-    params: super::super::core::JaxprParams,
-) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
-    let mut out = super::eval::eval_primitive_host(primitive, args, params)?;
-    if out.len() != 1 {
-        return Err(super::super::core::CoreIrError::Source(
-            super::super::core::SourceError::new(
-                super::super::core::SourceErrorClass::ValueError,
-                "lax primitive returned multiple results",
-            ),
-        ));
-    }
-    Ok(out.pop().expect("one result"))
-}
 
 macro_rules! lax_unary {
     ($($name:ident => $prim:ident),* $(,)?) => {
         $(
             pub fn $name(operand: &super::super::core::CoreIrValue) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
-                bind_host($prim(), std::slice::from_ref(operand), super::super::core::JaxprParams::default())
+                crate::_src::numpy::lax_numpy::apply($prim(), std::slice::from_ref(operand), super::super::core::JaxprParams::default())
             }
         )*
     };
@@ -2351,7 +2354,7 @@ macro_rules! lax_binary {
     ($($name:ident => $prim:ident),* $(,)?) => {
         $(
             pub fn $name(lhs: &super::super::core::CoreIrValue, rhs: &super::super::core::CoreIrValue) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
-                bind_host($prim(), &[lhs.clone(), rhs.clone()], super::super::core::JaxprParams::default())
+                crate::_src::numpy::lax_numpy::apply($prim(), &[lhs.clone(), rhs.clone()], super::super::core::JaxprParams::default())
             }
         )*
     };
@@ -2373,6 +2376,7 @@ lax_unary!(
     cbrt => cbrt_p,
     floor => floor_p,
     ceil => ceil_p,
+    round => round_p,
     sin => sin_p,
     cos => cos_p,
     tan => tan_p,
@@ -2463,7 +2467,7 @@ pub fn complex(
     x: &super::super::core::CoreIrValue,
     y: &super::super::core::CoreIrValue,
 ) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
-    bind_host(
+    crate::_src::numpy::lax_numpy::apply(
         complex_p(),
         &[x.clone(), y.clone()],
         super::super::core::JaxprParams::default(),
@@ -2475,7 +2479,7 @@ pub fn convert_element_type(
     operand: &super::super::core::CoreIrValue,
     new_dtype: DType,
 ) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
-    bind_host(
+    crate::_src::numpy::lax_numpy::apply(
         convert_element_type_p(),
         std::slice::from_ref(operand),
         host_params(vec![(
@@ -2490,7 +2494,7 @@ pub fn reshape(
     operand: &super::super::core::CoreIrValue,
     new_sizes: &[isize],
 ) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
-    bind_host(
+    crate::_src::numpy::lax_numpy::apply(
         reshape_p(),
         std::slice::from_ref(operand),
         host_params(vec![("new_sizes", signed(new_sizes))]),
@@ -2502,7 +2506,7 @@ pub fn transpose(
     operand: &super::super::core::CoreIrValue,
     permutation: &[usize],
 ) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
-    bind_host(
+    crate::_src::numpy::lax_numpy::apply(
         transpose_p(),
         std::slice::from_ref(operand),
         host_params(vec![("permutation", usizes(permutation))]),
@@ -2515,7 +2519,7 @@ pub fn broadcast_in_dim(
     shape: &[usize],
     broadcast_dimensions: &[usize],
 ) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
-    bind_host(
+    crate::_src::numpy::lax_numpy::apply(
         broadcast_in_dim_p(),
         std::slice::from_ref(operand),
         host_params(vec![
@@ -2530,7 +2534,7 @@ pub fn concatenate(
     operands: &[super::super::core::CoreIrValue],
     dimension: usize,
 ) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
-    bind_host(
+    crate::_src::numpy::lax_numpy::apply(
         concatenate_p(),
         operands,
         host_params(vec![(
@@ -2545,7 +2549,7 @@ pub fn squeeze(
     operand: &super::super::core::CoreIrValue,
     dimensions: &[usize],
 ) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
-    bind_host(
+    crate::_src::numpy::lax_numpy::apply(
         squeeze_p(),
         std::slice::from_ref(operand),
         host_params(vec![("dimensions", usizes(dimensions))]),
@@ -2558,9 +2562,16 @@ pub fn clamp(
     operand: &super::super::core::CoreIrValue,
     max: &super::super::core::CoreIrValue,
 ) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
-    bind_host(
+    // Python's `clamp_p` promotes min/operand/max (weak literals included) and every operand
+    // ends up in the result dtype, so a bool operand with float bounds becomes float.
+    let (minimum, converted) = crate::_src::numpy::lax_numpy::promote_binary_args(min, operand)?;
+    let (converted, maximum) = crate::_src::numpy::lax_numpy::promote_binary_args(&converted, max)?;
+    let target = crate::_src::numpy::lax_numpy::value_dtype(&converted)?;
+    let minimum = crate::_src::numpy::lax_numpy::astype(&minimum, target)?;
+    let maximum = crate::_src::numpy::lax_numpy::astype(&maximum, target)?;
+    crate::_src::numpy::lax_numpy::apply(
         clamp_p(),
-        &[min.clone(), operand.clone(), max.clone()],
+        &[minimum, converted, maximum],
         super::super::core::JaxprParams::default(),
     )
 }
@@ -2571,7 +2582,7 @@ pub fn select(
     on_true: &super::super::core::CoreIrValue,
     on_false: &super::super::core::CoreIrValue,
 ) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
-    bind_host(
+    crate::_src::numpy::lax_numpy::apply(
         select_p(),
         &[pred.clone(), on_false.clone(), on_true.clone()],
         super::super::core::JaxprParams::default(),
@@ -2592,7 +2603,7 @@ pub fn slice(
     if let Some(strides) = strides {
         entries.push(("strides", usizes(strides)));
     }
-    bind_host(
+    crate::_src::numpy::lax_numpy::apply(
         slice_p(),
         std::slice::from_ref(operand),
         host_params(entries),
@@ -2604,7 +2615,7 @@ pub fn rev(
     operand: &super::super::core::CoreIrValue,
     dimensions: &[usize],
 ) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
-    bind_host(
+    crate::_src::numpy::lax_numpy::apply(
         rev_p(),
         std::slice::from_ref(operand),
         host_params(vec![("dimensions", usizes(dimensions))]),
@@ -2896,13 +2907,16 @@ fn dimension_numbers_value(dims: &DotDimensionNumbers) -> super::super::core::Co
     ])) as super::super::core::CoreIrValue
 }
 
+/// Shape + dtype of any operand kind (host array, device array or tracer) for shape rules
+/// that run before binding (e.g. `dot_general`).
 fn host_aval(
     value: &super::super::core::CoreIrValue,
 ) -> Result<AbstractValueRef, super::super::core::CoreIrError> {
-    let array = super::eval::value_as_host_array(value)?;
+    let shape = super::eval::host_shape(value)?;
+    let dtype = crate::_src::numpy::lax_numpy::value_dtype(value)?;
     Ok(AbstractValueRef::new(super::super::core::ShapedArray::new(
-        array.shape().iter().map(|dim| BigInt::from(*dim)).collect(),
-        array.dtype(),
+        shape.iter().map(|dim| BigInt::from(*dim)).collect(),
+        dtype,
         false,
     )))
 }
@@ -2923,7 +2937,7 @@ pub fn dot_general(
     let rhs_aval = host_aval(rhs)?;
     dot_general_abstract_eval(&[&lhs_aval, &rhs_aval], &params)
         .map_err(super::super::core::CoreIrError::Source)?;
-    bind_host(dot_general_p(), &[lhs.clone(), rhs.clone()], params)
+    crate::_src::numpy::lax_numpy::apply(dot_general_p(), &[lhs.clone(), rhs.clone()], params)
 }
 
 /// `lax.dot` with the source's default dimension numbers for simple products.
@@ -2980,7 +2994,7 @@ pub fn pad(
             })
             .collect(),
     )) as super::super::core::CoreIrValue;
-    bind_host(
+    crate::_src::numpy::lax_numpy::apply(
         pad_p(),
         &[operand.clone(), padding_value.clone()],
         host_params(vec![("padding_config", config)]),
@@ -2993,7 +3007,7 @@ pub fn iota(
     shape: &[usize],
     dimension: usize,
 ) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
-    bind_host(
+    crate::_src::numpy::lax_numpy::apply(
         iota_p(),
         &[],
         host_params(vec![
@@ -3122,7 +3136,7 @@ pub fn argmax(
     let operand_aval = host_aval(operand)?;
     argminmax_abstract_eval(&[&operand_aval], &params, "argmax")
         .map_err(super::super::core::CoreIrError::Source)?;
-    bind_host(argmax_p(), std::slice::from_ref(operand), params)
+    crate::_src::numpy::lax_numpy::apply(argmax_p(), std::slice::from_ref(operand), params)
 }
 
 /// `lax.argmin`.
@@ -3138,7 +3152,7 @@ pub fn argmin(
     let operand_aval = host_aval(operand)?;
     argminmax_abstract_eval(&[&operand_aval], &params, "argmin")
         .map_err(super::super::core::CoreIrError::Source)?;
-    bind_host(argmin_p(), std::slice::from_ref(operand), params)
+    crate::_src::numpy::lax_numpy::apply(argmin_p(), std::slice::from_ref(operand), params)
 }
 
 // ---------------------------------------------------------------------------
@@ -3339,7 +3353,7 @@ pub fn gather(
             Arc::new(mode.as_str().to_owned()) as super::super::core::CoreIrValue,
         ),
     ]);
-    bind_host(
+    crate::_src::numpy::lax_numpy::apply(
         gather_p(),
         &[operand.clone(), start_indices.clone()],
         params,
@@ -3533,7 +3547,7 @@ fn scatter_apply(
             Arc::new(mode.as_str().to_owned()) as super::super::core::CoreIrValue,
         ),
     ]);
-    bind_host(
+    crate::_src::numpy::lax_numpy::apply(
         scatter_p(),
         &[operand.clone(), scatter_indices.clone(), updates.clone()],
         params,
@@ -3745,7 +3759,37 @@ pub fn cond(
     operands: &[super::super::core::CoreIrValue],
     branches: &[super::super::core::Jaxpr],
 ) -> Result<Vec<super::super::core::CoreIrValue>, super::super::core::CoreIrError> {
+    if branches.is_empty() {
+        return Err(super::super::core::CoreIrError::Source(SourceError::new(
+            super::super::core::SourceErrorClass::ValueError,
+            "cond requires at least one branch",
+        )));
+    }
+    let index_value: super::super::core::CoreIrValue =
+        Arc::new(crate::_src::host_array::HostArray::from_vec_i32(vec![
+            index as i32,
+        ])) as super::super::core::CoreIrValue;
+    cond_on(&index_value, operands, branches)
+}
+
+/// `cond_p` bound to a runtime branch index (Python converts the predicate to int32 before
+/// binding, so `asarray(pred).astype(int32)` is the general entry point).
+pub fn cond_on(
+    index: &super::super::core::CoreIrValue,
+    operands: &[super::super::core::CoreIrValue],
+    branches: &[super::super::core::Jaxpr],
+) -> Result<Vec<super::super::core::CoreIrValue>, super::super::core::CoreIrError> {
     use super::super::core::CoreIrError;
+    if branches.is_empty() {
+        return Err(CoreIrError::Source(SourceError::new(
+            super::super::core::SourceErrorClass::ValueError,
+            "cond requires at least one branch",
+        )));
+    }
+    let index_value = crate::_src::numpy::lax_numpy::astype(
+        index,
+        super::super::dtypes::DType::Int32,
+    )?;
     let items: Vec<super::super::tree_util::RustTreeValue> = branches
         .iter()
         .map(|jaxpr| Arc::new(jaxpr.clone()) as super::super::tree_util::RustTreeValue)
@@ -3754,23 +3798,18 @@ pub fn cond(
         "branches",
         Arc::new(super::super::tree_util::RustTreeList(items)) as super::super::core::CoreIrValue,
     )]);
-    let index_value: super::super::core::CoreIrValue =
-        Arc::new(crate::_src::host_array::HostArray::from_vec_i32(vec![
-            index as i32,
-        ])) as super::super::core::CoreIrValue;
     let mut args = Vec::with_capacity(operands.len() + 1);
     args.push(index_value);
     args.extend(operands.iter().cloned());
-    if branches.is_empty() {
-        return Err(CoreIrError::Source(SourceError::new(
+    super::eval::eval_primitive_host(cond_p(), &args, params).map_err(|error| match error {
+        CoreIrError::Source(_) => error,
+        other => CoreIrError::Source(SourceError::new(
             super::super::core::SourceErrorClass::ValueError,
-            "cond requires at least one branch",
-        )));
-    }
-    super::eval::eval_primitive_host(cond_p(), &args, params)
+            other.to_string(),
+        )),
+    })
 }
 
-/// Source `while_p` (cond/body jaxprs with `cond_nconsts`/`body_nconsts`).
 pub fn while_loop(
     cond_jaxpr: &super::super::core::Jaxpr,
     body_jaxpr: &super::super::core::Jaxpr,
@@ -3864,11 +3903,13 @@ fn configure_variadic_abstract_eval(
     primitive.def_abstract_eval(std::sync::Arc::new(
         move |args: &[CoreIrValue], params: &super::super::core::JaxprParams| {
             let outs = rule(args, params).map_err(super::super::core::CoreIrError::Source)?;
-            let items: Vec<super::super::tree_util::RustTreeValue> = outs
+            // Multi-result primitives hand their avals back as a `JaxprTuple` of avals, which is
+            // what `unpack_multi_avals` accepts inside a trace.
+            let items: Vec<CoreIrValue> = outs
                 .into_iter()
-                .map(|aval| std::sync::Arc::new(aval) as super::super::tree_util::RustTreeValue)
+                .map(|aval| std::sync::Arc::new(aval) as CoreIrValue)
                 .collect();
-            Ok(std::sync::Arc::new(RustTreeTuple(items)) as CoreIrValue)
+            Ok(std::sync::Arc::new(super::super::core::JaxprTuple::new(items)) as CoreIrValue)
         },
     ));
 }
@@ -3911,7 +3952,7 @@ pub fn reduce_window(
     let mut args = Vec::with_capacity(operands.len() + init_values.len());
     args.extend(operands.iter().cloned());
     args.extend(init_values.iter().cloned());
-    bind_host(reduce_window_p(), &args, params)
+    crate::_src::numpy::lax_numpy::apply(reduce_window_p(), &args, params)
 }
 
 /// Source `reduce_window_p`.
@@ -3983,7 +4024,7 @@ pub fn conv_general_dilated(
                 as super::super::core::CoreIrValue,
         ),
     ]);
-    bind_host(
+    crate::_src::numpy::lax_numpy::apply(
         conv_general_dilated_p(),
         &[lhs.clone(), rhs.clone()],
         params,

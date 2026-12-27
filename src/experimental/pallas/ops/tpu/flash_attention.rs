@@ -1,7 +1,7 @@
 //! Source translation of `jax/experimental/pallas/ops/tpu/flash_attention.py`
 //! (constants and `BlockSizes` validation).
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError, SourceError, SourceErrorClass};
 
 pub const KERNEL_NAME: &str = "flash_attention";
 pub const DEFAULT_MASK_VALUE: f32 = -0.7 * f32::MAX;
@@ -264,6 +264,3 @@ pub fn below_or_on_diag(r: usize, r_blk_size: usize, c: usize, c_blk_size: usize
     (r + 1) * r_blk_size - 1 > c * c_blk_size
 }
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}

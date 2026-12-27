@@ -1,10 +1,7 @@
 //! Port of `jax/_src/numpy/error.py` (error checking category validation).
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError};
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 /// Supported runtime error-checking categories (`"nan"`, `"divide"`, `"oob"`).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

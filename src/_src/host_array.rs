@@ -1086,6 +1086,28 @@ impl HostStorage {
     }
 }
 
+
+/// XLA's integer `pow`: the exponent is taken modulo 64 and the magnitude is raised with
+/// wrapping arithmetic, with the sign following the (masked) exponent's parity. `0 ** 0` is 1
+/// and other zero bases stay 0 — this matches the values Python JAX produces for `jnp.power`
+/// on integer dtypes (including negative exponents, which are not errors there).
+fn xla_int_power(base: i128, exponent: i128) -> i128 {
+    if base == 0 {
+        return if exponent == 0 { 1 } else { 0 };
+    }
+    let power = (exponent as u128) & 63;
+    let magnitude = base.unsigned_abs();
+    let mut result: u128 = 1;
+    for _ in 0..power {
+        result = result.wrapping_mul(magnitude);
+    }
+    if base < 0 && (power & 1) == 1 {
+        -(result as i128)
+    } else {
+        result as i128
+    }
+}
+
 /// Binary operations implemented by the host-array layer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BinOp {
@@ -1246,19 +1268,6 @@ fn py_remainder(left: i128, right: i128) -> i128 {
     left - right * py_floor_div(left, right)
 }
 
-fn wrapping_pow(mut base: u128, mut exponent: u128) -> u128 {
-    let mut result: u128 = 1;
-    while exponent > 0 {
-        if exponent & 1 == 1 {
-            result = result.wrapping_mul(base);
-        }
-        exponent >>= 1;
-        if exponent > 0 {
-            base = base.wrapping_mul(base);
-        }
-    }
-    result
-}
 
 fn bits_to_int(bits: &HostStorage) -> Vec<u128> {
     match bits {
@@ -1275,19 +1284,6 @@ fn bits_to_int(bits: &HostStorage) -> Vec<u128> {
     }
 }
 
-fn wrapping_pow_i64(mut base: i64, mut exponent: u64) -> i64 {
-    let mut result: i64 = 1;
-    while exponent > 0 {
-        if exponent & 1 == 1 {
-            result = result.wrapping_mul(base);
-        }
-        exponent >>= 1;
-        if exponent > 0 {
-            base = base.wrapping_mul(base);
-        }
-    }
-    result
-}
 
 fn binary_ints(
     left: &HostStorage,
@@ -1309,41 +1305,34 @@ fn binary_ints(
                 BinOp::BitwiseAnd => a & b,
                 BinOp::BitwiseOr => a | b,
                 BinOp::BitwiseXor => a ^ b,
+                // XLA: integer division by zero is all-ones, floored one further -> -2.
                 BinOp::FloorDivide => {
                     if b == 0 {
-                        return Err(HostArrayError::Message(
-                            "integer division or modulo by zero".to_owned(),
-                        ));
-                    }
-                    let q = a.wrapping_div(b);
-                    let r = a.wrapping_rem(b);
-                    if r != 0 && ((r < 0) != (b < 0)) {
-                        q.wrapping_sub(1)
+                        b.wrapping_sub(2)
                     } else {
-                        q
+                        let q = a.wrapping_div(b);
+                        let r = a.wrapping_rem(b);
+                        if r != 0 && ((r < 0) != (b < 0)) {
+                            q.wrapping_sub(1)
+                        } else {
+                            q
+                        }
                     }
                 }
+                // XLA: remainder with a zero divisor is zero.
                 BinOp::Remainder => {
                     if b == 0 {
-                        return Err(HostArrayError::Message(
-                            "integer division or modulo by zero".to_owned(),
-                        ));
-                    }
-                    let r = a.wrapping_rem(b);
-                    if r != 0 && ((r < 0) != (b < 0)) {
-                        r.wrapping_add(b)
+                        b
                     } else {
-                        r
+                        let r = a.wrapping_rem(b);
+                        if r != 0 && ((r < 0) != (b < 0)) {
+                            r.wrapping_add(b)
+                        } else {
+                            r
+                        }
                     }
                 }
-                BinOp::Power => {
-                    if b < 0 {
-                        return Err(HostArrayError::Message(
-                            "Integers to negative integer powers are not allowed.".to_owned(),
-                        ));
-                    }
-                    wrapping_pow_i64(a, b as u64)
-                }
+                BinOp::Power => xla_int_power(a as i128, b as i128) as i64,
                 other => {
                     return Err(HostArrayError::UnsupportedOperation {
                         operation: other.name(),
@@ -1369,41 +1358,34 @@ fn binary_ints(
                 BinOp::BitwiseAnd => a & b,
                 BinOp::BitwiseOr => a | b,
                 BinOp::BitwiseXor => a ^ b,
+                // XLA: integer division by zero is all-ones, floored one further -> -2.
                 BinOp::FloorDivide => {
                     if b == 0 {
-                        return Err(HostArrayError::Message(
-                            "integer division or modulo by zero".to_owned(),
-                        ));
-                    }
-                    let q = a.wrapping_div(b);
-                    let r = a.wrapping_rem(b);
-                    if r != 0 && ((r < 0) != (b < 0)) {
-                        q.wrapping_sub(1)
+                        b.wrapping_sub(2)
                     } else {
-                        q
+                        let q = a.wrapping_div(b);
+                        let r = a.wrapping_rem(b);
+                        if r != 0 && ((r < 0) != (b < 0)) {
+                            q.wrapping_sub(1)
+                        } else {
+                            q
+                        }
                     }
                 }
+                // XLA: remainder with a zero divisor is zero.
                 BinOp::Remainder => {
                     if b == 0 {
-                        return Err(HostArrayError::Message(
-                            "integer division or modulo by zero".to_owned(),
-                        ));
-                    }
-                    let r = a.wrapping_rem(b);
-                    if r != 0 && ((r < 0) != (b < 0)) {
-                        r.wrapping_add(b)
+                        b
                     } else {
-                        r
+                        let r = a.wrapping_rem(b);
+                        if r != 0 && ((r < 0) != (b < 0)) {
+                            r.wrapping_add(b)
+                        } else {
+                            r
+                        }
                     }
                 }
-                BinOp::Power => {
-                    if b < 0 {
-                        return Err(HostArrayError::Message(
-                            "Integers to negative integer powers are not allowed.".to_owned(),
-                        ));
-                    }
-                    a.wrapping_pow(b as u32)
-                }
+                BinOp::Power => xla_int_power(a as i128, b as i128) as i32,
                 other => {
                     return Err(HostArrayError::UnsupportedOperation {
                         operation: other.name(),
@@ -1459,11 +1441,10 @@ fn binary_ints(
             BinOp::BitwiseXor => left ^ right,
             BinOp::FloorDivide => {
                 if *right == 0 {
-                    return Err(HostArrayError::Message(
-                        "integer division or modulo by zero".to_owned(),
-                    ));
-                }
-                if signed {
+                    // XLA defines integer division by zero as all-ones (-1) and floors it one
+                    // further, so `jnp.floor_divide(x, 0)` is -2 for signed and max-1 for unsigned.
+                    modulus.wrapping_sub(2)
+                } else if signed {
                     py_floor_div(left_signed, right_signed) as u128
                 } else {
                     left / right
@@ -1471,24 +1452,15 @@ fn binary_ints(
             }
             BinOp::Remainder => {
                 if *right == 0 {
-                    return Err(HostArrayError::Message(
-                        "integer division or modulo by zero".to_owned(),
-                    ));
-                }
-                if signed {
+                    // XLA's remainder with a zero divisor is zero (`jnp.remainder(x, 0)`).
+                    0
+                } else if signed {
                     py_remainder(left_signed, right_signed) as u128
                 } else {
                     left % right
                 }
             }
-            BinOp::Power => {
-                if signed && right_signed < 0 {
-                    return Err(HostArrayError::Message(
-                        "Integers to negative integer powers are not allowed.".to_owned(),
-                    ));
-                }
-                wrapping_pow(*left, *right)
-            }
+            BinOp::Power => xla_int_power(*left as i128, *right as i128) as u128,
             other => {
                 return Err(HostArrayError::UnsupportedOperation {
                     operation: other.name(),
@@ -3929,16 +3901,9 @@ impl HostArray {
                 ))
             }
             (HostStorage::F32(lv), HostStorage::F32(rv)) if dtype == DType::Float32 => {
-                let ma = faer::Mat::from_fn(left_rows, left_cols, |r, c| lv[r * left_cols + c]);
-                let mb = faer::Mat::from_fn(left_cols, right_cols, |r, c| rv[r * right_cols + c]);
-                let mc = &ma * &mb;
-                let mut out = Vec::with_capacity(left_rows * right_cols);
-                for r in 0..left_rows {
-                    for c in 0..right_cols {
-                        out.push(mc[(r, c)]);
-                    }
-                }
-                HostStorage::F32(out)
+                HostStorage::F32(crate::_src::linalg_adapter::matmul_f32(
+                    lv, left_rows, left_cols, rv, right_cols,
+                ))
             }
             _ => {
                 let left_values = storage_to_nums(left.storage());

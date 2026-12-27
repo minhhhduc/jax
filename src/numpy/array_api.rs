@@ -399,9 +399,14 @@ fn unary_result(
     operation: fn(&CoreIrValue) -> Result<CoreIrValue, CoreIrError>,
     inexact: bool,
 ) -> Result<Array, CoreIrError> {
+    // Python promotes per operand dtype (`to_inexact_dtype`: int8/16/32 -> f32,
+    // int64/uint64 -> f64), not to the default float dtype; using the latter made
+    // `exp(int8)` return f64 once x64 was enabled.
     let a = if inexact && !crate::_src::dtypes::is_inexact(a.dtype()) {
-        a.cast(crate::_src::dtypes::default_float_dtype(
-            &crate::_src::abstract_arrays::dtype_config(),
+        let cfg = crate::_src::abstract_arrays::dtype_config();
+        a.cast(crate::_src::dtypes::canonicalize_dtype(
+            &cfg,
+            crate::_src::dtypes::to_inexact_dtype(a.dtype()),
         ))?
     } else {
         a.clone()
@@ -871,6 +876,32 @@ pub fn trapezoid<A: NumpyOperand + ?Sized>(y: &A, x: Option<&A>, dx: f32) -> A::
     })())
 }
 
+/// Index dtype Python uses when the caller does not name one: `dtypes.int_`
+/// (int32 with x64 off, int64 with x64 on).
+fn default_index_dtype() -> DType {
+    crate::_src::dtypes::default_int_dtype(&crate::_src::abstract_arrays::dtype_config())
+}
+
+pub fn argmax<A: NumpyOperand + ?Sized>(
+    a: &A,
+    axis: Option<isize>,
+    index_dtype: Option<DType>,
+) -> A::Output {
+    A::finish(a.core_value().and_then(|v| {
+        core::argmax(&v, axis, index_dtype.unwrap_or_else(default_index_dtype))
+    }))
+}
+
+pub fn argmin<A: NumpyOperand + ?Sized>(
+    a: &A,
+    axis: Option<isize>,
+    index_dtype: Option<DType>,
+) -> A::Output {
+    A::finish(a.core_value().and_then(|v| {
+        core::argmin(&v, axis, index_dtype.unwrap_or_else(default_index_dtype))
+    }))
+}
+
 op_with_args!(
     squeeze(axis: Option<&[isize]>) => core,
     expand_dims(axis: isize) => core,
@@ -882,8 +913,6 @@ op_with_args!(
     tril(k: isize) => core,
     diag(k: isize) => core,
     diagflat(k: isize) => core,
-    argmax(axis: Option<isize>, index_dtype: DType) => core,
-    argmin(axis: Option<isize>, index_dtype: DType) => core,
     round(decimals: i32) => core,
     around(decimals: i32) => core,
     angle(deg: bool) => core,

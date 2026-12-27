@@ -4404,6 +4404,26 @@ pub fn primitive_abstract_eval(
 
 pub type OpaqueCoreRef = CoreIrValue;
 /// The insertion-ordered, shared parameter mapping stored by a Jaxpr equation.
+/// Canonical error constructors shared by every module.
+///
+/// Python JAX raises `ValueError`/`TypeError`/`ShapeError` with a specific message; one
+/// constructor per class keeps those classes identical across the port.
+pub fn value_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
+}
+
+pub fn type_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, message))
+}
+
+pub fn shape_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
+}
+
+pub fn runtime_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::RuntimeError, message))
+}
+
 pub type JaxprParams = Arc<RwLock<IndexMap<String, CoreIrValue>>>;
 pub type JaxprValueIterator = Box<dyn Iterator<Item = Result<CoreIrValue, SourceError>>>;
 

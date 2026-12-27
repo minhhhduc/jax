@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
 use crate::_src::host_array::{HostArray, HostStorage};
 
@@ -17,9 +17,6 @@ fn type_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, message))
 }
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 fn host(array: &CoreIrValue) -> Result<&HostArray, CoreIrError> {
     (&**array as &dyn std::any::Any)
@@ -391,8 +388,14 @@ pub fn bernoulli(
     shape: &[usize],
     dtype: DType,
 ) -> Result<CoreIrValue, CoreIrError> {
-    check_float("bernoulli", dtype)?;
-    let values = uniform_values(key, 0.0, 1.0, shape, dtype)?
+    // Python returns bool for a scalar probability; the uniform draw still needs a float dtype.
+    let uniform_dtype = if dtype == DType::Bool {
+        crate::_src::dtypes::default_float_dtype(&crate::_src::abstract_arrays::dtype_config())
+    } else {
+        check_float("bernoulli", dtype)?;
+        dtype
+    };
+    let values = uniform_values(key, 0.0, 1.0, shape, uniform_dtype)?
         .into_iter()
         .map(|value| value < p)
         .collect();
