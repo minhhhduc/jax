@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
 use crate::_src::host_array::{
-    num_to_f64, nums_to_storage, storage_to_nums, HostArray, HostStorage, Num,
+    num_to_f64, nums_to_storage, storage_to_nums, HostArray, Num,
 };
 use crate::_src::scipy::stats::promote_args_inexact;
 
@@ -72,28 +72,32 @@ super::wrap_stats_ops! {
 }
 
 fn invert_permutation_core(indices: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let array = host(indices)?;
-    match array.storage() {
-        HostStorage::I32(values) => {
-            let mut inverse = vec![0i32; values.len()];
-            let mut seen = vec![false; values.len()];
-            for (position, &value) in values.iter().enumerate() {
-                let index = usize::try_from(value)
-                    .ok()
-                    .filter(|&index| index < values.len())
-                    .ok_or_else(|| value_error("invert_permutation received an invalid index"))?;
-                if seen[index] {
-                    return Err(value_error("invert_permutation received duplicate indices"));
-                }
-                seen[index] = true;
-                inverse[index] = position as i32;
-            }
-            Ok(Arc::new(HostArray::from_vec_i32(inverse)) as CoreIrValue)
-        }
-        other => Err(value_error(format!(
-            "invert_permutation expects int32 indices, got {other:?}"
-        ))),
-    }
+    // Python: `jnp.empty_like(i).at[i].set(jnp.arange(i.size, dtype=i.dtype))`. Duplicate or
+    // out-of-range entries are scattered as-is (last write wins / clipped), exactly as upstream.
+    let shape = crate::_src::lax::eval::host_shape(indices)?;
+    let size = shape.iter().product::<usize>();
+    let dtype = crate::_src::numpy::lax_numpy::value_dtype(indices)?;
+    let operand = crate::_src::lax::lax::iota(dtype, &[size], 0)?;
+    let operand = crate::_src::numpy::lax_numpy::binary(
+        crate::_src::lax::lax::sub_p(),
+        &operand,
+        &operand,
+    )?;
+    let updates = crate::_src::lax::lax::iota(dtype, &[size], 0)?;
+    let scatter_indices = crate::_src::numpy::lax_numpy::reshape(indices, &[size as isize, 1])?;
+    crate::_src::lax::lax::scatter(
+        &operand,
+        &scatter_indices,
+        &updates,
+        &crate::_src::lax::lax::ScatterDimensionNumbers {
+            update_window_dims: Vec::new(),
+            inserted_window_dims: vec![0],
+            scatter_dims_to_operand_dims: vec![0],
+            operand_batching_dims: Vec::new(),
+            scatter_indices_batching_dims: Vec::new(),
+        },
+        crate::_src::lax::lax::GatherScatterMode::Clip,
+    )
 }
 
 type LaneView = (HostArray, usize, usize, Vec<usize>, Vec<usize>);
