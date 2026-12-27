@@ -324,6 +324,9 @@ fn lu_decompose(matrix: &[f64], m: usize, n: usize) -> (Vec<f64>, Vec<usize>, f6
 
 /// `jax.scipy.linalg.cholesky`.
 fn cholesky_core(a: &CoreIrValue, lower: bool) -> Result<CoreIrValue, CoreIrError> {
+    if crate::_src::api::is_traced_value(a) {
+        return crate::_src::lax::linalg::cholesky_prim(a, lower);
+    }
     let array = host(a)?;
     let (batch, n, m) = matrix_shape(array)?;
     if n != m {
@@ -399,6 +402,15 @@ fn solve_triangular_core(
     transposed: bool,
     unit_diagonal: bool,
 ) -> Result<CoreIrValue, CoreIrError> {
+    if crate::_src::api::is_traced_value(a) || crate::_src::api::is_traced_value(b) {
+        return crate::_src::lax::linalg::triangular_solve_prim(
+            a,
+            b,
+            lower,
+            unit_diagonal,
+            transposed,
+        );
+    }
     let matrix = host(a)?;
     let rhs_array = host(b)?;
     let (_, n, m) = matrix_shape(matrix)?;

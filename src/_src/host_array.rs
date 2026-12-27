@@ -3929,16 +3929,9 @@ impl HostArray {
                 ))
             }
             (HostStorage::F32(lv), HostStorage::F32(rv)) if dtype == DType::Float32 => {
-                let ma = faer::Mat::from_fn(left_rows, left_cols, |r, c| lv[r * left_cols + c]);
-                let mb = faer::Mat::from_fn(left_cols, right_cols, |r, c| rv[r * right_cols + c]);
-                let mc = &ma * &mb;
-                let mut out = Vec::with_capacity(left_rows * right_cols);
-                for r in 0..left_rows {
-                    for c in 0..right_cols {
-                        out.push(mc[(r, c)]);
-                    }
-                }
-                HostStorage::F32(out)
+                HostStorage::F32(crate::_src::linalg_adapter::matmul_f32(
+                    lv, left_rows, left_cols, rv, right_cols,
+                ))
             }
             _ => {
                 let left_values = storage_to_nums(left.storage());

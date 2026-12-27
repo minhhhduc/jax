@@ -26,8 +26,17 @@ use super::dtypes::{DType, DtypeConfig, canonicalize_dtype};
 use super::host_array::HostArray;
 use super::literals::{TypedComplex, TypedFloat, TypedInt, TypedNdArray};
 
-static INSTALLED_CONFIG: LazyLock<RwLock<DtypeConfig>> =
-    LazyLock::new(|| RwLock::new(DtypeConfig::default()));
+static INSTALLED_CONFIG: LazyLock<RwLock<DtypeConfig>> = LazyLock::new(|| {
+    // Python JAX reads the `jax_enable_x64` flag (env `JAX_ENABLE_X64`) at import; the port
+    // must derive the same switch from the same variable, otherwise 64-bit dtypes silently
+    // canonicalise to 32-bit and every recorded Python expectation disagrees.
+    let mut config = DtypeConfig::default();
+    if let Some(value) = std::env::var_os("JAX_ENABLE_X64") {
+        let text = value.to_string_lossy().to_ascii_lowercase();
+        config.enable_x64 = matches!(text.as_str(), "1" | "true" | "yes" | "on");
+    }
+    RwLock::new(config)
+});
 /// Blocking once-init: the source installs these mappings at module import, so
 /// every caller must observe a fully populated registry.
 static REGISTERED: LazyLock<()> = LazyLock::new(|| {

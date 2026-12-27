@@ -349,6 +349,28 @@ fn eval_lax_primitive(
             require_args(arrays, 1, name)?;
             single(reference::ceil(&arrays[0]).map_err(host_error)?)
         }
+        "round" => {
+            require_args(arrays, 1, name)?;
+            use super::super::host_array::HostStorage;
+            use num_complex::{Complex32, Complex64};
+            let arr = &arrays[0];
+            let storage = match arr.storage() {
+                HostStorage::F32(v) => HostStorage::F32(v.iter().map(|a| a.round_ties_even()).collect()),
+                HostStorage::F64(v) => HostStorage::F64(v.iter().map(|a| a.round_ties_even()).collect()),
+                HostStorage::C64(v) => HostStorage::C64(
+                    v.iter()
+                        .map(|c| Complex32::new(c.re.round_ties_even(), c.im.round_ties_even()))
+                        .collect(),
+                ),
+                HostStorage::C128(v) => HostStorage::C128(
+                    v.iter()
+                        .map(|c| Complex64::new(c.re.round_ties_even(), c.im.round_ties_even()))
+                        .collect(),
+                ),
+                other => other.clone(),
+            };
+            single(HostArray::from_storage(arr.shape().to_vec(), storage).map_err(host_error)?)
+        }
         "is_finite" => {
             require_args(arrays, 1, name)?;
             single(reference::is_finite(&arrays[0]).map_err(host_error)?)
@@ -1101,6 +1123,77 @@ fn eval_lax_primitive(
                     .map(|array| Arc::new(array) as CoreIrValue)
                     .collect(),
             ))
+        }
+        "triangular_solve" => {
+            require_args(arrays, 2, name)?;
+            let a = Arc::new(arrays[0].clone()) as CoreIrValue;
+            let b = Arc::new(arrays[1].clone()) as CoreIrValue;
+            let lower = params
+                .read()
+                .ok()
+                .and_then(|g| g.get("lower").and_then(|v| (&**v as &dyn std::any::Any).downcast_ref::<bool>().copied()))
+                .unwrap_or(true);
+            let unit_diagonal = params
+                .read()
+                .ok()
+                .and_then(|g| g.get("unit_diagonal").and_then(|v| (&**v as &dyn std::any::Any).downcast_ref::<bool>().copied()))
+                .unwrap_or(false);
+            let transpose_a = params
+                .read()
+                .ok()
+                .and_then(|g| g.get("transpose_a").and_then(|v| (&**v as &dyn std::any::Any).downcast_ref::<bool>().copied()))
+                .unwrap_or(false);
+            let out = crate::scipy::linalg::solve_triangular(&a, &b, lower, transpose_a, unit_diagonal)?;
+            let out_host = (&*out as &dyn std::any::Any)
+                .downcast_ref::<HostArray>()
+                .cloned()
+                .ok_or_else(|| provider_error("triangular_solve host eval did not return a host array"))?;
+            single(out_host)
+        }
+        "cholesky" => {
+            require_args(arrays, 1, name)?;
+            let input = Arc::new(arrays[0].clone()) as CoreIrValue;
+            let lower = params
+                .read()
+                .ok()
+                .and_then(|g| g.get("lower").and_then(|v| (&**v as &dyn std::any::Any).downcast_ref::<bool>().copied()))
+                .unwrap_or(true);
+            let out = crate::scipy::linalg::cholesky(&input, lower)?;
+            let out_host = (&*out as &dyn std::any::Any)
+                .downcast_ref::<HostArray>()
+                .cloned()
+                .ok_or_else(|| provider_error("cholesky host eval did not return a host array"))?;
+            single(out_host)
+        }
+        "fft" => {
+            require_args(arrays, 1, name)?;
+            let fft_type = params
+                .read()
+                .ok()
+                .and_then(|g| {
+                    g.get("fft_type")
+                        .and_then(|v| (&**v as &dyn std::any::Any).downcast_ref::<String>().cloned())
+                })
+                .ok_or_else(|| provider_error("fft requires fft_type"))?;
+            let fft_type = super::fft::FftType::parse(&fft_type)?;
+            let fft_lengths: Vec<usize> = params
+                .read()
+                .ok()
+                .and_then(|g| {
+                    g.get("fft_length")
+                        .and_then(|v| (&**v as &dyn std::any::Any).downcast_ref::<Vec<i64>>().cloned())
+                })
+                .unwrap_or_default()
+                .into_iter()
+                .map(|v| v as usize)
+                .collect();
+            let input = Arc::new(arrays[0].clone()) as CoreIrValue;
+            let out = super::fft::fft_host_eval(&input, fft_type, &fft_lengths)?;
+            let out_host = (&*out as &dyn std::any::Any)
+                .downcast_ref::<HostArray>()
+                .cloned()
+                .ok_or_else(|| provider_error("fft host eval did not return a host array"))?;
+            single(out_host)
         }
         "reduce_window_sum" | "reduce_window_max" | "reduce_window_min" => {
             require_args(arrays, 1, name)?;

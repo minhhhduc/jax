@@ -15,9 +15,6 @@ fn bind_dot_general(
     rhs: &CoreIrValue,
     dims: &DotDimensionNumbers,
 ) -> Result<CoreIrValue, CoreIrError> {
-    if !is_dynamic_tracer(lhs) && !is_dynamic_tracer(rhs) {
-        return lax::dot_general(lhs, rhs, dims);
-    }
     let pair = |a: &[usize], b: &[usize]| -> CoreIrValue {
         Arc::new(RustTreeTuple(vec![int_tuple(a), int_tuple(b)])) as CoreIrValue
     };
@@ -133,7 +130,7 @@ pub fn dot(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError>
     bind_dot_general(x, y, &((vec![a_axis], vec![b_axis]), (vec![], vec![])))
 }
 
-fn matmul_core(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+pub fn matmul(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let x_shape = host_shape(x)?;
     let y_shape = host_shape(y)?;
     validate_matmul_shapes(&x_shape, &y_shape)?;
@@ -423,16 +420,4 @@ mod tests {
         };
         assert_eq!(vv, &[Complex32::new(6.0, 0.0), Complex32::new(3.0, 5.0)]);
     }
-}
-
-fn matmul_body(args: &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError> {
-    matmul_core(&args[0], &args[1]).map(|value| vec![value])
-}
-
-/// `jnp.matmul`: traced as one program when the operands live on a device, so the whole
-/// contraction becomes a single `stablehlo.dot_general` compiled by XLA; host operands keep
-/// the direct host kernel.
-pub fn matmul(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let args = [x.clone(), y.clone()];
-    crate::_src::api::fused_values("matmul", matmul_body, &args).map(|mut out| out.remove(0))
 }

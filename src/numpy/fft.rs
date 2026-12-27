@@ -141,16 +141,46 @@ fn fft_batched(
 
 /// `jax.numpy.fft.fft` (along the last axis).
 fn fft_core(a: &CoreIrValue, n: Option<usize>, norm: &str) -> Result<CoreIrValue, CoreIrError> {
+    if crate::_src::api::is_traced_value(a) {
+        if norm != "backward" {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::NotImplementedError,
+                format!("traced fft norm '{norm}' is not yet lowered"),
+            )));
+        }
+        let lengths: Vec<usize> = n.into_iter().collect();
+        return crate::_src::lax::fft::fft(a, crate::_src::lax::fft::FftType::FFT, &lengths);
+    }
     fft_batched(host(a)?, n, false, norm)
 }
 
 /// `jax.numpy.fft.ifft` (along the last axis).
 fn ifft_core(a: &CoreIrValue, n: Option<usize>, norm: &str) -> Result<CoreIrValue, CoreIrError> {
+    if crate::_src::api::is_traced_value(a) {
+        if norm != "backward" {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::NotImplementedError,
+                format!("traced ifft norm '{norm}' is not yet lowered"),
+            )));
+        }
+        let lengths: Vec<usize> = n.into_iter().collect();
+        return crate::_src::lax::fft::fft(a, crate::_src::lax::fft::FftType::IFFT, &lengths);
+    }
     fft_batched(host(a)?, n, true, norm)
 }
 
 /// `jax.numpy.fft.rfft` (along the last axis of a real array).
 fn rfft_core(a: &CoreIrValue, n: Option<usize>, norm: &str) -> Result<CoreIrValue, CoreIrError> {
+    if crate::_src::api::is_traced_value(a) {
+        if norm != "backward" {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::NotImplementedError,
+                format!("traced rfft norm '{norm}' is not yet lowered"),
+            )));
+        }
+        let lengths: Vec<usize> = n.into_iter().collect();
+        return crate::_src::lax::fft::fft(a, crate::_src::lax::fft::FftType::RFFT, &lengths);
+    }
     check_length(n)?;
     let h = host(a)?;
     if matches!(h.dtype(), DType::Complex64 | DType::Complex128) {
@@ -182,6 +212,16 @@ fn rfft_core(a: &CoreIrValue, n: Option<usize>, norm: &str) -> Result<CoreIrValu
 
 /// `jax.numpy.fft.irfft` (Hermitian-symmetric inverse transform along the last axis).
 fn irfft_core(a: &CoreIrValue, n: Option<usize>, norm: &str) -> Result<CoreIrValue, CoreIrError> {
+    if crate::_src::api::is_traced_value(a) {
+        if norm != "backward" {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::NotImplementedError,
+                format!("traced irfft norm '{norm}' is not yet lowered"),
+            )));
+        }
+        let lengths: Vec<usize> = n.into_iter().collect();
+        return crate::_src::lax::fft::fft(a, crate::_src::lax::fft::FftType::IRFFT, &lengths);
+    }
     check_length(n)?;
     let h = host(a)?;
     let shape = h.shape();

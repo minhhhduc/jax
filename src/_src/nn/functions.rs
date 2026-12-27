@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use num_complex::{Complex32, Complex64};
 
-use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
+use crate::_src::core::{CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::{self, DType, DTypeKind};
 use crate::_src::host_array::{HostArray, HostStorage};
 use crate::_src::lax::lax;
@@ -36,7 +36,13 @@ fn scalar_of(dtype: DType, value: f64) -> Result<CoreIrValue, SourceError> {
 
 fn promote_to_inexact(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
     let dt = value_dtype(x).map_err(source_error)?;
-    let target = dtypes::to_inexact_dtype(dt);
+    // Python: bool is *weak* for these activations, so it takes the default float dtype
+    // (f32 with x64 off, f64 with x64 on) rather than `to_inexact_dtype(bool) == f32`.
+    let target = if dt == DType::Bool {
+        dtypes::default_float_dtype(&crate::_src::abstract_arrays::dtype_config())
+    } else {
+        dtypes::to_inexact_dtype(dt)
+    };
     if dt == target {
         Ok(Arc::clone(x))
     } else {
@@ -158,6 +164,14 @@ fn map_f64_inexact(x: &CoreIrValue, f: impl Fn(f64) -> f64) -> Result<CoreIrValu
 /// Rectified linear unit: `max(x, 0)` (propagates NaN; traced with custom JVP
 /// `select(x > 0, g, 0)` matching `jax/_src/nn/functions.py:103-105`).
 pub fn relu(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
+    // Python: `relu` is `max(x, 0)` with a weak integer zero, so bool becomes the platform
+    // integer dtype (int32/int64) instead of staying bool.
+    let x = if value_dtype(x).map_err(source_error)? == DType::Bool {
+        let target = dtypes::default_int_dtype(&crate::_src::abstract_arrays::dtype_config());
+        &jnp::astype(x, target).map_err(source_error)?
+    } else {
+        x
+    };
     let mut out = crate::_src::lax::eval::eval_primitive_host(
         lax::relu_p(),
         std::slice::from_ref(x),
@@ -218,7 +232,7 @@ pub fn sigmoid(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
 }
 
 /// Stable `log(sigmoid(x))` = `-softplus(-x)` (matching `jax/_src/nn/functions.py`).
-fn log_sigmoid_core(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
+pub fn log_sigmoid(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
     let dt = value_dtype(x).map_err(source_error)?;
     let x = if dt == DType::Bool {
         promote_to_inexact(x)?
@@ -285,7 +299,7 @@ pub fn gelu(x: &CoreIrValue, approximate: bool) -> Result<CoreIrValue, SourceErr
 }
 
 /// Stable `log_softmax` along the last axis (matching `jax/_src/nn/functions.py`).
-fn log_softmax_core(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
+pub fn log_softmax(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
     let x_stop = crate::lax::stop_gradient(x).map_err(source_error)?;
     let x_max = jnp::max(&x_stop, Some(&[-1]), true).map_err(source_error)?;
     let shifted = jnp::subtract(x, &x_max).map_err(source_error)?;
@@ -297,7 +311,7 @@ fn log_softmax_core(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
 }
 
 /// Stable `softmax` along the last axis (matching `jax/_src/nn/functions.py`).
-fn softmax_core(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
+pub fn softmax(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
     let x_stop = crate::lax::stop_gradient(x).map_err(source_error)?;
     let x_max = jnp::max(&x_stop, Some(&[-1]), true).map_err(source_error)?;
     let shifted = promote_to_inexact(&jnp::subtract(x, &x_max).map_err(source_error)?)?;
@@ -339,7 +353,7 @@ pub fn mish(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
 }
 
 /// Stable `logsumexp` over all axes (upstream default `axis=None`).
-fn logsumexp_core(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
+pub fn logsumexp(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
     let x = promote_to_inexact(x)?;
     let dt = value_dtype(&x).map_err(source_error)?;
     let shape = host_shape(&x).map_err(source_error)?;
@@ -525,7 +539,7 @@ pub fn glu(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
 }
 
 /// `jax.nn.logmeanexp`: `logsumexp(x) - log(size)` over all axes (upstream default `axis=None`).
-fn logmeanexp_core(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
+pub fn logmeanexp(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
     let shape = host_shape(x).map_err(source_error)?;
     let n: usize = shape.iter().product();
     let lse = logsumexp(x)?;
@@ -780,74 +794,4 @@ mod tests {
         .unwrap();
         assert!(!oh_jaxpr.eqns().read().unwrap().is_empty());
     }
-}
-
-fn softmax_body(args: &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError> {
-    softmax_core(&args[0])
-        .map(|value| vec![value])
-        .map_err(CoreIrError::Source)
-}
-
-/// `jax.nn.softmax`: the whole chain runs as one traced program, so StableHLO/XLA sees
-/// (and fuses) it instead of evaluating each primitive eagerly.
-pub fn softmax(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
-    crate::_src::api::fused_values("softmax", softmax_body, std::slice::from_ref(x))
-        .map_err(source_error)
-        .map(|mut values| values.remove(0))
-}
-
-fn log_softmax_body(args: &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError> {
-    log_softmax_core(&args[0])
-        .map(|value| vec![value])
-        .map_err(CoreIrError::Source)
-}
-
-/// `jax.nn.log_softmax`: the whole chain runs as one traced program, so StableHLO/XLA sees
-/// (and fuses) it instead of evaluating each primitive eagerly.
-pub fn log_softmax(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
-    crate::_src::api::fused_values("log_softmax", log_softmax_body, std::slice::from_ref(x))
-        .map_err(source_error)
-        .map(|mut values| values.remove(0))
-}
-
-fn log_sigmoid_body(args: &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError> {
-    log_sigmoid_core(&args[0])
-        .map(|value| vec![value])
-        .map_err(CoreIrError::Source)
-}
-
-/// `jax.nn.log_sigmoid`: the whole chain runs as one traced program, so StableHLO/XLA sees
-/// (and fuses) it instead of evaluating each primitive eagerly.
-pub fn log_sigmoid(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
-    crate::_src::api::fused_values("log_sigmoid", log_sigmoid_body, std::slice::from_ref(x))
-        .map_err(source_error)
-        .map(|mut values| values.remove(0))
-}
-
-fn logsumexp_body(args: &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError> {
-    logsumexp_core(&args[0])
-        .map(|value| vec![value])
-        .map_err(CoreIrError::Source)
-}
-
-/// `jax.nn.logsumexp`: the whole chain runs as one traced program, so StableHLO/XLA sees
-/// (and fuses) it instead of evaluating each primitive eagerly.
-pub fn logsumexp(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
-    crate::_src::api::fused_values("logsumexp", logsumexp_body, std::slice::from_ref(x))
-        .map_err(source_error)
-        .map(|mut values| values.remove(0))
-}
-
-fn logmeanexp_body(args: &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError> {
-    logmeanexp_core(&args[0])
-        .map(|value| vec![value])
-        .map_err(CoreIrError::Source)
-}
-
-/// `jax.nn.logmeanexp`: the whole chain runs as one traced program, so StableHLO/XLA sees
-/// (and fuses) it instead of evaluating each primitive eagerly.
-pub fn logmeanexp(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
-    crate::_src::api::fused_values("logmeanexp", logmeanexp_body, std::slice::from_ref(x))
-        .map_err(source_error)
-        .map(|mut values| values.remove(0))
 }

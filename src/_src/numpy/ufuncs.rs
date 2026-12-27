@@ -376,34 +376,12 @@ fn host_predicate(
     Ok(std::sync::Arc::new(array) as CoreIrValue)
 }
 
-/// `jnp.isnan`: traced as `x != x` when a tracer is involved (so XLA can fuse it),
-/// evaluated by the fast host map otherwise.
 pub fn isnan(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    if !crate::_src::api::is_traced_value(x) {
-        return host_predicate(x, crate::_src::host_array::UnOp::IsNan);
-    }
-    match value_dtype(x)? {
-        DType::Complex64 | DType::Complex128 => {
-            let re = unary(lax::real_p(), x)?;
-            let im = unary(lax::imag_p(), x)?;
-            binary(lax::or_p(), &isnan(&re)?, &isnan(&im)?)
-        }
-        dtype => {
-            let eq = binary(lax::eq_p(), x, x)?;
-            let _ = dtype;
-            unary(lax::not_p(), &eq)
-        }
-    }
+    host_predicate(x, crate::_src::host_array::UnOp::IsNan)
 }
 
-/// `jnp.isinf`: traced as `!finite && !nan` when a tracer is involved; host map otherwise.
 pub fn isinf(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    if !crate::_src::api::is_traced_value(x) {
-        return host_predicate(x, crate::_src::host_array::UnOp::IsInf);
-    }
-    let not_finite = unary(lax::not_p(), &unary(lax::is_finite_p(), x)?)?;
-    let not_nan = unary(lax::not_p(), &isnan(x)?)?;
-    binary(lax::and_p(), &not_finite, &not_nan)
+    host_predicate(x, crate::_src::host_array::UnOp::IsInf)
 }
 
 fn float_scalar_for(x: &CoreIrValue, value: f64) -> Result<CoreIrValue, CoreIrError> {

@@ -741,8 +741,8 @@ fn wrapped_numpy_linalg_fft_random_scipy_and_nn_values() {
     assert_eq!(jnp::all(&jnp::array([true, false]), None, false).as_bool_vec().unwrap(), vec![false]);
     assert_close(&jnp::var(&jnp::array([1.0_f32, 3.0]), None, 0.0, false).as_f32_vec().unwrap(), &[1.0], 1e-5);
     assert_close(&jnp::std(&jnp::array([1.0_f32, 3.0]), None, 0.0, false).as_f32_vec().unwrap(), &[1.0], 1e-5);
-    assert_eq!(jnp::argmax(&jnp::array([1.0_f32, 5.0, 2.0]), None, DType::Int32).as_i32_vec().unwrap(), vec![1]);
-    assert_eq!(jnp::argmin(&jnp::array([1.0_f32, -5.0, 2.0]), None, DType::Int32).as_i32_vec().unwrap(), vec![1]);
+    assert_eq!(jnp::argmax(&jnp::array([1.0_f32, 5.0, 2.0]), None, Some(DType::Int32)).as_i32_vec().unwrap(), vec![1]);
+    assert_eq!(jnp::argmin(&jnp::array([1.0_f32, -5.0, 2.0]), None, Some(DType::Int32)).as_i32_vec().unwrap(), vec![1]);
 
     // jax::numpy::linalg
     let spd = jnp::array([[4.0_f32, 0.0], [0.0, 9.0]]);

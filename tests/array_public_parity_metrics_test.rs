@@ -476,8 +476,8 @@ fn call_scalar(op: &str, a: &[Array], params: &Value) -> Result<Array, String> {
         "any" => jnp::any(&a[0], Some(&[p_isize(params, "axis")]), false),
         "cumsum" => jnp::cumsum(&a[0], Some(p_isize(params, "axis")), None),
         "cumprod" => jnp::cumprod(&a[0], Some(p_isize(params, "axis")), None),
-        "argmax" => jnp::argmax(&a[0], Some(p_isize(params, "axis")), DType::Int32),
-        "argmin" => jnp::argmin(&a[0], Some(p_isize(params, "axis")), DType::Int32),
+        "argmax" => jnp::argmax(&a[0], Some(p_isize(params, "axis")), None),
+        "argmin" => jnp::argmin(&a[0], Some(p_isize(params, "axis")), None),
         // shape / layout
         "reshape" => jnp::reshape(&a[0], &p_isize_vec(params, "shape")),
         "transpose" => jnp::transpose(&a[0], None),
@@ -832,6 +832,13 @@ fn rel_tol(dtype: &str) -> f64 {
 #[test]
 fn array_public_parity_per_op_per_dtype() {
     let fx = fixture();
+    let fixture_x64 = fx["meta"]["x64"].as_bool().unwrap_or(false);
+    let runtime_x64 = jax::_src::abstract_arrays::dtype_config().enable_x64;
+    assert_eq!(
+        fixture_x64, runtime_x64,
+        "x64 mismatch: fixture was generated with jax_enable_x64={fixture_x64} but the runtime has {runtime_x64}. \
+         Run with JAX_ENABLE_X64={fixture_x64} (or regenerate the fixture) instead of comparing mismatched dtypes."
+    );
     let cases = fx["cases"].as_array().expect("cases");
     let mut groups: BTreeMap<(String, String), Vec<&Value>> = BTreeMap::new();
     for case in cases {

@@ -50,6 +50,19 @@ pub(crate) fn apply(
     args: &[CoreIrValue],
     parameters: JaxprParams,
 ) -> Result<CoreIrValue, CoreIrError> {
+    // Python parity: a primitive called with concrete operands compiles and runs through
+    // XLA (`apply_primitive` -> `jit(prim.bind)`), not a host kernel.
+    if let Some(result) = crate::_src::api::primitive_values(primitive, args, &parameters) {
+        let mut out = result?;
+        if out.len() != 1 {
+            return Err(shape_error(format!(
+                "{} returned {} results but one was expected",
+                primitive.name().map_err(CoreIrError::Source)?,
+                out.len()
+            )));
+        }
+        return Ok(out.pop().expect("one result"));
+    }
     let mut out = eval_primitive_host(primitive, args, parameters)?;
     if out.len() != 1 {
         return Err(shape_error(format!(
@@ -610,7 +623,11 @@ pub fn argmax(
         Some(_) => x.clone(),
         None => ravel(x)?,
     };
-    let axis = axis.unwrap_or(0);
+    // Python normalises a negative axis against the operand rank before reducing.
+    let axis = match axis {
+        Some(axis) => canonicalize_axis(axis, host_shape(&source)?.len())? as isize,
+        None => 0,
+    };
     crate::_src::lax::lax::argmax(&source, axis, index_dtype)
 }
 
@@ -623,7 +640,10 @@ pub fn argmin(
         Some(_) => x.clone(),
         None => ravel(x)?,
     };
-    let axis = axis.unwrap_or(0);
+    let axis = match axis {
+        Some(axis) => canonicalize_axis(axis, host_shape(&source)?.len())? as isize,
+        None => 0,
+    };
     crate::_src::lax::lax::argmin(&source, axis, index_dtype)
 }
 

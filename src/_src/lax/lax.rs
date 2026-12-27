@@ -250,6 +250,7 @@ make_getter!(sqrt_p, SQRT_P, "sqrt", &[NUM], ResultKind::Input, true);
 make_getter!(cbrt_p, CBRT_P, "cbrt", &[NUM], ResultKind::Input, true);
 make_getter!(floor_p, FLOOR_P, "floor", &[NUM], ResultKind::Input, true);
 make_getter!(ceil_p, CEIL_P, "ceil", &[NUM], ResultKind::Input, true);
+make_getter!(round_p, ROUND_P, "round", &[NUM], ResultKind::Input, true);
 make_getter!(
     is_finite_p,
     IS_FINITE_P,
@@ -2320,12 +2321,23 @@ fn signed(values: &[isize]) -> super::super::core::CoreIrValue {
     )) as super::super::core::CoreIrValue
 }
 
-fn bind_host(
+pub(crate) fn bind_host_multi(
+    primitive: &'static PrimitiveRef,
+    args: &[super::super::core::CoreIrValue],
+    params: super::super::core::JaxprParams,
+) -> Result<Vec<super::super::core::CoreIrValue>, super::super::core::CoreIrError> {
+    if let Some(result) = crate::_src::api::primitive_values(primitive, args, &params) {
+        return result;
+    }
+    super::eval::eval_primitive_host(primitive, args, params)
+}
+
+pub(crate) fn bind_host(
     primitive: &'static PrimitiveRef,
     args: &[super::super::core::CoreIrValue],
     params: super::super::core::JaxprParams,
 ) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
-    let mut out = super::eval::eval_primitive_host(primitive, args, params)?;
+    let mut out = bind_host_multi(primitive, args, params)?;
     if out.len() != 1 {
         return Err(super::super::core::CoreIrError::Source(
             super::super::core::SourceError::new(
@@ -2373,6 +2385,7 @@ lax_unary!(
     cbrt => cbrt_p,
     floor => floor_p,
     ceil => ceil_p,
+    round => round_p,
     sin => sin_p,
     cos => cos_p,
     tan => tan_p,

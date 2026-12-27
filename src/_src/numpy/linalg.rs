@@ -939,6 +939,9 @@ fn matmul(lhs: &CoreIrValue, rhs: &CoreIrValue) -> Result<CoreIrValue, CoreIrErr
 /// `jnp.linalg.cholesky`: Cholesky decomposition with inexact promotion and
 /// Hermitian/symmetric averaging (`symmetrize_if_hermitian=True` default).
 pub fn cholesky(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    if crate::_src::api::is_traced_value(a) {
+        return crate::_src::lax::linalg::cholesky_prim(a, true);
+    }
     let raw = host(a)?;
     let shape = raw.shape().to_vec();
     if shape.len() < 2 || shape[shape.len() - 2] != shape[shape.len() - 1] {

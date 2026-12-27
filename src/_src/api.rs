@@ -809,44 +809,6 @@ pub fn jit_with_options<F: JaxCallable>(fun: F, options: JitOptions) -> JitFn<F>
     }
 }
 
-/// A composite frontend body: traced arguments in, outputs out.
-pub type FusedBody = fn(&[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError>;
-
-thread_local! {
-    static FUSED_JITS: RefCell<HashMap<&'static str, JitFn<FusedBody>>> =
-        RefCell::new(HashMap::new());
-}
-
-/// Run a composite op as ONE traced program so its StableHLO module (and therefore
-/// XLA) contains the whole chain instead of eager per-primitive host evaluation.
-///
-/// Without a PJRT plugin the underlying `JitFn` falls back to eager evaluation, so
-/// results stay byte-identical to the per-primitive path.
-pub fn fused_values(
-    name: &'static str,
-    body: FusedBody,
-    args: &[CoreIrValue],
-) -> Result<Vec<CoreIrValue>, CoreIrError> {
-    // Tracing only pays off when XLA can compile the module. Without a PJRT plugin we stay
-    // on the direct eager path so no trace/cache overhead is added; inside an outer trace we
-    // delegate to the body so the primitives bind into that trace.
-    if args.iter().any(is_traced_value) || default_cpu_backend().is_err() {
-        return body(args);
-    }
-    let entry = FUSED_JITS.with(|jits| {
-        let mut jits = jits.borrow_mut();
-        match jits.get(name) {
-            Some(existing) => existing.clone(),
-            None => {
-                let created = jit(body);
-                jits.insert(name, created.clone());
-                created
-            }
-        }
-    });
-    entry.call_values(args)
-}
-
 impl<F: JaxCallable> JitFn<F> {
     /// Return the configured [`JitOptions`].
     pub fn options(&self) -> &JitOptions {
@@ -1178,6 +1140,115 @@ impl<F: JaxCallable> JaxCallable for JitFn<F> {
             .collect()
     }
 }
+
+
+// ---------------------------------------------------------------------------
+// Python parity: eager primitive dispatch is `jit(prim.bind)` with a cache,
+// mirroring `jax/_src/dispatch.py::apply_primitive` + `xla_primitive_callable`.
+// ---------------------------------------------------------------------------
+
+pub type PrimitiveBody = fn(&[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError>;
+
+thread_local! {
+    /// `jit(prim.bind)` per (primitive, params) — JAX's `xla_primitive_callable` cache.
+    static PRIMITIVE_JITS: RefCell<HashMap<String, JitFn<PrimitiveBody>>> =
+        RefCell::new(HashMap::new());
+    /// Primitive + params staged for the trace performed by [`primitive_values`].
+    static PENDING_PRIMITIVE: RefCell<Option<(PrimitiveRef, JaxprParams)>> =
+        const { RefCell::new(None) };
+}
+
+fn param_fingerprint(params: &JaxprParams) -> Option<String> {
+    fn render(value: &CoreIrValue) -> Option<String> {
+        let any = &**value as &dyn std::any::Any;
+        if let Some(tuple) = any.downcast_ref::<crate::_src::tree_util::RustTreeTuple>() {
+            let mut items = Vec::with_capacity(tuple.0.len());
+            for elem in &tuple.0 {
+                items.push(render(elem)?);
+            }
+            return Some(format!("({})", items.join(",")));
+        }
+        macro_rules! try_ty {
+            ($($ty:ty),+ $(,)?) => {
+                $(if let Some(v) = any.downcast_ref::<$ty>() {
+                    return Some(format!("{v:?}"));
+                })+
+            };
+        }
+        try_ty!(
+            i8, i16, i32, i64, isize, u8, u16, u32, u64, usize, f32, f64, bool, String,
+            num_bigint::BigInt,
+            crate::_src::dtypes::DType,
+            Vec<i64>, Vec<i32>, Vec<usize>, Vec<isize>, Vec<bool>, Vec<f64>, Vec<String>,
+            Vec<num_bigint::BigInt>,
+        );
+        None
+    }
+
+    let guard = params.read().ok()?;
+    let mut parts = Vec::with_capacity(guard.len());
+    for (key, value) in guard.iter() {
+        parts.push(format!("{key}={}", render(value)?));
+    }
+    parts.sort();
+    Some(parts.join(";"))
+}
+
+fn primitive_body(args: &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError> {
+    let (primitive, params) = PENDING_PRIMITIVE.with(|slot| {
+        slot.borrow()
+            .clone()
+            .ok_or_else(|| runtime_error("no primitive staged for tracing"))
+    })?;
+    crate::_src::lax::eval::eval_primitive_host(&primitive, args, params)
+}
+
+/// Compile and run one primitive through XLA exactly like Python's eager dispatch.
+/// `None` means inputs are traced (bind into the active trace instead).
+pub fn primitive_values(
+    primitive: &PrimitiveRef,
+    args: &[CoreIrValue],
+    params: &JaxprParams,
+) -> Option<Result<Vec<CoreIrValue>, CoreIrError>> {
+    if args.iter().any(is_traced_value) || is_jit_disabled() {
+        return None;
+    }
+    let has_device_arg = args.iter().any(|arg| {
+        (&**arg as &dyn Any)
+            .downcast_ref::<crate::_src::array::Array>()
+            .is_some_and(|arr| matches!(arr.device(), Ok(Some(_))))
+    });
+    if !has_device_arg
+        && crate::api::current_default_device().is_none()
+        && default_cpu_backend().is_err()
+    {
+        return None;
+    }
+    let name = primitive.name().ok()?;
+    let fingerprint = param_fingerprint(params)?;
+    let key = format!("{name}|{fingerprint}");
+    let entry = PRIMITIVE_JITS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        match cache.get(&key) {
+            Some(existing) => existing.clone(),
+            None => {
+                let created = jit(primitive_body as PrimitiveBody);
+                cache.insert(key.clone(), created.clone());
+                created
+            }
+        }
+    });
+    let prev = PENDING_PRIMITIVE.with(|slot| {
+        slot.borrow_mut()
+            .replace((primitive.clone(), params.clone()))
+    });
+    let result = entry.call_values(args);
+    PENDING_PRIMITIVE.with(|slot| {
+        *slot.borrow_mut() = prev;
+    });
+    Some(result)
+}
+
 
 // ---------------------------------------------------------------------------
 // `grad`, `value_and_grad`, `jvp`, `vjp`

@@ -4,12 +4,99 @@
 //! decompositions remain delegated to the existing `faer`-backed SciPy and
 //! NumPy providers below; GPU/TPU lowering is intentionally a provider seam.
 
+use std::sync::{Arc, LazyLock};
+
 use num_bigint::BigInt;
 
-use super::super::core::{SourceError, SourceErrorClass};
+use super::super::core::{
+    AbstractValueRef, Primitive, PrimitiveRef, ShapedArray, SourceError, SourceErrorClass,
+};
 
 pub use crate::numpy::linalg::{det, inv, matrix_power, norm, solve};
 pub use crate::scipy::linalg::{cholesky, eigh, lu, qr, solve_triangular, svd};
+
+/// Source `cholesky_p`: primitive for Cholesky factorization.
+pub fn cholesky_p() -> &'static PrimitiveRef {
+    static CHOLESKY_P: LazyLock<PrimitiveRef> = LazyLock::new(|| {
+        let primitive = Primitive::new("cholesky");
+        super::lax::register_param_abstract_eval(&primitive, |avals, _params| {
+            if avals.len() != 1 {
+                return Err(type_error("cholesky expects exactly 1 operand"));
+            }
+            let cmp = avals[0]
+                .comparison()
+                .ok_or_else(|| type_error("cholesky requires a shaped array"))?;
+            let out_shape = cholesky_shape_rule(&cmp.shape)?;
+            Ok(AbstractValueRef::new(ShapedArray::new(
+                out_shape, cmp.dtype, false,
+            )))
+        });
+        PrimitiveRef::new(primitive)
+    });
+    &CHOLESKY_P
+}
+
+/// Source `triangular_solve_p`: primitive for triangular linear solve.
+pub fn triangular_solve_p() -> &'static PrimitiveRef {
+    static TRI_SOLVE_P: LazyLock<PrimitiveRef> = LazyLock::new(|| {
+        let primitive = Primitive::new("triangular_solve");
+        super::lax::register_param_abstract_eval(&primitive, |avals, _params| {
+            if avals.len() != 2 {
+                return Err(type_error("triangular_solve expects 2 operands"));
+            }
+            let cmp = avals[1]
+                .comparison()
+                .ok_or_else(|| type_error("triangular_solve requires a shaped rhs"))?;
+            Ok(AbstractValueRef::new(ShapedArray::new(
+                cmp.shape.clone(),
+                cmp.dtype,
+                false,
+            )))
+        });
+        PrimitiveRef::new(primitive)
+    });
+    &TRI_SOLVE_P
+}
+
+/// Bind `cholesky_p` preserving the `lower` flag.
+pub fn cholesky_prim(
+    a: &super::super::core::CoreIrValue,
+    lower: bool,
+) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
+    let params = Arc::new(std::sync::RwLock::new(indexmap::IndexMap::new()));
+    params.write().expect("cholesky params lock poisoned").insert(
+        "lower".to_owned(),
+        Arc::new(lower) as super::super::core::CoreIrValue,
+    );
+    super::lax::bind_host(cholesky_p(), std::slice::from_ref(a), params)
+}
+
+/// Bind `triangular_solve_p` preserving all solver options.
+pub fn triangular_solve_prim(
+    a: &super::super::core::CoreIrValue,
+    b: &super::super::core::CoreIrValue,
+    lower: bool,
+    unit_diagonal: bool,
+    transpose_a: bool,
+) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
+    let params = Arc::new(std::sync::RwLock::new(indexmap::IndexMap::new()));
+    {
+        let mut g = params.write().expect("triangular_solve params lock poisoned");
+        g.insert(
+            "lower".to_owned(),
+            Arc::new(lower) as super::super::core::CoreIrValue,
+        );
+        g.insert(
+            "unit_diagonal".to_owned(),
+            Arc::new(unit_diagonal) as super::super::core::CoreIrValue,
+        );
+        g.insert(
+            "transpose_a".to_owned(),
+            Arc::new(transpose_a) as super::super::core::CoreIrValue,
+        );
+    }
+    super::lax::bind_host(triangular_solve_p(), &[Arc::clone(a), Arc::clone(b)], params)
+}
 
 fn shape_error(message: impl Into<String>) -> SourceError {
     SourceError::new(SourceErrorClass::ValueError, message)

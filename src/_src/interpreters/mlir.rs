@@ -1377,6 +1377,151 @@ fn emit_eqn(
             let dim = extract_int(eqn, "dimension")?;
             format!("    {out_name} = stablehlo.iota dim = {dim} : {out_ty}")
         }
+        "fft" => {
+            if invars.len() != 1 {
+                return Err(value_error("fft expects 1 operand"));
+            }
+            let (arg, aty) = resolve_atom(&invars[0], env, body, next_ssa)?;
+            let fft_type = extract_string(eqn, "fft_type")?;
+            let fft_length = extract_int_list(eqn, "fft_length")?;
+            let lengths = fft_length
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "    {out_name} = stablehlo.fft {arg}, type = {fft_type}, length = [{lengths}] : ({aty}) -> {out_ty}"
+            )
+        }
+        "cholesky" => {
+            if invars.len() != 1 {
+                return Err(value_error("cholesky expects 1 operand"));
+            }
+            let (arg, _) = resolve_atom(&invars[0], env, body, next_ssa)?;
+            let lower = extract_bool(eqn, "lower", true)?;
+            format!("    {out_name} = stablehlo.cholesky {arg}, lower = {lower} : {out_ty}")
+        }
+        "triangular_solve" => {
+            if invars.len() != 2 {
+                return Err(value_error("triangular_solve expects 2 operands"));
+            }
+            let (a, aty) = resolve_atom(&invars[0], env, body, next_ssa)?;
+            let (b, bty) = resolve_atom(&invars[1], env, body, next_ssa)?;
+            let lower = extract_bool(eqn, "lower", true)?;
+            let unit_diagonal = extract_bool(eqn, "unit_diagonal", false)?;
+            let transpose_a = if extract_bool(eqn, "transpose_a", false)? {
+                "TRANSPOSE"
+            } else {
+                "NO_TRANSPOSE"
+            };
+            format!(
+                "    {out_name} = stablehlo.triangular_solve {a}, {b}, left_side = true, lower = {lower}, unit_diagonal = {unit_diagonal}, transpose_a = {transpose_a} : ({aty}, {bty}) -> {out_ty}"
+            )
+        }
+        "argmax" | "argmin" => {
+            if invars.len() != 1 {
+                return Err(value_error(format!("{name} expects 1 operand")));
+            }
+            let (arg, aty) = resolve_atom(&invars[0], env, body, next_ssa)?;
+            let axes = extract_int_list(eqn, "axes")?;
+            let (_, elem_ty) = parse_tensor_type(&aty)?;
+            let (_, idx_elem_ty) = parse_tensor_type(&out_ty)?;
+            let cmp_dir = if name == "argmax" { "GT" } else { "LT" };
+            let init_val = match (name.as_str(), elem_ty) {
+                ("argmax", "f16") => "0xFC00",
+                ("argmin", "f16") => "0x7C00",
+                ("argmax", "bf16") => "0xFF80",
+                ("argmin", "bf16") => "0x7F80",
+                ("argmax", "f32") => "0xFF800000",
+                ("argmin", "f32") => "0x7F800000",
+                ("argmax", "f64") => "0xFFF0000000000000",
+                ("argmin", "f64") => "0x7FF0000000000000",
+                ("argmax", "i8") => "-128",
+                ("argmin", "i8") => "127",
+                ("argmax", "i16") => "-32768",
+                ("argmin", "i16") => "32767",
+                ("argmax", "i32") => "-2147483648",
+                ("argmin", "i32") => "2147483647",
+                ("argmax", "i64") => "-9223372036854775808",
+                ("argmin", "i64") => "9223372036854775807",
+                ("argmax", "ui8" | "ui16" | "ui32" | "ui64" | "i1") => "0",
+                ("argmin", "ui8") => "255",
+                ("argmin", "ui16") => "65535",
+                ("argmin", "ui32") => "4294967295",
+                ("argmin", "ui64") => "18446744073709551615",
+                ("argmin", "i1") => "1",
+                _ => {
+                    return Err(not_implemented(format!(
+                        "mlir lowering: {name} unsupported element type '{elem_ty}'"
+                    )));
+                }
+            };
+            let idx_name = format!("%v{}", *next_ssa);
+            *next_ssa += 1;
+            let val_init = format!("%v{}", *next_ssa);
+            *next_ssa += 1;
+            let idx_init = format!("%v{}", *next_ssa);
+            *next_ssa += 1;
+            let scalar_val_ty = format!("tensor<{elem_ty}>");
+            let scalar_idx_ty = format!("tensor<{idx_elem_ty}>");
+            let (dims, _) = parse_tensor_type(&aty)?;
+            let idx_tensor_ty = if dims.is_empty() {
+                format!("tensor<{idx_elem_ty}>")
+            } else {
+                let dstr = dims
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("x");
+                format!("tensor<{dstr}x{idx_elem_ty}>")
+            };
+            let axis = axes.first().copied().unwrap_or(0);
+            let axes_str = format_i64_array(&axes);
+            format!(
+                "    {idx_name} = stablehlo.iota dim = {axis} : {idx_tensor_ty}\n    {val_init} = stablehlo.constant dense<{init_val}> : {scalar_val_ty}\n    {idx_init} = stablehlo.constant dense<0> : {scalar_idx_ty}\n    {out_name} = \"stablehlo.reduce\"({arg}, {idx_name}, {val_init}, {idx_init}) ({{\n    ^bb0(%v0: {scalar_val_ty}, %i0: {scalar_idx_ty}, %v1: {scalar_val_ty}, %i1: {scalar_idx_ty}):\n      %cmp = stablehlo.compare {cmp_dir}, %v0, %v1 : ({scalar_val_ty}, {scalar_val_ty}) -> tensor<i1>\n      %rv = stablehlo.select %cmp, %v0, %v1 : tensor<i1>, {scalar_val_ty}\n      %ri = stablehlo.select %cmp, %i0, %i1 : tensor<i1>, {scalar_idx_ty}\n      stablehlo.return %rv, %ri : {scalar_val_ty}, {scalar_idx_ty}\n    }}) {{dimensions = {axes_str}}} : ({aty}, {idx_tensor_ty}, {scalar_val_ty}, {scalar_idx_ty}) -> ({out_ty})"
+            )
+        }
+        "reduce_window_sum" | "reduce_window_max" | "reduce_window_min" => {
+            if invars.len() != 1 {
+                return Err(value_error(format!("{name} expects 1 operand")));
+            }
+            let (arg, aty) = resolve_atom(&invars[0], env, body, next_ssa)?;
+            let dimensions = extract_int_list(eqn, "window_dimensions")?;
+            let rank = dimensions.len();
+            let strides = extract_int_list(eqn, "window_strides").unwrap_or_else(|_| vec![1; rank]);
+            let base_dilation =
+                extract_int_list(eqn, "base_dilation").unwrap_or_else(|_| vec![1; rank]);
+            let window_dilation =
+                extract_int_list(eqn, "window_dilation").unwrap_or_else(|_| vec![1; rank]);
+            let pad_rows = crate::_src::lax::lax::param_padding_config(&eqn.params(), "padding")
+                .map_err(CoreIrError::Source)?
+                .unwrap_or_default();
+            let pad_str = if pad_rows.is_empty() {
+                (0..rank)
+                    .map(|_| "[0, 0]".to_owned())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            } else {
+                pad_rows
+                    .iter()
+                    .map(|(lo, hi, _)| format!("[{lo}, {hi}]"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let reducer = name.strip_prefix("reduce_window_").unwrap_or("sum");
+            let (_, elem_ty) = parse_tensor_type(&aty)?;
+            let (op, init) = reduction_op_and_init(reducer, elem_ty)?;
+            let init_name = format!("%v{}", *next_ssa);
+            *next_ssa += 1;
+            let scalar_ty = format!("tensor<{elem_ty}>");
+            format!(
+                "    {init_name} = stablehlo.constant dense<{init}> : {scalar_ty}\n    {out_name} = \"stablehlo.reduce_window\"({arg}, {init_name}) ({{\n    ^bb0(%lhs: {scalar_ty}, %rhs: {scalar_ty}):\n      %reduced = stablehlo.{op} %lhs, %rhs : {scalar_ty}\n      stablehlo.return %reduced : {scalar_ty}\n    }}) {{base_dilations = {}, padding = dense<[{pad_str}]> : tensor<{rank}x2xi64>, window_dilations = {}, window_dimensions = {}, window_strides = {}}} : ({aty}, {scalar_ty}) -> {out_ty}",
+                format_i64_array(&base_dilation),
+                format_i64_array(&window_dilation),
+                format_i64_array(&dimensions),
+                format_i64_array(&strides),
+            )
+        }
         "name" => {
             if invars.len() != 1 {
                 return Err(value_error("name expects 1 operand"));

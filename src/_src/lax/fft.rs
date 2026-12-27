@@ -1,11 +1,14 @@
 //! Port of `jax/_src/lax/fft.py` over the existing `rustfft` provider.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use num_complex::{Complex32, Complex64};
 use rustfft::FftPlanner;
 
-use super::super::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
+use super::super::core::{
+    AbstractValueRef, CoreIrError, CoreIrValue, JaxprParams, Primitive, PrimitiveRef, ShapedArray,
+    SourceError, SourceErrorClass,
+};
 use super::super::dtypes::DType;
 use super::super::host_array::{HostArray, HostArrayError, HostStorage};
 
@@ -19,6 +22,72 @@ pub enum FftType {
     IRFFT = 3,
 }
 
+/// Source `fft_p`: primitive for FFT operations (`FFT`, `IFFT`, `RFFT`, `IRFFT`).
+pub fn fft_p() -> &'static PrimitiveRef {
+    static FFT_P: LazyLock<PrimitiveRef> = LazyLock::new(|| {
+        let primitive = Primitive::new("fft");
+        super::lax::register_param_abstract_eval(&primitive, |avals, params| {
+            if avals.len() != 1 {
+                return Err(SourceError::new(
+                    SourceErrorClass::ValueError,
+                    "fft expects exactly 1 operand",
+                ));
+            }
+            let aval = avals[0];
+            let fft_type = params
+                .read()
+                .ok()
+                .and_then(|g| {
+                    g.get("fft_type")
+                        .and_then(|v| (&**v as &dyn std::any::Any).downcast_ref::<String>().cloned())
+                })
+                .ok_or_else(|| {
+                    SourceError::new(SourceErrorClass::ValueError, "fft requires fft_type")
+                })?;
+            let fft_type = FftType::parse(&fft_type).map_err(|e| match e {
+                CoreIrError::Source(s) => s,
+                other => SourceError::new(SourceErrorClass::ValueError, other.to_string()),
+            })?;
+            let fft_lengths: Vec<usize> = params
+                .read()
+                .ok()
+                .and_then(|g| {
+                    g.get("fft_length")
+                        .and_then(|v| (&**v as &dyn std::any::Any).downcast_ref::<Vec<i64>>().cloned())
+                })
+                .unwrap_or_default()
+                .into_iter()
+                .map(|v| v as usize)
+                .collect();
+            let comparison = aval.comparison().ok_or_else(|| {
+                SourceError::new(SourceErrorClass::TypeError, "fft requires a shaped array")
+            })?;
+            let mut out_shape: Vec<num_bigint::BigInt> = comparison.shape.clone();
+            if let Some(&last_len) = fft_lengths.last() {
+                let last = out_shape.len().saturating_sub(1);
+                if last < out_shape.len() {
+                    out_shape[last] = num_bigint::BigInt::from(match fft_type {
+                        FftType::RFFT => last_len / 2 + 1,
+                        FftType::IRFFT => last_len,
+                        FftType::FFT | FftType::IFFT => {
+                            out_shape[last].to_string().parse::<usize>().unwrap_or(0)
+                        }
+                    });
+                }
+            }
+            let out_dtype = match fft_type {
+                FftType::IRFFT => real_dtype(comparison.dtype),
+                FftType::RFFT | FftType::FFT | FftType::IFFT => complex_dtype(comparison.dtype),
+            };
+            Ok(AbstractValueRef::new(ShapedArray::new(
+                out_shape, out_dtype, false,
+            )))
+        });
+        PrimitiveRef::new(primitive)
+    });
+    &FFT_P
+}
+
 impl FftType {
     /// Parse the source's accepted string spellings.
     pub fn parse(value: &str) -> Result<Self, CoreIrError> {
@@ -28,6 +97,15 @@ impl FftType {
             "rfft" | "RFFT" => Ok(Self::RFFT),
             "irfft" | "IRFFT" => Ok(Self::IRFFT),
             _ => Err(value_error(format!("Unknown FFT type '{value}'"))),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FFT => "FFT",
+            Self::IFFT => "IFFT",
+            Self::RFFT => "RFFT",
+            Self::IRFFT => "IRFFT",
         }
     }
 }
@@ -307,8 +385,32 @@ fn validate_shape(
     Ok(())
 }
 
-/// Source `lax.fft`: validate the descriptor and execute through `rustfft`.
+/// Source `lax.fft`: bind `fft_p` when tracing, or execute through the host `rustfft` kernel.
 pub fn fft(
+    x: &CoreIrValue,
+    fft_type: FftType,
+    fft_lengths: &[usize],
+) -> Result<CoreIrValue, CoreIrError> {
+    if super::super::api::is_traced_value(x) {
+        let params: JaxprParams = Arc::new(std::sync::RwLock::new(indexmap::IndexMap::new()));
+        {
+            let mut guard = params.write().expect("fft params lock poisoned");
+            guard.insert(
+                "fft_type".to_owned(),
+                Arc::new(fft_type.as_str().to_owned()) as CoreIrValue,
+            );
+            guard.insert(
+                "fft_length".to_owned(),
+                Arc::new(fft_lengths.iter().map(|&n| n as i64).collect::<Vec<i64>>())
+                    as CoreIrValue,
+            );
+        }
+        return super::lax::bind_host(fft_p(), std::slice::from_ref(x), params);
+    }
+    fft_host_eval(x, fft_type, fft_lengths)
+}
+
+pub(crate) fn fft_host_eval(
     x: &CoreIrValue,
     fft_type: FftType,
     fft_lengths: &[usize],
