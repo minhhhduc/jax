@@ -1158,7 +1158,7 @@ fn eval_lax_primitive(
                 .ok()
                 .and_then(|g| g.get("lower").and_then(|v| (&**v as &dyn std::any::Any).downcast_ref::<bool>().copied()))
                 .unwrap_or(true);
-            let out = crate::scipy::linalg::cholesky(&input, lower)?;
+            let out = crate::scipy::linalg::cholesky_host(&input, lower)?;
             let out_host = (&*out as &dyn std::any::Any)
                 .downcast_ref::<HostArray>()
                 .cloned()
@@ -1198,6 +1198,20 @@ fn eval_lax_primitive(
                 })
                 .unwrap_or(true);
             let outputs = crate::scipy::linalg::eigh_host(&arrays[0], lower)?;
+            Ok(EvalOutput::Multiple(outputs.into_iter().map(as_value).collect()))
+        }
+        "schur" => {
+            require_args(arrays, 1, name)?;
+            let compute_vectors = params
+                .read()
+                .ok()
+                .and_then(|g| {
+                    g.get("compute_schur_vectors").and_then(|v| {
+                        (&**v as &dyn std::any::Any).downcast_ref::<bool>().copied()
+                    })
+                })
+                .unwrap_or(true);
+            let outputs = crate::scipy::linalg::schur_host(&arrays[0], compute_vectors)?;
             Ok(EvalOutput::Multiple(outputs.into_iter().map(as_value).collect()))
         }
         "svd" => {

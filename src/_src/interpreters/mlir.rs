@@ -808,6 +808,183 @@ fn nan_literal_for(dtype: DType) -> &'static str {
     }
 }
 
+/// CPU lowering for `schur_p`: `stablehlo.custom_call @lapack_<p>gees_ffi`.
+fn lower_schur_eqn(
+    eqn: &JaxprEqn,
+    invars: &[Atom],
+    outvars: &[Var],
+    env: &mut Vec<(Var, String)>,
+    body: &mut Vec<String>,
+    next_ssa: &mut usize,
+    platform: LoweringPlatform,
+) -> Result<(), CoreIrError> {
+    if invars.len() != 1 {
+        return Err(value_error("schur expects 1 operand"));
+    }
+    let compute_vectors = extract_bool(eqn, "compute_schur_vectors", true)?;
+    let expected_outvars = if compute_vectors { 2 } else { 1 };
+    if outvars.len() != expected_outvars {
+        return Err(value_error("schur output count does not match compute_schur_vectors"));
+    }
+    let (arg, aty) = resolve_atom(&invars[0], env, body, next_ssa)?;
+    let dtype = outvars[0]
+        .aval()
+        .comparison()
+        .map(|comparison| comparison.dtype)
+        .ok_or_else(|| value_error("schur output must be a shaped array"))?;
+    if platform != LoweringPlatform::Cpu
+        || !matches!(
+            dtype,
+            DType::Float32 | DType::Float64 | DType::Complex64 | DType::Complex128
+        )
+    {
+        return Err(not_implemented(
+            "mlir lowering: schur supports the CPU LAPACK custom call for float/complex dtypes only",
+        ));
+    }
+    let (dims, _elem) = parse_tensor_type(&aty)?;
+    let rank = dims.len();
+    if rank < 2 {
+        return Err(value_error("schur operand must have rank >= 2"));
+    }
+    let shape: Vec<usize> = dims.iter().map(|&d| d.max(0) as usize).collect();
+    let n = shape[rank - 1];
+    let batch_shape = &shape[..rank - 2];
+    let batch_rank = rank - 2;
+    let batch_big: Vec<BigInt> = batch_shape.iter().map(|&d| BigInt::from(d)).collect();
+    let complex = matches!(dtype, DType::Complex64 | DType::Complex128);
+    let prefix = match dtype {
+        DType::Float32 => 's',
+        DType::Float64 => 'd',
+        DType::Complex64 => 'c',
+        _ => 'z',
+    };
+    let target = format!("lapack_{prefix}gees_ffi");
+    let mode_u8: u8 = if compute_vectors { b'V' } else { b'N' };
+    let mut eig_shape: Vec<BigInt> = batch_big.clone();
+    eig_shape.push(BigInt::from(n));
+    let eig_ty = aval_to_ir_type(&AbstractValueRef::new(ShapedArray::new(
+        eig_shape,
+        dtype,
+        false,
+    )))?;
+    let sel_ty = aval_to_ir_type(&AbstractValueRef::new(ShapedArray::new(
+        batch_big.clone(),
+        DType::Int32,
+        false,
+    )))?;
+    let info_ty = sel_ty.clone();
+    let info_pred_ty = aval_to_ir_type(&AbstractValueRef::new(ShapedArray::new(
+        batch_big.clone(),
+        DType::Bool,
+        false,
+    )))?;
+    let result_count = if complex { 5 } else { 6 };
+    let result_types = if complex {
+        format!("{aty}, {aty}, {eig_ty}, {sel_ty}, {info_ty}")
+    } else {
+        format!("{aty}, {aty}, {eig_ty}, {eig_ty}, {sel_ty}, {info_ty}")
+    };
+    let col = layout_attr_text(&column_major_matrix_layout(rank));
+    let row_eig = layout_attr_text(&row_major_layout(rank - 1));
+    let row_info = layout_attr_text(&row_major_layout(batch_rank));
+    let result_layouts = if complex {
+        format!("{col}, {col}, {row_eig}, {row_info}, {row_info}")
+    } else {
+        format!("{col}, {col}, {row_eig}, {row_eig}, {row_info}, {row_info}")
+    };
+    let out_names: Vec<String> = (0..outvars.len()).map(|_| fresh_ssa(next_ssa)).collect();
+    let mut lines: Vec<String> = Vec::new();
+    let call = fresh_ssa(next_ssa);
+    lines.push(format!(
+        "    {call}:{result_count} = stablehlo.custom_call @{target}({arg}) {{backend_config = \"\", mhlo.backend_config = {{mode = {mode_u8} : ui8, sort = {sort_u8} : ui8}}, mhlo.frontend_attributes = {{num_batch_dims = \"{batch_rank}\"}}, operand_layouts = [{col}], output_operand_aliases = [#stablehlo.output_operand_alias<output_tuple_indices = [0], operand_index = 0, operand_tuple_indices = []>], result_layouts = [{result_layouts}]}} : ({aty}) -> ({result_types})",
+        sort_u8 = b'N',
+    ));
+    let t_ref = format!("{call}#0");
+    let z_ref = format!("{call}#1");
+    let info_ref = format!("{call}#{}", result_count - 1);
+    let zero = fresh_ssa(next_ssa);
+    lines.push(format!(
+        "    {zero} = stablehlo.constant dense<0> : tensor<i32>"
+    ));
+    let zero_info = if info_ty == "tensor<i32>" {
+        zero.clone()
+    } else {
+        let b = fresh_ssa(next_ssa);
+        lines.push(format!(
+            "    {b} = stablehlo.broadcast_in_dim {zero}, dims = [] : (tensor<i32>) -> {info_ty}"
+        ));
+        b
+    };
+    let ok = fresh_ssa(next_ssa);
+    lines.push(format!(
+        "    {ok} = stablehlo.compare EQ, {info_ref}, {zero_info}, SIGNED : ({info_ty}, {info_ty}) -> {info_pred_ty}"
+    ));
+    let batch_dims_attr = (0..batch_rank)
+        .map(|d| d.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut select_pred_shape: Vec<BigInt> = batch_big.clone();
+    select_pred_shape.push(BigInt::from(1));
+    select_pred_shape.push(BigInt::from(1));
+    let select_pred_ty = aval_to_ir_type(&AbstractValueRef::new(ShapedArray::new(
+        select_pred_shape,
+        DType::Bool,
+        false,
+    )))?;
+    let ok_select = fresh_ssa(next_ssa);
+    lines.push(format!(
+        "    {ok_select} = stablehlo.broadcast_in_dim {ok}, dims = [{batch_dims_attr}] : ({info_pred_ty}) -> {select_pred_ty}"
+    ));
+    let nan_literal = nan_literal_for(dtype);
+    let scalar_ty = aval_to_ir_type(&AbstractValueRef::new(ShapedArray::new(
+        Vec::new(),
+        dtype,
+        false,
+    )))?;
+    let nan = fresh_ssa(next_ssa);
+    lines.push(format!(
+        "    {nan} = stablehlo.constant dense<{nan_literal}> : {scalar_ty}"
+    ));
+    let nan_b = fresh_ssa(next_ssa);
+    lines.push(format!(
+        "    {nan_b} = stablehlo.broadcast_in_dim {nan}, dims = [] : ({scalar_ty}) -> {aty}"
+    ));
+    let out_pred_ty = aval_to_ir_type(&AbstractValueRef::new(ShapedArray::new(
+        shape.iter().map(|&d| BigInt::from(d)).collect(),
+        DType::Bool,
+        false,
+    )))?;
+    let out_dims_attr = (0..rank)
+        .map(|d| d.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let ok_out = if out_pred_ty == select_pred_ty {
+        ok_select.clone()
+    } else {
+        let b = fresh_ssa(next_ssa);
+        lines.push(format!(
+            "    {b} = stablehlo.broadcast_in_dim {ok_select}, dims = [{out_dims_attr}] : ({select_pred_ty}) -> {out_pred_ty}"
+        ));
+        b
+    };
+    lines.push(format!(
+        "    {} = stablehlo.select {ok_out}, {t_ref}, {nan_b} : {out_pred_ty}, {aty}",
+        out_names[0]
+    ));
+    if compute_vectors {
+        lines.push(format!(
+            "    {} = stablehlo.select {ok_out}, {z_ref}, {nan_b} : {out_pred_ty}, {aty}",
+            out_names[1]
+        ));
+    }
+    body.extend(lines);
+    for (var, name) in outvars.iter().cloned().zip(out_names) {
+        env.push((var, name));
+    }
+    Ok(())
+}
+
 /// CPU lowering for `svd_p`: `stablehlo.custom_call @lapack_<p>gesdd_ffi`.
 fn lower_svd_eqn(
     eqn: &JaxprEqn,
@@ -1692,6 +1869,9 @@ fn emit_eqn(
     }
     if name == "svd" {
         return lower_svd_eqn(eqn, &invars, &outvars, env, body, next_ssa, platform);
+    }
+    if name == "schur" {
+        return lower_schur_eqn(eqn, &invars, &outvars, env, body, next_ssa, platform);
     }
 
     if matches!(name.as_str(), "sort" | "top_k") {

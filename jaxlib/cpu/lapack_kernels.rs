@@ -1288,6 +1288,265 @@ unsafe fn geqp3_handler(
     }
 }
 
+type GeesRealFn = unsafe extern "C" fn(
+    *const c_char,
+    *const c_char,
+    *const c_void,
+    *const i32,
+    *mut c_void,
+    *const i32,
+    *mut i32,
+    *mut c_void,
+    *mut c_void,
+    *mut c_void,
+    *const i32,
+    *mut c_void,
+    *const i32,
+    *mut i32,
+    *mut i32,
+);
+type GeesComplexFn = unsafe extern "C" fn(
+    *const c_char,
+    *const c_char,
+    *const c_void,
+    *const i32,
+    *mut c_void,
+    *const i32,
+    *mut i32,
+    *mut c_void,
+    *mut c_void,
+    *const i32,
+    *mut c_void,
+    *const i32,
+    *mut c_void,
+    *mut i32,
+    *mut i32,
+);
+
+unsafe fn schur_handler(
+    frame_ptr: *mut XLA_FFI_CallFrame,
+    prefix: &str,
+    elem_size: usize,
+    complex: bool,
+) -> FfiResult {
+    let frame = unsafe { &*frame_ptr };
+    let api = frame.api;
+    let Some(x) = (unsafe { arg_buffer(frame, 0) }) else {
+        return invalid_argument(api, "schur expects operand 0");
+    };
+    let Some(x_out) = (unsafe { ret_buffer(frame, 0) }) else {
+        return invalid_argument(api, "schur expects result 0");
+    };
+    let Some(vs_out) = (unsafe { ret_buffer(frame, 1) }) else {
+        return invalid_argument(api, "schur expects result 1 (vectors)");
+    };
+    let x = unsafe { &*x };
+    let x_out_buf = unsafe { &*x_out };
+    let vs_buf = unsafe { &*vs_out };
+    let dims = unsafe { buffer_dims(x) };
+    if dims.len() < 2 || dims[dims.len() - 2] != dims[dims.len() - 1] {
+        return invalid_argument(api, "schur expects square matrices");
+    }
+    let n = dims[dims.len() - 1] as usize;
+    let batch: usize = dims[..dims.len() - 2].iter().product();
+    let numel = unsafe { buffer_numel(x) };
+    if x.data != x_out_buf.data && numel > 0 {
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                x.data as *const u8,
+                x_out_buf.data as *mut u8,
+                numel * elem_size,
+            );
+        }
+    }
+    if n == 0 {
+        return std::ptr::null_mut();
+    }
+    let mode = unsafe { attr_u8(frame, "mode", b'V') } as c_char;
+    let sort = unsafe { attr_u8(frame, "sort", b'N') } as c_char;
+    let n_i32 = n as i32;
+    let lda = n_i32;
+    let ldvs = n_i32;
+    let real_elem = if matches!(prefix, "s" | "c") { 4 } else { 8 };
+    let x_step = n * n * elem_size;
+
+    if !complex {
+        let Some(sel_buf) = (unsafe { ret_buffer(frame, 4) }) else {
+            return invalid_argument(api, "schur expects result 4 (selected)");
+        };
+        let Some(info_buf) = (unsafe { ret_buffer(frame, 5) }) else {
+            return invalid_argument(api, "schur expects result 5 (info)");
+        };
+        let Some(wr_out) = (unsafe { ret_buffer(frame, 2) }) else {
+            return invalid_argument(api, "schur expects result 2 (wr)");
+        };
+        let Some(wi_out) = (unsafe { ret_buffer(frame, 3) }) else {
+            return invalid_argument(api, "schur expects result 3 (wi)");
+        };
+        let wr_buf = unsafe { &*wr_out };
+        let wi_buf = unsafe { &*wi_out };
+        let sel = unsafe { &*sel_buf };
+        let info_b = unsafe { &*info_buf };
+        let Some(symbol) = lapack_symbol(&format!("{prefix}gees_")) else {
+            return unimplemented(api, "LAPACK gees is not available (set RUST_JAX_LAPACK_LIB)");
+        };
+        let routine: GeesRealFn = unsafe { std::mem::transmute(symbol) };
+        let mut qwork: [u128; 2] = [0, 0];
+        let mut sdim: i32 = 0;
+        let lwork: i32 = -1;
+        let mut info: i32 = 0;
+        unsafe {
+            routine(
+                &mode,
+                &sort,
+                std::ptr::null(),
+                &n_i32,
+                x_out_buf.data as *mut c_void,
+                &lda,
+                &mut sdim,
+                wr_buf.data as *mut c_void,
+                wi_buf.data as *mut c_void,
+                vs_buf.data as *mut c_void,
+                &ldvs,
+                qwork.as_mut_ptr() as *mut c_void,
+                &lwork,
+                std::ptr::null_mut(),
+                &mut info,
+            );
+        }
+        if info != 0 {
+            return invalid_argument(api, "gees workspace query failed");
+        }
+        let optimal_lwork = if real_elem == 4 {
+            unsafe { *(qwork.as_ptr() as *const f32) as f64 }
+        } else {
+            unsafe { *(qwork.as_ptr() as *const f64) }
+        }
+        .max(1.0)
+        .ceil() as usize;
+        let mut work = vec![0u128; (optimal_lwork * elem_size).div_ceil(16).max(1)];
+        let eig_step = n * real_elem;
+        let sel_step = 4usize;
+        for index in 0..batch {
+            let x_ptr =
+                unsafe { (x_out_buf.data as *mut u8).add(index * x_step) } as *mut c_void;
+            let vs_ptr = unsafe { (vs_buf.data as *mut u8).add(index * x_step) } as *mut c_void;
+            let wr_ptr = unsafe { (wr_buf.data as *mut u8).add(index * eig_step) } as *mut c_void;
+            let wi_ptr = unsafe { (wi_buf.data as *mut u8).add(index * eig_step) } as *mut c_void;
+            let mut sdim_v: i32 = 0;
+            let lwork_v = optimal_lwork as i32;
+            let mut info_v: i32 = 0;
+            unsafe {
+                routine(
+                    &mode,
+                    &sort,
+                    std::ptr::null(),
+                    &n_i32,
+                    x_ptr,
+                    &lda,
+                    &mut sdim_v,
+                    wr_ptr,
+                    wi_ptr,
+                    vs_ptr,
+                    &ldvs,
+                    work.as_mut_ptr() as *mut c_void,
+                    &lwork_v,
+                    std::ptr::null_mut(),
+                    &mut info_v,
+                );
+                *(sel.data as *mut i32).add(index) = 0;
+                *(info_b.data as *mut i32).add(index) = info_v;
+                let _ = sel_step;
+            }
+        }
+        std::ptr::null_mut()
+    } else {
+        let Some(eig_out) = (unsafe { ret_buffer(frame, 2) }) else {
+            return invalid_argument(api, "schur expects result 2 (eigvals)");
+        };
+        let Some(sel_buf) = (unsafe { ret_buffer(frame, 3) }) else {
+            return invalid_argument(api, "schur expects result 3 (selected)");
+        };
+        let Some(info_buf) = (unsafe { ret_buffer(frame, 4) }) else {
+            return invalid_argument(api, "schur expects result 4 (info)");
+        };
+        let eig_buf = unsafe { &*eig_out };
+        let sel = unsafe { &*sel_buf };
+        let info_b = unsafe { &*info_buf };
+        let Some(symbol) = lapack_symbol(&format!("{prefix}gees_")) else {
+            return unimplemented(api, "LAPACK gees is not available (set RUST_JAX_LAPACK_LIB)");
+        };
+        let routine: GeesComplexFn = unsafe { std::mem::transmute(symbol) };
+        let mut qwork: [u128; 2] = [0, 0];
+        let mut sdim: i32 = 0;
+        let lwork: i32 = -1;
+        let mut info: i32 = 0;
+        unsafe {
+            routine(
+                &mode,
+                &sort,
+                std::ptr::null(),
+                &n_i32,
+                x_out_buf.data as *mut c_void,
+                &lda,
+                &mut sdim,
+                eig_buf.data as *mut c_void,
+                vs_buf.data as *mut c_void,
+                &ldvs,
+                qwork.as_mut_ptr() as *mut c_void,
+                &lwork,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut info,
+            );
+        }
+        if info != 0 {
+            return invalid_argument(api, "gees complex workspace query failed");
+        }
+        let optimal_lwork = if real_elem == 4 {
+            unsafe { *(qwork.as_ptr() as *const f32) as f64 }
+        } else {
+            unsafe { *(qwork.as_ptr() as *const f64) }
+        }
+        .max(1.0)
+        .ceil() as usize;
+        let mut work = vec![0u128; (optimal_lwork * elem_size).div_ceil(16).max(1)];
+        let mut rwork = vec![0u128; (n * real_elem).div_ceil(16).max(1)];
+        let eig_step = n * elem_size;
+        for index in 0..batch {
+            let x_ptr =
+                unsafe { (x_out_buf.data as *mut u8).add(index * x_step) } as *mut c_void;
+            let vs_ptr = unsafe { (vs_buf.data as *mut u8).add(index * x_step) } as *mut c_void;
+            let eig_ptr = unsafe { (eig_buf.data as *mut u8).add(index * eig_step) } as *mut c_void;
+            let mut sdim_v: i32 = 0;
+            let lwork_v = optimal_lwork as i32;
+            let mut info_v: i32 = 0;
+            unsafe {
+                routine(
+                    &mode,
+                    &sort,
+                    std::ptr::null(),
+                    &n_i32,
+                    x_ptr,
+                    &lda,
+                    &mut sdim_v,
+                    eig_ptr,
+                    vs_ptr,
+                    &ldvs,
+                    work.as_mut_ptr() as *mut c_void,
+                    &lwork_v,
+                    rwork.as_mut_ptr() as *mut c_void,
+                    std::ptr::null_mut(),
+                    &mut info_v,
+                );
+                *(sel.data as *mut i32).add(index) = 0;
+                *(info_b.data as *mut i32).add(index) = info_v;
+            }
+        }
+        std::ptr::null_mut()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Exported typed handlers
 // ---------------------------------------------------------------------------
@@ -1468,6 +1727,28 @@ geqp3_handlers!(
     (lapack_zgeqp3_ffi, "z", 16, true),
 );
 
+macro_rules! schur_handlers {
+    ($(($name:ident, $prefix:literal, $elem:expr, $complex:expr)),* $(,)?) => {
+        $(
+            unsafe extern "C" fn $name(
+                frame: *mut XLA_FFI_CallFrame,
+            ) -> *mut XLA_FFI_Error {
+                if unsafe { answer_metadata_query(&*frame) } {
+                    return std::ptr::null_mut();
+                }
+                unsafe { schur_handler(frame, $prefix, $elem, $complex) }
+            }
+        )*
+    };
+}
+
+schur_handlers!(
+    (lapack_sgees_ffi, "s", 4, false),
+    (lapack_dgees_ffi, "d", 8, false),
+    (lapack_cgees_ffi, "c", 8, true),
+    (lapack_zgees_ffi, "z", 16, true),
+);
+
 /// Implemented CPU LAPACK handlers, by custom-call target name.
 const HANDLERS: &[(&str, XLA_FFI_Handler)] = &[
     ("lapack_spotrf_ffi", lapack_spotrf_ffi),
@@ -1502,6 +1783,10 @@ const HANDLERS: &[(&str, XLA_FFI_Handler)] = &[
     ("lapack_dgeqp3_ffi", lapack_dgeqp3_ffi),
     ("lapack_cgeqp3_ffi", lapack_cgeqp3_ffi),
     ("lapack_zgeqp3_ffi", lapack_zgeqp3_ffi),
+    ("lapack_sgees_ffi", lapack_sgees_ffi),
+    ("lapack_dgees_ffi", lapack_dgees_ffi),
+    ("lapack_cgees_ffi", lapack_cgees_ffi),
+    ("lapack_zgees_ffi", lapack_zgees_ffi),
 ];
 
 // ---------------------------------------------------------------------------

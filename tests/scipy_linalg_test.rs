@@ -240,7 +240,7 @@ fn svd_expm_and_sqrtm() {
     // sqrtm returns complex storage and squares back to the input for a positive definite matrix.
     let positive = f64_arr(&[2, 2], vec![4.0, 1.0, 1.0, 3.0]);
     let root_val = linalg::sqrtm(&positive).unwrap();
-    let root_host = (&*root_val as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    let root_host = host_value(&root_val);
     let root: Vec<f64> = match root_host.storage() {
         HostStorage::C128(values) => {
             assert!(values.iter().all(|c| c.im.abs() <= 1e-9));

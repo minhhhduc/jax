@@ -217,6 +217,96 @@ pub fn solve_matrix(
     triangular_solve_full(&lu_factor, &y, true, false, false, false, false)
 }
 
+/// Source `schur_p`: Schur decomposition returning `(T, Z)` (or `(T,)`).
+pub fn schur_p() -> &'static PrimitiveRef {
+    static SCHUR_P: LazyLock<PrimitiveRef> = LazyLock::new(|| {
+        let primitive = Primitive::new("schur");
+        primitive.set_multiple_results(true);
+        primitive.def_abstract_eval(Arc::new(
+            |args: &[CoreIrValue], params: &JaxprParams| {
+                if args.len() != 1 {
+                    return Err(CoreIrError::Source(type_error("schur expects exactly 1 operand")));
+                }
+                let aval = super::lax::value_as_aval(&args[0])?;
+                let comparison = aval.comparison().ok_or_else(|| {
+                    CoreIrError::Source(type_error("schur requires a shaped array"))
+                })?;
+                if !matches!(
+                    comparison.dtype,
+                    DType::Float32 | DType::Float64 | DType::Complex64 | DType::Complex128
+                ) {
+                    return Err(CoreIrError::Source(type_error(format!(
+                        "schur does not accept dtype {:?}",
+                        comparison.dtype
+                    ))));
+                }
+                let shape = &comparison.shape;
+                if shape.len() < 2 || shape[shape.len() - 2] != shape[shape.len() - 1] {
+                    return Err(CoreIrError::Source(shape_error(format!(
+                        "The input to schur must be a square matrix. Got shape {shape:?}."
+                    ))));
+                }
+                let compute_vectors = params
+                    .read()
+                    .ok()
+                    .and_then(|g| {
+                        g.get("compute_schur_vectors").and_then(|v| {
+                            (&**v as &dyn std::any::Any).downcast_ref::<bool>().copied()
+                        })
+                    })
+                    .unwrap_or(true);
+                if compute_vectors {
+                    let outputs: Vec<CoreIrValue> = vec![
+                        Arc::new(aval.clone()) as CoreIrValue,
+                        Arc::new(aval) as CoreIrValue,
+                    ];
+                    Ok(Arc::new(JaxprTuple::new(outputs)) as CoreIrValue)
+                } else {
+                    let outputs: Vec<CoreIrValue> = vec![Arc::new(aval) as CoreIrValue];
+                    Ok(Arc::new(JaxprTuple::new(outputs)) as CoreIrValue)
+                }
+            },
+        ));
+        PrimitiveRef::new(primitive)
+    });
+    &SCHUR_P
+}
+
+/// `lax.linalg.schur(x, compute_schur_vectors=True)` returning `(T, Option<Z>)`.
+pub fn schur(
+    x: &CoreIrValue,
+    compute_schur_vectors: bool,
+) -> Result<(CoreIrValue, Option<CoreIrValue>), CoreIrError> {
+    let mut params = indexmap::IndexMap::new();
+    params.insert(
+        "compute_schur_vectors".to_owned(),
+        Arc::new(compute_schur_vectors) as CoreIrValue,
+    );
+    let params: JaxprParams = Arc::new(std::sync::RwLock::new(params));
+    let outputs = crate::_src::numpy::lax_numpy::apply_multi(
+        schur_p(),
+        std::slice::from_ref(x),
+        params,
+    )?;
+    if compute_schur_vectors {
+        if outputs.len() != 2 {
+            return Err(CoreIrError::Source(shape_error(format!(
+                "schur returned {} results but two were expected",
+                outputs.len()
+            ))));
+        }
+        Ok((outputs[0].clone(), Some(outputs[1].clone())))
+    } else {
+        if outputs.len() != 1 {
+            return Err(CoreIrError::Source(shape_error(format!(
+                "schur returned {} results but one was expected",
+                outputs.len()
+            ))));
+        }
+        Ok((outputs[0].clone(), None))
+    }
+}
+
 /// `lax.linalg.svd(x, full_matrices, compute_uv)`: returns `(u, s, vt)` with
 /// `None` for the vector outputs when `compute_uv` is false.
 pub fn svd(

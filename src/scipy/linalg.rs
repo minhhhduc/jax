@@ -977,25 +977,27 @@ pub(crate) fn eigh_host(
     Ok(vec![v, w])
 }
 
-/// `jax.scipy.linalg.cholesky`.
+/// `jax.scipy.linalg.cholesky`: promoted composition over `lax.linalg.cholesky`.
 fn cholesky_core(a: &CoreIrValue, lower: bool) -> Result<CoreIrValue, CoreIrError> {
-    if crate::_src::api::is_traced_value(a) {
-        // Python `jax/_src/scipy/linalg.py::_cholesky`: promote, factor
-        // `a` (lower) or `conj(a^T)` (upper) through `lax.linalg.cholesky(symmetrize_input=False)`,
-        // and conjugate-transpose the factor back for the upper form.
-        let promoted = crate::_src::numpy::linalg::promote_inexact(a)?;
-        let input = if lower {
-            prom_clone(&promoted)
-        } else {
-            crate::_src::lax::linalg::conj_last_two(&promoted)?
-        };
-        let factor = crate::_src::lax::linalg::cholesky(&input, false)?;
-        return if lower {
-            Ok(factor)
-        } else {
-            crate::_src::lax::linalg::conj_last_two(&factor)
-        };
+    // Python `jax/_src/scipy/linalg.py::_cholesky`: promote, factor
+    // `a` (lower) or `conj(a^T)` (upper) through `lax.linalg.cholesky(symmetrize_input=False)`,
+    // and conjugate-transpose the factor back for the upper form.
+    let promoted = crate::_src::numpy::linalg::promote_inexact(a)?;
+    let input = if lower {
+        prom_clone(&promoted)
+    } else {
+        crate::_src::lax::linalg::conj_last_two(&promoted)?
+    };
+    let factor = crate::_src::lax::linalg::cholesky(&input, false)?;
+    if lower {
+        Ok(factor)
+    } else {
+        crate::_src::lax::linalg::conj_last_two(&factor)
     }
+}
+
+/// Host cholesky kernel used by host eval of the `cholesky` primitive.
+pub(crate) fn cholesky_host(a: &CoreIrValue, lower: bool) -> Result<CoreIrValue, CoreIrError> {
     let array = host(a)?;
     let (batch, n, m) = matrix_shape(array)?;
     if n != m {
@@ -1133,6 +1135,55 @@ fn cholesky_core(a: &CoreIrValue, lower: bool) -> Result<CoreIrValue, CoreIrErro
 }
 
 /// Host triangular solve kernel (used by host eval of `triangular_solve_p`).
+fn solve_triangular_complex_block(
+    a: &[num_complex::Complex64],
+    b: &[num_complex::Complex64],
+    n: usize,
+    columns: usize,
+    lower: bool,
+    transposed: bool,
+    unit_diagonal: bool,
+) -> Vec<num_complex::Complex64> {
+    use num_complex::Complex64;
+    let mut x = vec![Complex64::new(0.0, 0.0); n * columns];
+    let effective_lower = if transposed { !lower } else { lower };
+    let matrix = |row: usize, col: usize| -> Complex64 {
+        if transposed {
+            a[col * n + row]
+        } else {
+            a[row * n + col]
+        }
+    };
+    for c in 0..columns {
+        if effective_lower {
+            for i in 0..n {
+                let mut sum = b[i * columns + c];
+                for k in 0..i {
+                    sum -= matrix(i, k) * x[k * columns + c];
+                }
+                x[i * columns + c] = if unit_diagonal {
+                    sum
+                } else {
+                    sum / matrix(i, i)
+                };
+            }
+        } else {
+            for i in (0..n).rev() {
+                let mut sum = b[i * columns + c];
+                for k in (i + 1)..n {
+                    sum -= matrix(i, k) * x[k * columns + c];
+                }
+                x[i * columns + c] = if unit_diagonal {
+                    sum
+                } else {
+                    sum / matrix(i, i)
+                };
+            }
+        }
+    }
+    x
+}
+
 pub(crate) fn solve_triangular_host(
     matrix: &HostArray,
     rhs_array: &HostArray,
@@ -1163,11 +1214,30 @@ pub(crate) fn solve_triangular_host(
         )));
     };
     let batch_count: usize = batch_shape.iter().product::<usize>().max(1);
+    let a_block = n * n;
+    let rhs_block = n * columns;
+    if matches!(matrix.dtype(), DType::Complex64 | DType::Complex128) {
+        let data = complex_data(matrix);
+        let rhs = complex_data(rhs_array);
+        let mut output = Vec::with_capacity(rhs.len());
+        for b in 0..batch_count {
+            let a_blk = &data[b * a_block..(b + 1) * a_block];
+            let rhs_blk = &rhs[b * rhs_block..(b + 1) * rhs_block];
+            output.extend(solve_triangular_complex_block(
+                a_blk,
+                rhs_blk,
+                n,
+                columns,
+                lower,
+                transposed,
+                unit_diagonal,
+            ));
+        }
+        return host_from_complex(output, &out_shape, rhs_array.dtype());
+    }
     let data = float_data(matrix);
     let rhs = float_data(rhs_array);
     let mut output = Vec::with_capacity(rhs.len());
-    let a_block = n * n;
-    let rhs_block = n * columns;
     for b in 0..batch_count {
         let a_blk = &data[b * a_block..(b + 1) * a_block];
         let rhs_blk = &rhs[b * rhs_block..(b + 1) * rhs_block];
@@ -1519,21 +1589,6 @@ fn svd_core(
     crate::_src::lax::linalg::svd(&promoted, full_matrices, compute_uv)
 }
 
-fn identity(n: usize) -> Vec<f64> {
-    linalg_adapter::identity_row_major(n)
-}
-
-fn add_scaled(left: &[f64], right: &[f64], scale: f64) -> Vec<f64> {
-    left.iter()
-        .zip(right.iter())
-        .map(|(a, b)| a + scale * b)
-        .collect()
-}
-
-fn scale(values: &[f64], factor: f64) -> Vec<f64> {
-    values.iter().map(|value| value * factor).collect()
-}
-
 fn scalar_core(value: f64, dtype: DType) -> CoreIrValue {
     use crate::_src::host_array::HostStorage;
     let storage = match dtype {
@@ -1809,91 +1864,258 @@ fn expm_core(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     expm_primitives(a)
 }
 
-fn solve_square(denominator: &[f64], numerator: &[f64], n: usize) -> Result<Vec<f64>, CoreIrError> {
-    Ok(linalg_adapter::solve_lu(denominator, n, numerator, n))
+fn complex_schur_block(
+    data: &[num_complex::Complex64],
+    n: usize,
+) -> Result<(Vec<num_complex::Complex64>, Vec<num_complex::Complex64>), CoreIrError> {
+    use num_complex::Complex64;
+    if n == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let mut h = faer::Mat::<Complex64>::from_fn(n, n, |r, c| data[r * n + c]);
+    let mut z = faer::Mat::<Complex64>::identity(n, n);
+    let max_iterations = 2000;
+    for _ in 0..max_iterations {
+        let mut converged = true;
+        for i in 1..n {
+            let scale = h[(i - 1, i - 1)].norm() + h[(i, i)].norm();
+            if h[(i, i - 1)].norm() > 1e-14 * scale.max(1e-300) {
+                converged = false;
+                break;
+            }
+        }
+        if converged {
+            break;
+        }
+        let qr = h.qr();
+        let q = qr.compute_Q();
+        let r = qr.R();
+        let mut h_new = faer::Mat::<Complex64>::from_fn(n, n, |_, _| Complex64::new(0.0, 0.0));
+        for row in 0..n {
+            for col in 0..n {
+                let mut sum = Complex64::new(0.0, 0.0);
+                for k in 0..n {
+                    sum += r[(row, k)] * q[(k, col)];
+                }
+                h_new[(row, col)] = sum;
+            }
+        }
+        let mut z_new = faer::Mat::<Complex64>::from_fn(n, n, |_, _| Complex64::new(0.0, 0.0));
+        for row in 0..n {
+            for col in 0..n {
+                let mut sum = Complex64::new(0.0, 0.0);
+                for k in 0..n {
+                    sum += z[(row, k)] * q[(k, col)];
+                }
+                z_new[(row, col)] = sum;
+            }
+        }
+        h = h_new;
+        z = z_new;
+    }
+    let mut t = Vec::with_capacity(n * n);
+    let mut zv = Vec::with_capacity(n * n);
+    for row in 0..n {
+        for col in 0..n {
+            t.push(if row > col {
+                Complex64::new(0.0, 0.0)
+            } else {
+                h[(row, col)]
+            });
+            zv.push(z[(row, col)]);
+        }
+    }
+    Ok((t, zv))
+}
+
+/// Host `schur_p` for complex inputs (batch + [n, n]), returning `[T, Z]` or `[T]`.
+pub(crate) fn schur_host(
+    input: &HostArray,
+    compute_vectors: bool,
+) -> Result<Vec<HostArray>, CoreIrError> {
+    let shape = input.shape().to_vec();
+    if shape.len() < 2 || shape[shape.len() - 2] != shape[shape.len() - 1] {
+        return Err(value_error(format!(
+            "The input to schur must be a square matrix. Got shape {shape:?}."
+        )));
+    }
+    let dtype = input.dtype();
+    if !matches!(dtype, DType::Complex64 | DType::Complex128) {
+        return Err(value_error(format!(
+            "schur host eval supports complex inputs only, got {dtype:?}"
+        )));
+    }
+    let n = shape[shape.len() - 1];
+    let batch_shape = &shape[..shape.len() - 2];
+    let batch_count: usize = batch_shape.iter().product();
+    let data = complex_data(input);
+    let mut all_t = Vec::with_capacity(batch_count * n * n);
+    let mut all_z = Vec::with_capacity(batch_count * n * n);
+    for block in 0..batch_count {
+        let block_data = &data[block * n * n..(block + 1) * n * n];
+        let (t, z) = complex_schur_block(block_data, n)?;
+        all_t.extend(t);
+        all_z.extend(z);
+    }
+    let t_array = host_from_complex(all_t, &shape, dtype)?;
+    if !compute_vectors {
+        return Ok(vec![t_array]);
+    }
+    let z_array = host_from_complex(all_z, &shape, dtype)?;
+    Ok(vec![t_array, z_array])
+}
+
+fn complex_sqrt_core(x: &CoreIrValue, complex_dt: DType) -> Result<CoreIrValue, CoreIrError> {
+    let real_dt = if complex_dt == DType::Complex128 {
+        DType::Float64
+    } else {
+        DType::Float32
+    };
+    let r = crate::_src::numpy::ufuncs::absolute(x)?;
+    let re = crate::_src::numpy::ufuncs::real(x)?;
+    let im = crate::_src::numpy::ufuncs::imag(x)?;
+    let zero_real = scalar_core(0.0, real_dt);
+    let two = scalar_core(2.0, real_dt);
+    let sum = crate::_src::numpy::ufuncs::add(&r, &re)?;
+    let half_sum =
+        crate::_src::numpy::lax_numpy::binary(crate::_src::lax::lax::div_p(), &sum, &two)?;
+    let nonneg_z = crate::_src::numpy::lax_numpy::binary(
+        crate::_src::lax::lax::max_p(),
+        &half_sum,
+        &zero_real,
+    )?;
+    let re_part =
+        crate::_src::numpy::lax_numpy::unary(crate::_src::lax::lax::sqrt_p(), &nonneg_z)?;
+    let diff = crate::_src::numpy::ufuncs::subtract(&r, &re)?;
+    let half_diff =
+        crate::_src::numpy::lax_numpy::binary(crate::_src::lax::lax::div_p(), &diff, &two)?;
+    let nonneg_d = crate::_src::numpy::lax_numpy::binary(
+        crate::_src::lax::lax::max_p(),
+        &half_diff,
+        &zero_real,
+    )?;
+    let im_mag =
+        crate::_src::numpy::lax_numpy::unary(crate::_src::lax::lax::sqrt_p(), &nonneg_d)?;
+    let is_neg = crate::_src::numpy::ufuncs::less(&im, &zero_real)?;
+    let neg_f = crate::_src::numpy::lax_numpy::astype(&is_neg, real_dt)?;
+    let two_r = scalar_core(2.0, real_dt);
+    let twice = crate::_src::numpy::ufuncs::multiply(&neg_f, &two_r)?;
+    let one_r = scalar_core(1.0, real_dt);
+    let sign = crate::_src::numpy::ufuncs::subtract(&one_r, &twice)?;
+    let signed_im = crate::_src::numpy::ufuncs::multiply(&im_mag, &sign)?;
+    crate::_src::lax::lax::complex(&re_part, &signed_im)
+}
+
+fn sqrtm_triu_core(t: &CoreIrValue, complex_dt: DType) -> Result<CoreIrValue, CoreIrError> {
+    let shape = crate::_src::numpy::lax_numpy::host_shape(t)?;
+    let n = shape[shape.len() - 1];
+    let diag = crate::_src::numpy::linalg::diagonal(t, 0)?;
+    let sqrt_diag = complex_sqrt_core(&diag, complex_dt)?;
+    let scalar_i32 = |v: i32| -> CoreIrValue { scalar_core(v as f64, DType::Int32) };
+    let extract_vec = |v: &CoreIrValue, i: usize| -> Result<CoreIrValue, CoreIrError> {
+        let s = crate::_src::lax::lax::slice(v, &[i], &[i + 1], None)?;
+        crate::_src::numpy::lax_numpy::reshape(&s, &[])
+    };
+    let extract_mat = |m: &CoreIrValue, i: usize, j: usize| -> Result<CoreIrValue, CoreIrError> {
+        let s = crate::_src::lax::lax::slice(m, &[i, j], &[i + 1, j + 1], None)?;
+        crate::_src::numpy::lax_numpy::reshape(&s, &[])
+    };
+    let eye_rows = crate::_src::lax::lax::iota(DType::Int32, &[n, n], 0)?;
+    let eye_cols = crate::_src::lax::lax::iota(DType::Int32, &[n, n], 1)?;
+    let eye_mask = crate::_src::lax::lax::eq(&eye_rows, &eye_cols)?;
+    let diag_b = crate::_src::lax::lax::broadcast_in_dim(&sqrt_diag, &[n, n], &[1])?;
+    let zeros_mat = filled_core(0.0, &[n, n], complex_dt);
+    let mut u = crate::_src::numpy::lax_numpy::where_(&eye_mask, &diag_b, &zeros_mat)?;
+    let row_grid = crate::_src::lax::lax::iota(DType::Int32, &[n, n], 0)?;
+    let col_grid = crate::_src::lax::lax::iota(DType::Int32, &[n, n], 1)?;
+    let set_elem = |mat: &CoreIrValue,
+                    i: usize,
+                    j: usize,
+                    val: &CoreIrValue|
+     -> Result<CoreIrValue, CoreIrError> {
+        let ri = crate::_src::numpy::ufuncs::equal(&row_grid, &scalar_i32(i as i32))?;
+        let cj = crate::_src::numpy::ufuncs::equal(&col_grid, &scalar_i32(j as i32))?;
+        let mask = crate::_src::numpy::ufuncs::logical_and(&ri, &cj)?;
+        let val_b = crate::_src::lax::lax::broadcast_in_dim(val, &[n, n], &[])?;
+        crate::_src::numpy::lax_numpy::where_(&mask, &val_b, mat)
+    };
+    for j in 0..n {
+        for l in 0..j {
+            let i = j - 1 - l;
+            let mut s_acc = filled_core(0.0, &[], complex_dt);
+            for k in (i + 1)..j {
+                let u_ik = extract_mat(&u, i, k)?;
+                let u_kj = extract_mat(&u, k, j)?;
+                let prod = crate::_src::numpy::ufuncs::multiply(&u_ik, &u_kj)?;
+                s_acc = crate::_src::numpy::ufuncs::add(&s_acc, &prod)?;
+            }
+            let t_ij = extract_mat(t, i, j)?;
+            let eq_re = crate::_src::numpy::ufuncs::equal(
+                &crate::_src::numpy::ufuncs::real(&t_ij)?,
+                &crate::_src::numpy::ufuncs::real(&s_acc)?,
+            )?;
+            let eq_im = crate::_src::numpy::ufuncs::equal(
+                &crate::_src::numpy::ufuncs::imag(&t_ij)?,
+                &crate::_src::numpy::ufuncs::imag(&s_acc)?,
+            )?;
+            let cond = crate::_src::numpy::ufuncs::logical_and(&eq_re, &eq_im)?;
+            let diag_i = extract_vec(&sqrt_diag, i)?;
+            let diag_j = extract_vec(&sqrt_diag, j)?;
+            let denom = crate::_src::numpy::ufuncs::add(&diag_i, &diag_j)?;
+            let numer = crate::_src::numpy::ufuncs::subtract(&t_ij, &s_acc)?;
+            let quotient =
+                crate::_src::numpy::lax_numpy::binary(crate::_src::lax::lax::div_p(), &numer, &denom)?;
+            let zero_scalar = filled_core(0.0, &[], complex_dt);
+            let value = crate::_src::numpy::lax_numpy::where_(&cond, &zero_scalar, &quotient)?;
+            u = set_elem(&u, i, j, &value)?;
+        }
+    }
+    Ok(u)
+}
+
+/// Python `jax/_src/scipy/linalg.py::_sqrtm` composed of primitives.
+pub(crate) fn sqrtm_primitives(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let shape = crate::_src::numpy::lax_numpy::host_shape(a)?;
+    if shape.len() != 2 {
+        return Err(value_error("sqrtm requires a 2-dimensional square matrix"));
+    }
+    let n = shape[0];
+    if shape[1] != n {
+        return Err(value_error("Input must be square"));
+    }
+    let promoted = crate::_src::numpy::linalg::promote_inexact(a)?;
+    let dtype = crate::_src::numpy::lax_numpy::value_dtype(&promoted)?;
+    let complex_dt = if matches!(dtype, DType::Float64 | DType::Complex128) {
+        DType::Complex128
+    } else if matches!(dtype, DType::Float32 | DType::Complex64) {
+        DType::Complex64
+    } else {
+        return Err(value_error(format!(
+            "sqrtm does not support dtype {dtype:?}"
+        )));
+    };
+    if n == 0 {
+        return crate::_src::numpy::array_creation::zeros(&[0, 0], complex_dt);
+    }
+    let a_complex = if dtype == complex_dt {
+        promoted
+    } else {
+        crate::_src::numpy::lax_numpy::astype(&promoted, complex_dt)?
+    };
+    let (t, z_opt) = crate::_src::lax::linalg::schur(&a_complex, true)?;
+    let z = z_opt.ok_or_else(|| value_error("schur did not return vectors"))?;
+    let sqrt_t = sqrtm_triu_core(&t, complex_dt)?;
+    let z_adj = crate::_src::numpy::ufuncs::conj(
+        &crate::_src::numpy::lax_numpy::matrix_transpose(&z)?,
+    )?;
+    let left = crate::_src::numpy::tensor_contractions::matmul(&z, &sqrt_t)?;
+    crate::_src::numpy::tensor_contractions::matmul(&left, &z_adj)
 }
 
 /// `jax.scipy.linalg.sqrtm` returning complex matrix square root (matching
 /// upstream `jax.scipy.linalg.sqrtm`, which uses complex Schur decomposition).
 fn sqrtm_core(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    use faer::linalg::solvers::Solve;
-    use num_complex::{Complex32, Complex64};
-
-    let matrix = host(a)?;
-    let shape = matrix.shape().to_vec();
-    if shape.len() != 2 {
-        return Err(value_error("sqrtm requires a 2-dimensional square matrix"));
-    }
-    let (n, m) = (shape[0], shape[1]);
-    if n != m {
-        return Err(value_error("Input must be square"));
-    }
-    let data = float_data(matrix);
-    let result: Vec<Complex64> = if n == 0 || data.iter().all(|&v| v == 0.0) {
-        vec![Complex64::new(0.0, 0.0); n * n]
-    } else if n == 1 {
-        vec![Complex64::new(data[0], 0.0).sqrt()]
-    } else {
-        let mat = linalg_adapter::mat_from_row_major(&data, n, n);
-        let eig_out = mat.eigen().ok().and_then(|eig| {
-            let u = eig.U();
-            let s = eig.S().column_vector();
-            let sqrt_s: Vec<Complex64> = (0..n).map(|i| s[i].sqrt()).collect();
-            let u_c = faer::Mat::<Complex64>::from_fn(n, n, |r, c| u[(r, c)]);
-            let det_norm = u_c.determinant().norm();
-            if !det_norm.is_finite() || det_norm <= 1e-12 {
-                return None;
-            }
-            // Solve U^T X^T = (U diag(sqrt(s)))^T so X = U diag(sqrt(s)) U^{-1}.
-            let u_t = faer::Mat::<Complex64>::from_fn(n, n, |r, c| u[(c, r)]);
-            let rhs_t = faer::Mat::<Complex64>::from_fn(n, n, |r, c| u[(c, r)] * sqrt_s[r]);
-            let x_t = u_t.partial_piv_lu().solve(&rhs_t);
-            let mut out = Vec::with_capacity(n * n);
-            for r in 0..n {
-                for c in 0..n {
-                    out.push(x_t[(c, r)]);
-                }
-            }
-            Some(out)
-        });
-        if let Some(out) = eig_out {
-            out
-        } else {
-            // Fallback for defective matrices via Denman-Beavers iteration.
-            let mut y = data;
-            let mut z = identity(n);
-            for _ in 0..30 {
-                let y_inverse = solve_square(&y, &identity(n), n)?;
-                let z_inverse = solve_square(&z, &identity(n), n)?;
-                let next_y = scale(&add_scaled(&y, &z_inverse, 1.0), 0.5);
-                let next_z = scale(&add_scaled(&z, &y_inverse, 1.0), 0.5);
-                let delta: f64 = next_y
-                    .iter()
-                    .zip(y.iter())
-                    .map(|(a, b)| (a - b).abs())
-                    .fold(0.0, f64::max);
-                y = next_y;
-                z = next_z;
-                if delta <= 1e-15 {
-                    break;
-                }
-            }
-            y.into_iter().map(|v| Complex64::new(v, 0.0)).collect()
-        }
-    };
-    let storage = if matches!(matrix.dtype(), DType::Float64 | DType::Complex128) {
-        crate::_src::host_array::HostStorage::C128(result)
-    } else {
-        crate::_src::host_array::HostStorage::C64(
-            result
-                .into_iter()
-                .map(|c| Complex32::new(c.re as f32, c.im as f32))
-                .collect(),
-        )
-    };
-    Ok(Arc::new(
-        HostArray::from_storage(vec![n, n], storage).expect("sqrtm result shape matches buffer"),
-    ) as CoreIrValue)
+    sqrtm_primitives(a)
 }
 
 /// Trace of a square row-major `[n, n]` matrix.
