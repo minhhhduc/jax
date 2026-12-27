@@ -69,6 +69,43 @@ fn cholesky_lower_hermitian(
     Some(factor)
 }
 
+
+/// `0.5 * (x + x^T)` in f32 — Python's `symmetrize` before the factorization.
+fn symmetrize_real_f32(matrix: &[f32], n: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity(n * n);
+    for row in 0..n {
+        for column in 0..n {
+            out.push((matrix[row * n + column] + matrix[column * n + row]) * 0.5);
+        }
+    }
+    out
+}
+
+/// `0.5 * (x + x^T)` in f64.
+fn symmetrize_real(matrix: &[f64], n: usize) -> Vec<f64> {
+    let mut out = Vec::with_capacity(n * n);
+    for row in 0..n {
+        for column in 0..n {
+            out.push((matrix[row * n + column] + matrix[column * n + row]) * 0.5);
+        }
+    }
+    out
+}
+
+/// `0.5 * (x + x^H)` for complex matrices.
+fn symmetrize_hermitian(
+    matrix: &[num_complex::Complex64],
+    n: usize,
+) -> Vec<num_complex::Complex64> {
+    let mut out = Vec::with_capacity(n * n);
+    for row in 0..n {
+        for column in 0..n {
+            out.push((matrix[row * n + column] + matrix[column * n + row].conj()) * 0.5);
+        }
+    }
+    out
+}
+
 pub fn cholesky<A: crate::numpy::NumpyOperand + ?Sized>(a: &A, lower: bool) -> A::Output {
     A::finish(a.core_value().and_then(|v| cholesky_core(&v, lower)))
 }
@@ -384,11 +421,10 @@ fn cholesky_core(a: &CoreIrValue, lower: bool) -> Result<CoreIrValue, CoreIrErro
         let mut output = Vec::with_capacity(data.len());
         let block_size = n * n;
         for block in 0..data.len() / block_size.max(1) {
-            let mat = linalg_adapter::mat_ref_from_row_major_f32(
-                &data[block * block_size..(block + 1) * block_size],
-                n,
-                n,
-            );
+            // Python symmetrizes first: `0.5 * (x + x^H)`.
+            let symmetrized =
+                symmetrize_real_f32(&data[block * block_size..(block + 1) * block_size], n);
+            let mat = linalg_adapter::mat_ref_from_row_major_f32(&symmetrized, n, n);
             match mat.llt(faer::Side::Lower) {
                 Ok(chol) => {
                     let l = chol.L();
@@ -432,8 +468,11 @@ fn cholesky_core(a: &CoreIrValue, lower: bool) -> Result<CoreIrValue, CoreIrErro
         let data = complex_data(array);
         let mut output: Vec<num_complex::Complex64> = Vec::with_capacity(data.len());
         for block in 0..data.len() / (n * n).max(1) {
-            let matrix = &data[block * n * n..(block + 1) * n * n];
-            let factor = cholesky_lower_hermitian(matrix, n);
+            let matrix = symmetrize_hermitian(
+                &data[block * n * n..(block + 1) * n * n],
+                n,
+            );
+            let factor = cholesky_lower_hermitian(&matrix, n);
             match factor {
                 Some(factor) => {
                     for row in 0..n {
@@ -480,8 +519,8 @@ fn cholesky_core(a: &CoreIrValue, lower: bool) -> Result<CoreIrValue, CoreIrErro
     let data = float_data(array);
     let mut output = Vec::with_capacity(data.len());
     for block in 0..data.len() / (n * n).max(1) {
-        let matrix = &data[block * n * n..(block + 1) * n * n];
-        match cholesky_lower(matrix, n) {
+        let matrix = symmetrize_real(&data[block * n * n..(block + 1) * n * n], n);
+        match cholesky_lower(&matrix, n) {
             Some(lower_factor) => {
                 if lower {
                     output.extend_from_slice(&lower_factor);

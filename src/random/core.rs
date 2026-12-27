@@ -388,8 +388,14 @@ pub fn bernoulli(
     shape: &[usize],
     dtype: DType,
 ) -> Result<CoreIrValue, CoreIrError> {
-    check_float("bernoulli", dtype)?;
-    let values = uniform_values(key, 0.0, 1.0, shape, dtype)?
+    // Python returns bool for a scalar probability; the uniform draw still needs a float dtype.
+    let uniform_dtype = if dtype == DType::Bool {
+        crate::_src::dtypes::default_float_dtype(&crate::_src::abstract_arrays::dtype_config())
+    } else {
+        check_float("bernoulli", dtype)?;
+        dtype
+    };
+    let values = uniform_values(key, 0.0, 1.0, shape, uniform_dtype)?
         .into_iter()
         .map(|value| value < p)
         .collect();
