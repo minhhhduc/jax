@@ -611,3 +611,19 @@ fn gpu_jit_take() {
     assert_eq!(&values[..2], &[10.0, 30.0]);
     assert!(values[2].is_nan(), "out-of-bounds take should fill with NaN");
 }
+
+#[test]
+fn gpu_jit_cumsum() {
+    if !has_plugin() {
+        return;
+    }
+    clear_caches();
+    let f = jit(|args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
+        Ok(vec![jnp::cumsum(&args[0], Some(0), None)?])
+    });
+    let x = device_put_default(&HostArray::from_vec_f32(vec![1., 2., 3., 4.])).unwrap();
+    let value = f.call1(&x).unwrap();
+    value.block_until_ready().unwrap();
+    assert_device_platform(&value, "cumsum");
+    assert_close_f32(&value.as_f32_vec().unwrap(), &[1., 3., 6., 10.], 1e-6, "cumsum");
+}
