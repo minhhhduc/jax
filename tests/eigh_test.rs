@@ -13,7 +13,14 @@ fn f64_arr(shape: &[usize], data: Vec<f64>) -> CoreIrValue {
 }
 
 fn data(value: &CoreIrValue) -> Vec<f64> {
-    let host = (&**value as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    let any = &**value as &dyn Any;
+    let host = if let Some(host) = any.downcast_ref::<HostArray>() {
+        host.clone()
+    } else if let Some(array) = any.downcast_ref::<jax::_src::array::Array>() {
+        array.to_host().unwrap()
+    } else {
+        panic!("expected host or device array");
+    };
     match host.storage() {
         HostStorage::F64(v) => v.clone(),
         other => panic!("expected f64, got {other:?}"),

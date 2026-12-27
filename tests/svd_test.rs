@@ -11,6 +11,13 @@ fn faer_svd_reconstructs_matrix() {
     let a = Arc::new(HostArray::from_vec_f32(vec![3.0, 1.0, 1.0, 3.0]).reshape(&[2, 2]).unwrap())
         as CoreIrValue;
     let (_u, s, _vh) = svd(&a, false, true).unwrap();
-    let s_h = (&*s as &dyn Any).downcast_ref::<HostArray>().unwrap();
-    assert_eq!(s_h.shape(), &[2]);
+    let any = &*s as &dyn Any;
+    let shape = if let Some(host) = any.downcast_ref::<HostArray>() {
+        host.shape().to_vec()
+    } else if let Some(array) = any.downcast_ref::<jax::_src::array::Array>() {
+        array.to_host().unwrap().shape().to_vec()
+    } else {
+        panic!("expected host or device array");
+    };
+    assert_eq!(shape, vec![2]);
 }

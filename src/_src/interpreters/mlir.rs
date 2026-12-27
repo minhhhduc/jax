@@ -2762,16 +2762,65 @@ fn emit_eqn(
             }
             let (a, aty) = resolve_atom(&invars[0], env, body, next_ssa)?;
             let (b, bty) = resolve_atom(&invars[1], env, body, next_ssa)?;
+            let left_side = extract_bool(eqn, "left_side", true)?;
             let lower = extract_bool(eqn, "lower", true)?;
             let unit_diagonal = extract_bool(eqn, "unit_diagonal", false)?;
-            let transpose_a = if extract_bool(eqn, "transpose_a", false)? {
-                "TRANSPOSE"
+            let transpose_a_bool = extract_bool(eqn, "transpose_a", false)?;
+            let conjugate_a = extract_bool(eqn, "conjugate_a", false)?;
+            let dtype = outvars[0]
+                .aval()
+                .comparison()
+                .map(|comparison| comparison.dtype)
+                .ok_or_else(|| value_error("triangular_solve output must be a shaped array"))?;
+            if platform == LoweringPlatform::Cpu
+                && matches!(
+                    dtype,
+                    DType::Float32 | DType::Float64 | DType::Complex64 | DType::Complex128
+                )
+            {
+                let (a_dims, _) = parse_tensor_type(&aty)?;
+                let (b_dims, _) = parse_tensor_type(&bty)?;
+                let (o_dims, _) = parse_tensor_type(&out_ty)?;
+                let max_rank = a_dims.len().max(b_dims.len()).max(o_dims.len());
+                let batch_rank = max_rank.saturating_sub(2);
+                let prefix = match dtype {
+                    DType::Float32 => 's',
+                    DType::Float64 => 'd',
+                    DType::Complex64 => 'c',
+                    _ => 'z',
+                };
+                let target = format!("lapack_{prefix}trsm_ffi");
+                let side: u8 = if left_side { b'L' } else { b'R' };
+                let uplo: u8 = if lower { b'L' } else { b'U' };
+                let trans: u8 = if transpose_a_bool {
+                    if conjugate_a { b'C' } else { b'T' }
+                } else {
+                    b'N'
+                };
+                let diag: u8 = if unit_diagonal { b'U' } else { b'N' };
+                let layout_for = |dims: &Vec<i64>| -> String {
+                    if dims.len() == max_rank {
+                        layout_attr_text(&column_major_matrix_layout(dims.len()))
+                    } else {
+                        layout_attr_text(&row_major_layout(dims.len()))
+                    }
+                };
+                format!(
+                    "    {out_name} = stablehlo.custom_call @{target}({a}, {b}) {{backend_config = \"\", mhlo.backend_config = {{diag = {diag} : ui8, side = {side} : ui8, trans_x = {trans} : ui8, uplo = {uplo} : ui8}}, mhlo.frontend_attributes = {{num_batch_dims = \"{batch_rank}\"}}, operand_layouts = [{}, {}], output_operand_aliases = [#stablehlo.output_operand_alias<output_tuple_indices = [], operand_index = 1, operand_tuple_indices = []>], result_layouts = [{}]}} : ({aty}, {bty}) -> {out_ty}",
+                    layout_for(&a_dims),
+                    layout_for(&b_dims),
+                    layout_for(&o_dims),
+                )
             } else {
-                "NO_TRANSPOSE"
-            };
-            format!(
-                "    {out_name} = stablehlo.triangular_solve {a}, {b}, left_side = true, lower = {lower}, unit_diagonal = {unit_diagonal}, transpose_a = {transpose_a} : ({aty}, {bty}) -> {out_ty}"
-            )
+                let transpose_a = if transpose_a_bool {
+                    "TRANSPOSE"
+                } else {
+                    "NO_TRANSPOSE"
+                };
+                format!(
+                    "    {out_name} = stablehlo.triangular_solve {a}, {b}, left_side = {left_side}, lower = {lower}, unit_diagonal = {unit_diagonal}, transpose_a = {transpose_a} : ({aty}, {bty}) -> {out_ty}"
+                )
+            }
         }
         "argmax" | "argmin" => {
             if invars.len() != 1 {

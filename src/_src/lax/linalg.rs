@@ -634,9 +634,27 @@ pub fn triangular_solve_prim(
     unit_diagonal: bool,
     transpose_a: bool,
 ) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
+    triangular_solve_full(a, b, true, lower, transpose_a, false, unit_diagonal)
+}
+
+/// Full `triangular_solve` binder including `left_side` and `conjugate_a`.
+#[allow(clippy::too_many_arguments)]
+pub fn triangular_solve_full(
+    a: &super::super::core::CoreIrValue,
+    b: &super::super::core::CoreIrValue,
+    left_side: bool,
+    lower: bool,
+    transpose_a: bool,
+    conjugate_a: bool,
+    unit_diagonal: bool,
+) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
     let params = Arc::new(std::sync::RwLock::new(indexmap::IndexMap::new()));
     {
         let mut g = params.write().expect("triangular_solve params lock poisoned");
+        g.insert(
+            "left_side".to_owned(),
+            Arc::new(left_side) as super::super::core::CoreIrValue,
+        );
         g.insert(
             "lower".to_owned(),
             Arc::new(lower) as super::super::core::CoreIrValue,
@@ -648,6 +666,10 @@ pub fn triangular_solve_prim(
         g.insert(
             "transpose_a".to_owned(),
             Arc::new(transpose_a) as super::super::core::CoreIrValue,
+        );
+        g.insert(
+            "conjugate_a".to_owned(),
+            Arc::new(conjugate_a) as super::super::core::CoreIrValue,
         );
     }
     crate::_src::numpy::lax_numpy::apply(

@@ -946,25 +946,14 @@ fn cholesky_core(a: &CoreIrValue, lower: bool) -> Result<CoreIrValue, CoreIrErro
     Ok(build(output, &shape, array.dtype()))
 }
 
-/// `jax.scipy.linalg.solve_triangular`.
-fn solve_triangular_core(
-    a: &CoreIrValue,
-    b: &CoreIrValue,
+/// Host triangular solve kernel (used by host eval of `triangular_solve_p`).
+pub(crate) fn solve_triangular_host(
+    matrix: &HostArray,
+    rhs_array: &HostArray,
     lower: bool,
     transposed: bool,
     unit_diagonal: bool,
-) -> Result<CoreIrValue, CoreIrError> {
-    if crate::_src::api::is_traced_value(a) || crate::_src::api::is_traced_value(b) {
-        return crate::_src::lax::linalg::triangular_solve_prim(
-            a,
-            b,
-            lower,
-            unit_diagonal,
-            transposed,
-        );
-    }
-    let matrix = host(a)?;
-    let rhs_array = host(b)?;
+) -> Result<HostArray, CoreIrError> {
     let (_, n, m) = matrix_shape(matrix)?;
     if n != m {
         return Err(value_error("Input must be square"));
@@ -983,7 +972,29 @@ fn solve_triangular_core(
     let rhs = float_data(rhs_array);
     let output =
         linalg_adapter::solve_triangular(&data, n, &rhs, columns, lower, transposed, unit_diagonal);
-    Ok(build(output, &out_shape, rhs_array.dtype()))
+    host_from_f64(output, &out_shape, rhs_array.dtype())
+}
+
+/// `jax.scipy.linalg.solve_triangular` over `lax.linalg.triangular_solve`.
+fn solve_triangular_core(
+    a: &CoreIrValue,
+    b: &CoreIrValue,
+    lower: bool,
+    transposed: bool,
+    unit_diagonal: bool,
+) -> Result<CoreIrValue, CoreIrError> {
+    let pa = crate::_src::numpy::linalg::promote_inexact(a)?;
+    let pb = crate::_src::numpy::linalg::promote_inexact(b)?;
+    let (pa, pb) = crate::_src::numpy::lax_numpy::promote_binary_args(&pa, &pb)?;
+    crate::_src::lax::linalg::triangular_solve_full(
+        &pa,
+        &pb,
+        true,
+        lower,
+        transposed,
+        false,
+        unit_diagonal,
+    )
 }
 
 /// `jax.scipy.linalg.solve`.

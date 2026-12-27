@@ -1126,8 +1126,6 @@ fn eval_lax_primitive(
         }
         "triangular_solve" => {
             require_args(arrays, 2, name)?;
-            let a = Arc::new(arrays[0].clone()) as CoreIrValue;
-            let b = Arc::new(arrays[1].clone()) as CoreIrValue;
             let lower = params
                 .read()
                 .ok()
@@ -1143,12 +1141,14 @@ fn eval_lax_primitive(
                 .ok()
                 .and_then(|g| g.get("transpose_a").and_then(|v| (&**v as &dyn std::any::Any).downcast_ref::<bool>().copied()))
                 .unwrap_or(false);
-            let out = crate::scipy::linalg::solve_triangular(&a, &b, lower, transpose_a, unit_diagonal)?;
-            let out_host = (&*out as &dyn std::any::Any)
-                .downcast_ref::<HostArray>()
-                .cloned()
-                .ok_or_else(|| provider_error("triangular_solve host eval did not return a host array"))?;
-            single(out_host)
+            let out = crate::scipy::linalg::solve_triangular_host(
+                &arrays[0],
+                &arrays[1],
+                lower,
+                transpose_a,
+                unit_diagonal,
+            )?;
+            single(out)
         }
         "cholesky" => {
             require_args(arrays, 1, name)?;

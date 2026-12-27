@@ -973,6 +973,103 @@ unsafe fn svd_handler(
     }
 }
 
+type TrsmFn = unsafe extern "C" fn(
+    *const c_char,
+    *const c_char,
+    *const c_char,
+    *const c_char,
+    *const i32,
+    *const i32,
+    *const c_void,
+    *const c_void,
+    *const i32,
+    *mut c_void,
+    *const i32,
+);
+
+unsafe fn trsm_handler(
+    frame_ptr: *mut XLA_FFI_CallFrame,
+    prefix: &str,
+    elem_size: usize,
+    _complex: bool,
+) -> FfiResult {
+    let frame = unsafe { &*frame_ptr };
+    let api = frame.api;
+    let Some(x) = (unsafe { arg_buffer(frame, 0) }) else {
+        return invalid_argument(api, "trsm expects operand 0 (a)");
+    };
+    let Some(y) = (unsafe { arg_buffer(frame, 1) }) else {
+        return invalid_argument(api, "trsm expects operand 1 (b)");
+    };
+    let Some(y_out) = (unsafe { ret_buffer(frame, 0) }) else {
+        return invalid_argument(api, "trsm expects result 0");
+    };
+    let x = unsafe { &*x };
+    let y = unsafe { &*y };
+    let y_out_buf = unsafe { &*y_out };
+    let y_dims = unsafe { buffer_dims(y) };
+    if y_dims.len() < 2 {
+        return invalid_argument(api, "trsm expects a rank >= 2 rhs");
+    }
+    let rows = y_dims[y_dims.len() - 2] as usize;
+    let cols = y_dims[y_dims.len() - 1] as usize;
+    let batch: usize = y_dims[..y_dims.len() - 2].iter().product();
+    let numel = unsafe { buffer_numel(y) };
+    if y.data != y_out_buf.data && numel > 0 {
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                y.data as *const u8,
+                y_out_buf.data as *mut u8,
+                numel * elem_size,
+            );
+        }
+    }
+    if rows == 0 || cols == 0 {
+        return std::ptr::null_mut();
+    }
+    let side = unsafe { attr_u8(frame, "side", b'L') } as c_char;
+    let uplo = unsafe { attr_u8(frame, "uplo", b'L') } as c_char;
+    let trans_x = unsafe { attr_u8(frame, "trans_x", b'N') } as c_char;
+    let diag = unsafe { attr_u8(frame, "diag", b'N') } as c_char;
+    let Some(symbol) = lapack_symbol(&format!("{prefix}trsm_")) else {
+        return unimplemented(api, "LAPACK trsm is not available (set RUST_JAX_LAPACK_LIB)");
+    };
+    let routine: TrsmFn = unsafe { std::mem::transmute(symbol) };
+    let lda = if side == b'L' as c_char { rows } else { cols };
+    let lda_i32 = lda as i32;
+    let m_i32 = rows as i32;
+    let n_i32 = cols as i32;
+    let ldb_i32 = rows as i32;
+    let mut alpha_bytes = [0u8; 16];
+    if matches!(prefix, "s" | "c") {
+        alpha_bytes[..4].copy_from_slice(&1.0f32.to_ne_bytes());
+    } else {
+        alpha_bytes[..8].copy_from_slice(&1.0f64.to_ne_bytes());
+    }
+    let x_step = lda * lda * elem_size;
+    let y_step = rows * cols * elem_size;
+    for index in 0..batch {
+        let x_ptr = unsafe { (x.data as *const u8).add(index * x_step) } as *const c_void;
+        let y_ptr = unsafe { (y_out_buf.data as *mut u8).add(index * y_step) } as *mut c_void;
+        unsafe {
+            routine(
+                &side,
+                &uplo,
+                &trans_x,
+                &diag,
+                &m_i32,
+                &n_i32,
+                alpha_bytes.as_ptr() as *const c_void,
+                x_ptr,
+                &lda_i32,
+                y_ptr,
+                &ldb_i32,
+            );
+        }
+    }
+    std::ptr::null_mut()
+}
+
 // ---------------------------------------------------------------------------
 // Exported typed handlers
 // ---------------------------------------------------------------------------
@@ -1109,6 +1206,28 @@ svd_handlers!(
     (lapack_zgesdd_ffi, "z", 16, true),
 );
 
+macro_rules! trsm_handlers {
+    ($(($name:ident, $prefix:literal, $elem:expr, $complex:expr)),* $(,)?) => {
+        $(
+            unsafe extern "C" fn $name(
+                frame: *mut XLA_FFI_CallFrame,
+            ) -> *mut XLA_FFI_Error {
+                if unsafe { answer_metadata_query(&*frame) } {
+                    return std::ptr::null_mut();
+                }
+                unsafe { trsm_handler(frame, $prefix, $elem, $complex) }
+            }
+        )*
+    };
+}
+
+trsm_handlers!(
+    (lapack_strsm_ffi, "s", 4, false),
+    (lapack_dtrsm_ffi, "d", 8, false),
+    (lapack_ctrsm_ffi, "c", 8, true),
+    (lapack_ztrsm_ffi, "z", 16, true),
+);
+
 /// Implemented CPU LAPACK handlers, by custom-call target name.
 const HANDLERS: &[(&str, XLA_FFI_Handler)] = &[
     ("lapack_spotrf_ffi", lapack_spotrf_ffi),
@@ -1135,6 +1254,10 @@ const HANDLERS: &[(&str, XLA_FFI_Handler)] = &[
     ("lapack_dgesdd_ffi", lapack_dgesdd_ffi),
     ("lapack_cgesdd_ffi", lapack_cgesdd_ffi),
     ("lapack_zgesdd_ffi", lapack_zgesdd_ffi),
+    ("lapack_strsm_ffi", lapack_strsm_ffi),
+    ("lapack_dtrsm_ffi", lapack_dtrsm_ffi),
+    ("lapack_ctrsm_ffi", lapack_ctrsm_ffi),
+    ("lapack_ztrsm_ffi", lapack_ztrsm_ffi),
 ];
 
 // ---------------------------------------------------------------------------
