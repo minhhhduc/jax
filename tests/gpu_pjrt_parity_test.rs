@@ -698,3 +698,28 @@ fn gpu_jit_mode() {
     assert_device_platform(&value, "mode");
     assert_eq!(value.to_host().unwrap().storage(), &HostStorage::I32(vec![2, 1, 1]));
 }
+
+#[test]
+fn gpu_jit_cg() {
+    if !has_plugin() {
+        return;
+    }
+    clear_caches();
+    // Solve [[4,1],[1,3]] x = [1,2] entirely on device through the CG while loop.
+    let f = jit(|args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
+        let matrix = jnp::reshape(&args[0], &[2, 2])?;
+        let rhs = jnp::array_from_f32(&[1., 2.], &[2])?;
+        let (solution, _) = jax::scipy::sparse::linalg::cg(&matrix, &rhs, 1e-5, 0., Some(20)).unwrap();
+        Ok(vec![solution])
+    });
+    let packed = device_put_default(&HostArray::from_vec_f32(vec![4., 1., 1., 3.])).unwrap();
+    let value = f.call1(&packed).unwrap();
+    value.block_until_ready().unwrap();
+    assert_device_platform(&value, "cg");
+    assert_close_f32(
+        &value.as_f32_vec().unwrap(),
+        &[0.090_909_09, 0.636_363_6],
+        1e-5,
+        "cg",
+    );
+}

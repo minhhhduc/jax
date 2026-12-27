@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use ndarray::{ArrayView1, ArrayView2};
 
+use crate::_src::dtypes::DType;
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue};
 use crate::_src::host_array::{HostArray, Num, num_to_f64, nums_to_storage, storage_to_nums};
 
@@ -167,10 +168,14 @@ fn cg_core(
     atol: f64,
     maxiter: Option<usize>,
 ) -> Result<(CoreIrValue, Option<CoreIrValue>), CoreIrError> {
-    let matrix_host = host(a)?;
-    let rhs_host = host(b)?;
-    let matrix_shape = matrix_host.shape().to_vec();
-    let rhs_shape = rhs_host.shape().to_vec();
+    // Port of `jax/_src/scipy/sparse/linalg.py::_cg_solve` (identity preconditioner) over a
+    // `lax.while_loop`, so it traces and compiles: squared-residual tolerance
+    // `atol2 = max(tol^2 * vdot(b, b), atol^2)`, `alpha` zeroed when `pAp <= 0`, and the loop
+    // stops on `gamma <= atol2` or `k == maxiter`.
+    use crate::_src::lax::lax;
+    use crate::_src::numpy::lax_numpy as jnp;
+    let matrix_shape = crate::_src::lax::eval::host_shape(a)?;
+    let rhs_shape = crate::_src::lax::eval::host_shape(b)?;
     if matrix_shape.len() != 2 || matrix_shape[0] != matrix_shape[1] {
         return Err(value_error("cg requires a square matrix operator"));
     }
@@ -181,49 +186,147 @@ fn cg_core(
             "cg shapes are incompatible: A is {n}x{n}, b has shape {rhs_shape:?}"
         )));
     }
-    let matrix = values(matrix_host);
-    let b_values = values(rhs_host);
-    let iterations = maxiter.unwrap_or(10 * n);
-    let stop = (tol * norm(&b_values)).max(atol);
-    let mut x = vec![0.0; n];
-    let mut r = b_values.clone();
-    let mut p = r.clone();
-    let mut rs_old = dot(&r, &r);
-    for _ in 0..iterations {
-        if rs_old.sqrt() <= stop {
-            break;
-        }
-        let ap = matvec(&matrix, &p, n);
-        let denominator = dot(&p, &ap);
-        if denominator == 0.0 {
-            break;
-        }
-        let alpha = rs_old / denominator;
-        for index in 0..n {
-            x[index] += alpha * p[index];
-            r[index] -= alpha * ap[index];
-        }
-        let rs_new = dot(&r, &r);
-        if rs_new.sqrt() <= stop {
-            break;
-        }
-        let beta = rs_new / rs_old;
-        for index in 0..n {
-            p[index] = r[index] + beta * p[index];
-        }
-        rs_old = rs_new;
-    }
-    let result: Vec<Num> = x.iter().map(|&value| Num::F(value)).collect();
-    let dtype = if matches!(rhs_host.dtype(), crate::_src::dtypes::DType::Float64) {
-        crate::_src::dtypes::DType::Float64
-    } else {
-        crate::_src::dtypes::DType::Float32
+    let dtype = crate::_src::dtypes::to_inexact_dtype(
+        crate::_src::numpy::lax_numpy::value_dtype(a)?
+            .max(crate::_src::numpy::lax_numpy::value_dtype(b)?),
+    );
+    let matrix = jnp::astype(a, dtype)?;
+    let rhs = jnp::reshape(&jnp::astype(b, dtype)?, &[n as isize])?;
+    let iterations = maxiter.unwrap_or(10 * n) as i64;
+    let scalar = |value: f64| -> Result<CoreIrValue, CoreIrError> {
+        cg_scalar(value, dtype)
     };
-    let x_array = Arc::new(
-        HostArray::from_storage(rhs_shape, nums_to_storage(&result, dtype))
-            .expect("cg result shape matches the buffer"),
-    ) as CoreIrValue;
-    Ok((x_array, None))
+    let zero = scalar(0.0)?;
+    let tol2 = tol * tol;
+    let bs = crate::_src::numpy::reductions::sum(
+        &jnp::binary(lax::mul_p(), &rhs, &rhs)?,
+        None,
+        false,
+    )?;
+    let atol2 = crate::_src::numpy::ufuncs::maximum(
+        &jnp::binary(lax::mul_p(), &bs, &scalar(tol2)?)?,
+        &scalar(atol * atol)?,
+    )?;
+    let x0 = jnp::broadcast_to(&zero, &[n])?;
+    let r0 = CoreIrValue::clone(&rhs);
+    let p0 = CoreIrValue::clone(&rhs);
+    let gamma0 = bs;
+    let k0 = cg_scalar(0.0, DType::Int32)?;
+    let aval = |shape: &[usize], dt: DType| {
+        crate::_src::core::ShapedArray::new(
+            shape.iter().map(|&dim| num_bigint::BigInt::from(dim)).collect(),
+            dt,
+            false,
+        )
+    };
+    let vector = aval(&[n], dtype);
+    let scalar_aval = aval(&[], dtype);
+    let counter_aval = aval(&[], DType::Int32);
+    let matrix_aval = aval(&matrix_shape, dtype);
+    // Carry: (x, r, gamma, p, k, A, b, atol2)
+    let avals = vec![
+        vector.clone(),
+        vector.clone(),
+        scalar_aval.clone(),
+        vector.clone(),
+        counter_aval.clone(),
+        matrix_aval.clone(),
+        vector.clone(),
+        scalar_aval.clone(),
+    ];
+    let (cond_jaxpr, _) = crate::_src::api::trace_to_jaxpr(
+        move |args| {
+            let bound = cg_scalar(iterations as f64, DType::Int32)?;
+            let gamma_positive = jnp::binary(lax::gt_p(), &args[2], &args[7])?;
+            let within = jnp::binary(lax::lt_p(), &args[4], &bound)?;
+            Ok(vec![crate::_src::numpy::ufuncs::logical_and(
+                &gamma_positive,
+                &within,
+            )?])
+        },
+        &avals,
+    )?;
+    let (body_jaxpr, _) = crate::_src::api::trace_to_jaxpr(
+        move |args| {
+            let (x, r, gamma, p, k) = (&args[0], &args[1], &args[2], &args[3], &args[4]);
+            let (matrix, atol2) = (&args[5], &args[7]);
+            let ap = lax::dot(matrix, p, None)?;
+            let pap = crate::_src::numpy::reductions::sum(
+                &jnp::binary(lax::mul_p(), p, &ap)?,
+                None,
+                false,
+            )?;
+            let positive = jnp::binary(lax::gt_p(), &pap, &zero)?;
+            let alpha = jnp::where_(
+                &positive,
+                &jnp::binary(lax::div_p(), gamma, &pap)?,
+                &zero,
+            )?;
+            let next_x = jnp::binary(
+                lax::add_p(),
+                x,
+                &jnp::binary(lax::mul_p(), &alpha, p)?,
+            )?;
+            let next_r = jnp::binary(
+                lax::sub_p(),
+                r,
+                &jnp::binary(lax::mul_p(), &alpha, &ap)?,
+            )?;
+            let gamma_raw = crate::_src::numpy::reductions::sum(
+                &jnp::binary(lax::mul_p(), &next_r, &next_r)?,
+                None,
+                false,
+            )?;
+            let next_gamma = jnp::where_(&positive, &gamma_raw, &zero)?;
+            let beta = jnp::binary(lax::div_p(), &next_gamma, gamma)?;
+            let next_p = jnp::binary(
+                lax::add_p(),
+                &next_r,
+                &jnp::binary(lax::mul_p(), &beta, p)?,
+            )?;
+            let one = cg_scalar(1.0, DType::Int32)?;
+            let next_k = jnp::binary(lax::add_p(), k, &one)?;
+            let _ = atol2;
+            Ok(vec![
+                next_x,
+                next_r,
+                next_gamma,
+                next_p,
+                next_k,
+                CoreIrValue::clone(matrix),
+                CoreIrValue::clone(&args[6]),
+                CoreIrValue::clone(&args[7]),
+            ])
+        },
+        &avals,
+    )?;
+    let outs = lax::while_loop(
+        &cond_jaxpr,
+        &body_jaxpr,
+        0,
+        0,
+        &[x0, r0, gamma0, p0, k0, matrix, rhs, atol2],
+    )?;
+    let x = outs
+        .into_iter()
+        .next()
+        .ok_or_else(|| value_error("cg loop lost its solution"))?;
+    let solution = jnp::reshape(&x, &rhs_shape.iter().map(|&d| d as isize).collect::<Vec<_>>())?;
+    Ok((solution, None))
+}
+
+/// Rank-0 constant of `dtype` (float or int32 counters).
+fn cg_scalar(value: f64, dtype: DType) -> Result<CoreIrValue, CoreIrError> {
+    use crate::_src::host_array::HostStorage;
+    let storage = match dtype {
+        DType::Float64 => HostStorage::F64(vec![value]),
+        DType::Int32 => HostStorage::I32(vec![value as i32]),
+        DType::Int64 => HostStorage::I64(vec![value as i64]),
+        _ => HostStorage::F32(vec![value as f32]),
+    };
+    let array = HostArray::from_storage(Vec::new(), storage)
+        .map_err(|error| value_error(error.to_string()))?;
+    Ok(Arc::new(array) as CoreIrValue)
 }
 
 /// Contract-shaped `cg` entry point using the source keyword defaults.

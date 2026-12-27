@@ -2907,13 +2907,16 @@ fn dimension_numbers_value(dims: &DotDimensionNumbers) -> super::super::core::Co
     ])) as super::super::core::CoreIrValue
 }
 
+/// Shape + dtype of any operand kind (host array, device array or tracer) for shape rules
+/// that run before binding (e.g. `dot_general`).
 fn host_aval(
     value: &super::super::core::CoreIrValue,
 ) -> Result<AbstractValueRef, super::super::core::CoreIrError> {
-    let array = super::eval::value_as_host_array(value)?;
+    let shape = super::eval::host_shape(value)?;
+    let dtype = crate::_src::numpy::lax_numpy::value_dtype(value)?;
     Ok(AbstractValueRef::new(super::super::core::ShapedArray::new(
-        array.shape().iter().map(|dim| BigInt::from(*dim)).collect(),
-        array.dtype(),
+        shape.iter().map(|dim| BigInt::from(*dim)).collect(),
+        dtype,
         false,
     )))
 }
