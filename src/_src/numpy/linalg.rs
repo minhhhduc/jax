@@ -1147,8 +1147,9 @@ pub fn trace(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
 
 /// `jnp.linalg.diagonal`: return specified diagonals of the last two axes.
 pub fn diagonal(a: &CoreIrValue, offset: isize) -> Result<CoreIrValue, CoreIrError> {
-    let array = host(a)?;
-    let shape = array.shape();
+    // Python's `diagonal` is a gather over the last two axes, so the result keeps the input dtype
+    // (this used to return a host buffer, which also broke int/bool dtypes through `diag`).
+    let shape = crate::_src::lax::eval::host_shape(a)?;
     let rank = shape.len();
     if rank < 2 {
         return Err(value_error(format!(
@@ -1157,7 +1158,7 @@ pub fn diagonal(a: &CoreIrValue, offset: isize) -> Result<CoreIrValue, CoreIrErr
     }
     let rows = shape[rank - 2];
     let cols = shape[rank - 1];
-    let (r0, c0, len) = if offset >= 0 {
+    let (row_start, column_start, length) = if offset >= 0 {
         let off = offset as usize;
         (0usize, off, rows.min(cols.saturating_sub(off)))
     } else {
@@ -1165,22 +1166,65 @@ pub fn diagonal(a: &CoreIrValue, offset: isize) -> Result<CoreIrValue, CoreIrErr
         (off, 0usize, cols.min(rows.saturating_sub(off)))
     };
     let batch_shape = &shape[..rank - 2];
-    let batch: usize = batch_shape.iter().product();
-    let nums = storage_to_nums(array.storage());
-    let mut out = Vec::with_capacity(batch * len);
-    let mat_size = rows * cols;
-    for b in 0..batch {
-        let base = b * mat_size;
-        for i in 0..len {
-            out.push(nums[base + (r0 + i) * cols + (c0 + i)]);
-        }
-    }
-    let mut out_shape = batch_shape.to_vec();
-    out_shape.push(len);
-    Ok(Arc::new(
-        HostArray::from_storage(out_shape, nums_to_storage(&out, array.dtype()))
-            .expect("diagonal shape matches"),
-    ) as CoreIrValue)
+    let batch: usize = batch_shape.iter().product::<usize>().max(1);
+    let flat = crate::_src::numpy::lax_numpy::reshape(
+        a,
+        &[batch as isize, rows as isize, cols as isize],
+    )?;
+    let int_constant = |value: usize| -> CoreIrValue {
+        Arc::new(HostArray::from_vec_i32(vec![value as i32])) as CoreIrValue
+    };
+    let steps = crate::_src::lax::lax::iota(DType::Int32, &[length], 0)?;
+    let rows_index = crate::_src::numpy::lax_numpy::binary(
+        crate::_src::lax::lax::add_p(),
+        &steps,
+        &int_constant(row_start),
+    )?;
+    let columns_index = crate::_src::numpy::lax_numpy::binary(
+        crate::_src::lax::lax::add_p(),
+        &steps,
+        &int_constant(column_start),
+    )?;
+    let batch_index = crate::_src::lax::lax::iota(DType::Int32, &[batch, 1], 0)?;
+    let index = crate::_src::lax::lax::concatenate(
+        &[
+            crate::_src::numpy::lax_numpy::expand_dims(
+                &crate::_src::numpy::lax_numpy::broadcast_to(&batch_index, &[batch, length])?,
+                2,
+            )?,
+            crate::_src::numpy::lax_numpy::expand_dims(
+                &crate::_src::numpy::lax_numpy::broadcast_to(
+                    &crate::_src::numpy::lax_numpy::expand_dims(&rows_index, 0)?,
+                    &[batch, length],
+                )?,
+                2,
+            )?,
+            crate::_src::numpy::lax_numpy::expand_dims(
+                &crate::_src::numpy::lax_numpy::broadcast_to(
+                    &crate::_src::numpy::lax_numpy::expand_dims(&columns_index, 0)?,
+                    &[batch, length],
+                )?,
+                2,
+            )?,
+        ],
+        2,
+    )?;
+    let gathered = crate::_src::lax::lax::gather(
+        &flat,
+        &index,
+        crate::_src::lax::lax::GatherDimensionNumbers {
+            offset_dims: Vec::new(),
+            collapsed_slice_dims: vec![0, 1, 2],
+            start_index_map: vec![0, 1, 2],
+            operand_batching_dims: Vec::new(),
+            start_indices_batching_dims: Vec::new(),
+        },
+        &[1, 1, 1],
+        crate::_src::lax::lax::GatherScatterMode::PromiseInBounds,
+    )?;
+    let mut out_shape: Vec<isize> = batch_shape.iter().map(|&d| d as isize).collect();
+    out_shape.push(length as isize);
+    crate::_src::numpy::lax_numpy::reshape(&gathered, &out_shape)
 }
 
 /// `jnp.linalg.matrix_transpose`: transpose the last two axes.

@@ -18,6 +18,57 @@ fn host(array: &CoreIrValue) -> Result<&HostArray, CoreIrError> {
         .ok_or_else(|| value_error("expected a host array"))
 }
 
+
+/// Complex data of a host array as `Complex64` values (real arrays become `im = 0`).
+fn complex_data(array: &HostArray) -> Vec<num_complex::Complex64> {
+    use crate::_src::host_array::HostStorage;
+    match array.storage() {
+        HostStorage::C64(values) => values
+            .iter()
+            .map(|z| num_complex::Complex64::new(z.re as f64, z.im as f64))
+            .collect(),
+        HostStorage::C128(values) => values.clone(),
+        other => crate::_src::host_array::storage_to_nums(other)
+            .into_iter()
+            .map(|value| {
+                num_complex::Complex64::new(crate::_src::host_array::num_to_f64(value), 0.0)
+            })
+            .collect(),
+    }
+}
+
+/// Hermitian Cholesky factorization; `None` when the matrix is not positive definite.
+fn cholesky_lower_hermitian(
+    matrix: &[num_complex::Complex64],
+    n: usize,
+) -> Option<Vec<num_complex::Complex64>> {
+    use num_complex::Complex64;
+    let mut factor = vec![Complex64::new(0.0, 0.0); n * n];
+    for row in 0..n {
+        for column in 0..=row {
+            let mut sum = Complex64::new(0.0, 0.0);
+            for k in 0..column {
+                sum += factor[row * n + k] * factor[column * n + k].conj();
+            }
+            if row == column {
+                let diagonal = matrix[row * n + row] - sum;
+                if diagonal.re <= 0.0 || !diagonal.im.abs().is_finite() {
+                    return None;
+                }
+                factor[row * n + row] = Complex64::new(diagonal.re.sqrt(), 0.0);
+            } else {
+                let pivot = factor[column * n + column].re;
+                if pivot == 0.0 {
+                    return None;
+                }
+                factor[row * n + column] =
+                    (matrix[row * n + column] - sum) / Complex64::new(pivot, 0.0);
+            }
+        }
+    }
+    Some(factor)
+}
+
 pub fn cholesky<A: crate::numpy::NumpyOperand + ?Sized>(a: &A, lower: bool) -> A::Output {
     A::finish(a.core_value().and_then(|v| cholesky_core(&v, lower)))
 }
@@ -355,7 +406,14 @@ fn cholesky_core(a: &CoreIrValue, lower: bool) -> Result<CoreIrValue, CoreIrErro
                         }
                     }
                 }
-                Err(_) => output.extend(std::iter::repeat_n(f32::NAN, block_size)),
+                // Python (LAPACK/Eigen) leaves the lower triangle NaN and zeroes the rest.
+                Err(_) => {
+                    for row in 0..n {
+                        for column in 0..n {
+                            output.push(if column <= row { f32::NAN } else { 0.0 });
+                        }
+                    }
+                }
             }
         }
         let mut shape = batch;
@@ -364,6 +422,59 @@ fn cholesky_core(a: &CoreIrValue, lower: bool) -> Result<CoreIrValue, CoreIrErro
         return Ok(Arc::new(
             HostArray::from_storage(shape, crate::_src::host_array::HostStorage::F32(output))
                 .expect("cholesky f32 shape matches"),
+        ) as CoreIrValue);
+    }
+    if matches!(
+        array.dtype(),
+        DType::Complex64 | DType::Complex128
+    ) {
+        // Hermitian Cholesky: `L[i][j] = (A[i][j] - sum_k L[i][k] conj(L[j][k])) / L[j][j]`.
+        let data = complex_data(array);
+        let mut output: Vec<num_complex::Complex64> = Vec::with_capacity(data.len());
+        for block in 0..data.len() / (n * n).max(1) {
+            let matrix = &data[block * n * n..(block + 1) * n * n];
+            let factor = cholesky_lower_hermitian(matrix, n);
+            match factor {
+                Some(factor) => {
+                    for row in 0..n {
+                        for column in 0..n {
+                            output.push(if lower {
+                                factor[row * n + column]
+                            } else {
+                                factor[column * n + row].conj()
+                            });
+                        }
+                    }
+                }
+                None => {
+                    for row in 0..n {
+                        for column in 0..n {
+                            output.push(if column <= row {
+                                num_complex::Complex64::new(f64::NAN, f64::NAN)
+                            } else {
+                                num_complex::Complex64::new(0.0, 0.0)
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        let mut shape = batch;
+        shape.push(n);
+        shape.push(n);
+        let storage = if array.dtype() == DType::Complex128 {
+            crate::_src::host_array::HostStorage::C128(output)
+        } else {
+            crate::_src::host_array::HostStorage::C64(
+                output
+                    .into_iter()
+                    .map(|z| num_complex::Complex32::new(z.re as f32, z.im as f32))
+                    .collect(),
+            )
+        };
+        return Ok(Arc::new(
+            HostArray::from_storage(shape, storage)
+                .map_err(|error| value_error(error.to_string()))?,
         ) as CoreIrValue);
     }
     let data = float_data(array);
@@ -382,7 +493,14 @@ fn cholesky_core(a: &CoreIrValue, lower: bool) -> Result<CoreIrValue, CoreIrErro
                     }
                 }
             }
-            None => output.extend(std::iter::repeat_n(f64::NAN, n * n)),
+            // Python (LAPACK/Eigen) leaves the lower triangle NaN and zeroes the rest.
+            None => {
+                for row in 0..n {
+                    for column in 0..n {
+                        output.push(if column <= row { f64::NAN } else { 0.0 });
+                    }
+                }
+            }
         }
     }
     let mut shape = batch;

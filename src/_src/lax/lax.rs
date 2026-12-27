@@ -2546,9 +2546,16 @@ pub fn clamp(
     operand: &super::super::core::CoreIrValue,
     max: &super::super::core::CoreIrValue,
 ) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
+    // Python's `clamp_p` promotes min/operand/max (weak literals included) and every operand
+    // ends up in the result dtype, so a bool operand with float bounds becomes float.
+    let (minimum, converted) = crate::_src::numpy::lax_numpy::promote_binary_args(min, operand)?;
+    let (converted, maximum) = crate::_src::numpy::lax_numpy::promote_binary_args(&converted, max)?;
+    let target = crate::_src::numpy::lax_numpy::value_dtype(&converted)?;
+    let minimum = crate::_src::numpy::lax_numpy::astype(&minimum, target)?;
+    let maximum = crate::_src::numpy::lax_numpy::astype(&maximum, target)?;
     crate::_src::numpy::lax_numpy::apply(
         clamp_p(),
-        &[min.clone(), operand.clone(), max.clone()],
+        &[minimum, converted, maximum],
         super::super::core::JaxprParams::default(),
     )
 }

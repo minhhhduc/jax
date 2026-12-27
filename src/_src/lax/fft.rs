@@ -122,19 +122,24 @@ fn host(value: &CoreIrValue) -> Result<&HostArray, CoreIrError> {
         .ok_or_else(|| value_error("expected a host array"))
 }
 
+/// `jnp.fft.*` promotes its operand with `to_inexact_dtype` first, so int64/uint64 become
+/// float64 (and therefore complex128) instead of being narrowed to float32.
 fn complex_dtype(dtype: DType) -> DType {
-    if matches!(dtype, DType::Float64 | DType::Complex128) {
-        DType::Complex128
-    } else {
-        DType::Complex64
+    match dtype {
+        DType::Complex128 => DType::Complex128,
+        DType::Complex64 => DType::Complex64,
+        other => match crate::_src::dtypes::to_inexact_dtype(other) {
+            DType::Float64 => DType::Complex128,
+            _ => DType::Complex64,
+        },
     }
 }
 
 fn real_dtype(dtype: DType) -> DType {
-    if matches!(dtype, DType::Float64 | DType::Complex128) {
-        DType::Float64
-    } else {
-        DType::Float32
+    match dtype {
+        DType::Complex128 => DType::Float64,
+        DType::Complex64 => DType::Float32,
+        other => crate::_src::dtypes::to_inexact_dtype(other),
     }
 }
 

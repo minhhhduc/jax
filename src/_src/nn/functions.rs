@@ -5,7 +5,7 @@ use std::sync::Arc;
 use num_complex::{Complex32, Complex64};
 
 use crate::_src::core::{CoreIrValue, SourceError, SourceErrorClass};
-use crate::_src::dtypes::{self, DType, DTypeKind};
+use crate::_src::dtypes::{self, DType};
 use crate::_src::host_array::{HostArray, HostStorage};
 use crate::_src::lax::lax;
 use crate::_src::numpy::lax_numpy::{host_shape, value_dtype};
@@ -22,16 +22,29 @@ fn scalar_of(dtype: DType, value: f64) -> Result<CoreIrValue, SourceError> {
         DType::Int32 => HostStorage::I32(vec![value as i32]),
         DType::Int16 => HostStorage::I16(vec![value as i16]),
         DType::Int8 => HostStorage::I8(vec![value as i8]),
-        DType::Uint64 => HostStorage::U64(vec![value as u64]),
-        DType::Uint32 => HostStorage::U32(vec![value as u32]),
-        DType::Uint16 => HostStorage::U16(vec![value as u16]),
-        DType::Uint8 => HostStorage::U8(vec![value as u8]),
+        // Unsigned literals wrap like numpy (`-1` -> 255 for uint8).
+        DType::Uint64 => HostStorage::U64(vec![(value as i128).rem_euclid(1i128 << 64) as u64]),
+        DType::Uint32 => HostStorage::U32(vec![(value as i128).rem_euclid(1i128 << 32) as u32]),
+        DType::Uint16 => HostStorage::U16(vec![(value as i128).rem_euclid(1i128 << 16) as u16]),
+        DType::Uint8 => HostStorage::U8(vec![(value as i128).rem_euclid(1i128 << 8) as u8]),
         DType::Bool => HostStorage::Bool(vec![value != 0.0]),
         _ => HostStorage::F32(vec![value as f32]),
     };
     let array = HostArray::from_storage(vec![], storage)
         .map_err(|error| SourceError::new(SourceErrorClass::ValueError, error.to_string()))?;
     Ok(Arc::new(array) as CoreIrValue)
+}
+
+/// `promote_dtypes_inexact`: bool and the small ints widen to float32 even with x64 enabled
+/// (Python's `logsumexp`/`soft_sign` use this path, unlike the weak-literal activations).
+fn promote_to_inexact_dtype(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
+    let dt = value_dtype(x).map_err(source_error)?;
+    let target = dtypes::to_inexact_dtype(dt);
+    if dt == target {
+        Ok(Arc::clone(x))
+    } else {
+        jnp::astype(x, target).map_err(source_error)
+    }
 }
 
 fn promote_to_inexact(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
@@ -366,7 +379,7 @@ pub fn mish(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
 
 /// Stable `logsumexp` over all axes (upstream default `axis=None`).
 pub fn logsumexp(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
-    let x = promote_to_inexact(x)?;
+    let x = promote_to_inexact_dtype(x)?;
     let dt = value_dtype(&x).map_err(source_error)?;
     let shape = host_shape(&x).map_err(source_error)?;
     if shape.iter().product::<usize>() == 0 {
@@ -457,7 +470,7 @@ pub fn sparse_plus(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
 
 /// `jax.nn.soft_sign`: `x / (|x| + 1)` (returns `±1` for `±inf`).
 pub fn soft_sign(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
-    let x = promote_to_inexact(x)?;
+    let x = promote_to_inexact_dtype(x)?;
     let dt = value_dtype(&x).map_err(source_error)?;
     let one = scalar_of(dt, 1.0)?;
     if is_complex_dtype(dt) {
@@ -491,22 +504,22 @@ pub fn sparse_sigmoid(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
 
 /// `jax.nn.hard_tanh`: clamp to `[-1, 1]`.
 pub fn hard_tanh(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
+    // Python: `where(x > 1, 1, where(x < -1, -1, x))`. The literals are weak ints, so the
+    // result keeps an integer/bool operand's integer dtype (bool widens to the default int,
+    // uint8/-1 wraps to 255).
     let dt = value_dtype(x).map_err(source_error)?;
-    match dt.kind() {
-        DTypeKind::UnsignedInteger => clamp_exact(0.0, x, 1.0),
-        DTypeKind::Bool => {
-            let x_i = jnp::astype(
-                x,
-                dtypes::canonicalize_dtype(
-                    &crate::_src::abstract_arrays::dtype_config(),
-                    DType::Int64,
-                ),
-            )
-            .map_err(source_error)?;
-            clamp_exact(-1.0, &x_i, 1.0)
-        }
-        _ => clamp_exact(-1.0, x, 1.0),
-    }
+    let target = if dt == DType::Bool {
+        dtypes::default_int_dtype(&crate::_src::abstract_arrays::dtype_config())
+    } else {
+        dt
+    };
+    let x = jnp::astype(x, target).map_err(source_error)?;
+    let one = scalar_of(target, 1.0)?;
+    let minus_one = scalar_of(target, -1.0)?;
+    let above = jnp::greater(&x, &one).map_err(source_error)?;
+    let below = jnp::less(&x, &minus_one).map_err(source_error)?;
+    let inner = where_aligned(&below, &minus_one, &x)?;
+    where_aligned(&above, &one, &inner)
 }
 
 /// `jax.nn.relu6`: clamp to `[0, 6]`.

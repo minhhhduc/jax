@@ -653,7 +653,11 @@ fn call_scalar(op: &str, a: &[Array], params: &Value) -> Result<Array, String> {
             None,
         ),
         "lax_select" => jl::select(&a[0], &a[1], &a[2]),
-        "lax_clamp" => jl::clamp(&jnp::scalar_f32(p_f64(params, "min") as f32), &a[0], &jnp::scalar_f32(p_f64(params, "max") as f32)),
+        "lax_clamp" => jl::clamp(
+            &jnp::scalar_f64(p_f64(params, "min")),
+            &a[0],
+            &jnp::scalar_f64(p_f64(params, "max")),
+        ),
         "lax_pad" => {
             let cfg: Vec<(isize, isize, isize)> = params["config"]
                 .as_array()

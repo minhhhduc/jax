@@ -122,7 +122,7 @@ pub(crate) fn binary(
     apply(primitive, &[x.clone(), y.clone()], JaxprParams::default())
 }
 
-fn promote_binary_args(
+pub(crate) fn promote_binary_args(
     x: &CoreIrValue,
     y: &CoreIrValue,
 ) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
@@ -814,7 +814,7 @@ pub fn diag(x: &CoreIrValue, k: isize) -> Result<CoreIrValue, CoreIrError> {
             };
             // Pad the vector to `size` along the diagonal's axis so the
             // broadcast can stretch it across both dimensions.
-            let zero = zeros(&[], host_array(x)?.dtype())?;
+            let zero = zeros(&[], value_dtype(x)?)?;
             let padding = k.unsigned_abs() as isize;
             let (padded, dims) = if k >= 0 {
                 (pad(x, &[(0, padding)], &zero)?, vec![0])
@@ -822,36 +822,10 @@ pub fn diag(x: &CoreIrValue, k: isize) -> Result<CoreIrValue, CoreIrError> {
                 (pad(x, &[(0, padding)], &zero)?, vec![1])
             };
             let values = crate::_src::lax::lax::broadcast_in_dim(&padded, &[size, size], &dims)?;
-            let zeros_grid = zeros(&[size, size], host_array(x)?.dtype())?;
+            let zeros_grid = zeros(&[size, size], value_dtype(x)?)?;
             crate::_src::lax::lax::select(&mask, &values, &zeros_grid)
         }
-        2 => {
-            let (rows, columns) = (shape[0], shape[1]);
-            let length = if k >= 0 {
-                columns.saturating_sub(k as usize).min(rows)
-            } else {
-                let offset = k.unsigned_abs();
-                rows.saturating_sub(offset).min(columns)
-            };
-            if length == 0 {
-                return zeros(&[0], host_array(x)?.dtype());
-            }
-            let (row_start, column_start) = if k >= 0 {
-                (0, k as usize)
-            } else {
-                (k.unsigned_abs(), 0)
-            };
-            let trimmed = crate::_src::lax::lax::slice(
-                x,
-                &[row_start, column_start],
-                &[row_start + length, column_start + length],
-                None,
-            )?;
-            let mask = eye(length, DType::Bool)?;
-            let zeros_grid = zeros(&[length, length], host_array(x)?.dtype())?;
-            let masked = crate::_src::lax::lax::select(&mask, &trimmed, &zeros_grid)?;
-            sum(&masked, Some(&[1]), false)
-        }
+        2 => super::linalg::diagonal(x, k),
         _ => Err(shape_error("diag requires a 1-D or 2-D array")),
     }
 }
