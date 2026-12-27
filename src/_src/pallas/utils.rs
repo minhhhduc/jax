@@ -2,12 +2,9 @@
 
 use std::sync::Arc;
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError, SourceError, SourceErrorClass};
 use crate::_src::host_array::HostArray;
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 fn zero_division_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ZeroDivisionError, message))

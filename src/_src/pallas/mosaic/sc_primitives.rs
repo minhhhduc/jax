@@ -1,7 +1,7 @@
 //! Source translation of `jax/_src/pallas/mosaic/sc_primitives.py` (the
 //! abstract-evaluation checks of the SparseCore primitives).
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
 use crate::_src::pallas::mosaic::core::MemorySpace;
 
@@ -24,9 +24,6 @@ fn type_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, message))
 }
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 fn not_implemented(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(

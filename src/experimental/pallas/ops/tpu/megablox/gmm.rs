@@ -1,7 +1,7 @@
 //! Source translation of `jax/experimental/pallas/ops/tpu/megablox/gmm.py`
 //! (grouped matrix multiplication backed by `faer` via `linalg_adapter::matmul`).
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError};
 use crate::_src::dtypes::DType;
 use crate::_src::linalg_adapter;
 
@@ -9,9 +9,6 @@ use super::common;
 
 pub const KERNEL_NAME: &str = "gmm";
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 fn python_shape(shape: &[usize]) -> String {
     match shape {

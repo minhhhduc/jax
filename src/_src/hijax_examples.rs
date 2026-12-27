@@ -2,11 +2,8 @@
 
 use ndarray::{Array1, Array2, Axis};
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError};
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct QuantizedArray {

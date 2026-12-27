@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 
 use num_bigint::BigInt;
 
-use crate::_src::core::{CoreIrError, Primitive, ShapedArray, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError, Primitive, ShapedArray, SourceError, SourceErrorClass};
 use crate::_src::dtypes::{DType, itemsize_bits};
 use crate::experimental::mosaic::gpu::launch_context::MAX_COLLECTIVE_IDS;
 use crate::experimental::mosaic::gpu::tcgen05::{
@@ -56,9 +56,6 @@ pub fn current_artificial_shared_memory_limit() -> Option<usize> {
     ARTIFICIAL_SMEM_LIMIT.with(Cell::get)
 }
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 fn not_implemented(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(

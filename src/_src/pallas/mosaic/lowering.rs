@@ -1,6 +1,6 @@
 //! Port of `jax/_src/pallas/mosaic/lowering.py` (core constants and stubs).
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
 use crate::_src::pallas::mosaic::core::{CoreType, GridDimensionSemantics};
 
@@ -18,9 +18,6 @@ pub const DIM_LOWER_BOUND: i32 = -128;
 
 pub const MODULE_NAME: &str = "lowering";
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 fn assertion_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::AssertionError, message))

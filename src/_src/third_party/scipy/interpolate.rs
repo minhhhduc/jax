@@ -1,10 +1,7 @@
 //! Front-end contract for `jax._src.third_party.scipy.interpolate`.
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError, SourceError, SourceErrorClass};
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 /// Converts coordinate columns into the `(..., ndim)` rows consumed by the
 /// interpolator. This is the tuple form of the source helper.

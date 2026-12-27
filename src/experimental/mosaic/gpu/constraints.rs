@@ -1,6 +1,6 @@
 //! Front-end translation of `jax/experimental/mosaic/gpu/constraints.py`.
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError, SourceError, SourceErrorClass};
 use crate::experimental::mosaic::gpu::layouts::FragmentedLayout;
 
 pub const MODULE_KIND: &str = "mosaic_gpu_constraints";
@@ -205,9 +205,6 @@ impl CollapseShape {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Unsatisfiable;
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 fn reduce_transpose(
     transpose: &Transpose,

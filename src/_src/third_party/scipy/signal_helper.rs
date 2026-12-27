@@ -1,11 +1,8 @@
 //! Front-end helpers adopted from `jax._src.third_party.scipy.signal_helper`.
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 fn unavailable_window(window: &WindowSpec) -> CoreIrError {
     // shortcut: SciPy-only window families stay an explicit provider boundary;

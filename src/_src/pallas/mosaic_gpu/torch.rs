@@ -1,7 +1,7 @@
 //! Source translation of `jax/_src/pallas/mosaic_gpu/torch.py`
 //! (dtype mapping and module validation helpers).
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError, SourceError, SourceErrorClass};
 
 /// Drops any `"torch."` prefix from a torch dtype string.
 pub fn strip_torch_dtype_prefix(dtype: &str) -> &str {
@@ -238,9 +238,6 @@ pub fn compile_fn_boundary() -> CoreIrError {
     ))
 }
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 fn not_implemented(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(

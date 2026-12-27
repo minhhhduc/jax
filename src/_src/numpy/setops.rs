@@ -6,16 +6,13 @@
 
 use std::sync::Arc;
 
-use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError, CoreIrValue};
 use crate::_src::dtypes::DType;
 use crate::_src::host_array::{HostArray, HostStorage, Num, nums_to_storage, storage_to_nums};
 use crate::_src::lax::lax;
 
 use super::lax_numpy::{canonicalize_axis, shape_error};
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 /// `lax.ne` with the `equal_nan` adjustment from `_unique_sorted_mask`.
 fn nums_equal(left: Num, right: Num, equal_nan: bool) -> bool {

@@ -6,12 +6,9 @@
 use std::f64::consts::PI;
 use std::sync::Arc;
 
-use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError, CoreIrValue};
 use crate::_src::host_array::HostArray;
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 fn vec_to_value(data: Vec<f64>) -> CoreIrValue {
     let out: Vec<f32> = data.into_iter().map(|v| v as f32).collect();

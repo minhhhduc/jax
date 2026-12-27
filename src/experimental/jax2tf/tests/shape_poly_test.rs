@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError, SourceErrorClass};
 
 use super::{flax_models::unsupported, model_harness::TensorSpec};
 
@@ -110,9 +110,6 @@ pub fn eval_polymorphic_shape_contract(output_shapes: &[Vec<Option<usize>>]) -> 
     Ok(output_shapes.iter().map(|shape| TensorSpec::new(shape.clone(), "float32")).collect())
 }
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 pub fn run_runtime() -> Result<(), CoreIrError> {
     Err(unsupported("jax2tf.tests.shape_poly_test TensorFlow symbolic-shape runtime"))

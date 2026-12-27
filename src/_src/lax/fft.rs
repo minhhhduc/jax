@@ -1,5 +1,6 @@
 //! Port of `jax/_src/lax/fft.py` over the existing `rustfft` provider.
 
+use crate::_src::core::value_error;
 use std::sync::{Arc, LazyLock};
 
 use num_complex::{Complex32, Complex64};
@@ -110,9 +111,6 @@ impl FftType {
     }
 }
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 fn host_error(error: HostArrayError) -> CoreIrError {
     value_error(error.to_string())

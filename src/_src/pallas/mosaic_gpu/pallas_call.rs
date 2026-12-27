@@ -1,13 +1,10 @@
 //! Source translation of `jax/_src/pallas/mosaic_gpu/pallas_call.py`
 //! (grid/spec normalization before the backend lowering boundary).
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError};
 use crate::_src::pallas::core::{BlockDim, BlockSpec};
 use crate::_src::pallas::mosaic_gpu::core::DimensionSemantics;
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 /// Normalizes the optional compiler setting used by `pallas_call`.
 pub fn normalize_dimension_semantics(

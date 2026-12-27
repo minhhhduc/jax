@@ -9,7 +9,7 @@ use std::any::Any;
 
 use num_bigint::BigInt;
 
-use crate::_src::core::{
+use crate::_src::core::{value_error, 
     AbstractValueRef, Atom, CoreIrError, CoreIrValue, Jaxpr, JaxprEqn, SourceError,
     SourceErrorClass, Var,
 };
@@ -24,9 +24,6 @@ fn not_implemented(message: impl Into<String>) -> CoreIrError {
     ))
 }
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 /// Convert a JAX [`DType`] to its StableHLO MLIR element type spelling.
 pub fn dtype_to_ir_type(dtype: DType) -> Result<&'static str, CoreIrError> {

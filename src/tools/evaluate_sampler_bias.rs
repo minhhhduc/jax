@@ -2,7 +2,7 @@
 
 use indexmap::IndexMap;
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError};
 
 /// Computes mean, variance, and max absolute deviation from a uniform `[0, 1)` sample.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -73,9 +73,6 @@ pub struct DistributionSpec {
     pub discrete: bool,
 }
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 pub const EVALUATE_SAMPLER_BIAS_PUBLIC_EXPORTS: &[&str] = &[
     "QuantileResult",

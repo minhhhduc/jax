@@ -1,6 +1,6 @@
 //! Public `jax.ops` namespace (segment reductions over host slices).
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError};
 
 /// Names exported by the baseline `jax.ops` facade.
 pub const OPS_PUBLIC_EXPORTS: &[&str] = &[
@@ -18,9 +18,6 @@ pub fn native_boundary(operation: &'static str) -> CoreIrError {
     CoreIrError::UnsupportedProvider { operation }
 }
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 fn validate_segments(data: &[f64], segment_ids: &[isize], num_segments: usize) -> Result<(), CoreIrError> {
     if data.len() != segment_ids.len() {

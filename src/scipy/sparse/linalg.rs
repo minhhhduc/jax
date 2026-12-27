@@ -9,12 +9,9 @@ use std::sync::Arc;
 
 use ndarray::{ArrayView1, ArrayView2};
 
-use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError, CoreIrValue};
 use crate::_src::host_array::{HostArray, Num, num_to_f64, nums_to_storage, storage_to_nums};
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 /// GMRES's source-level solver selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

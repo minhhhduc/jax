@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError, CoreIrValue};
 use crate::_src::dtypes::DType;
 use crate::_src::host_array::{
     HostArray, Num, num_to_f64, nums_to_storage, numpy_promote, python_shape, row_major_strides,
@@ -10,9 +10,6 @@ use crate::_src::host_array::{
 };
 use crate::numpy::NumpyOperand;
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 fn host(array: &CoreIrValue) -> Result<&HostArray, CoreIrError> {
     (&**array as &dyn std::any::Any)

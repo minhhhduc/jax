@@ -20,15 +20,12 @@ use jaxlib::pjrt_executable::{
 use num_complex::{Complex32, Complex64};
 
 use crate::_src::array::{Array, dtype_to_pjrt_type};
-use crate::_src::core::{
+use crate::_src::core::{value_error, 
     subjaxprs, CoreIrError, Jaxpr, PrimitiveRef, SourceError, SourceErrorClass,
 };
 use crate::_src::dtypes::DType;
 use crate::_src::host_array::{HostArray, HostStorage};
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 fn runtime_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::RuntimeError, message))

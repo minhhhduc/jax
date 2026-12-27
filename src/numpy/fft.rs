@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 
-use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
 use crate::_src::host_array::{HostArray, Num, nums_to_storage, storage_to_nums};
 
@@ -17,9 +17,6 @@ fn last_dim(value: &CoreIrValue) -> Option<usize> {
     crate::_src::lax::eval::host_shape(value).ok()?.last().copied()
 }
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 
 

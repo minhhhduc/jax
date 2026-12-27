@@ -4,11 +4,8 @@
 use std::cell::Cell;
 use std::fmt;
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError};
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 /// Sentinel representing automatic device layout selection (source `AutoLayout`).
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]

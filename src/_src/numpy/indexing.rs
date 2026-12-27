@@ -3,15 +3,12 @@
 use std::sync::Arc;
 
 use super::lax_numpy::{canonicalize_axis, host_array, host_shape, ravel, shape_error};
-use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
 use crate::_src::host_array::{
     HostArray, HostStorage, Num, num_to_i128, nums_to_storage, row_major_strides, storage_to_nums,
 };
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 fn take_fill_default(dtype: DType) -> Num {
     match dtype {

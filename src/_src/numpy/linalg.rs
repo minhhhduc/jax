@@ -10,16 +10,13 @@ use faer::linalg::solvers::{DenseSolveCore, Solve};
 use num_complex::{Complex32, Complex64};
 
 use crate::_src::abstract_arrays::dtype_config;
-use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
 use crate::_src::host_array::{
     HostArray, HostStorage, Num, num_to_f64, nums_to_storage, row_major_strides, storage_to_nums,
 };
 use crate::scipy::linalg as scipy_linalg;
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 fn type_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, message))

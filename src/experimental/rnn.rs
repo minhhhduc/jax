@@ -1,6 +1,6 @@
 //! Port of `jax/experimental/rnn.py` (LSTM & GRU cell forward steps).
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LstmConfig {
@@ -26,9 +26,6 @@ pub struct LstmWeightBlock {
     pub len: usize,
 }
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 fn checked_product(shape: &[usize]) -> Result<usize, CoreIrError> {
     shape.iter().try_fold(1usize, |product, &dimension| {

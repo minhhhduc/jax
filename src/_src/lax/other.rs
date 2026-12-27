@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 
-use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::{DType, DTypeKind, isdtype};
 use crate::_src::host_array::{HostArray, HostArrayError, Num, nums_to_storage};
 
@@ -18,9 +18,6 @@ use super::convolution::{
 use super::eval::value_as_host_array;
 use super::lax::{self, PrecisionLike};
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 fn assertion_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::AssertionError, message))

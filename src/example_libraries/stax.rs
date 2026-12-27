@@ -2,11 +2,8 @@
 
 use ndarray::{Array1, Array2};
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError};
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 pub const DEFAULT_PADDING: &str = "VALID";
 pub const DEFAULT_BATCH_NORM_AXIS: &[isize] = &[0, 1, 2];

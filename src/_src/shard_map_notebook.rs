@@ -6,7 +6,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError, SourceError, SourceErrorClass};
 use crate::_src::lax::parallel::{
     all_gather_output_shape, reduce_scatter_output_shape, validate_collective_axes,
     validate_pcast_contract, validate_ppermute_pairs, AxisName,
@@ -17,9 +17,6 @@ use crate::_src::shard_map::{
     validate_axis_names, validate_infer_axes, validate_spec_shapes, validate_specs, SpecErrorType,
 };
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 fn type_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, message))

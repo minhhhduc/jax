@@ -1,13 +1,10 @@
 //! Exact translation of `jax/experimental/pallas/ops/tpu/splash_attention/splash_attention_mask.py`
 //! (mask generators and bitwise composition helpers).
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError, SourceError, SourceErrorClass};
 
 pub const KERNEL_NAME: &str = "splash_attention_mask";
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 fn overflow_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::OverflowError, message))

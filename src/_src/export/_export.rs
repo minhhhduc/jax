@@ -2,11 +2,8 @@
 
 use std::fmt;
 
-use crate::_src::core::{CoreIrError, ShapedArray, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError, ShapedArray};
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 pub const MINIMUM_SUPPORTED_SERIALIZATION_VERSION: u32 = 9;
 pub const MAXIMUM_SUPPORTED_SERIALIZATION_VERSION: u32 = 10;

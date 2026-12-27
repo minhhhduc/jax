@@ -26,7 +26,7 @@ use crate::_src::compiler::{
     CompileOptions, CompilerError, compile_jaxpr, compile_jaxpr_with_options, compile_stablehlo,
     compile_stablehlo_with_options,
 };
-use crate::_src::core::{
+use crate::_src::core::{value_error, 
     self, AbstractValue, AbstractValueRef, AvalComparison, CoreIrError, CoreIrValue,
     EvalOutput, Jaxpr, JaxprConstructionRuntime, JaxprEqn, JaxprEqnContext,
     JaxprEqnContextProvider, JaxprError, JaxprEvalProvider, JaxprParams, JaxprTuple, PrimitiveRef,
@@ -4644,9 +4644,6 @@ fn type_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, message))
 }
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 fn runtime_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::RuntimeError, message))

@@ -1,6 +1,7 @@
 //! Contract-only descriptors for the Flax model fixtures.
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+pub(crate) use crate::_src::core::value_error;
+use crate::_src::core::CoreIrError;
 
 pub mod actor_critic;
 pub mod bilstm_classifier;
@@ -13,9 +14,6 @@ pub mod transformer_nlp_seq;
 pub mod transformer_wmt;
 pub mod vae;
 
-pub(crate) fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 pub(crate) fn unsupported(module: &'static str) -> CoreIrError {
     CoreIrError::UnsupportedProvider { operation: module }

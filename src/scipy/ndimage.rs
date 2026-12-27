@@ -2,16 +2,13 @@
 
 use std::sync::Arc;
 
-use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
 use crate::_src::host_array::{
     num_to_f64, nums_to_storage, row_major_strides, storage_to_nums, HostArray, Num,
 };
 use crate::numpy::NumpyOperand;
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 fn validate_mode(mode: &str) -> Result<(), CoreIrError> {
     if matches!(mode, "constant" | "nearest" | "mirror" | "wrap" | "reflect") {

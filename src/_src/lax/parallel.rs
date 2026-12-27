@@ -14,7 +14,7 @@ use std::sync::{Arc, LazyLock};
 
 use num_bigint::BigInt;
 
-use crate::_src::core::{
+use crate::_src::core::{value_error, 
     AbstractValueRef, CoreIrError, CoreIrValue, JaxprParams, Primitive, PrimitiveRef, ShapedArray,
     SourceError, SourceErrorClass,
 };
@@ -24,9 +24,6 @@ use crate::_src::host_array::{HostArray, HostScalar};
 use super::eval::value_as_host_array;
 use super::lax;
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 fn name_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::NameError, message))

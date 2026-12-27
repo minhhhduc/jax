@@ -4,13 +4,10 @@ pub mod dialects;
 pub mod ir;
 pub mod passmanager;
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError};
 pub use ir::{Context, MlirModule};
 pub use passmanager::PassManager;
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 fn validate_text(text: &str, what: &str) -> Result<(), CoreIrError> {
     if text.trim().is_empty() {

@@ -11,13 +11,10 @@ use jaxlib::pjrt_buffer::{PjrtBuffer, PjrtBufferError, PjrtBufferType};
 use jaxlib::pjrt_client::PjrtDevice;
 use num_bigint::BigInt;
 
-use crate::_src::core::{AbstractValueRef, CoreIrError, ShapedArray, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, AbstractValueRef, CoreIrError, ShapedArray, SourceError, SourceErrorClass};
 use crate::_src::dtypes::{DType, itemsize_bits};
 use crate::_src::host_array::HostArray;
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 fn buffer_error(err: PjrtBufferError) -> CoreIrError {
     CoreIrError::Source(SourceError::new(

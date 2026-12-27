@@ -1,12 +1,9 @@
 //! Exact translation of `jax/_src/pallas/mosaic/interpret/params.py`.
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError};
 
 pub const MODULE_NAME: &str = "params";
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 /// Bitflag enum matching `LoggingMode`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

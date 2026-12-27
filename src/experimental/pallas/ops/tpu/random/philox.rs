@@ -1,7 +1,7 @@
 //! Source translation of `jax/experimental/pallas/ops/tpu/random/philox.py`
 //! (`mul32_hi_lo`, `philox_4x32`, and Philox constants).
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError};
 
 pub const KERNEL_NAME: &str = "philox";
 pub const BLOCK_SIZE: (usize, usize) = (256, 256);
@@ -11,9 +11,6 @@ pub const K_LO_32: u32 = 0xBB67_AE85;
 pub const MUL_A: u32 = 0xCD9E_8D57;
 pub const MUL_B: u32 = 0xD251_1F53;
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 /// Validates the source's supported random-bit width.
 pub fn validate_random_bits_width(bit_width: usize) -> Result<(), CoreIrError> {

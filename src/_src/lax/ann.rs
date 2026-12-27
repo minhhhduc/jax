@@ -1,10 +1,7 @@
 //! Port of `jax/_src/lax/ann.py` (`approx_top_k` / exact top-k host helper).
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError};
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 /// Return `(top_k_values, top_k_indices)` in descending order along a 1-D slice.
 pub fn top_k(operand: &[f64], k: usize) -> Result<(Vec<f64>, Vec<usize>), CoreIrError> {

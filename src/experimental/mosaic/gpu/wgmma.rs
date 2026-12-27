@@ -1,6 +1,6 @@
 //! Source translation of `jax/experimental/mosaic/gpu/wgmma.py` validation helpers.
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
 
 pub const MIN_SM_ARCH: &str = "sm_90a";
@@ -143,9 +143,6 @@ const fn is_supported_fp8(dtype: DType) -> bool {
     matches!(dtype, DType::Float8E4M3Fn | DType::Float8E5M2)
 }
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 fn tiled_shape(shape: &[usize]) -> Result<[usize; 2], CoreIrError> {
     if shape.len() != 4 {

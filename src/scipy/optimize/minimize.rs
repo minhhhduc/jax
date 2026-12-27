@@ -1,10 +1,7 @@
 //! Port of `jax/_src/scipy/optimize/minimize.py`.
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError};
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 /// Options controlling the BFGS implementation.
 #[derive(Clone, Copy, Debug)]

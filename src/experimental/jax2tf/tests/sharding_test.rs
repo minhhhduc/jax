@@ -1,6 +1,6 @@
 //! Sharding/HLO assertion contracts; compilation and device topology stay native.
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError};
 
 use super::flax_models::unsupported;
 
@@ -68,9 +68,6 @@ pub fn validate_platform(platform: &str) -> Result<(), CoreIrError> {
     Ok(())
 }
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 pub fn run_runtime() -> Result<(), CoreIrError> {
     Err(unsupported("jax2tf.tests.sharding_test HLO/device runtime"))
