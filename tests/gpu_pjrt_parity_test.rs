@@ -452,3 +452,68 @@ fn gpu_heavy_matmul_and_batched_compute() {
         (vg_s / 30.0) * 1000.0
     );
 }
+
+#[test]
+fn gpu_jit_gather_and_scatter() {
+    if !has_plugin() {
+        return;
+    }
+    clear_caches();
+    let gather_fn = jit(|args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
+        let indices = lax::iota(jax::_src::dtypes::DType::Int32, &[3, 1], 0)?;
+        let gathered = lax::gather(
+            &args[0],
+            &indices,
+            lax::GatherDimensionNumbers {
+                offset_dims: vec![],
+                collapsed_slice_dims: vec![0],
+                start_index_map: vec![0],
+                operand_batching_dims: vec![],
+                start_indices_batching_dims: vec![],
+            },
+            &[1],
+            lax::GatherScatterMode::PromiseInBounds,
+        )?;
+        Ok(vec![gathered])
+    });
+    let operand = device_put_default(&HostArray::from_vec_f32(vec![10., 20., 30.])).unwrap();
+    let gathered = gather_fn.call1(&operand).unwrap();
+    gathered.block_until_ready().unwrap();
+    assert_device_platform(&gathered, "gather");
+    assert_close_f32(
+        &gathered.as_f32_vec().unwrap(),
+        &[10.0, 20.0, 30.0],
+        1e-6,
+        "gather",
+    );
+
+    let scatter_fn = jit(|args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
+        let indices = lax::iota(jax::_src::dtypes::DType::Int32, &[3, 1], 0)?;
+        let operand = jnp::subtract(&args[0], &args[0])?;
+        let updates = lax::iota(jax::_src::dtypes::DType::Float32, &[3], 0)?;
+        let scattered = lax::scatter(
+            &operand,
+            &indices,
+            &updates,
+            &lax::ScatterDimensionNumbers {
+                update_window_dims: vec![],
+                inserted_window_dims: vec![0],
+                scatter_dims_to_operand_dims: vec![0],
+                operand_batching_dims: vec![],
+                scatter_indices_batching_dims: vec![],
+            },
+            lax::GatherScatterMode::Clip,
+        )?;
+        Ok(vec![scattered])
+    });
+    let target = device_put_default(&HostArray::from_vec_f32(vec![0., 0., 0.])).unwrap();
+    let scattered = scatter_fn.call1(&target).unwrap();
+    scattered.block_until_ready().unwrap();
+    assert_device_platform(&scattered, "scatter");
+    assert_close_f32(
+        &scattered.as_f32_vec().unwrap(),
+        &[0.0, 1.0, 2.0],
+        1e-6,
+        "scatter",
+    );
+}

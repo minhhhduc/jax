@@ -1574,6 +1574,71 @@ fn emit_eqn(
             let (arg, aty) = resolve_atom(&invars[0], env, body, next_ssa)?;
             format!("    {out_name} = stablehlo.reshape {arg} : ({aty}) -> {out_ty}")
         }
+        "gather" | "scatter" => {
+            let is_gather = name == "gather";
+            let expected = if is_gather { 2 } else { 3 };
+            if invars.len() != expected {
+                return Err(value_error(format!(
+                    "{name} expects {expected} operands"
+                )));
+            }
+            let (operand, oty) = resolve_atom(&invars[0], env, body, next_ssa)?;
+            let (indices, ity) = resolve_atom(&invars[1], env, body, next_ssa)?;
+            let dims = extract_int_tuple(eqn, "dimension_numbers")?;
+            if dims.len() != 5 {
+                return Err(value_error(format!(
+                    "{name} requires a 5-tuple of dimension numbers"
+                )));
+            }
+            let index_rank = parse_tensor_type(&ity)?.0.len();
+            if index_rank == 0 {
+                return Err(value_error(format!("{name} indices must have rank >= 1")));
+            }
+            let index_vector_dim = index_rank - 1;
+            let list = |values: &[i64]| {
+                values
+                    .iter()
+                    .map(|v| v.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            if !dims[3].is_empty() || !dims[4].is_empty() {
+                return Err(value_error(format!(
+                    "{name} with batching dimensions is not lowered"
+                )));
+            }
+            if is_gather {
+                let slice_sizes = extract_int_list(eqn, "slice_sizes")?;
+                let slice_sizes = slice_sizes
+                    .iter()
+                    .map(|v| v.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "    {out_name} = \"stablehlo.gather\"({operand}, {indices}) {{dimension_numbers = #stablehlo.gather<offset_dims = [{}], collapsed_slice_dims = [{}], start_index_map = [{}], index_vector_dim = {index_vector_dim}>, slice_sizes = array<i64: {slice_sizes}>}} : ({oty}, {ity}) -> {out_ty}",
+                    list(&dims[0]),
+                    list(&dims[1]),
+                    list(&dims[2]),
+                )
+            } else {
+                let (updates, uty) = resolve_atom(&invars[2], env, body, next_ssa)?;
+                let update_kind = extract_string(eqn, "update_kind").unwrap_or_else(|_| "update".to_string());
+                if update_kind != "update" {
+                    return Err(value_error(format!(
+                        "scatter with update_kind {update_kind:?} is not lowered"
+                    )));
+                }
+                // StableHLO scatter carries a region that combines the current value with the
+                // update; plain `.at[...].set(...)` is the identity on the update.
+                let element = parse_tensor_type(&oty)?.1;
+                format!(
+                    "    {out_name} = \"stablehlo.scatter\"({operand}, {indices}, {updates}) ({{\n      ^bb0(%sc_a: tensor<{element}>, %sc_b: tensor<{element}>):\n        \"stablehlo.return\"(%sc_b) : (tensor<{element}>) -> ()\n    }}) {{scatter_dimension_numbers = #stablehlo.scatter<update_window_dims = [{}], inserted_window_dims = [{}], scatter_dims_to_operand_dims = [{}], index_vector_dim = {index_vector_dim}>}} : ({oty}, {ity}, {uty}) -> {out_ty}",
+                    list(&dims[0]),
+                    list(&dims[1]),
+                    list(&dims[2]),
+                )
+            }
+        }
         "slice" => {
             if invars.len() != 1 {
                 return Err(value_error("slice expects 1 operand"));
@@ -1767,6 +1832,60 @@ fn extract_int(eqn: &JaxprEqn, key: &str) -> Result<i64, CoreIrError> {
     Err(value_error(format!(
         "mlir lowering: parameter '{key}' must be an integer"
     )))
+}
+
+/// Decode one integer sequence stored as `Vec<i64>`, `Vec<BigInt>`, or a `RustTreeTuple` of
+/// `BigInt`/`i64` scalars (what `lax::usizes` builds).
+fn ints_from_value(any: &dyn Any) -> Option<Vec<i64>> {
+    if let Some(ints) = any.downcast_ref::<Vec<i64>>() {
+        return Some(ints.clone());
+    }
+    if let Some(ints) = any.downcast_ref::<Vec<BigInt>>() {
+        return ints.iter().map(|n| i64::try_from(n).ok()).collect();
+    }
+    let tuple = any.downcast_ref::<crate::_src::tree_util::RustTreeTuple>()?;
+    tuple
+        .0
+        .iter()
+        .map(|item| {
+            let item = &**item as &dyn Any;
+            if let Some(&n) = item.downcast_ref::<i64>() {
+                Some(n)
+            } else {
+                item.downcast_ref::<BigInt>()
+                    .and_then(|n| i64::try_from(n).ok())
+            }
+        })
+        .collect()
+}
+
+/// Read a tuple of integer sequences (gather/scatter `dimension_numbers`).
+fn extract_int_tuple(eqn: &JaxprEqn, key: &str) -> Result<Vec<Vec<i64>>, CoreIrError> {
+    let prim_name = eqn.primitive().name().map_err(CoreIrError::Source)?;
+    let params = eqn.params();
+    let guard = params.read().expect("params lock poisoned");
+    let Some(value) = guard.get(key) else {
+        return Err(value_error(format!(
+            "mlir lowering: missing required parameter '{key}' on '{prim_name}'"
+        )));
+    };
+    let Some(tuple) = (&**value as &dyn Any).downcast_ref::<crate::_src::tree_util::RustTreeTuple>()
+    else {
+        return Err(value_error(format!(
+            "mlir lowering: parameter '{key}' must be a tuple of integer sequences"
+        )));
+    };
+    tuple
+        .0
+        .iter()
+        .map(|item| {
+            ints_from_value(&**item as &dyn Any).ok_or_else(|| {
+                value_error(format!(
+                    "mlir lowering: parameter '{key}' must be a tuple of integer sequences"
+                ))
+            })
+        })
+        .collect()
 }
 
 fn extract_int_list(eqn: &JaxprEqn, key: &str) -> Result<Vec<i64>, CoreIrError> {
