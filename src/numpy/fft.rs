@@ -9,6 +9,10 @@ use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass}
 use crate::_src::dtypes::DType;
 use crate::_src::host_array::{HostArray, Num, num_to_f64, nums_to_storage, storage_to_nums};
 
+fn last_dim(value: &CoreIrValue) -> Option<usize> {
+    crate::_src::lax::eval::host_shape(value).ok()?.last().copied()
+}
+
 fn value_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
 }
@@ -141,14 +145,14 @@ fn fft_batched(
 
 /// `jax.numpy.fft.fft` (along the last axis).
 fn fft_core(a: &CoreIrValue, n: Option<usize>, norm: &str) -> Result<CoreIrValue, CoreIrError> {
-    if crate::_src::api::is_traced_value(a) {
+    if true {
         if norm != "backward" {
             return Err(CoreIrError::Source(SourceError::new(
                 SourceErrorClass::NotImplementedError,
-                format!("traced fft norm '{norm}' is not yet lowered"),
+                format!("fft norm '{norm}' is not yet lowered"),
             )));
         }
-        let lengths: Vec<usize> = n.into_iter().collect();
+        let lengths = vec![n.unwrap_or_else(|| last_dim(a).unwrap_or(0))];
         return crate::_src::lax::fft::fft(a, crate::_src::lax::fft::FftType::FFT, &lengths);
     }
     fft_batched(host(a)?, n, false, norm)
@@ -156,14 +160,14 @@ fn fft_core(a: &CoreIrValue, n: Option<usize>, norm: &str) -> Result<CoreIrValue
 
 /// `jax.numpy.fft.ifft` (along the last axis).
 fn ifft_core(a: &CoreIrValue, n: Option<usize>, norm: &str) -> Result<CoreIrValue, CoreIrError> {
-    if crate::_src::api::is_traced_value(a) {
+    if true {
         if norm != "backward" {
             return Err(CoreIrError::Source(SourceError::new(
                 SourceErrorClass::NotImplementedError,
                 format!("traced ifft norm '{norm}' is not yet lowered"),
             )));
         }
-        let lengths: Vec<usize> = n.into_iter().collect();
+        let lengths = vec![n.unwrap_or_else(|| last_dim(a).unwrap_or(0))];
         return crate::_src::lax::fft::fft(a, crate::_src::lax::fft::FftType::IFFT, &lengths);
     }
     fft_batched(host(a)?, n, true, norm)
@@ -171,14 +175,20 @@ fn ifft_core(a: &CoreIrValue, n: Option<usize>, norm: &str) -> Result<CoreIrValu
 
 /// `jax.numpy.fft.rfft` (along the last axis of a real array).
 fn rfft_core(a: &CoreIrValue, n: Option<usize>, norm: &str) -> Result<CoreIrValue, CoreIrError> {
-    if crate::_src::api::is_traced_value(a) {
+    if matches!(
+        crate::_src::numpy::lax_numpy::value_dtype(a)?,
+        DType::Complex64 | DType::Complex128
+    ) {
+        return Err(value_error("only real valued inputs supported for rfft"));
+    }
+    if true {
         if norm != "backward" {
             return Err(CoreIrError::Source(SourceError::new(
                 SourceErrorClass::NotImplementedError,
                 format!("traced rfft norm '{norm}' is not yet lowered"),
             )));
         }
-        let lengths: Vec<usize> = n.into_iter().collect();
+        let lengths = vec![n.unwrap_or_else(|| last_dim(a).unwrap_or(0))];
         return crate::_src::lax::fft::fft(a, crate::_src::lax::fft::FftType::RFFT, &lengths);
     }
     check_length(n)?;
@@ -212,14 +222,15 @@ fn rfft_core(a: &CoreIrValue, n: Option<usize>, norm: &str) -> Result<CoreIrValu
 
 /// `jax.numpy.fft.irfft` (Hermitian-symmetric inverse transform along the last axis).
 fn irfft_core(a: &CoreIrValue, n: Option<usize>, norm: &str) -> Result<CoreIrValue, CoreIrError> {
-    if crate::_src::api::is_traced_value(a) {
+    if true {
         if norm != "backward" {
             return Err(CoreIrError::Source(SourceError::new(
                 SourceErrorClass::NotImplementedError,
                 format!("traced irfft norm '{norm}' is not yet lowered"),
             )));
         }
-        let lengths: Vec<usize> = n.into_iter().collect();
+        let default_len = last_dim(a).map(|last| 2 * (last.saturating_sub(1))).unwrap_or(0);
+        let lengths = vec![n.unwrap_or(default_len)];
         return crate::_src::lax::fft::fft(a, crate::_src::lax::fft::FftType::IRFFT, &lengths);
     }
     check_length(n)?;

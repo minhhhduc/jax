@@ -391,23 +391,21 @@ pub fn fft(
     fft_type: FftType,
     fft_lengths: &[usize],
 ) -> Result<CoreIrValue, CoreIrError> {
-    if super::super::api::is_traced_value(x) {
-        let params: JaxprParams = Arc::new(std::sync::RwLock::new(indexmap::IndexMap::new()));
-        {
-            let mut guard = params.write().expect("fft params lock poisoned");
-            guard.insert(
-                "fft_type".to_owned(),
-                Arc::new(fft_type.as_str().to_owned()) as CoreIrValue,
-            );
-            guard.insert(
-                "fft_length".to_owned(),
-                Arc::new(fft_lengths.iter().map(|&n| n as i64).collect::<Vec<i64>>())
-                    as CoreIrValue,
-            );
-        }
-        return super::lax::bind_host(fft_p(), std::slice::from_ref(x), params);
+    let params: JaxprParams = Arc::new(std::sync::RwLock::new(indexmap::IndexMap::new()));
+    {
+        let mut guard = params.write().expect("fft params lock poisoned");
+        guard.insert(
+            "fft_type".to_owned(),
+            Arc::new(fft_type.as_str().to_owned()) as CoreIrValue,
+        );
+        guard.insert(
+            "fft_length".to_owned(),
+            Arc::new(fft_lengths.iter().map(|&n| n as i64).collect::<Vec<i64>>()) as CoreIrValue,
+        );
     }
-    fft_host_eval(x, fft_type, fft_lengths)
+    // `apply` binds into an active trace, compiles through StableHLO on a device, and
+    // otherwise runs the host kernel — one entry point for every operand kind.
+    crate::_src::numpy::lax_numpy::apply(fft_p(), std::slice::from_ref(x), params)
 }
 
 pub(crate) fn fft_host_eval(

@@ -1393,9 +1393,28 @@ fn emit_eqn(
                 .map(ToString::to_string)
                 .collect::<Vec<_>>()
                 .join(", ");
-            format!(
-                "    {out_name} = stablehlo.fft {arg}, type = {fft_type}, length = [{lengths}] : ({aty}) -> {out_ty}"
-            )
+            // StableHLO requires a complex operand for FFT/IFFT/IRFFT; only RFFT accepts a
+            // real tensor. Convert first, mirroring what the host kernel does internally.
+            let (dims, elem) = parse_tensor_type(&aty)?;
+            let want_complex = fft_type != "RFFT" && (elem == "f32" || elem == "f64");
+            if want_complex {
+                let complex = if elem == "f32" { "complex<f32>" } else { "complex<f64>" };
+                let dims_str = dims.iter().map(ToString::to_string).collect::<Vec<_>>().join("x");
+                let complex_ty = if dims_str.is_empty() {
+                    format!("tensor<{complex}>")
+                } else {
+                    format!("tensor<{dims_str}x{complex}>")
+                };
+                let converted = format!("%v{}", *next_ssa);
+                *next_ssa += 1;
+                format!(
+                    "    {converted} = stablehlo.convert {arg} : ({aty}) -> {complex_ty}\n    {out_name} = stablehlo.fft {converted}, type = {fft_type}, length = [{lengths}] : ({complex_ty}) -> {out_ty}"
+                )
+            } else {
+                format!(
+                    "    {out_name} = stablehlo.fft {arg}, type = {fft_type}, length = [{lengths}] : ({aty}) -> {out_ty}"
+                )
+            }
         }
         "cholesky" => {
             if invars.len() != 1 {
