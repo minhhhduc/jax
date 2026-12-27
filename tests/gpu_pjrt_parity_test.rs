@@ -627,3 +627,26 @@ fn gpu_jit_cumsum() {
     assert_device_platform(&value, "cumsum");
     assert_close_f32(&value.as_f32_vec().unwrap(), &[1., 3., 6., 10.], 1e-6, "cumsum");
 }
+
+#[test]
+fn gpu_jit_nonzero() {
+    if !has_plugin() {
+        return;
+    }
+    clear_caches();
+    let f = jit(|args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
+        let parts = jnp::nonzero(&args[0], Some(4), Some(9))?;
+        Ok(vec![parts[0].clone()])
+    });
+    let x = device_put_default(
+        &HostArray::from_vec_f32(vec![0., 5., 0., 6., 0., 7.])
+            .reshape(&[2, 3])
+            .unwrap(),
+    )
+    .unwrap();
+    let value = f.call1(&x).unwrap();
+    value.block_until_ready().unwrap();
+    assert_device_platform(&value, "nonzero");
+    let host = value.to_host().unwrap();
+    assert_eq!(host.storage(), &HostStorage::I32(vec![0, 1, 1, 9]));
+}

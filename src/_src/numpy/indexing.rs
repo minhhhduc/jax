@@ -298,51 +298,95 @@ pub fn nonzero(
     size: Option<usize>,
     fill_value: Option<i64>,
 ) -> Result<Vec<CoreIrValue>, CoreIrError> {
-    let array = host_array(a)?;
-    let shape = array.shape().to_vec();
+    // Python's `nonzero(a, size=...)`: sort the flat indices of the non-zero entries (zeros map
+    // to the sentinel `n`, which sorts last), keep the first `size`, then unravel each index.
+    // Composed from primitives so the sized form traces and runs on device.
+    let shape = crate::_src::lax::eval::host_shape(a)?;
     let rank = shape.len();
     if rank == 0 {
         return Err(value_error(
             "Calling nonzero on 0d arrays is not allowed. Use jnp.atleast_1d(scalar).nonzero() instead.",
         ));
     }
-    let strides = row_major_strides(&shape);
-    let values = storage_to_nums(array.storage());
-    let truthy: Vec<bool> = values
-        .iter()
-        .map(|&value| match value {
-            Num::I(value) => value != 0,
-            Num::U(value) => value != 0,
-            Num::F(value) => value != 0.0,
-            Num::C(re, im) => re != 0.0 || im != 0.0,
-        })
-        .collect();
-    let mut coordinates: Vec<Vec<i64>> = vec![Vec::new(); rank];
-    for (flat, &non_zero) in truthy.iter().enumerate() {
-        if !non_zero {
-            continue;
+    let size = match size {
+        Some(size) => size,
+        None => {
+            // Without a static size the count is needed concretely, exactly like Python's
+            // `mask.sum()` before the primitive call.
+            let host = host_array(a).map_err(|_| {
+                value_error(
+                    "The size argument of jnp.nonzero must be statically specified to use jnp.nonzero within JAX transformations.",
+                )
+            })?;
+            storage_to_nums(host.storage())
+                .iter()
+                .filter(|value| match value {
+                    Num::I(value) => *value != 0,
+                    Num::U(value) => *value != 0,
+                    Num::F(value) => *value != 0.0,
+                    Num::C(re, im) => *re != 0.0 || *im != 0.0,
+                })
+                .count()
         }
-        let mut remainder = flat;
-        for dim in 0..rank {
-            let coordinate = remainder.checked_div(strides[dim]).unwrap_or(0);
-            remainder %= strides[dim].max(1);
-            coordinates[dim].push(coordinate as i64);
-        }
+    };
+    let flat = ravel(a)?;
+    let n: usize = shape.iter().product();
+    let dtype = super::lax_numpy::value_dtype(&flat)?;
+    let mask = if dtype == DType::Bool {
+        flat
+    } else {
+        let zero: CoreIrValue = std::sync::Arc::new(
+            crate::_src::host_array::HostArray::zeros(Vec::new(), dtype)
+                .map_err(|error| shape_error(error.to_string()))?,
+        );
+        super::lax_numpy::binary(crate::_src::lax::lax::ne_p(), &flat, &zero)?
+    };
+    let int_scalar = |value: usize| -> Result<CoreIrValue, CoreIrError> {
+        Ok(std::sync::Arc::new(
+            crate::_src::host_array::HostArray::from_vec_i32(vec![value as i32])
+                .reshape(&[])
+                .map_err(|error| shape_error(error.to_string()))?,
+        ) as CoreIrValue)
+    };
+    let positions = crate::_src::lax::lax::iota(DType::Int32, &[n], 0)?;
+    let sentinel = super::lax_numpy::broadcast_to(&int_scalar(n)?, &[n])?;
+    let mut keys = super::lax_numpy::where_(&mask, &positions, &sentinel)?;
+    if size > n {
+        let padding = super::lax_numpy::broadcast_to(&int_scalar(n)?, &[size - n])?;
+        keys = super::lax_numpy::concatenate(&[keys, padding], 0)?;
     }
-    let fill = fill_value.unwrap_or(0);
-    if let Some(size) = size {
-        for column in coordinates.iter_mut() {
-            column.resize(size, fill);
-        }
-    }
-    Ok(coordinates
+    let sorted = crate::_src::lax::lax::sort(&[keys], 0, true, 1)?
         .into_iter()
-        .map(|column| {
-            Arc::new(HostArray::from_vec_i32(
-                column.into_iter().map(|value| value as i32).collect(),
-            )) as CoreIrValue
-        })
-        .collect())
+        .next()
+        .ok_or_else(|| value_error("sort lost its result"))?;
+    let selected = crate::_src::lax::lax::slice(&sorted, &[0], &[size], None)?;
+    let valid = super::lax_numpy::binary(
+        crate::_src::lax::lax::lt_p(),
+        &selected,
+        &int_scalar(n)?,
+    )?;
+    let fill = fill_value.unwrap_or(0) as i32;
+    let mut results = Vec::with_capacity(rank);
+    for dim in 0..rank {
+        let stride: usize = shape[dim + 1..].iter().product();
+        let coordinate = if stride == 0 {
+            super::lax_numpy::broadcast_to(&int_scalar(0)?, &[size])?
+        } else if stride == 1 {
+            CoreIrValue::clone(&selected)
+        } else {
+            super::ufuncs::floor_divide(&selected, &int_scalar(stride)?)?
+        };
+        let wrapped = if shape[dim] == 0 {
+            coordinate
+        } else if shape[dim] == 1 {
+            super::lax_numpy::broadcast_to(&int_scalar(0)?, &[size])?
+        } else {
+            super::ufuncs::remainder(&coordinate, &int_scalar(shape[dim])?)?
+        };
+        let fill_array = super::lax_numpy::broadcast_to(&int_scalar(fill as usize)?, &[size])?;
+        results.push(super::lax_numpy::where_(&valid, &wrapped, &fill_array)?);
+    }
+    Ok(results)
 }
 
 /// `jnp.argwhere`: the non-zero indices stacked as rows.
