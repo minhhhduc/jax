@@ -1170,6 +1170,12 @@ fn eval_lax_primitive(
             let outputs = crate::scipy::linalg::lu_host(&arrays[0])?;
             Ok(EvalOutput::Multiple(outputs.into_iter().map(as_value).collect()))
         }
+        "geqp3" => {
+            require_args(arrays, 2, name)?;
+            let outputs =
+                crate::scipy::linalg::geqp3_host(&arrays[0], &arrays[1])?;
+            Ok(EvalOutput::Multiple(outputs.into_iter().map(as_value).collect()))
+        }
         "geqrf" => {
             require_args(arrays, 1, name)?;
             let outputs = crate::scipy::linalg::geqrf_host(&arrays[0])?;

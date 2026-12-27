@@ -133,6 +133,90 @@ pub fn svd_p() -> &'static PrimitiveRef {
     &SVD_P
 }
 
+fn scalar_i32(value: i32) -> CoreIrValue {
+    std::sync::Arc::new(
+        crate::_src::host_array::HostArray::from_storage(
+            Vec::new(),
+            crate::_src::host_array::HostStorage::I32(vec![value]),
+        )
+        .expect("scalar i32 shape"),
+    ) as CoreIrValue
+}
+
+/// Solve `a @ x = b` (or `a^T @ x = b` when `transpose_a`) for matrix RHS.
+/// `a` has shape `batch + [n, n]`, `b` has shape `batch + [n, k]`; uses the
+/// `lu` primitive, row permutation gather, and `triangular_solve` primitives.
+pub fn solve_matrix(
+    a: &CoreIrValue,
+    b: &CoreIrValue,
+    transpose_a: bool,
+) -> Result<CoreIrValue, CoreIrError> {
+    let a_shape = crate::_src::numpy::lax_numpy::host_shape(a)?;
+    let b_shape = crate::_src::numpy::lax_numpy::host_shape(b)?;
+    let rank = a_shape.len();
+    if rank < 2 || a_shape[rank - 2] != a_shape[rank - 1] {
+        return Err(CoreIrError::Source(shape_error("Input must be square")));
+    }
+    let n = a_shape[rank - 1];
+    let batch_shape = &a_shape[..rank - 2];
+    let batch: usize = batch_shape.iter().product();
+    let dtype = crate::_src::numpy::lax_numpy::value_dtype(b)?;
+    if batch == 0 || n == 0 {
+        return crate::_src::numpy::array_creation::zeros(&b_shape, dtype);
+    }
+    let k = b_shape[b_shape.len() - 1];
+    let a_input = if transpose_a {
+        crate::_src::numpy::lax_numpy::matrix_transpose(a)?
+    } else {
+        a.clone()
+    };
+    let (lu_factor, _pivots, permutation) = lu(&a_input)?;
+
+    // Apply the row permutation `b_perm[..., i, :] = b[..., perm[..., i], :]`
+    // by flattening the batch into the gather index space.
+    let b_flat = crate::_src::numpy::lax_numpy::reshape(
+        b,
+        &[(batch * n) as isize, k as isize],
+    )?;
+    let perm_flat = crate::_src::numpy::lax_numpy::reshape(
+        &permutation,
+        &[batch as isize, n as isize],
+    )?;
+    let batch_idx = crate::_src::lax::lax::iota(DType::Int32, &[batch, n], 0)?;
+    let scaled = crate::_src::numpy::lax_numpy::binary(
+        crate::_src::lax::lax::mul_p(),
+        &batch_idx,
+        &scalar_i32(n as i32),
+    )?;
+    let flat_idx = crate::_src::numpy::lax_numpy::binary(
+        crate::_src::lax::lax::add_p(),
+        &scaled,
+        &perm_flat,
+    )?;
+    let start_indices = crate::_src::numpy::lax_numpy::reshape(
+        &flat_idx,
+        &[(batch * n) as isize, 1],
+    )?;
+    let dimension_numbers = crate::_src::lax::lax::GatherDimensionNumbers {
+        offset_dims: vec![1],
+        collapsed_slice_dims: vec![0],
+        start_index_map: vec![0],
+        operand_batching_dims: Vec::new(),
+        start_indices_batching_dims: Vec::new(),
+    };
+    let gathered = crate::_src::lax::lax::gather(
+        &b_flat,
+        &start_indices,
+        dimension_numbers,
+        &[1, k],
+        crate::_src::lax::lax::GatherScatterMode::Clip,
+    )?;
+    let b_shape_isize: Vec<isize> = b_shape.iter().map(|&d| d as isize).collect();
+    let b_perm = crate::_src::numpy::lax_numpy::reshape(&gathered, &b_shape_isize)?;
+    let y = triangular_solve_full(&lu_factor, &b_perm, true, true, false, false, true)?;
+    triangular_solve_full(&lu_factor, &y, true, false, false, false, false)
+}
+
 /// `lax.linalg.svd(x, full_matrices, compute_uv)`: returns `(u, s, vt)` with
 /// `None` for the vector outputs when `compute_uv` is false.
 pub fn svd(
@@ -467,6 +551,178 @@ pub fn cholesky_prim(
     // `apply` binds into an active trace, compiles through StableHLO on a device, and
     // otherwise runs the host kernel — one entry point for every operand kind.
     crate::_src::numpy::lax_numpy::apply(cholesky_p(), std::slice::from_ref(a), params)
+}
+
+/// Source `geqp3_p`: column-pivoted Householder QR returning `(a, jpvt, taus)`.
+pub fn geqp3_p() -> &'static PrimitiveRef {
+    static GEQP3_P: LazyLock<PrimitiveRef> = LazyLock::new(|| {
+        let primitive = Primitive::new("geqp3");
+        primitive.set_multiple_results(true);
+        primitive.def_abstract_eval(Arc::new(
+            |args: &[CoreIrValue], _params: &JaxprParams| {
+                if args.len() != 2 {
+                    return Err(CoreIrError::Source(type_error("geqp3 expects exactly 2 operands")));
+                }
+                let a_aval = super::lax::value_as_aval(&args[0])?;
+                let j_aval = super::lax::value_as_aval(&args[1])?;
+                let a_cmp = a_aval.comparison().ok_or_else(|| {
+                    CoreIrError::Source(type_error("geqp3 requires shaped operands"))
+                })?;
+                let j_cmp = j_aval.comparison().ok_or_else(|| {
+                    CoreIrError::Source(type_error("geqp3 requires shaped operands"))
+                })?;
+                if !matches!(
+                    a_cmp.dtype,
+                    DType::Float32 | DType::Float64 | DType::Complex64 | DType::Complex128
+                ) {
+                    return Err(CoreIrError::Source(type_error(format!(
+                        "geqp3 does not accept dtype {:?}",
+                        a_cmp.dtype
+                    ))));
+                }
+                if j_cmp.dtype != DType::Int32 {
+                    return Err(CoreIrError::Source(type_error(
+                        "geqp3 expects int32 jpvt",
+                    )));
+                }
+                let rank = a_cmp.shape.len();
+                if rank < 2 {
+                    return Err(CoreIrError::Source(type_error(format!(
+                        "Input 0 to geqp3 must have rank at least 2, but got shape={:?}",
+                        a_cmp.shape
+                    ))));
+                }
+                let batch = &a_cmp.shape[..rank - 2];
+                let m = a_cmp.shape[rank - 2].clone();
+                let n = a_cmp.shape[rank - 1].clone();
+                let mut expected_j = batch.to_vec();
+                expected_j.push(n.clone());
+                if j_cmp.shape != expected_j {
+                    return Err(CoreIrError::Source(shape_error(format!(
+                        "geqp3 jpvt shape {:?} does not match expected {:?}",
+                        j_cmp.shape, expected_j
+                    ))));
+                }
+                let mut tau_shape = batch.to_vec();
+                tau_shape.push(m.min(n));
+                let tau_aval = AbstractValueRef::new(ShapedArray::new(
+                    tau_shape,
+                    a_cmp.dtype,
+                    false,
+                ));
+                let outputs: Vec<CoreIrValue> = vec![
+                    Arc::new(a_aval) as CoreIrValue,
+                    Arc::new(j_aval) as CoreIrValue,
+                    Arc::new(tau_aval) as CoreIrValue,
+                ];
+                Ok(Arc::new(JaxprTuple::new(outputs)) as CoreIrValue)
+            },
+        ));
+        PrimitiveRef::new(primitive)
+    });
+    &GEQP3_P
+}
+
+/// `lax.linalg.geqp3(a, jpvt)`: returns `(a_out, jpvt_out, taus)`.
+pub fn geqp3(
+    a: &CoreIrValue,
+    jpvt: &CoreIrValue,
+) -> Result<(CoreIrValue, CoreIrValue, CoreIrValue), CoreIrError> {
+    let outputs = crate::_src::numpy::lax_numpy::apply_multi(
+        geqp3_p(),
+        &[a.clone(), jpvt.clone()],
+        JaxprParams::default(),
+    )?;
+    if outputs.len() != 3 {
+        return Err(CoreIrError::Source(shape_error(format!(
+            "geqp3 returned {} results but three were expected",
+            outputs.len()
+        ))));
+    }
+    Ok((outputs[0].clone(), outputs[1].clone(), outputs[2].clone()))
+}
+
+/// `lax.linalg.qr(x, pivoting=True, full_matrices)` (`jax/_src/lax/linalg.py::_qr_lowering`).
+pub fn qr_pivoted(
+    x: &CoreIrValue,
+    full_matrices: bool,
+) -> Result<(CoreIrValue, CoreIrValue, CoreIrValue), CoreIrError> {
+    let shape = crate::_src::numpy::lax_numpy::host_shape(x)?;
+    let rank = shape.len();
+    if rank < 2 {
+        return Err(CoreIrError::Source(shape_error(format!(
+            "Input 0 to qr must have rank at least 2, but got shape={shape:?}"
+        ))));
+    }
+    let dtype = crate::_src::numpy::lax_numpy::value_dtype(x)?;
+    if !matches!(
+        dtype,
+        DType::Float32 | DType::Float64 | DType::Complex64 | DType::Complex128
+    ) {
+        return Err(CoreIrError::Source(type_error(format!(
+            "qr does not accept dtype {dtype:?}"
+        ))));
+    }
+    let m = shape[rank - 2];
+    let n = shape[rank - 1];
+    let batch_shape = &shape[..rank - 2];
+    let k = if full_matrices { m } else { m.min(n) };
+    if m == 0 || n == 0 {
+        let rows = crate::_src::lax::lax::iota(DType::Int32, &[m, k], 0)?;
+        let cols = crate::_src::lax::lax::iota(DType::Int32, &[m, k], 1)?;
+        let eye_mask = crate::_src::lax::lax::eq(&rows, &cols)?;
+        let eye = crate::_src::numpy::lax_numpy::astype(&eye_mask, dtype)?;
+        let mut q_shape = batch_shape.to_vec();
+        q_shape.push(m);
+        q_shape.push(k);
+        let q = if batch_shape.is_empty() {
+            eye
+        } else {
+            crate::_src::lax::lax::broadcast_in_dim(&eye, &q_shape, &[rank - 2, rank - 1])?
+        };
+        let mut r_shape = batch_shape.to_vec();
+        r_shape.push(k);
+        r_shape.push(n);
+        let r = crate::_src::numpy::array_creation::zeros(&r_shape, dtype)?;
+        let mut p_shape = batch_shape.to_vec();
+        p_shape.push(n);
+        let p = crate::_src::numpy::array_creation::zeros(&p_shape, DType::Int32)?;
+        return Ok((q, r, p));
+    }
+    let mut jpvt_shape = batch_shape.to_vec();
+    jpvt_shape.push(n);
+    let jpvt = crate::_src::numpy::array_creation::zeros(&jpvt_shape, DType::Int32)?;
+    let (r_raw, jpvt_out, taus) = geqp3(x, &jpvt)?;
+    let p = crate::_src::numpy::lax_numpy::binary(
+        crate::_src::lax::lax::add_p(),
+        &jpvt_out,
+        &scalar_i32(-1),
+    )?;
+    let slice_last2 = |rows_end: usize, cols_end: usize| -> Result<CoreIrValue, CoreIrError> {
+        let mut limits = shape.clone();
+        limits[rank - 2] = rows_end;
+        limits[rank - 1] = cols_end;
+        crate::_src::lax::lax::slice(&r_raw, &vec![0usize; rank], &limits, None)
+    };
+    let q = if m < n {
+        let rr = slice_last2(m, m)?;
+        householder_product(&rr, &taus)?
+    } else if full_matrices {
+        let mut config: Vec<(isize, isize, isize)> = vec![(0, 0, 0); rank];
+        config[rank - 1] = (0, (m - n) as isize, 0);
+        let zero = crate::_src::numpy::array_creation::zeros(&[], dtype)?;
+        let padded = crate::_src::lax::lax::pad(&r_raw, &zero, &config)?;
+        householder_product(&padded, &taus)?
+    } else {
+        householder_product(&r_raw, &taus)?
+    };
+    let r = if m >= n && !full_matrices {
+        slice_last2(n, n)?
+    } else {
+        r_raw.clone()
+    };
+    let r_upper = crate::_src::numpy::lax_numpy::triu(&r, 0)?;
+    Ok((q, r_upper, p))
 }
 
 /// `lax.linalg.qr(x, full_matrices=True)` (`jax/_src/lax/linalg.py::_qr_lowering`),

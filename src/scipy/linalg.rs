@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue};
 use crate::_src::dtypes::DType;
-use crate::_src::host_array::{HostArray, Num, num_to_f64};
+use crate::_src::host_array::{HostArray, num_to_f64};
 use crate::_src::linalg_adapter;
 
 
@@ -348,6 +348,49 @@ fn build(values: Vec<f64>, shape: &[usize], dtype: DType) -> CoreIrValue {
     ) as CoreIrValue
 }
 
+/// Complex LU with partial pivoting (`complex64` math).
+fn lu_decompose_complex(
+    matrix: &[num_complex::Complex64],
+    m: usize,
+    n: usize,
+) -> (Vec<num_complex::Complex64>, Vec<usize>, Vec<usize>) {
+    let mut lu = matrix.to_vec();
+    let mut perm: Vec<usize> = (0..m).collect();
+    let mut swaps: Vec<usize> = Vec::with_capacity(m.min(n));
+    let steps = m.min(n);
+    for column in 0..steps {
+        let mut pivot = column;
+        let mut best = lu[column * n + column].norm();
+        for row in column + 1..m {
+            let candidate = lu[row * n + column].norm();
+            if candidate > best {
+                best = candidate;
+                pivot = row;
+            }
+        }
+        swaps.push(pivot);
+        if pivot != column {
+            for k in 0..n {
+                lu.swap(column * n + k, pivot * n + k);
+            }
+            perm.swap(column, pivot);
+        }
+        let diagonal = lu[column * n + column];
+        if diagonal.norm() == 0.0 {
+            continue;
+        }
+        for row in column + 1..m {
+            let factor = lu[row * n + column] / diagonal;
+            lu[row * n + column] = factor;
+            for k in column + 1..n {
+                let column_value = lu[column * n + k];
+                lu[row * n + k] -= factor * column_value;
+            }
+        }
+    }
+    (lu, perm, swaps)
+}
+
 /// Host implementation of `lu_p`: returns `(packed LU, 0-based pivots, permutation)`.
 pub(crate) fn lu_host(input: &HostArray) -> Result<Vec<HostArray>, CoreIrError> {
     let shape = input.shape().to_vec();
@@ -361,42 +404,70 @@ pub(crate) fn lu_host(input: &HostArray) -> Result<Vec<HostArray>, CoreIrError> 
     let k = m.min(n);
     let batch_shape = &shape[..shape.len() - 2];
     let batch_count: usize = batch_shape.iter().product();
-    if !matches!(input.dtype(), DType::Float32 | DType::Float64) {
-        return Err(value_error(format!(
-            "lu host eval requires a float matrix, got {:?}",
-            input.dtype()
-        )));
-    }
-    let data = float_data(input);
-    let mut packed = Vec::with_capacity(batch_count * m * n);
-    let mut pivots = Vec::with_capacity(batch_count * k);
-    let mut perms = Vec::with_capacity(batch_count * m);
-    for block in 0..batch_count {
-        let block_data = &data[block * m * n..(block + 1) * m * n];
-        let (lu, perm, swaps, _sign) = lu_decompose(block_data, m, n);
-        packed.extend(lu);
-        pivots.extend(swaps.iter().map(|&p| p as i32));
-        perms.extend(perm.iter().map(|&p| p as i32));
-    }
     let mut piv_shape = batch_shape.to_vec();
     piv_shape.push(k);
     let mut perm_shape = batch_shape.to_vec();
     perm_shape.push(m);
-    let packed_storage = match input.dtype() {
-        DType::Float64 => crate::_src::host_array::HostStorage::F64(packed),
-        _ => crate::_src::host_array::HostStorage::F32(
-            packed.into_iter().map(|v| v as f32).collect(),
-        ),
-    };
-    let packed_array = HostArray::from_storage(shape, packed_storage)
-        .map_err(|e| value_error(e.to_string()))?;
-    Ok(vec![
-        packed_array,
-        HostArray::from_storage(piv_shape, crate::_src::host_array::HostStorage::I32(pivots))
-            .map_err(|e| value_error(e.to_string()))?,
-        HostArray::from_storage(perm_shape, crate::_src::host_array::HostStorage::I32(perms))
-            .map_err(|e| value_error(e.to_string()))?,
-    ])
+    let dtype = input.dtype();
+    match dtype {
+        DType::Float32 | DType::Float64 => {
+            let data = float_data(input);
+            let mut packed = Vec::with_capacity(batch_count * m * n);
+            let mut pivots = Vec::with_capacity(batch_count * k);
+            let mut perms = Vec::with_capacity(batch_count * m);
+            for block in 0..batch_count {
+                let block_data = &data[block * m * n..(block + 1) * m * n];
+                let (lu, perm, swaps, _sign) = lu_decompose(block_data, m, n);
+                packed.extend(lu);
+                pivots.extend(swaps.iter().map(|&p| p as i32));
+                perms.extend(perm.iter().map(|&p| p as i32));
+            }
+            let packed_array = host_from_f64(packed, &shape, dtype)?;
+            Ok(vec![
+                packed_array,
+                HostArray::from_storage(
+                    piv_shape,
+                    crate::_src::host_array::HostStorage::I32(pivots),
+                )
+                .map_err(|e| value_error(e.to_string()))?,
+                HostArray::from_storage(
+                    perm_shape,
+                    crate::_src::host_array::HostStorage::I32(perms),
+                )
+                .map_err(|e| value_error(e.to_string()))?,
+            ])
+        }
+        DType::Complex64 | DType::Complex128 => {
+            let data = complex_data(input);
+            let mut packed = Vec::with_capacity(batch_count * m * n);
+            let mut pivots = Vec::with_capacity(batch_count * k);
+            let mut perms = Vec::with_capacity(batch_count * m);
+            for block in 0..batch_count {
+                let block_data = &data[block * m * n..(block + 1) * m * n];
+                let (lu, perm, swaps) = lu_decompose_complex(block_data, m, n);
+                packed.extend(lu);
+                pivots.extend(swaps.iter().map(|&p| p as i32));
+                perms.extend(perm.iter().map(|&p| p as i32));
+            }
+            let packed_array = host_from_complex(packed, &shape, dtype)?;
+            Ok(vec![
+                packed_array,
+                HostArray::from_storage(
+                    piv_shape,
+                    crate::_src::host_array::HostStorage::I32(pivots),
+                )
+                .map_err(|e| value_error(e.to_string()))?,
+                HostArray::from_storage(
+                    perm_shape,
+                    crate::_src::host_array::HostStorage::I32(perms),
+                )
+                .map_err(|e| value_error(e.to_string()))?,
+            ])
+        }
+        other => Err(value_error(format!(
+            "lu host eval requires a float/complex matrix, got {other:?}"
+        ))),
+    }
 }
 
 fn host_from_f64(values: Vec<f64>, shape: &[usize], dtype: DType) -> Result<HostArray, CoreIrError> {
@@ -560,6 +631,121 @@ pub(crate) fn geqrf_host(input: &HostArray) -> Result<Vec<HostArray>, CoreIrErro
             "geqrf host eval requires a float/complex matrix, got {other:?}"
         ))),
     }
+}
+
+/// Host `geqp3` (column-pivoted Householder QR) for real float arrays.
+pub(crate) fn geqp3_host(
+    input: &HostArray,
+    jpvt: &HostArray,
+) -> Result<Vec<HostArray>, CoreIrError> {
+    let shape = input.shape().to_vec();
+    if shape.len() < 2 {
+        return Err(value_error(format!(
+            "Input 0 to geqp3 must have rank at least 2, but got shape={shape:?}"
+        )));
+    }
+    let m = shape[shape.len() - 2];
+    let n = shape[shape.len() - 1];
+    let k = m.min(n);
+    let batch_shape = &shape[..shape.len() - 2];
+    let batch_count: usize = batch_shape.iter().product();
+    let dtype = input.dtype();
+    if !matches!(dtype, DType::Float32 | DType::Float64) {
+        return Err(value_error(format!(
+            "geqp3 host eval requires a float matrix, got {dtype:?}"
+        )));
+    }
+    let mut data = float_data(input);
+    let mut taus_all = vec![0.0f64; batch_count * k];
+    let mut jpvt_out = vec![0i32; batch_count * n];
+    for b in 0..batch_count {
+        let block = &mut data[b * m * n..(b + 1) * m * n];
+        let tau = &mut taus_all[b * k..(b + 1) * k];
+        let jout = &mut jpvt_out[b * n..(b + 1) * n];
+        let mut perm: Vec<usize> = (0..n).collect();
+        let mut col_norm = vec![0.0f64; n];
+        for c in 0..n {
+            let mut sum = 0.0;
+            for r in 0..m {
+                sum += block[r * n + c] * block[r * n + c];
+            }
+            col_norm[c] = sum;
+        }
+        for j in 0..k {
+            let mut pivot = j;
+            let mut best = col_norm[j];
+            for c in (j + 1)..n {
+                if col_norm[c] > best {
+                    best = col_norm[c];
+                    pivot = c;
+                }
+            }
+            if pivot != j {
+                for r in 0..m {
+                    block.swap(r * n + j, r * n + pivot);
+                }
+                perm.swap(j, pivot);
+                col_norm.swap(j, pivot);
+            }
+            let mut tau_j = 0.0;
+            if m - j > 1 {
+                let mut norm2 = 0.0;
+                for r in j..m {
+                    norm2 += block[r * n + j] * block[r * n + j];
+                }
+                let norm = norm2.sqrt();
+                if norm != 0.0 {
+                    let alpha = block[j * n + j];
+                    let beta = if alpha >= 0.0 { -norm } else { norm };
+                    tau_j = (beta - alpha) / beta;
+                    let denom = alpha - beta;
+                    let mut v = vec![0.0f64; m - j];
+                    v[0] = 1.0;
+                    for r in (j + 1)..m {
+                        v[r - j] = block[r * n + j] / denom;
+                    }
+                    block[j * n + j] = beta;
+                    for r in (j + 1)..m {
+                        block[r * n + j] = v[r - j];
+                    }
+                    if tau_j != 0.0 {
+                        for c in (j + 1)..n {
+                            let mut dot = 0.0;
+                            for r in j..m {
+                                dot += v[r - j] * block[r * n + c];
+                            }
+                            let scale = tau_j * dot;
+                            for r in j..m {
+                                block[r * n + c] -= scale * v[r - j];
+                            }
+                        }
+                    }
+                }
+            }
+            tau[j] = tau_j;
+            for c in (j + 1)..n {
+                let mut sum = 0.0;
+                for r in (j + 1)..m {
+                    sum += block[r * n + c] * block[r * n + c];
+                }
+                col_norm[c] = sum;
+            }
+        }
+        for c in 0..n {
+            jout[c] = perm[c] as i32 + 1;
+        }
+    }
+    let mut tau_shape = batch_shape.to_vec();
+    tau_shape.push(k);
+    let r_array = host_from_f64(data, &shape, dtype)?;
+    let jpvt_array = HostArray::from_storage(
+        jpvt.shape().to_vec(),
+        crate::_src::host_array::HostStorage::I32(jpvt_out),
+    )
+    .map_err(|e| value_error(e.to_string()))?;
+    let tau_array = host_from_f64(taus_all, &tau_shape, dtype)?;
+    let _ = jpvt;
+    Ok(vec![r_array, jpvt_array, tau_array])
 }
 
 /// Host `householder_product` (`orgqr`/`ungqr`): builds Q from packed reflectors.
@@ -954,24 +1140,47 @@ pub(crate) fn solve_triangular_host(
     transposed: bool,
     unit_diagonal: bool,
 ) -> Result<HostArray, CoreIrError> {
-    let (_, n, m) = matrix_shape(matrix)?;
-    if n != m {
+    let a_shape = matrix.shape().to_vec();
+    if a_shape.len() < 2 || a_shape[a_shape.len() - 2] != a_shape[a_shape.len() - 1] {
         return Err(value_error("Input must be square"));
     }
+    let n = a_shape[a_shape.len() - 1];
+    let batch_shape = &a_shape[..a_shape.len() - 2];
     let rhs_shape = rhs_array.shape().to_vec();
-    let (columns, out_shape): (usize, Vec<usize>) = match rhs_shape.as_slice() {
-        [rows] if *rows == n => (1, vec![n]),
-        [rows, cols] if *rows == n => (*cols, vec![n, *cols]),
-        _ => {
-            return Err(value_error(format!(
-                "solve_triangular shapes are incompatible: a is {n}x{n}, b has shape {rhs_shape:?}"
-            )));
-        }
+    let (columns, out_shape) = if rhs_shape.len() == a_shape.len()
+        && rhs_shape[..rhs_shape.len() - 2] == *batch_shape
+        && rhs_shape[rhs_shape.len() - 2] == n
+    {
+        (rhs_shape[rhs_shape.len() - 1], rhs_shape.clone())
+    } else if rhs_shape.len() == a_shape.len() - 1
+        && rhs_shape[..rhs_shape.len() - 1] == *batch_shape
+        && rhs_shape[rhs_shape.len() - 1] == n
+    {
+        (1usize, rhs_shape.clone())
+    } else {
+        return Err(value_error(format!(
+            "solve_triangular shapes are incompatible: a is {a_shape:?}, b has shape {rhs_shape:?}"
+        )));
     };
+    let batch_count: usize = batch_shape.iter().product::<usize>().max(1);
     let data = float_data(matrix);
     let rhs = float_data(rhs_array);
-    let output =
-        linalg_adapter::solve_triangular(&data, n, &rhs, columns, lower, transposed, unit_diagonal);
+    let mut output = Vec::with_capacity(rhs.len());
+    let a_block = n * n;
+    let rhs_block = n * columns;
+    for b in 0..batch_count {
+        let a_blk = &data[b * a_block..(b + 1) * a_block];
+        let rhs_blk = &rhs[b * rhs_block..(b + 1) * rhs_block];
+        output.extend(linalg_adapter::solve_triangular(
+            a_blk,
+            n,
+            rhs_blk,
+            columns,
+            lower,
+            transposed,
+            unit_diagonal,
+        ));
+    }
     host_from_f64(output, &out_shape, rhs_array.dtype())
 }
 
@@ -1003,184 +1212,64 @@ fn solve_core(
     b: &CoreIrValue,
     transposed: bool,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let matrix = host(a)?;
-    let rhs_array = host(b)?;
-    let (_, n, m) = matrix_shape(matrix)?;
-    if n != m {
+    let a_shape = crate::_src::numpy::lax_numpy::host_shape(a)?;
+    let b_shape = crate::_src::numpy::lax_numpy::host_shape(b)?;
+    if a_shape.len() < 2 || a_shape[a_shape.len() - 2] != a_shape[a_shape.len() - 1] {
         return Err(value_error("Input must be square"));
     }
-    let rhs_shape = rhs_array.shape().to_vec();
-    let (columns, out_shape): (usize, Vec<usize>) = match rhs_shape.as_slice() {
-        [rows] if *rows == n => (1, vec![n]),
-        [rows, cols] if *rows == n => (*cols, vec![n, *cols]),
-        _ => {
-            return Err(value_error(format!(
-                "solve shapes are incompatible: a is {n}x{n}, b has shape {rhs_shape:?}"
-            )));
-        }
-    };
-    if let (
-        crate::_src::host_array::HostStorage::F32(a_f32),
-        crate::_src::host_array::HostStorage::F32(b_f32),
-    ) = (matrix.storage(), rhs_array.storage())
+    let n = a_shape[a_shape.len() - 1];
+    let batch_shape = &a_shape[..a_shape.len() - 2];
+    let (shared_rhs, out_shape) = if b_shape.len() == 1 && b_shape[0] == n {
+        let mut s = batch_shape.to_vec();
+        s.push(n);
+        (true, s)
+    } else if b_shape.len() == a_shape.len()
+        && b_shape[..b_shape.len() - 2] == *batch_shape
+        && b_shape[b_shape.len() - 2] == n
     {
-        use faer::linalg::solvers::Solve;
-        let ma = linalg_adapter::mat_ref_from_row_major_f32(a_f32, n, n);
-        let mb = linalg_adapter::mat_ref_from_row_major_f32(b_f32, n, columns);
-        let sol = if transposed {
-            ma.transpose().partial_piv_lu().solve(mb)
-        } else {
-            ma.partial_piv_lu().solve(mb)
-        };
-        let mut out = Vec::with_capacity(n * columns);
-        for r in 0..n {
-            for c in 0..columns {
-                out.push(sol[(r, c)]);
-            }
-        }
-        return Ok(Arc::new(
-            HostArray::from_storage(out_shape, crate::_src::host_array::HostStorage::F32(out))
-                .expect("solve f32 shape matches"),
-        ) as CoreIrValue);
-    }
-    let data = float_data(matrix);
-    let rhs = float_data(rhs_array);
-    let output = if transposed {
-        let data_ref = &data;
-        let transposed_data: Vec<f64> = (0..n)
-            .flat_map(|r| (0..n).map(move |c| data_ref[c * n + r]))
-            .collect();
-        linalg_adapter::solve_lu(&transposed_data, n, &rhs, columns)
+        (false, b_shape.clone())
     } else {
-        linalg_adapter::solve_lu(&data, n, &rhs, columns)
+        return Err(value_error(format!(
+            "solve shapes are incompatible: a has shape {a_shape:?}, b has shape {b_shape:?}"
+        )));
     };
-    Ok(build(output, &out_shape, rhs_array.dtype()))
+    let pa = crate::_src::numpy::linalg::promote_inexact(a)?;
+    let pb = crate::_src::numpy::linalg::promote_inexact(b)?;
+    let (pa, pb) = crate::_src::numpy::lax_numpy::promote_binary_args(&pa, &pb)?;
+    let b_matrix = if shared_rhs {
+        let b_row = crate::_src::numpy::lax_numpy::reshape(&pb, &[n as isize, 1])?;
+        let mut target = batch_shape.to_vec();
+        target.push(n);
+        target.push(1);
+        if batch_shape.is_empty() {
+            b_row
+        } else {
+            crate::_src::lax::lax::broadcast_in_dim(
+                &b_row,
+                &target,
+                &[batch_shape.len(), batch_shape.len() + 1],
+            )?
+        }
+    } else {
+        pb
+    };
+    let solution = crate::_src::lax::linalg::solve_matrix(&pa, &b_matrix, transposed)?;
+    if shared_rhs {
+        let out_isize: Vec<isize> = out_shape.iter().map(|&d| d as isize).collect();
+        crate::_src::numpy::lax_numpy::reshape(&solution, &out_isize)
+    } else {
+        Ok(solution)
+    }
 }
 
-/// `jax.scipy.linalg.inv` backed by `faer` via `linalg_adapter`.
+/// `jax.scipy.linalg.inv` (Python delegates to `jnp.linalg.inv`).
 fn inv_core(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let matrix = host(a)?;
-    let (batch, n, m) = matrix_shape(matrix)?;
-    if n != m {
-        return Err(value_error("Input must be square"));
-    }
-    if let crate::_src::host_array::HostStorage::F32(data) = matrix.storage() {
-        use faer::linalg::solvers::DenseSolveCore;
-        let block_size = n * n;
-        let blocks = if block_size == 0 { 0 } else { data.len() / block_size };
-        let mut output = Vec::with_capacity(data.len());
-        for block in 0..blocks {
-            let mat = linalg_adapter::mat_ref_from_row_major_f32(
-                &data[block * block_size..(block + 1) * block_size],
-                n,
-                n,
-            );
-            let inv_m = mat.partial_piv_lu().inverse();
-            for row in 0..n {
-                for col in 0..n {
-                    output.push(inv_m[(row, col)]);
-                }
-            }
-        }
-        let mut shape = batch;
-        shape.push(n);
-        shape.push(n);
-        return Ok(Arc::new(
-            HostArray::from_storage(shape, crate::_src::host_array::HostStorage::F32(output))
-                .expect("inv f32 shape matches"),
-        ) as CoreIrValue);
-    }
-    let data = float_data(matrix);
-    let block_size = n * n;
-    let blocks = if block_size == 0 {
-        0
-    } else {
-        data.len() / block_size
-    };
-    let mut output = Vec::with_capacity(data.len());
-    for block in 0..blocks {
-        let block_data = &data[block * block_size..(block + 1) * block_size];
-        output.extend_from_slice(&linalg_adapter::inverse_lu(block_data, n));
-    }
-    let mut shape = batch;
-    shape.push(n);
-    shape.push(n);
-    Ok(build(output, &shape, matrix.dtype()))
+    crate::_src::numpy::linalg::inv(a)
 }
 
-/// `jax.scipy.linalg.det` backed by `faer` (SIMD + library-managed parallelism).
+/// `jax.scipy.linalg.det` (Python delegates to `jnp.linalg.det`).
 fn det_core(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let matrix = host(a)?;
-    let (batch, n, m) = matrix_shape(matrix)?;
-    if n != m {
-        return Err(value_error("Input must be square"));
-    }
-    if matches!(matrix.dtype(), DType::Complex64 | DType::Complex128) {
-        let nums = crate::_src::host_array::storage_to_nums(matrix.storage());
-        let data: Vec<num_complex::Complex64> = nums
-            .into_iter()
-            .map(|v| match v {
-                Num::C(re, im) => num_complex::Complex64::new(re, im),
-                other => num_complex::Complex64::new(num_to_f64(other), 0.0),
-            })
-            .collect();
-        let block_size = n * n;
-        let blocks = if block_size == 0 {
-            batch.iter().product()
-        } else {
-            data.len() / block_size
-        };
-        let mut determinants = Vec::with_capacity(blocks);
-        for block in 0..blocks {
-            let block_data = &data[block * block_size..(block + 1) * block_size];
-            let mat =
-                faer::Mat::<num_complex::Complex64>::from_fn(n, n, |r, c| block_data[r * n + c]);
-            determinants.push(mat.determinant());
-        }
-        let storage = if matrix.dtype() == DType::Complex128 {
-            crate::_src::host_array::HostStorage::C128(determinants)
-        } else {
-            crate::_src::host_array::HostStorage::C64(
-                determinants
-                    .into_iter()
-                    .map(|c| num_complex::Complex32::new(c.re as f32, c.im as f32))
-                    .collect(),
-            )
-        };
-        return Ok(Arc::new(
-            HostArray::from_storage(batch, storage).expect("det result shape matches buffer"),
-        ) as CoreIrValue);
-    }
-    if let crate::_src::host_array::HostStorage::F32(data) = matrix.storage() {
-        let block_size = n * n;
-        let blocks = if block_size == 0 {
-            batch.iter().product()
-        } else {
-            data.len() / block_size
-        };
-        let mut determinants = Vec::with_capacity(blocks);
-        for block in 0..blocks {
-            let block_data = &data[block * block_size..(block + 1) * block_size];
-            determinants.push(linalg_adapter::mat_ref_from_row_major_f32(block_data, n, n).determinant());
-        }
-        return Ok(Arc::new(
-            HostArray::from_storage(batch, crate::_src::host_array::HostStorage::F32(determinants))
-                .expect("det f32 shape matches buffer"),
-        ) as CoreIrValue);
-    }
-    let data = float_data(matrix);
-    let block_size = n * n;
-    let blocks = if block_size == 0 {
-        0
-    } else {
-        data.len() / block_size
-    };
-    let mut determinants = Vec::with_capacity(blocks);
-    for block in 0..blocks {
-        let block_data = &data[block * block_size..(block + 1) * block_size];
-        determinants.push(linalg_adapter::det(block_data, n));
-    }
-    Ok(build(determinants, &batch, matrix.dtype()))
+    crate::_src::numpy::linalg::det(a)
 }
 
 /// Python `jax/_src/scipy/linalg.py::_lu` composition over `lax.linalg.lu`.
@@ -1308,44 +1397,22 @@ fn qr_core(
     pivoting: bool,
 ) -> Result<(Option<CoreIrValue>, CoreIrValue), CoreIrError> {
     let mode = QrMode::parse(mode)?;
+    let promoted = crate::_src::numpy::linalg::promote_inexact(a)?;
+    let full = mode != QrMode::Economic;
     if !pivoting {
         // Python `jax/_src/scipy/linalg.py::_qr` over `lax.linalg.qr`.
-        let promoted = crate::_src::numpy::linalg::promote_inexact(a)?;
-        let full = mode != QrMode::Economic;
         let (q, r) = crate::_src::lax::linalg::qr(&promoted, full)?;
         if mode == QrMode::R {
             return Ok((None, r));
         }
         return Ok((Some(q), r));
     }
-    let matrix = host(a)?;
-    let shape = matrix.shape().to_vec();
-    if shape.len() != 2 {
-        return Err(value_error("qr supports 2-dimensional inputs"));
-    }
-    let (m, n) = (shape[0], shape[1]);
-    let k = m.min(n);
-    let data = float_data(matrix);
-    let mat = linalg_adapter::mat_from_row_major(&data, m, n);
-    let full = mode == QrMode::Full;
-    let r_rows = if full { m } else { k };
-    let q_cols = if full { m } else { k };
-    let fact = mat.col_piv_qr();
-    let r_values = if full {
-        linalg_adapter::mat_to_row_major(fact.R())
-    } else {
-        linalg_adapter::mat_to_row_major(fact.thin_R())
-    };
-    let r_array = build(r_values, &[r_rows, n], matrix.dtype());
+    let (q, r, _p) = crate::_src::lax::linalg::qr_pivoted(&promoted, full)?;
     if mode == QrMode::R {
-        return Ok((None, r_array));
-    }
-    let q_values = if full {
-        linalg_adapter::mat_to_row_major(fact.compute_Q().as_ref())
+        Ok((None, r))
     } else {
-        linalg_adapter::mat_to_row_major(fact.compute_thin_Q().as_ref())
-    };
-    Ok((Some(build(q_values, &[m, q_cols], matrix.dtype())), r_array))
+        Ok((Some(q), r))
+    }
 }
 
 /// SVD delegated to `faer::Mat::svd` / `thin_svd` (SIMD + library-managed parallelism).

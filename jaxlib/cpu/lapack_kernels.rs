@@ -1070,6 +1070,224 @@ unsafe fn trsm_handler(
     std::ptr::null_mut()
 }
 
+type Geqp3RealFn = unsafe extern "C" fn(
+    *const i32,
+    *const i32,
+    *mut c_void,
+    *const i32,
+    *mut i32,
+    *mut c_void,
+    *mut c_void,
+    *const i32,
+    *mut i32,
+);
+type Geqp3ComplexFn = unsafe extern "C" fn(
+    *const i32,
+    *const i32,
+    *mut c_void,
+    *const i32,
+    *mut i32,
+    *mut c_void,
+    *mut c_void,
+    *const i32,
+    *mut c_void,
+    *mut i32,
+);
+
+unsafe fn geqp3_handler(
+    frame_ptr: *mut XLA_FFI_CallFrame,
+    prefix: &str,
+    elem_size: usize,
+    complex: bool,
+) -> FfiResult {
+    let frame = unsafe { &*frame_ptr };
+    let api = frame.api;
+    let Some(x) = (unsafe { arg_buffer(frame, 0) }) else {
+        return invalid_argument(api, "geqp3 expects operand 0 (a)");
+    };
+    let Some(jpvt) = (unsafe { arg_buffer(frame, 1) }) else {
+        return invalid_argument(api, "geqp3 expects operand 1 (jpvt)");
+    };
+    let Some(x_out) = (unsafe { ret_buffer(frame, 0) }) else {
+        return invalid_argument(api, "geqp3 expects result 0 (a)");
+    };
+    let Some(jpvt_out) = (unsafe { ret_buffer(frame, 1) }) else {
+        return invalid_argument(api, "geqp3 expects result 1 (jpvt)");
+    };
+    let Some(tau) = (unsafe { ret_buffer(frame, 2) }) else {
+        return invalid_argument(api, "geqp3 expects result 2 (tau)");
+    };
+    let x = unsafe { &*x };
+    let jpvt = unsafe { &*jpvt };
+    let x_out_buf = unsafe { &*x_out };
+    let jpvt_out_buf = unsafe { &*jpvt_out };
+    let tau_buf = unsafe { &*tau };
+    let dims = unsafe { buffer_dims(x) };
+    if dims.len() < 2 {
+        return invalid_argument(api, "geqp3 expects a matrix operand");
+    }
+    let rows = dims[dims.len() - 2] as usize;
+    let cols = dims[dims.len() - 1] as usize;
+    let k = rows.min(cols);
+    let batch: usize = dims[..dims.len() - 2].iter().product();
+    let numel = unsafe { buffer_numel(x) };
+    if x.data != x_out_buf.data && numel > 0 {
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                x.data as *const u8,
+                x_out_buf.data as *mut u8,
+                numel * elem_size,
+            );
+        }
+    }
+    if jpvt.data != jpvt_out_buf.data {
+        let mut jpvt_dims = unsafe { buffer_dims(jpvt) };
+        // jpvt length per batch = n
+        let _ = &mut jpvt_dims;
+        let count = batch * cols;
+        if count > 0 {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    jpvt.data as *const u8,
+                    jpvt_out_buf.data as *mut u8,
+                    count * 4,
+                );
+            }
+        }
+    }
+    if rows == 0 || cols == 0 {
+        return std::ptr::null_mut();
+    }
+    let m = rows as i32;
+    let n = cols as i32;
+    let lda = rows as i32;
+    let real_elem = if matches!(prefix, "s" | "c") { 4 } else { 8 };
+    let x_step = rows * cols * elem_size;
+    let jpvt_step = cols * 4;
+    let tau_step = k * elem_size;
+    let mut rwork = if complex {
+        vec![0u128; (2 * cols * real_elem).div_ceil(16).max(1)]
+    } else {
+        Vec::new()
+    };
+
+    if !complex {
+        let Some(symbol) = lapack_symbol(&format!("{prefix}geqp3_")) else {
+            return unimplemented(api, "LAPACK geqp3 is not available (set RUST_JAX_LAPACK_LIB)");
+        };
+        let routine: Geqp3RealFn = unsafe { std::mem::transmute(symbol) };
+        let mut query: [u128; 2] = [0, 0];
+        let lwork: i32 = -1;
+        let mut info: i32 = 0;
+        unsafe {
+            routine(
+                &m,
+                &n,
+                x_out_buf.data as *mut c_void,
+                &lda,
+                jpvt_out_buf.data as *mut i32,
+                tau_buf.data as *mut c_void,
+                query.as_mut_ptr() as *mut c_void,
+                &lwork,
+                &mut info,
+            );
+        }
+        if info != 0 {
+            return invalid_argument(api, "geqp3 workspace query failed");
+        }
+        let optimal_lwork = if real_elem == 4 {
+            unsafe { *(query.as_ptr() as *const f32) as f64 }
+        } else {
+            unsafe { *(query.as_ptr() as *const f64) }
+        }
+        .max(1.0)
+        .ceil() as usize;
+        let mut work = vec![0u128; (optimal_lwork * elem_size).div_ceil(16).max(1)];
+        for index in 0..batch {
+            let x_ptr =
+                unsafe { (x_out_buf.data as *mut u8).add(index * x_step) } as *mut c_void;
+            let jpvt_ptr =
+                unsafe { (jpvt_out_buf.data as *mut u8).add(index * jpvt_step) } as *mut i32;
+            let tau_ptr =
+                unsafe { (tau_buf.data as *mut u8).add(index * tau_step) } as *mut c_void;
+            let lwork_v = optimal_lwork as i32;
+            let mut info: i32 = 0;
+            unsafe {
+                routine(
+                    &m,
+                    &n,
+                    x_ptr,
+                    &lda,
+                    jpvt_ptr,
+                    tau_ptr,
+                    work.as_mut_ptr() as *mut c_void,
+                    &lwork_v,
+                    &mut info,
+                );
+            }
+        }
+        std::ptr::null_mut()
+    } else {
+        let Some(symbol) = lapack_symbol(&format!("{prefix}geqp3_")) else {
+            return unimplemented(api, "LAPACK geqp3 is not available (set RUST_JAX_LAPACK_LIB)");
+        };
+        let routine: Geqp3ComplexFn = unsafe { std::mem::transmute(symbol) };
+        let mut query: [u128; 2] = [0, 0];
+        let lwork: i32 = -1;
+        let mut info: i32 = 0;
+        unsafe {
+            routine(
+                &m,
+                &n,
+                x_out_buf.data as *mut c_void,
+                &lda,
+                jpvt_out_buf.data as *mut i32,
+                tau_buf.data as *mut c_void,
+                query.as_mut_ptr() as *mut c_void,
+                &lwork,
+                rwork.as_mut_ptr() as *mut c_void,
+                &mut info,
+            );
+        }
+        if info != 0 {
+            return invalid_argument(api, "geqp3 complex workspace query failed");
+        }
+        let optimal_lwork = if real_elem == 4 {
+            unsafe { *(query.as_ptr() as *const f32) as f64 }
+        } else {
+            unsafe { *(query.as_ptr() as *const f64) }
+        }
+        .max(1.0)
+        .ceil() as usize;
+        let mut work = vec![0u128; (optimal_lwork * elem_size).div_ceil(16).max(1)];
+        for index in 0..batch {
+            let x_ptr =
+                unsafe { (x_out_buf.data as *mut u8).add(index * x_step) } as *mut c_void;
+            let jpvt_ptr =
+                unsafe { (jpvt_out_buf.data as *mut u8).add(index * jpvt_step) } as *mut i32;
+            let tau_ptr =
+                unsafe { (tau_buf.data as *mut u8).add(index * tau_step) } as *mut c_void;
+            let lwork_v = optimal_lwork as i32;
+            let mut info: i32 = 0;
+            unsafe {
+                routine(
+                    &m,
+                    &n,
+                    x_ptr,
+                    &lda,
+                    jpvt_ptr,
+                    tau_ptr,
+                    work.as_mut_ptr() as *mut c_void,
+                    &lwork_v,
+                    rwork.as_mut_ptr() as *mut c_void,
+                    &mut info,
+                );
+            }
+        }
+        std::ptr::null_mut()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Exported typed handlers
 // ---------------------------------------------------------------------------
@@ -1228,6 +1446,28 @@ trsm_handlers!(
     (lapack_ztrsm_ffi, "z", 16, true),
 );
 
+macro_rules! geqp3_handlers {
+    ($(($name:ident, $prefix:literal, $elem:expr, $complex:expr)),* $(,)?) => {
+        $(
+            unsafe extern "C" fn $name(
+                frame: *mut XLA_FFI_CallFrame,
+            ) -> *mut XLA_FFI_Error {
+                if unsafe { answer_metadata_query(&*frame) } {
+                    return std::ptr::null_mut();
+                }
+                unsafe { geqp3_handler(frame, $prefix, $elem, $complex) }
+            }
+        )*
+    };
+}
+
+geqp3_handlers!(
+    (lapack_sgeqp3_ffi, "s", 4, false),
+    (lapack_dgeqp3_ffi, "d", 8, false),
+    (lapack_cgeqp3_ffi, "c", 8, true),
+    (lapack_zgeqp3_ffi, "z", 16, true),
+);
+
 /// Implemented CPU LAPACK handlers, by custom-call target name.
 const HANDLERS: &[(&str, XLA_FFI_Handler)] = &[
     ("lapack_spotrf_ffi", lapack_spotrf_ffi),
@@ -1258,6 +1498,10 @@ const HANDLERS: &[(&str, XLA_FFI_Handler)] = &[
     ("lapack_dtrsm_ffi", lapack_dtrsm_ffi),
     ("lapack_ctrsm_ffi", lapack_ctrsm_ffi),
     ("lapack_ztrsm_ffi", lapack_ztrsm_ffi),
+    ("lapack_sgeqp3_ffi", lapack_sgeqp3_ffi),
+    ("lapack_dgeqp3_ffi", lapack_dgeqp3_ffi),
+    ("lapack_cgeqp3_ffi", lapack_cgeqp3_ffi),
+    ("lapack_zgeqp3_ffi", lapack_zgeqp3_ffi),
 ];
 
 // ---------------------------------------------------------------------------

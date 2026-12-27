@@ -1315,6 +1315,65 @@ fn lower_geqrf_eqn(
     Ok(())
 }
 
+/// CPU lowering for `geqp3_p`: `stablehlo.custom_call @lapack_<p>geqp3_ffi`.
+fn lower_geqp3_eqn(
+    invars: &[Atom],
+    outvars: &[Var],
+    env: &mut Vec<(Var, String)>,
+    body: &mut Vec<String>,
+    next_ssa: &mut usize,
+    platform: LoweringPlatform,
+) -> Result<(), CoreIrError> {
+    if invars.len() != 2 || outvars.len() != 3 {
+        return Err(value_error("geqp3 expects two operands and three outputs"));
+    }
+    let (a, aty) = resolve_atom(&invars[0], env, body, next_ssa)?;
+    let (jpvt, jty) = resolve_atom(&invars[1], env, body, next_ssa)?;
+    let tau_ty = aval_to_ir_type(&outvars[2].aval())?;
+    let dtype = outvars[0]
+        .aval()
+        .comparison()
+        .map(|comparison| comparison.dtype)
+        .ok_or_else(|| value_error("geqp3 output must be a shaped array"))?;
+    if platform != LoweringPlatform::Cpu
+        || !matches!(
+            dtype,
+            DType::Float32 | DType::Float64 | DType::Complex64 | DType::Complex128
+        )
+    {
+        return Err(not_implemented(
+            "mlir lowering: geqp3 supports the CPU LAPACK custom call for float/complex dtypes only",
+        ));
+    }
+    let (dims, _elem) = parse_tensor_type(&aty)?;
+    let rank = dims.len();
+    if rank < 2 {
+        return Err(value_error("geqp3 operand must have rank >= 2"));
+    }
+    let prefix = match dtype {
+        DType::Float32 => 's',
+        DType::Float64 => 'd',
+        DType::Complex64 => 'c',
+        _ => 'z',
+    };
+    let target = format!("lapack_{prefix}geqp3_ffi");
+    let batch_rank = rank - 2;
+    let call = fresh_ssa(next_ssa);
+    let line = format!(
+        "    {call}:3 = stablehlo.custom_call @{target}({a}, {jpvt}) {{backend_config = \"\", mhlo.backend_config = {{}}, mhlo.frontend_attributes = {{num_batch_dims = \"{batch_rank}\"}}, operand_layouts = [{}, {}], output_operand_aliases = [#stablehlo.output_operand_alias<output_tuple_indices = [0], operand_index = 0, operand_tuple_indices = []>, #stablehlo.output_operand_alias<output_tuple_indices = [1], operand_index = 1, operand_tuple_indices = []>], result_layouts = [{}, {}, {}]}} : ({aty}, {jty}) -> ({aty}, {jty}, {tau_ty})",
+        layout_attr_text(&column_major_matrix_layout(rank)),
+        layout_attr_text(&row_major_layout(rank - 1)),
+        layout_attr_text(&column_major_matrix_layout(rank)),
+        layout_attr_text(&row_major_layout(rank - 1)),
+        layout_attr_text(&row_major_layout(rank - 1)),
+    );
+    body.push(line);
+    env.push((outvars[0].clone(), format!("{call}#0")));
+    env.push((outvars[1].clone(), format!("{call}#1")));
+    env.push((outvars[2].clone(), format!("{call}#2")));
+    Ok(())
+}
+
 /// CPU lowering for `lu_p` (`jax/_src/lax/linalg.py::_lu_cpu_gpu_lowering`):
 /// `stablehlo.custom_call @lapack_<p>getrf_ffi` for the packed factor + pivots + info,
 /// 0-based pivots, NaN masking on `info >= 0` failure, and `lu_pivots_to_permutation`
@@ -1624,6 +1683,9 @@ fn emit_eqn(
     }
     if name == "geqrf" {
         return lower_geqrf_eqn(&invars, &outvars, env, body, next_ssa, platform);
+    }
+    if name == "geqp3" {
+        return lower_geqp3_eqn(&invars, &outvars, env, body, next_ssa, platform);
     }
     if name == "eigh" {
         return lower_eigh_eqn(eqn, &invars, &outvars, env, body, next_ssa, platform);
@@ -2103,26 +2165,58 @@ fn emit_eqn(
                 return Err(value_error(format!("{name} expects 1 operand")));
             }
             let (arg, aty) = resolve_atom(&invars[0], env, body, next_ssa)?;
-            let op = match name.as_str() {
-                "neg" => "negate",
-                "exp" => "exponential",
-                "sin" => "sine",
-                "cos" => "cosine",
-                "expm1" => "exponential_minus_one",
-                "log1p" => "log_plus_one",
-                "population_count" => "popcnt",
-                "erf" | "erfc" | "erf_inv" | "acos" | "acosh" | "asin" | "asinh"
-                | "atan" | "atanh" | "cosh" | "sinh" => name.as_str(),
-                other => other,
-            };
-            if matches!(
-                name.as_str(),
-                "erf" | "erfc" | "erf_inv" | "acos" | "acosh" | "asin" | "asinh" | "atan"
-                    | "atanh" | "cosh" | "sinh"
-            ) {
-                emit_unary_dialect("chlo", op, &out_name, &arg, &aty)
+            let complex_abs_line = if name == "abs" {
+                let (shape, elem) = parse_tensor_type(&aty)?;
+                if elem.starts_with("complex") {
+                    let real_elem = if elem == "complex<f32>" { "f32" } else { "f64" };
+                    let dims_str = shape
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join("x");
+                    let real_ty = if dims_str.is_empty() {
+                        format!("tensor<{real_elem}>")
+                    } else {
+                        format!("tensor<{dims_str}x{real_elem}>")
+                    };
+                    let re = fresh_ssa(next_ssa);
+                    let im = fresh_ssa(next_ssa);
+                    let re_sq = fresh_ssa(next_ssa);
+                    let im_sq = fresh_ssa(next_ssa);
+                    let sum = fresh_ssa(next_ssa);
+                    Some(format!(
+                        "    {re} = stablehlo.real {arg} : ({aty}) -> {real_ty}\n    {im} = stablehlo.imag {arg} : ({aty}) -> {real_ty}\n    {re_sq} = stablehlo.multiply {re}, {re} : {real_ty}\n    {im_sq} = stablehlo.multiply {im}, {im} : {real_ty}\n    {sum} = stablehlo.add {re_sq}, {im_sq} : {real_ty}\n    {out_name} = stablehlo.sqrt {sum} : {real_ty}"
+                    ))
+                } else {
+                    None
+                }
             } else {
-                emit_unary_same_type(op, &out_name, &arg, &aty)
+                None
+            };
+            if let Some(line) = complex_abs_line {
+                line
+            } else {
+                let op = match name.as_str() {
+                    "neg" => "negate",
+                    "exp" => "exponential",
+                    "sin" => "sine",
+                    "cos" => "cosine",
+                    "expm1" => "exponential_minus_one",
+                    "log1p" => "log_plus_one",
+                    "population_count" => "popcnt",
+                    "erf" | "erfc" | "erf_inv" | "acos" | "acosh" | "asin" | "asinh"
+                    | "atan" | "atanh" | "cosh" | "sinh" => name.as_str(),
+                    other => other,
+                };
+                if matches!(
+                    name.as_str(),
+                    "erf" | "erfc" | "erf_inv" | "acos" | "acosh" | "asin" | "asinh" | "atan"
+                        | "atanh" | "cosh" | "sinh"
+                ) {
+                    emit_unary_dialect("chlo", op, &out_name, &arg, &aty)
+                } else {
+                    emit_unary_same_type(op, &out_name, &arg, &aty)
+                }
             }
         }
         "integer_pow" => {
@@ -3107,6 +3201,8 @@ fn reduction_op_and_init(reducer: &str, elem_ty: &str) -> Result<(&'static str, 
         "prod" => {
             if floating {
                 Ok(("multiply", "1.0"))
+            } else if elem_ty.starts_with("complex") {
+                Ok(("multiply", "(1.000000e+00,0.000000e+00)"))
             } else if elem_ty == "i1" {
                 Ok(("multiply", "true"))
             } else if is_int {

@@ -10,10 +10,19 @@ fn arr(shape: &[usize], data: Vec<f64>) -> CoreIrValue {
     Arc::new(HostArray::from_vec_f64(data).reshape(&dims).unwrap()) as CoreIrValue
 }
 
+fn host_of(value: &CoreIrValue) -> HostArray {
+    let any = &**value as &dyn Any;
+    if let Some(host) = any.downcast_ref::<HostArray>() {
+        host.clone()
+    } else if let Some(array) = any.downcast_ref::<jax::_src::array::Array>() {
+        array.to_host().unwrap()
+    } else {
+        panic!("expected host or device array");
+    }
+}
+
 fn data(value: &CoreIrValue) -> Vec<f64> {
-    let host = (&**value as &dyn Any)
-        .downcast_ref::<HostArray>()
-        .expect("expected HostArray");
+    let host = host_of(value);
     match host.storage() {
         HostStorage::F64(values) => values.clone(),
         HostStorage::F32(values) => values.iter().map(|&v| v as f64).collect(),
@@ -22,11 +31,7 @@ fn data(value: &CoreIrValue) -> Vec<f64> {
 }
 
 fn shape_of(value: &CoreIrValue) -> Vec<usize> {
-    (&**value as &dyn Any)
-        .downcast_ref::<HostArray>()
-        .expect("expected HostArray")
-        .shape()
-        .to_vec()
+    host_of(value).shape().to_vec()
 }
 
 fn close(actual: f64, expected: f64) {

@@ -6,7 +6,6 @@
 
 use std::sync::Arc;
 
-use faer::linalg::solvers::{DenseSolveCore, Solve};
 use num_complex::{Complex32, Complex64};
 
 use crate::_src::abstract_arrays::dtype_config;
@@ -37,14 +36,6 @@ fn is_complex_dtype(dtype: DType) -> bool {
     matches!(dtype, DType::Complex64 | DType::Complex128)
 }
 
-fn inexact_dtype(dtype: DType) -> DType {
-    match dtype {
-        DType::Float32 | DType::Float64 | DType::Complex64 | DType::Complex128 => dtype,
-        DType::Int64 | DType::Uint64 => DType::Float64,
-        _ => DType::Float32,
-    }
-}
-
 pub(crate) fn promote_inexact(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     // Dtype-driven so it works for host arrays, native buffers and tracers (the previous
     // version required a HostArray, which is why `jnp.linalg.cholesky` could not run on a
@@ -64,38 +55,34 @@ pub(crate) fn promote_inexact(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrErro
     crate::_src::numpy::lax_numpy::astype(a, target)
 }
 
-fn common_inexact_dtype(lhs: DType, rhs: DType) -> DType {
-    let a = inexact_dtype(lhs);
-    let b = inexact_dtype(rhs);
-    match (a, b) {
-        (DType::Complex128, _)
-        | (_, DType::Complex128)
-        | (DType::Complex64, DType::Float64)
-        | (DType::Float64, DType::Complex64) => DType::Complex128,
-        (DType::Complex64, _) | (_, DType::Complex64) => DType::Complex64,
-        (DType::Float64, _) | (_, DType::Float64) => DType::Float64,
-        _ => DType::Float32,
-    }
+fn scalar_const(value: f64, dtype: DType) -> CoreIrValue {
+    let count = 1usize;
+    filled_const(value, &[], dtype).unwrap_or_else(|_| {
+        let _ = count;
+        panic!("scalar_const unsupported dtype {dtype:?}")
+    })
 }
 
-fn promote_pair_inexact(
-    a: &CoreIrValue,
-    b: &CoreIrValue,
-) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
-    let ha = host(a)?;
-    let hb = host(b)?;
-    let target = common_inexact_dtype(ha.dtype(), hb.dtype());
-    let pa = if ha.dtype() == target {
-        Arc::clone(a)
-    } else {
-        Arc::new(ha.cast(target).map_err(|e| value_error(e.to_string()))?) as CoreIrValue
+fn filled_const(value: f64, shape: &[usize], dtype: DType) -> Result<CoreIrValue, CoreIrError> {
+    let count: usize = shape.iter().product();
+    let storage = match dtype {
+        DType::Int32 => HostStorage::I32(vec![value as i32; count]),
+        DType::Float32 => HostStorage::F32(vec![value as f32; count]),
+        DType::Float64 => HostStorage::F64(vec![value; count]),
+        DType::Complex64 => {
+            HostStorage::C64(vec![Complex32::new(value as f32, 0.0); count])
+        }
+        DType::Complex128 => HostStorage::C128(vec![Complex64::new(value, 0.0); count]),
+        other => {
+            return Err(value_error(format!(
+                "filled_const unsupported dtype {other:?}"
+            )))
+        }
     };
-    let pb = if hb.dtype() == target {
-        Arc::clone(b)
-    } else {
-        Arc::new(hb.cast(target).map_err(|e| value_error(e.to_string()))?) as CoreIrValue
-    };
-    Ok((pa, pb))
+    Ok(Arc::new(
+        HostArray::from_storage(shape.to_vec(), storage)
+            .map_err(|error| value_error(error.to_string()))?,
+    ) as CoreIrValue)
 }
 
 fn real_norm_dtype(dtype: DType) -> DType {
@@ -541,113 +528,23 @@ fn matrix_extreme_sum(
 
 /// `jnp.linalg.det`.
 pub fn det(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let promoted = promote_inexact(a)?;
-    let array = host(&promoted)?;
-    let shape = array.shape();
+    let shape = crate::_src::numpy::lax_numpy::host_shape(a)?;
     if shape.len() < 2 || shape[shape.len() - 2] != shape[shape.len() - 1] {
-        return Err(value_error("Input must be square"));
+        return Err(value_error(format!(
+            "Argument to _det() must have shape [..., n, n], got {}",
+            py_shape(&shape)
+        )));
     }
-    let n = shape[shape.len() - 1];
-    let batch_shape = &shape[..shape.len() - 2];
-    let batch: usize = batch_shape.iter().product();
-    let block_size = n * n;
-    match array.storage() {
-        HostStorage::F32(data) => {
-            let mut out = Vec::with_capacity(batch);
-            for b in 0..batch {
-                if n == 0 {
-                    out.push(1.0_f32);
-                    continue;
-                }
-                let blk = &data[b * block_size..(b + 1) * block_size];
-                let mat = faer::Mat::<f32>::from_fn(n, n, |r, c| blk[r * n + c]);
-                let d = mat.determinant();
-                if d.is_nan() && blk.iter().all(|v| v.is_finite()) {
-                    out.push(0.0_f32);
-                } else {
-                    out.push(d);
-                }
-            }
-            Ok(Arc::new(
-                HostArray::from_storage(batch_shape.to_vec(), HostStorage::F32(out))
-                    .expect("det f32 shape matches"),
-            ) as CoreIrValue)
-        }
-        HostStorage::F64(data) => {
-            let mut out = Vec::with_capacity(batch);
-            for b in 0..batch {
-                if n == 0 {
-                    out.push(1.0_f64);
-                    continue;
-                }
-                let blk = &data[b * block_size..(b + 1) * block_size];
-                let mat = faer::Mat::<f64>::from_fn(n, n, |r, c| blk[r * n + c]);
-                let d = mat.determinant();
-                if d.is_nan() && blk.iter().all(|v| v.is_finite()) {
-                    out.push(0.0_f64);
-                } else {
-                    out.push(d);
-                }
-            }
-            Ok(Arc::new(
-                HostArray::from_storage(batch_shape.to_vec(), HostStorage::F64(out))
-                    .expect("det f64 shape matches"),
-            ) as CoreIrValue)
-        }
-        HostStorage::C64(data) => {
-            let mut out = Vec::with_capacity(batch);
-            for b in 0..batch {
-                if n == 0 {
-                    out.push(Complex32::new(1.0, 0.0));
-                    continue;
-                }
-                let blk = &data[b * block_size..(b + 1) * block_size];
-                let mat = faer::Mat::<Complex32>::from_fn(n, n, |r, c| blk[r * n + c]);
-                let d = mat.determinant();
-                if (d.re.is_nan() || d.im.is_nan())
-                    && blk.iter().all(|v| v.re.is_finite() && v.im.is_finite())
-                {
-                    out.push(Complex32::new(0.0, 0.0));
-                } else {
-                    out.push(d);
-                }
-            }
-            Ok(Arc::new(
-                HostArray::from_storage(batch_shape.to_vec(), HostStorage::C64(out))
-                    .expect("det c64 shape matches"),
-            ) as CoreIrValue)
-        }
-        HostStorage::C128(data) => {
-            let mut out = Vec::with_capacity(batch);
-            for b in 0..batch {
-                if n == 0 {
-                    out.push(Complex64::new(1.0, 0.0));
-                    continue;
-                }
-                let blk = &data[b * block_size..(b + 1) * block_size];
-                let mat = faer::Mat::<Complex64>::from_fn(n, n, |r, c| blk[r * n + c]);
-                let d = mat.determinant();
-                if (d.re.is_nan() || d.im.is_nan())
-                    && blk.iter().all(|v| v.re.is_finite() && v.im.is_finite())
-                {
-                    out.push(Complex64::new(0.0, 0.0));
-                } else {
-                    out.push(d);
-                }
-            }
-            Ok(Arc::new(
-                HostArray::from_storage(batch_shape.to_vec(), HostStorage::C128(out))
-                    .expect("det c128 shape matches"),
-            ) as CoreIrValue)
-        }
-        _ => scipy_linalg::det(&promoted),
-    }
+    let promoted = promote_inexact(a)?;
+    let (sign, logdet) = slogdet(&promoted)?;
+    let exp_log =
+        crate::_src::numpy::lax_numpy::unary(crate::_src::lax::lax::exp_p(), &logdet)?;
+    crate::_src::numpy::ufuncs::multiply(&sign, &exp_log)
 }
 
 /// `jnp.linalg.inv`.
 pub fn inv(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let raw = host(a)?;
-    let shape = raw.shape().to_vec();
+    let shape = crate::_src::numpy::lax_numpy::host_shape(a)?;
     if shape.len() < 2 || shape[shape.len() - 2] != shape[shape.len() - 1] {
         return Err(value_error(format!(
             "Argument to inv must have shape [..., n, n], got {}.",
@@ -655,62 +552,35 @@ pub fn inv(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
         )));
     }
     let promoted = promote_inexact(a)?;
-    let array = host(&promoted)?;
     let n = shape[shape.len() - 1];
-    let batch: usize = shape[..shape.len() - 2].iter().product();
-    match array.storage() {
-        HostStorage::C64(data) => {
-            let mut out = Vec::with_capacity(data.len());
-            for b in 0..batch {
-                let mat = faer::MatRef::from_column_major_slice(
-                    &data[b * n * n..(b + 1) * n * n],
-                    n,
-                    n,
-                )
-                .transpose();
-                let inv_m = mat.partial_piv_lu().inverse();
-                for r in 0..n {
-                    for c in 0..n {
-                        out.push(inv_m[(r, c)]);
-                    }
-                }
-            }
-            Ok(Arc::new(
-                HostArray::from_storage(shape, HostStorage::C64(out))
-                    .expect("inv c64 shape matches"),
-            ) as CoreIrValue)
-        }
-        HostStorage::C128(data) => {
-            let mut out = Vec::with_capacity(data.len());
-            for b in 0..batch {
-                let mat = faer::MatRef::from_column_major_slice(
-                    &data[b * n * n..(b + 1) * n * n],
-                    n,
-                    n,
-                )
-                .transpose();
-                let inv_m = mat.partial_piv_lu().inverse();
-                for r in 0..n {
-                    for c in 0..n {
-                        out.push(inv_m[(r, c)]);
-                    }
-                }
-            }
-            Ok(Arc::new(
-                HostArray::from_storage(shape, HostStorage::C128(out))
-                    .expect("inv c128 shape matches"),
-            ) as CoreIrValue)
-        }
-        _ => scipy_linalg::inv(&promoted),
+    let batch_shape = &shape[..shape.len() - 2];
+    let dtype = crate::_src::numpy::lax_numpy::value_dtype(&promoted)?;
+    if n == 0 || batch_shape.iter().any(|&d| d == 0) {
+        return crate::_src::numpy::array_creation::zeros(&shape, dtype);
     }
+    let rows = crate::_src::lax::lax::iota(DType::Int32, &[n, n], 0)?;
+    let cols = crate::_src::lax::lax::iota(DType::Int32, &[n, n], 1)?;
+    let eye_mask = crate::_src::lax::lax::eq(&rows, &cols)?;
+    let eye = crate::_src::numpy::lax_numpy::astype(&eye_mask, dtype)?;
+    let eye_b = if batch_shape.is_empty() {
+        eye
+    } else {
+        let mut target = batch_shape.to_vec();
+        target.push(n);
+        target.push(n);
+        crate::_src::lax::lax::broadcast_in_dim(
+            &eye,
+            &target,
+            &[batch_shape.len(), batch_shape.len() + 1],
+        )?
+    };
+    crate::_src::lax::linalg::solve_matrix(&promoted, &eye_b, false)
 }
 
 /// `jnp.linalg.solve`.
 pub fn solve(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let a_raw = host(a)?;
-    let b_raw = host(b)?;
-    let a_shape = a_raw.shape().to_vec();
-    let b_shape = b_raw.shape().to_vec();
+    let a_shape = crate::_src::numpy::lax_numpy::host_shape(a)?;
+    let b_shape = crate::_src::numpy::lax_numpy::host_shape(b)?;
     if a_shape.len() < 2 {
         return Err(value_error(format!(
             "left hand array must be at least two dimensional; got a.shape={}",
@@ -733,16 +603,15 @@ pub fn solve(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrErro
         return Err(value_error("Input must be square"));
     }
     let batch_shape = &a_shape[..a_shape.len() - 2];
-    let batch: usize = batch_shape.iter().product();
-    let (shared_rhs, nrhs, out_shape) = if b_shape.len() == 1 && b_shape[0] == n {
+    let (shared_rhs, out_shape) = if b_shape.len() == 1 && b_shape[0] == n {
         let mut s = batch_shape.to_vec();
         s.push(n);
-        (true, 1usize, s)
+        (true, s)
     } else if b_shape.len() == a_shape.len()
         && b_shape[..b_shape.len() - 2] == *batch_shape
         && b_shape[b_shape.len() - 2] == n
     {
-        (false, b_shape[b_shape.len() - 1], b_shape.clone())
+        (false, b_shape.clone())
     } else {
         return Err(value_error(format!(
             "solve shapes are incompatible: {} and {}",
@@ -750,46 +619,38 @@ pub fn solve(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrErro
             py_shape(&b_shape)
         )));
     };
-
-    let (pa, pb) = promote_pair_inexact(a, b)?;
-    let a_arr = host(&pa)?;
-    let b_arr = host(&pb)?;
-
-    macro_rules! solve_typed {
-        ($ty:ty, $variant:ident, $adata:expr, $bdata:expr) => {{
-            let mut out = Vec::with_capacity(batch * n * nrhs);
-            for blk in 0..batch {
-                let a_base = blk * n * n;
-                let b_base = if shared_rhs { 0 } else { blk * n * nrhs };
-                let ma = faer::Mat::<$ty>::from_fn(n, n, |r, c| $adata[a_base + r * n + c]);
-                let mb = faer::Mat::<$ty>::from_fn(n, nrhs, |r, c| $bdata[b_base + r * nrhs + c]);
-                let sol = ma.partial_piv_lu().solve(&mb);
-                for r in 0..n {
-                    for c in 0..nrhs {
-                        out.push(sol[(r, c)]);
-                    }
-                }
-            }
-            Ok(Arc::new(
-                HostArray::from_storage(out_shape, HostStorage::$variant(out))
-                    .expect("solve output shape matches"),
-            ) as CoreIrValue)
-        }};
-    }
-
-    match (a_arr.storage(), b_arr.storage()) {
-        (HostStorage::F32(ad), HostStorage::F32(bd)) => solve_typed!(f32, F32, ad, bd),
-        (HostStorage::F64(ad), HostStorage::F64(bd)) => solve_typed!(f64, F64, ad, bd),
-        (HostStorage::C64(ad), HostStorage::C64(bd)) => solve_typed!(Complex32, C64, ad, bd),
-        (HostStorage::C128(ad), HostStorage::C128(bd)) => solve_typed!(Complex64, C128, ad, bd),
-        _ => scipy_linalg::solve(&pa, &pb, false),
+    let pa = promote_inexact(a)?;
+    let pb = promote_inexact(b)?;
+    let (pa, pb) = crate::_src::numpy::lax_numpy::promote_binary_args(&pa, &pb)?;
+    let b_matrix = if shared_rhs {
+        let b_row = crate::_src::numpy::lax_numpy::reshape(&pb, &[n as isize, 1])?;
+        let mut target = batch_shape.to_vec();
+        target.push(n);
+        target.push(1);
+        if batch_shape.is_empty() {
+            b_row
+        } else {
+            crate::_src::lax::lax::broadcast_in_dim(
+                &b_row,
+                &target,
+                &[batch_shape.len(), batch_shape.len() + 1],
+            )?
+        }
+    } else {
+        pb
+    };
+    let solution = crate::_src::lax::linalg::solve_matrix(&pa, &b_matrix, false)?;
+    if shared_rhs {
+        let out_isize: Vec<isize> = out_shape.iter().map(|&d| d as isize).collect();
+        crate::_src::numpy::lax_numpy::reshape(&solution, &out_isize)
+    } else {
+        Ok(solution)
     }
 }
 
 /// `jnp.linalg.matrix_power`.
 pub fn matrix_power(a: &CoreIrValue, n: i64) -> Result<CoreIrValue, CoreIrError> {
-    let array = host(a)?;
-    let shape = array.shape().to_vec();
+    let shape = crate::_src::numpy::lax_numpy::host_shape(a)?;
     if shape.len() < 2 {
         return Err(type_error(format!(
             "{}-dimensional array given. Array must be at least two-dimensional",
@@ -799,107 +660,52 @@ pub fn matrix_power(a: &CoreIrValue, n: i64) -> Result<CoreIrValue, CoreIrError>
     if shape[shape.len() - 2] != shape[shape.len() - 1] {
         return Err(type_error("Last 2 dimensions of the array must be square"));
     }
+    let dtype = crate::_src::numpy::lax_numpy::value_dtype(a)?;
+    let dimension = shape[shape.len() - 1];
+    let batch_shape = &shape[..shape.len() - 2];
     if n == 0 {
-        let dimension = shape[shape.len() - 1];
-        let batch: usize = shape[..shape.len() - 2].iter().product();
-        if is_complex_dtype(array.dtype()) {
-            let mut identity = Vec::with_capacity(batch * dimension * dimension);
-            for _ in 0..batch {
-                for row in 0..dimension {
-                    for column in 0..dimension {
-                        identity.push(Complex64::new(f64::from(u8::from(row == column)), 0.0));
-                    }
-                }
-            }
-            return Ok(build_complex(&identity, &shape, array.dtype()));
+        if dimension == 0 || batch_shape.iter().any(|&d| d == 0) {
+            return crate::_src::numpy::array_creation::zeros(&shape, dtype);
         }
-        let mut identity = Vec::with_capacity(batch * dimension * dimension);
-        for _ in 0..batch {
-            for row in 0..dimension {
-                for column in 0..dimension {
-                    identity.push(f64::from(u8::from(row == column)));
-                }
-            }
+        let rows = crate::_src::lax::lax::iota(DType::Int32, &[dimension, dimension], 0)?;
+        let cols = crate::_src::lax::lax::iota(DType::Int32, &[dimension, dimension], 1)?;
+        let eye_mask = crate::_src::lax::lax::eq(&rows, &cols)?;
+        let eye = crate::_src::numpy::lax_numpy::astype(&eye_mask, dtype)?;
+        if batch_shape.is_empty() {
+            return Ok(eye);
         }
-        return Ok(build(&identity, &shape, array.dtype()));
+        let mut target = batch_shape.to_vec();
+        target.push(dimension);
+        target.push(dimension);
+        return crate::_src::lax::lax::broadcast_in_dim(
+            &eye,
+            &target,
+            &[batch_shape.len(), batch_shape.len() + 1],
+        );
     }
+    let promoted = promote_inexact(a)?;
     let mut exponent = n.unsigned_abs();
     let mut base = if n < 0 {
-        inv(a)?
+        inv(&promoted)?
     } else {
-        Arc::clone(a) as CoreIrValue
+        promoted
     };
     let mut result: Option<CoreIrValue> = None;
     while exponent > 0 {
         if exponent & 1 == 1 {
             result = Some(match result {
-                Some(accumulator) => matmul(&accumulator, &base)?,
+                Some(accumulator) => {
+                    crate::_src::numpy::tensor_contractions::matmul(&accumulator, &base)?
+                }
                 None => Arc::clone(&base) as CoreIrValue,
             });
         }
         exponent >>= 1;
         if exponent > 0 {
-            base = matmul(&base, &base)?;
+            base = crate::_src::numpy::tensor_contractions::matmul(&base, &base)?;
         }
     }
     Ok(result.expect("positive exponent produces a result"))
-}
-
-fn matmul(lhs: &CoreIrValue, rhs: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let left = host(lhs)?;
-    let right = host(rhs)?;
-    let left_shape = left.shape().to_vec();
-    let right_shape = right.shape().to_vec();
-    let m = left_shape[left_shape.len() - 2];
-    let k = left_shape[left_shape.len() - 1];
-    let n = right_shape[right_shape.len() - 1];
-    let batch: usize = left_shape[..left_shape.len() - 2].iter().product();
-    let mut out_shape = left_shape[..left_shape.len() - 2].to_vec();
-    out_shape.push(m);
-    out_shape.push(n);
-    if is_complex_dtype(left.dtype()) || is_complex_dtype(right.dtype()) {
-        let left_values = complex_values(left);
-        let right_values = complex_values(right);
-        let mut product = Vec::with_capacity(batch * m * n);
-        for block in 0..batch {
-            let lhs_mat = faer::Mat::<Complex64>::from_fn(m, k, |row, inner| {
-                left_values[block * m * k + row * k + inner]
-            });
-            let rhs_mat = faer::Mat::<Complex64>::from_fn(k, n, |inner, column| {
-                right_values[block * k * n + inner * n + column]
-            });
-            let out_mat = &lhs_mat * &rhs_mat;
-            for row in 0..m {
-                for column in 0..n {
-                    product.push(out_mat[(row, column)]);
-                }
-            }
-        }
-        let dt = if left.dtype() == DType::Complex128 || right.dtype() == DType::Complex128 {
-            DType::Complex128
-        } else {
-            DType::Complex64
-        };
-        return Ok(build_complex(&product, &out_shape, dt));
-    }
-    let left_values = float_values(left);
-    let right_values = float_values(right);
-    let mut product = Vec::with_capacity(batch * m * n);
-    for block in 0..batch {
-        let lhs_mat = faer::Mat::<f64>::from_fn(m, k, |row, inner| {
-            left_values[block * m * k + row * k + inner]
-        });
-        let rhs_mat = faer::Mat::<f64>::from_fn(k, n, |inner, column| {
-            right_values[block * k * n + inner * n + column]
-        });
-        let out_mat = &lhs_mat * &rhs_mat;
-        for row in 0..m {
-            for column in 0..n {
-                product.push(out_mat[(row, column)]);
-            }
-        }
-    }
-    Ok(build(&product, &out_shape, left.dtype()))
 }
 
 /// `jnp.linalg.cholesky`: Cholesky decomposition with inexact promotion and
@@ -908,6 +714,13 @@ pub fn cholesky(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     // Python: `jnp.linalg.cholesky` is `lax.linalg.cholesky` (lower triangle). The primitive
     // handles tracing, device compilation and the host kernel, so no host-only branch.
     // Python promotes the operand to an inexact dtype before factorising.
+    let shape = crate::_src::numpy::lax_numpy::host_shape(a)?;
+    if shape.len() < 2 || shape[shape.len() - 2] != shape[shape.len() - 1] {
+        return Err(value_error(format!(
+            "Argument to linalg.cholesky must have shape [..., n, n], got {}.",
+            py_shape(&shape)
+        )));
+    }
     let promoted = promote_inexact(a)?;
     crate::_src::lax::linalg::cholesky(&promoted, true)
 }
@@ -979,101 +792,69 @@ pub fn eigvalsh(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
 
 /// `jnp.linalg.slogdet`: sign and natural logarithm of the determinant (row-scaled to avoid overflow).
 pub fn slogdet(a: &CoreIrValue) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
-    let array = host(a)?;
-    let shape = array.shape();
+    let shape = crate::_src::numpy::lax_numpy::host_shape(a)?;
     if shape.len() < 2 || shape[shape.len() - 2] != shape[shape.len() - 1] {
         return Err(value_error(format!(
-            "Argument to slogdet must have shape [..., n, n], got {}.",
-            py_shape(shape)
+            "Argument to slogdet() must have shape [..., n, n], got {}",
+            py_shape(&shape)
         )));
     }
+    let promoted = promote_inexact(a)?;
+    let dtype = crate::_src::numpy::lax_numpy::value_dtype(&promoted)?;
+    let complex = is_complex_dtype(dtype);
+    let real_dtype = real_norm_dtype(dtype);
     let n = shape[shape.len() - 1];
     let batch_shape = &shape[..shape.len() - 2];
-    let batch: usize = batch_shape.iter().product();
-    let real_dt = real_norm_dtype(array.dtype());
-    if is_complex_dtype(array.dtype()) {
-        let data = complex_values(array);
-        let mut signs = Vec::with_capacity(batch);
-        let mut logabs = Vec::with_capacity(batch);
-        for b in 0..batch {
-            let base = b * n * n;
-            let mut row_scales = vec![0.0_f64; n];
-            let mut log_scale = 0.0_f64;
-            let mut zero_row = false;
-            for r in 0..n {
-                let s = (0..n)
-                    .map(|c| data[base + r * n + c].norm())
-                    .fold(0.0_f64, f64::max);
-                if s == 0.0 {
-                    zero_row = true;
-                    break;
-                }
-                row_scales[r] = s;
-                log_scale += s.ln();
-            }
-            if zero_row {
-                signs.push(Complex64::new(0.0, 0.0));
-                logabs.push(f64::NEG_INFINITY);
-            } else {
-                let mat =
-                    faer::Mat::<Complex64>::from_fn(n, n, |r, c| data[base + r * n + c] / row_scales[r]);
-                let d = mat.determinant();
-                let mag = d.norm();
-                if mag == 0.0 {
-                    signs.push(Complex64::new(0.0, 0.0));
-                    logabs.push(f64::NEG_INFINITY);
-                } else {
-                    signs.push(d / mag);
-                    logabs.push(log_scale + mag.ln());
-                }
-            }
-        }
-        return Ok((
-            build_complex(&signs, batch_shape, array.dtype()),
-            build(&logabs, batch_shape, real_dt),
-        ));
+    if n == 0 {
+        let sign = crate::_src::numpy::array_creation::ones(batch_shape, dtype)?;
+        let logdet = crate::_src::numpy::array_creation::zeros(batch_shape, real_dtype)?;
+        return Ok((sign, logdet));
     }
-    let data = float_values(array);
-    let mut signs = Vec::with_capacity(batch);
-    let mut logabs = Vec::with_capacity(batch);
-    for b in 0..batch {
-        let base = b * n * n;
-        let mut row_scales = vec![0.0_f64; n];
-        let mut log_scale = 0.0_f64;
-        let mut zero_row = false;
-        for r in 0..n {
-            let s = (0..n)
-                .map(|c| data[base + r * n + c].abs())
-                .fold(0.0_f64, f64::max);
-            if s == 0.0 {
-                zero_row = true;
-                break;
-            }
-            row_scales[r] = s;
-            log_scale += s.ln();
-        }
-        if zero_row {
-            signs.push(0.0);
-            logabs.push(f64::NEG_INFINITY);
-        } else {
-            let mat = faer::Mat::<f64>::from_fn(n, n, |r, c| data[base + r * n + c] / row_scales[r]);
-            let d = mat.determinant();
-            if d == 0.0 {
-                signs.push(0.0);
-                logabs.push(f64::NEG_INFINITY);
-            } else {
-                signs.push(if d > 0.0 { 1.0 } else { -1.0 });
-                logabs.push(log_scale + d.abs().ln());
-            }
-        }
+    let (lu_factor, pivots, _permutation) = crate::_src::lax::linalg::lu(&promoted)?;
+    let diag = diagonal(&lu_factor, 0)?;
+    let zero = scalar_const(0.0, dtype);
+    let is_zero = {
+        let mask = crate::_src::numpy::ufuncs::equal(&diag, &zero)?;
+        crate::_src::numpy::reductions::any(&mask, Some(&[-1]), false)?
+    };
+    let n_iota = crate::_src::lax::lax::iota(DType::Int32, &[n], 0)?;
+    let pivots_ne = crate::_src::numpy::ufuncs::not_equal(&pivots, &n_iota)?;
+    let pivots_ne_i32 = crate::_src::numpy::lax_numpy::astype(&pivots_ne, DType::Int32)?;
+    let mut parity =
+        crate::_src::numpy::reductions::sum(&pivots_ne_i32, Some(&[-1]), false)?;
+    if !complex {
+        let neg = crate::_src::numpy::ufuncs::less(&diag, &zero)?;
+        let neg_i32 = crate::_src::numpy::lax_numpy::astype(&neg, DType::Int32)?;
+        let neg_count = crate::_src::numpy::reductions::sum(&neg_i32, Some(&[-1]), false)?;
+        parity = crate::_src::numpy::ufuncs::add(&parity, &neg_count)?;
     }
-    Ok((
-        build(&signs, batch_shape, real_dt),
-        build(&logabs, batch_shape, real_dt),
-    ))
+    let two_i32 = scalar_const(2.0, DType::Int32);
+    let parity_mod = crate::_src::numpy::ufuncs::remainder(&parity, &two_i32)?;
+    let parity_mod_f = crate::_src::numpy::lax_numpy::astype(&parity_mod, dtype)?;
+    let two = scalar_const(2.0, dtype);
+    let one = scalar_const(1.0, dtype);
+    let twice = crate::_src::numpy::ufuncs::multiply(&parity_mod_f, &two)?;
+    let sign_factor = crate::_src::numpy::ufuncs::subtract(&one, &twice)?;
+    let sign_raw = if complex {
+        let abs_diag = crate::_src::numpy::ufuncs::absolute(&diag)?;
+        let abs_as_dtype = crate::_src::numpy::lax_numpy::astype(&abs_diag, dtype)?;
+        let unit = crate::_src::numpy::ufuncs::divide(&diag, &abs_as_dtype)?;
+        let sign_prod = crate::_src::numpy::reductions::prod(&unit, Some(&[-1]), false)?;
+        crate::_src::numpy::ufuncs::multiply(&sign_prod, &sign_factor)?
+    } else {
+        sign_factor
+    };
+    let zeros_batch = filled_const(0.0, batch_shape, dtype)?;
+    let sign = crate::_src::numpy::lax_numpy::where_(&is_zero, &zeros_batch, &sign_raw)?;
+    let abs_diag = crate::_src::numpy::ufuncs::absolute(&diag)?;
+    let log_abs =
+        crate::_src::numpy::lax_numpy::unary(crate::_src::lax::lax::log_p(), &abs_diag)?;
+    let log_sum = crate::_src::numpy::reductions::sum(&log_abs, Some(&[-1]), false)?;
+    let neg_inf_batch = filled_const(f64::NEG_INFINITY, batch_shape, real_dtype)?;
+    let logdet = crate::_src::numpy::lax_numpy::where_(&is_zero, &neg_inf_batch, &log_sum)?;
+    Ok((sign, logdet))
 }
 
-/// `jnp.linalg.trace`: sum along diagonals of the last two axes.
 pub fn trace(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let array = host(a)?;
     let shape = array.shape();
