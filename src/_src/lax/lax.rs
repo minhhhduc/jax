@@ -3733,7 +3733,37 @@ pub fn cond(
     operands: &[super::super::core::CoreIrValue],
     branches: &[super::super::core::Jaxpr],
 ) -> Result<Vec<super::super::core::CoreIrValue>, super::super::core::CoreIrError> {
+    if branches.is_empty() {
+        return Err(super::super::core::CoreIrError::Source(SourceError::new(
+            super::super::core::SourceErrorClass::ValueError,
+            "cond requires at least one branch",
+        )));
+    }
+    let index_value: super::super::core::CoreIrValue =
+        Arc::new(crate::_src::host_array::HostArray::from_vec_i32(vec![
+            index as i32,
+        ])) as super::super::core::CoreIrValue;
+    cond_on(&index_value, operands, branches)
+}
+
+/// `cond_p` bound to a runtime branch index (Python converts the predicate to int32 before
+/// binding, so `asarray(pred).astype(int32)` is the general entry point).
+pub fn cond_on(
+    index: &super::super::core::CoreIrValue,
+    operands: &[super::super::core::CoreIrValue],
+    branches: &[super::super::core::Jaxpr],
+) -> Result<Vec<super::super::core::CoreIrValue>, super::super::core::CoreIrError> {
     use super::super::core::CoreIrError;
+    if branches.is_empty() {
+        return Err(CoreIrError::Source(SourceError::new(
+            super::super::core::SourceErrorClass::ValueError,
+            "cond requires at least one branch",
+        )));
+    }
+    let index_value = crate::_src::numpy::lax_numpy::astype(
+        index,
+        super::super::dtypes::DType::Int32,
+    )?;
     let items: Vec<super::super::tree_util::RustTreeValue> = branches
         .iter()
         .map(|jaxpr| Arc::new(jaxpr.clone()) as super::super::tree_util::RustTreeValue)
@@ -3742,23 +3772,18 @@ pub fn cond(
         "branches",
         Arc::new(super::super::tree_util::RustTreeList(items)) as super::super::core::CoreIrValue,
     )]);
-    let index_value: super::super::core::CoreIrValue =
-        Arc::new(crate::_src::host_array::HostArray::from_vec_i32(vec![
-            index as i32,
-        ])) as super::super::core::CoreIrValue;
     let mut args = Vec::with_capacity(operands.len() + 1);
     args.push(index_value);
     args.extend(operands.iter().cloned());
-    if branches.is_empty() {
-        return Err(CoreIrError::Source(SourceError::new(
+    super::eval::eval_primitive_host(cond_p(), &args, params).map_err(|error| match error {
+        CoreIrError::Source(_) => error,
+        other => CoreIrError::Source(SourceError::new(
             super::super::core::SourceErrorClass::ValueError,
-            "cond requires at least one branch",
-        )));
-    }
-    super::eval::eval_primitive_host(cond_p(), &args, params)
+            other.to_string(),
+        )),
+    })
 }
 
-/// Source `while_p` (cond/body jaxprs with `cond_nconsts`/`body_nconsts`).
 pub fn while_loop(
     cond_jaxpr: &super::super::core::Jaxpr,
     body_jaxpr: &super::super::core::Jaxpr,
@@ -3852,11 +3877,13 @@ fn configure_variadic_abstract_eval(
     primitive.def_abstract_eval(std::sync::Arc::new(
         move |args: &[CoreIrValue], params: &super::super::core::JaxprParams| {
             let outs = rule(args, params).map_err(super::super::core::CoreIrError::Source)?;
-            let items: Vec<super::super::tree_util::RustTreeValue> = outs
+            // Multi-result primitives hand their avals back as a `JaxprTuple` of avals, which is
+            // what `unpack_multi_avals` accepts inside a trace.
+            let items: Vec<CoreIrValue> = outs
                 .into_iter()
-                .map(|aval| std::sync::Arc::new(aval) as super::super::tree_util::RustTreeValue)
+                .map(|aval| std::sync::Arc::new(aval) as CoreIrValue)
                 .collect();
-            Ok(std::sync::Arc::new(RustTreeTuple(items)) as CoreIrValue)
+            Ok(std::sync::Arc::new(super::super::core::JaxprTuple::new(items)) as CoreIrValue)
         },
     ));
 }

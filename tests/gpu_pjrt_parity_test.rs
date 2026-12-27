@@ -4,6 +4,8 @@
 use jax::_src::array::Array;
 use jax::_src::core::{CoreIrError, CoreIrValue};
 use jax::_src::host_array::{HostArray, HostStorage};
+use jax::_src::api::trace_to_jaxpr;
+use jax::_src::core::{Jaxpr, ShapedArray};
 use jax::_src::lax::lax;
 use jax::numpy::lax_numpy as jnp;
 use jax::{clear_caches, device_put_default, grad, jit, vmap};
@@ -516,4 +518,73 @@ fn gpu_jit_gather_and_scatter() {
         1e-6,
         "scatter",
     );
+}
+
+fn scalar_f32_aval() -> ShapedArray {
+    ShapedArray::new(
+        Vec::<num_bigint::BigInt>::new(),
+        jax::_src::dtypes::DType::Float32,
+        false,
+    )
+}
+
+fn multiplying_branch(factor: f32) -> Jaxpr {
+    let (jaxpr, _) = trace_to_jaxpr(
+        move |args| {
+            Ok(vec![jnp::multiply(
+                &args[0],
+                &jnp::array_from_f32(&[factor], &[])?,
+            )?])
+        },
+        &[scalar_f32_aval()],
+    )
+    .unwrap();
+    jaxpr
+}
+
+#[test]
+fn gpu_jit_cond_and_while() {
+    if !has_plugin() {
+        return;
+    }
+    clear_caches();
+    let false_jaxpr = multiplying_branch(10.0);
+    let true_jaxpr = multiplying_branch(100.0);
+    let cond_fn = jit(move |args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
+        let pred = jnp::greater(&args[0], &jnp::array_from_f32(&[0.0], &[])?)?;
+        lax::cond_on(
+            &pred,
+            std::slice::from_ref(&args[0]),
+            &[false_jaxpr.clone(), true_jaxpr.clone()],
+        )
+    });
+    for (input, expected) in [(-2.0f32, -20.0f32), (3.0, 300.0)] {
+        let arg = device_put_default(
+            &HostArray::from_vec_f32(vec![input]).reshape(&[]).unwrap(),
+        )
+        .unwrap();
+        let value = cond_fn.call1(&arg).unwrap();
+        value.block_until_ready().unwrap();
+        assert_device_platform(&value, "cond");
+        assert_close_f32(&value.as_f32_vec().unwrap(), &[expected], 1e-6, "cond");
+    }
+
+    let (cond_jaxpr, _) = trace_to_jaxpr(
+        |args| Ok(vec![jnp::less(&args[0], &jnp::array_from_f32(&[100.0], &[])?)?]),
+        &[scalar_f32_aval()],
+    )
+    .unwrap();
+    let (body_jaxpr, _) = trace_to_jaxpr(
+        |args| Ok(vec![jnp::multiply(&args[0], &jnp::array_from_f32(&[2.0], &[])?)?]),
+        &[scalar_f32_aval()],
+    )
+    .unwrap();
+    let while_fn = jit(move |args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
+        lax::while_loop(&cond_jaxpr, &body_jaxpr, 0, 0, std::slice::from_ref(&args[0]))
+    });
+    let start = device_put_default(&HostArray::from_vec_f32(vec![3.0]).reshape(&[]).unwrap()).unwrap();
+    let looped = while_fn.call1(&start).unwrap();
+    looped.block_until_ready().unwrap();
+    assert_device_platform(&looped, "while");
+    assert_close_f32(&looped.as_f32_vec().unwrap(), &[192.0], 1e-6, "while");
 }
