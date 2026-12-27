@@ -68,7 +68,9 @@ pub fn cholesky_prim(
         "lower".to_owned(),
         Arc::new(lower) as super::super::core::CoreIrValue,
     );
-    super::lax::bind_host(cholesky_p(), std::slice::from_ref(a), params)
+    // `apply` binds into an active trace, compiles through StableHLO on a device, and
+    // otherwise runs the host kernel — one entry point for every operand kind.
+    crate::_src::numpy::lax_numpy::apply(cholesky_p(), std::slice::from_ref(a), params)
 }
 
 /// Bind `triangular_solve_p` preserving all solver options.
@@ -95,7 +97,11 @@ pub fn triangular_solve_prim(
             Arc::new(transpose_a) as super::super::core::CoreIrValue,
         );
     }
-    super::lax::bind_host(triangular_solve_p(), &[Arc::clone(a), Arc::clone(b)], params)
+    crate::_src::numpy::lax_numpy::apply(
+        triangular_solve_p(),
+        &[Arc::clone(a), Arc::clone(b)],
+        params,
+    )
 }
 
 fn shape_error(message: impl Into<String>) -> SourceError {
