@@ -356,10 +356,12 @@ fn bicgstab_core(
     atol: f64,
     maxiter: Option<usize>,
 ) -> Result<(CoreIrValue, Option<CoreIrValue>), CoreIrError> {
-    let matrix_host = host(a)?;
-    let rhs_host = host(b)?;
-    let matrix_shape = matrix_host.shape().to_vec();
-    let rhs_shape = rhs_host.shape().to_vec();
+    // Port of `jax/_src/scipy/sparse/linalg.py::_bicgstab_solve` (identity preconditioner) over
+    // a `lax.while_loop`; breakdowns are signalled with the source's k = -10 / -11 sentinels.
+    use crate::_src::lax::lax;
+    use crate::_src::numpy::lax_numpy as jnp;
+    let matrix_shape = crate::_src::lax::eval::host_shape(a)?;
+    let rhs_shape = crate::_src::lax::eval::host_shape(b)?;
     if matrix_shape.len() != 2 || matrix_shape[0] != matrix_shape[1] {
         return Err(value_error("bicgstab requires a square matrix operator"));
     }
@@ -370,77 +372,215 @@ fn bicgstab_core(
             "bicgstab shapes are incompatible: A is {n}x{n}, b has shape {rhs_shape:?}"
         )));
     }
-    let matrix = values(matrix_host);
-    let b_values = values(rhs_host);
-    let iterations = maxiter.unwrap_or(10 * n);
-    let atol2 = (tol * tol * dot(&b_values, &b_values)).max(atol * atol);
-
-    let mut x = vec![0.0; n];
-    let mut r = b_values.clone();
-    let rhat = r.clone();
-    let mut rho = 1.0;
-    let mut alpha = 1.0;
-    let mut omega = 1.0;
-    let mut p = r.clone();
-    let mut q = r.clone();
-    for _ in 0..iterations {
-        let rs = dot(&r, &r);
-        if rs <= atol2 {
-            break;
-        }
-        let rho_new = dot(&rhat, &r);
-        if rho == 0.0 {
-            // Breakdown (`k = -10` in the source): stop iterating.
-            break;
-        }
-        let beta = rho_new / rho * alpha / omega;
-        for index in 0..n {
-            p[index] = r[index] + beta * (p[index] - omega * q[index]);
-        }
-        q = matvec(&matrix, &p, n);
-        let denominator = dot(&rhat, &q);
-        if denominator == 0.0 {
-            break;
-        }
-        alpha = rho_new / denominator;
-        let mut s = vec![0.0; n];
-        for index in 0..n {
-            s[index] = r[index] - alpha * q[index];
-        }
-        let exit_early = dot(&s, &s) < atol2;
-        let t = matvec(&matrix, &s, n);
-        let tt = dot(&t, &t);
-        omega = if tt == 0.0 { 0.0 } else { dot(&t, &s) / tt };
-        for index in 0..n {
-            x[index] += alpha * p[index];
-            if !exit_early {
-                x[index] += omega * s[index];
-            }
-            r[index] = if exit_early {
-                s[index]
-            } else {
-                s[index] - omega * t[index]
-            };
-        }
-        if omega == 0.0 || alpha == 0.0 {
-            break;
-        }
-        rho = rho_new;
-        if exit_early {
-            break;
-        }
-    }
-    let result: Vec<Num> = x.iter().map(|&value| Num::F(value)).collect();
-    let dtype = if matches!(rhs_host.dtype(), crate::_src::dtypes::DType::Float64) {
-        crate::_src::dtypes::DType::Float64
-    } else {
-        crate::_src::dtypes::DType::Float32
+    let dtype = crate::_src::dtypes::to_inexact_dtype(
+        crate::_src::numpy::lax_numpy::value_dtype(a)?
+            .max(crate::_src::numpy::lax_numpy::value_dtype(b)?),
+    );
+    let matrix = jnp::astype(a, dtype)?;
+    let rhs = jnp::reshape(&jnp::astype(b, dtype)?, &[n as isize])?;
+    let iterations = maxiter.unwrap_or(10 * n) as i64;
+    let scalar = |value: f64| -> Result<CoreIrValue, CoreIrError> { cg_scalar(value, dtype) };
+    let zero = scalar(0.0)?;
+    let one = scalar(1.0)?;
+    let bs = crate::_src::numpy::reductions::sum(
+        &jnp::binary(lax::mul_p(), &rhs, &rhs)?,
+        None,
+        false,
+    )?;
+    let atol2 = crate::_src::numpy::ufuncs::maximum(
+        &jnp::binary(lax::mul_p(), &bs, &scalar(tol * tol)?)?,
+        &scalar(atol * atol)?,
+    )?;
+    let x0 = jnp::broadcast_to(&zero, &[n])?;
+    let r0 = CoreIrValue::clone(&rhs);
+    let k0 = cg_scalar(0.0, DType::Int32)?;
+    let aval = |shape: &[usize], dt: DType| {
+        crate::_src::core::ShapedArray::new(
+            shape.iter().map(|&dim| num_bigint::BigInt::from(dim)).collect(),
+            dt,
+            false,
+        )
     };
-    let x_array = Arc::new(
-        HostArray::from_storage(rhs_shape, nums_to_storage(&result, dtype))
-            .expect("bicgstab result shape matches the buffer"),
-    ) as CoreIrValue;
-    Ok((x_array, None))
+    let vector = aval(&[n], dtype);
+    let scalar_aval = aval(&[], dtype);
+    let counter_aval = aval(&[], DType::Int32);
+    let matrix_aval = aval(&matrix_shape, dtype);
+    // Carry: (x, r, rhat, alpha, omega, rho, p, q, k, A, b, atol2)
+    let avals = vec![
+        vector.clone(),
+        vector.clone(),
+        vector.clone(),
+        scalar_aval.clone(),
+        scalar_aval.clone(),
+        scalar_aval.clone(),
+        vector.clone(),
+        vector.clone(),
+        counter_aval.clone(),
+        matrix_aval.clone(),
+        vector.clone(),
+        scalar_aval.clone(),
+    ];
+    let (cond_jaxpr, _) = crate::_src::api::trace_to_jaxpr(
+        move |args| {
+            let rs = crate::_src::numpy::reductions::sum(
+                &jnp::binary(lax::mul_p(), &args[1], &args[1])?,
+                None,
+                false,
+            )?;
+            let not_converged = jnp::binary(lax::gt_p(), &rs, &args[11])?;
+            let bound = cg_scalar(iterations as f64, DType::Int32)?;
+            let within = jnp::binary(lax::lt_p(), &args[8], &bound)?;
+            let alive = jnp::binary(lax::ge_p(), &args[8], &zero)?;
+            Ok(vec![crate::_src::numpy::ufuncs::logical_and(
+                &crate::_src::numpy::ufuncs::logical_and(&not_converged, &within)?,
+                &alive,
+            )?])
+        },
+        &avals,
+    )?;
+    let (body_jaxpr, _) = crate::_src::api::trace_to_jaxpr(
+        move |args| {
+            let (x, r, rhat, alpha, omega, rho, p, q, k, matrix, atol2) = (
+                &args[0], &args[1], &args[2], &args[3], &args[4], &args[5], &args[6], &args[7],
+                &args[8], &args[9], &args[11],
+            );
+            let vdot = |u: &CoreIrValue, v: &CoreIrValue| -> Result<CoreIrValue, CoreIrError> {
+                crate::_src::numpy::reductions::sum(
+                    &jnp::binary(lax::mul_p(), u, v)?,
+                    None,
+                    false,
+                )
+            };
+            let rho_new = vdot(rhat, r)?;
+            // beta = rho_ / rho * alpha / omega
+            let beta = jnp::binary(
+                lax::div_p(),
+                &jnp::binary(
+                    lax::mul_p(),
+                    &jnp::binary(lax::div_p(), &rho_new, rho)?,
+                    alpha,
+                )?,
+                omega,
+            )?;
+            // p_ = r + beta * (p - omega * q)
+            let p_minus = jnp::binary(
+                lax::sub_p(),
+                p,
+                &jnp::binary(lax::mul_p(), omega, q)?,
+            )?;
+            let next_p = jnp::binary(
+                lax::add_p(),
+                r,
+                &jnp::binary(lax::mul_p(), &beta, &p_minus)?,
+            )?;
+            let next_q = lax::dot(matrix, &next_p, None)?;
+            let alpha_new = jnp::binary(
+                lax::div_p(),
+                &rho_new,
+                &vdot(rhat, &next_q)?,
+            )?;
+            let s = jnp::binary(
+                lax::sub_p(),
+                r,
+                &jnp::binary(lax::mul_p(), &alpha_new, &next_q)?,
+            )?;
+            let exit_early = jnp::binary(
+                lax::lt_p(),
+                &vdot(&s, &s)?,
+                atol2,
+            )?;
+            let t = lax::dot(matrix, &s, None)?;
+            let omega_new = jnp::binary(
+                lax::div_p(),
+                &vdot(&t, &s)?,
+                &vdot(&t, &t)?,
+            )?;
+            let x_alpha = jnp::binary(
+                lax::add_p(),
+                x,
+                &jnp::binary(lax::mul_p(), &alpha_new, &next_p)?,
+            )?;
+            let x_full = jnp::binary(
+                lax::add_p(),
+                &x_alpha,
+                &jnp::binary(lax::mul_p(), &omega_new, &s)?,
+            )?;
+            let next_x = jnp::where_(&exit_early, &x_alpha, &x_full)?;
+            let r_full = jnp::binary(
+                lax::sub_p(),
+                &s,
+                &jnp::binary(lax::mul_p(), &omega_new, &t)?,
+            )?;
+            let next_r = jnp::where_(&exit_early, &s, &r_full)?;
+            let omega_zero = jnp::binary(
+                lax::eq_p(),
+                &omega_new,
+                &cg_scalar(0.0, dtype)?,
+            )?;
+            let alpha_zero = jnp::binary(
+                lax::eq_p(),
+                &alpha_new,
+                &cg_scalar(0.0, dtype)?,
+            )?;
+            let stalled = crate::_src::numpy::ufuncs::logical_or(&omega_zero, &alpha_zero)?;
+            let next_k = jnp::where_(
+                &stalled,
+                &cg_scalar(-11.0, DType::Int32)?,
+                &jnp::binary(lax::add_p(), k, &cg_scalar(1.0, DType::Int32)?)?,
+            )?;
+            let rho_zero = jnp::binary(
+                lax::eq_p(),
+                &rho_new,
+                &cg_scalar(0.0, dtype)?,
+            )?;
+            let next_k = jnp::where_(
+                &rho_zero,
+                &cg_scalar(-10.0, DType::Int32)?,
+                &next_k,
+            )?;
+            Ok(vec![
+                next_x,
+                next_r,
+                CoreIrValue::clone(rhat),
+                alpha_new,
+                omega_new,
+                rho_new,
+                next_p,
+                next_q,
+                next_k,
+                CoreIrValue::clone(&args[9]),
+                CoreIrValue::clone(&args[10]),
+                CoreIrValue::clone(&args[11]),
+            ])
+        },
+        &avals,
+    )?;
+    let outs = lax::while_loop(
+        &cond_jaxpr,
+        &body_jaxpr,
+        0,
+        0,
+        &[
+            x0,
+            r0.clone(),
+            r0.clone(),
+            one.clone(),
+            one.clone(),
+            one,
+            r0.clone(),
+            r0,
+            k0,
+            matrix,
+            rhs,
+            atol2,
+        ],
+    )?;
+    let x = outs
+        .into_iter()
+        .next()
+        .ok_or_else(|| value_error("bicgstab loop lost its solution"))?;
+    let solution = jnp::reshape(&x, &rhs_shape.iter().map(|&d| d as isize).collect::<Vec<_>>())?;
+    Ok((solution, None))
 }
 
 /// Contract-shaped `bicgstab` entry point using the source keyword defaults.

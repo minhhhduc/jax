@@ -723,3 +723,31 @@ fn gpu_jit_cg() {
         "cg",
     );
 }
+
+#[test]
+fn gpu_jit_bicgstab() {
+    if !has_plugin() {
+        return;
+    }
+    clear_caches();
+    // Solve [[4,1,0],[1,3,1],[0,1,2]] x = [1,2,3] through the BiCGSTAB while loop.
+    let f = jit(|args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
+        let matrix = jnp::reshape(&args[0], &[3, 3])?;
+        let rhs = jnp::array_from_f32(&[1., 2., 3.], &[3])?;
+        let (solution, _) = jax::scipy::sparse::linalg::bicgstab(&matrix, &rhs, 1e-6, 0.0, Some(30)).unwrap();
+        Ok(vec![solution])
+    });
+    let packed = device_put_default(&HostArray::from_vec_f32(vec![
+        4., 1., 0., 1., 3., 1., 0., 1., 2.,
+    ]))
+    .unwrap();
+    let value = f.call1(&packed).unwrap();
+    value.block_until_ready().unwrap();
+    assert_device_platform(&value, "bicgstab");
+    assert_close_f32(
+        &value.as_f32_vec().unwrap(),
+        &[0.222_222_2, 0.111_111_1, 1.444_444_5],
+        1e-4,
+        "bicgstab",
+    );
+}
