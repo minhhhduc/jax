@@ -721,27 +721,6 @@ pub fn inv(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
                     .expect("inv c128 shape matches"),
             ) as CoreIrValue)
         }
-        HostStorage::F32(data) => {
-            let mut out = Vec::with_capacity(data.len());
-            for b in 0..batch {
-                let mat = faer::MatRef::from_column_major_slice(
-                    &data[b * n * n..(b + 1) * n * n],
-                    n,
-                    n,
-                )
-                .transpose();
-                let inv_m = mat.partial_piv_lu().inverse();
-                for r in 0..n {
-                    for c in 0..n {
-                        out.push(inv_m[(r, c)]);
-                    }
-                }
-            }
-            Ok(Arc::new(
-                HostArray::from_storage(shape, HostStorage::F32(out))
-                    .expect("inv f32 shape matches"),
-            ) as CoreIrValue)
-        }
         _ => scipy_linalg::inv(&promoted),
     }
 }
