@@ -259,6 +259,223 @@ unsafe fn lu_handler(
     std::ptr::null_mut()
 }
 
+type GeqrfFn = unsafe extern "C" fn(
+    *const i32,
+    *const i32,
+    *mut c_void,
+    *const i32,
+    *mut c_void,
+    *mut c_void,
+    *const i32,
+    *mut i32,
+);
+type OrgqrFn = unsafe extern "C" fn(
+    *const i32,
+    *const i32,
+    *const i32,
+    *mut c_void,
+    *const i32,
+    *const c_void,
+    *mut c_void,
+    *const i32,
+    *mut i32,
+);
+
+fn read_workspace_query(words: &[u64; 2], prefix: &str) -> f64 {
+    if matches!(prefix, "s" | "c") {
+        unsafe { *(words.as_ptr() as *const f32) as f64 }
+    } else {
+        unsafe { *(words.as_ptr() as *const f64) }
+    }
+}
+
+unsafe fn geqrf_handler(
+    frame_ptr: *mut XLA_FFI_CallFrame,
+    prefix: &str,
+    elem_size: usize,
+) -> FfiResult {
+    let frame = unsafe { &*frame_ptr };
+    let api = frame.api;
+    let Some(x) = (unsafe { arg_buffer(frame, 0) }) else {
+        return invalid_argument(api, "geqrf expects operand 0");
+    };
+    let Some(out) = (unsafe { ret_buffer(frame, 0) }) else {
+        return invalid_argument(api, "geqrf expects result 0");
+    };
+    let Some(tau) = (unsafe { ret_buffer(frame, 1) }) else {
+        return invalid_argument(api, "geqrf expects result 1 (tau)");
+    };
+    let x = unsafe { &*x };
+    let out_buf = unsafe { &*out };
+    let tau_buf = unsafe { &*tau };
+    let dims = unsafe { buffer_dims(x) };
+    if dims.len() < 2 {
+        return invalid_argument(api, "geqrf expects a matrix operand");
+    }
+    let rows = dims[dims.len() - 2] as usize;
+    let cols = dims[dims.len() - 1] as usize;
+    let k = rows.min(cols);
+    let batch: usize = dims[..dims.len() - 2].iter().product();
+    let numel = unsafe { buffer_numel(x) };
+    if x.data != out_buf.data && numel > 0 {
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                x.data as *const u8,
+                out_buf.data as *mut u8,
+                numel * elem_size,
+            );
+        }
+    }
+    if rows == 0 || cols == 0 {
+        return std::ptr::null_mut();
+    }
+    let Some(symbol) = lapack_symbol(&format!("{prefix}geqrf_")) else {
+        return unimplemented(api, "LAPACK geqrf is not available (set RUST_JAX_LAPACK_LIB)");
+    };
+    let routine: GeqrfFn = unsafe { std::mem::transmute(symbol) };
+    let m = rows as i32;
+    let n = cols as i32;
+    let lda = rows as i32;
+    let mut query: [u64; 2] = [0, 0];
+    let lwork: i32 = -1;
+    let mut info: i32 = 0;
+    unsafe {
+        routine(
+            &m,
+            &n,
+            out_buf.data as *mut c_void,
+            &lda,
+            tau_buf.data as *mut c_void,
+            query.as_mut_ptr() as *mut c_void,
+            &lwork,
+            &mut info,
+        );
+    }
+    if info != 0 {
+        return invalid_argument(api, "geqrf workspace query failed");
+    }
+    let optimal = read_workspace_query(&query, prefix).max(1.0).ceil() as usize;
+    let mut work = vec![0u64; (optimal * elem_size).div_ceil(8)];
+    let block = rows * cols * elem_size;
+    let tau_block = k * elem_size;
+    for index in 0..batch {
+        let out_ptr = unsafe { (out_buf.data as *mut u8).add(index * block) } as *mut c_void;
+        let tau_ptr = unsafe { (tau_buf.data as *mut u8).add(index * tau_block) } as *mut c_void;
+        let work_len = optimal as i32;
+        let mut info: i32 = 0;
+        unsafe {
+            routine(
+                &m,
+                &n,
+                out_ptr,
+                &lda,
+                tau_ptr,
+                work.as_mut_ptr() as *mut c_void,
+                &work_len,
+                &mut info,
+            );
+        }
+    }
+    std::ptr::null_mut()
+}
+
+unsafe fn orgqr_handler(
+    frame_ptr: *mut XLA_FFI_CallFrame,
+    symbol_base: &str,
+    elem_size: usize,
+    workspace_prefix: &str,
+) -> FfiResult {
+    let frame = unsafe { &*frame_ptr };
+    let api = frame.api;
+    let Some(x) = (unsafe { arg_buffer(frame, 0) }) else {
+        return invalid_argument(api, "orgqr expects operand 0");
+    };
+    let Some(tau) = (unsafe { arg_buffer(frame, 1) }) else {
+        return invalid_argument(api, "orgqr expects operand 1 (tau)");
+    };
+    let Some(out) = (unsafe { ret_buffer(frame, 0) }) else {
+        return invalid_argument(api, "orgqr expects result 0");
+    };
+    let x = unsafe { &*x };
+    let tau_buf = unsafe { &*tau };
+    let out_buf = unsafe { &*out };
+    let dims = unsafe { buffer_dims(x) };
+    if dims.len() < 2 {
+        return invalid_argument(api, "orgqr expects a matrix operand");
+    }
+    let rows = dims[dims.len() - 2] as usize;
+    let cols = dims[dims.len() - 1] as usize;
+    let batch: usize = dims[..dims.len() - 2].iter().product();
+    let tau_dims = unsafe { buffer_dims(tau_buf) };
+    let tau_size = tau_dims.last().copied().unwrap_or(0) as usize;
+    let numel = unsafe { buffer_numel(x) };
+    if x.data != out_buf.data && numel > 0 {
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                x.data as *const u8,
+                out_buf.data as *mut u8,
+                numel * elem_size,
+            );
+        }
+    }
+    if rows == 0 || cols == 0 || tau_size == 0 {
+        return std::ptr::null_mut();
+    }
+    let Some(symbol) = lapack_symbol(symbol_base) else {
+        return unimplemented(api, "LAPACK orgqr is not available (set RUST_JAX_LAPACK_LIB)");
+    };
+    let routine: OrgqrFn = unsafe { std::mem::transmute(symbol) };
+    let m = rows as i32;
+    let n = cols as i32;
+    let k = tau_size as i32;
+    let lda = rows as i32;
+    let mut query: [u64; 2] = [0, 0];
+    let lwork: i32 = -1;
+    let mut info: i32 = 0;
+    unsafe {
+        routine(
+            &m,
+            &n,
+            &k,
+            out_buf.data as *mut c_void,
+            &lda,
+            tau_buf.data as *const c_void,
+            query.as_mut_ptr() as *mut c_void,
+            &lwork,
+            &mut info,
+        );
+    }
+    if info != 0 {
+        return invalid_argument(api, "orgqr workspace query failed");
+    }
+    let optimal = read_workspace_query(&query, workspace_prefix)
+        .max(1.0)
+        .ceil() as usize;
+    let mut work = vec![0u64; (optimal * elem_size).div_ceil(8)];
+    let block = rows * cols * elem_size;
+    let tau_block = tau_size * elem_size;
+    for index in 0..batch {
+        let out_ptr = unsafe { (out_buf.data as *mut u8).add(index * block) } as *mut c_void;
+        let tau_ptr = unsafe { (tau_buf.data as *const u8).add(index * tau_block) } as *const c_void;
+        let work_len = optimal as i32;
+        let mut info: i32 = 0;
+        unsafe {
+            routine(
+                &m,
+                &n,
+                &k,
+                out_ptr,
+                &lda,
+                tau_ptr,
+                work.as_mut_ptr() as *mut c_void,
+                &work_len,
+                &mut info,
+            );
+        }
+    }
+    std::ptr::null_mut()
+}
+
 // ---------------------------------------------------------------------------
 // Exported typed handlers
 // ---------------------------------------------------------------------------
@@ -307,6 +524,50 @@ lu_handlers!(
     (lapack_zgetrf_ffi, "z", 16),
 );
 
+macro_rules! geqrf_handlers {
+    ($(($name:ident, $prefix:literal, $elem:expr)),* $(,)?) => {
+        $(
+            unsafe extern "C" fn $name(
+                frame: *mut XLA_FFI_CallFrame,
+            ) -> *mut XLA_FFI_Error {
+                if unsafe { answer_metadata_query(&*frame) } {
+                    return std::ptr::null_mut();
+                }
+                unsafe { geqrf_handler(frame, $prefix, $elem) }
+            }
+        )*
+    };
+}
+
+geqrf_handlers!(
+    (lapack_sgeqrf_ffi, "s", 4),
+    (lapack_dgeqrf_ffi, "d", 8),
+    (lapack_cgeqrf_ffi, "c", 8),
+    (lapack_zgeqrf_ffi, "z", 16),
+);
+
+macro_rules! orgqr_handlers {
+    ($(($name:ident, $symbol:literal, $elem:expr, $wprefix:literal)),* $(,)?) => {
+        $(
+            unsafe extern "C" fn $name(
+                frame: *mut XLA_FFI_CallFrame,
+            ) -> *mut XLA_FFI_Error {
+                if unsafe { answer_metadata_query(&*frame) } {
+                    return std::ptr::null_mut();
+                }
+                unsafe { orgqr_handler(frame, $symbol, $elem, $wprefix) }
+            }
+        )*
+    };
+}
+
+orgqr_handlers!(
+    (lapack_sorgqr_ffi, "sorgqr_", 4, "s"),
+    (lapack_dorgqr_ffi, "dorgqr_", 8, "d"),
+    (lapack_cungqr_ffi, "cungqr_", 8, "c"),
+    (lapack_zungqr_ffi, "zungqr_", 16, "z"),
+);
+
 /// Implemented CPU LAPACK handlers, by custom-call target name.
 const HANDLERS: &[(&str, XLA_FFI_Handler)] = &[
     ("lapack_spotrf_ffi", lapack_spotrf_ffi),
@@ -317,6 +578,14 @@ const HANDLERS: &[(&str, XLA_FFI_Handler)] = &[
     ("lapack_dgetrf_ffi", lapack_dgetrf_ffi),
     ("lapack_cgetrf_ffi", lapack_cgetrf_ffi),
     ("lapack_zgetrf_ffi", lapack_zgetrf_ffi),
+    ("lapack_sgeqrf_ffi", lapack_sgeqrf_ffi),
+    ("lapack_dgeqrf_ffi", lapack_dgeqrf_ffi),
+    ("lapack_cgeqrf_ffi", lapack_cgeqrf_ffi),
+    ("lapack_zgeqrf_ffi", lapack_zgeqrf_ffi),
+    ("lapack_sorgqr_ffi", lapack_sorgqr_ffi),
+    ("lapack_dorgqr_ffi", lapack_dorgqr_ffi),
+    ("lapack_cungqr_ffi", lapack_cungqr_ffi),
+    ("lapack_zungqr_ffi", lapack_zungqr_ffi),
 ];
 
 // ---------------------------------------------------------------------------

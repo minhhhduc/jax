@@ -15,7 +15,7 @@ use super::super::core::{
 use super::super::dtypes::DType;
 
 pub use crate::numpy::linalg::{det, inv, matrix_power, norm, solve};
-pub use crate::scipy::linalg::{eigh, qr, solve_triangular, svd};
+pub use crate::scipy::linalg::{eigh, solve_triangular, svd};
 
 /// Source `cholesky_p`: primitive for Cholesky factorization.
 pub fn cholesky_p() -> &'static PrimitiveRef {
@@ -36,6 +36,129 @@ pub fn cholesky_p() -> &'static PrimitiveRef {
         PrimitiveRef::new(primitive)
     });
     &CHOLESKY_P
+}
+
+/// Source `geqrf_p`: Householder QR factorization returning `(packed_reflectors, taus)`.
+pub fn geqrf_p() -> &'static PrimitiveRef {
+    static GEQRF_P: LazyLock<PrimitiveRef> = LazyLock::new(|| {
+        let primitive = Primitive::new("geqrf");
+        primitive.set_multiple_results(true);
+        primitive.def_abstract_eval(Arc::new(
+            |args: &[CoreIrValue], _params: &JaxprParams| {
+                if args.len() != 1 {
+                    return Err(CoreIrError::Source(type_error("geqrf expects exactly 1 operand")));
+                }
+                let aval = super::lax::value_as_aval(&args[0])?;
+                let comparison = aval.comparison().ok_or_else(|| {
+                    CoreIrError::Source(type_error("geqrf requires a shaped array"))
+                })?;
+                if !matches!(
+                    comparison.dtype,
+                    DType::Float32 | DType::Float64 | DType::Complex64 | DType::Complex128
+                ) {
+                    return Err(CoreIrError::Source(type_error(format!(
+                        "geqrf does not accept dtype {:?}",
+                        comparison.dtype
+                    ))));
+                }
+                let shape = &comparison.shape;
+                if shape.len() < 2 {
+                    return Err(CoreIrError::Source(type_error(format!(
+                        "Input 0 to geqrf must have rank at least 2, but got shape={shape:?}"
+                    ))));
+                }
+                let m = shape[shape.len() - 2].clone();
+                let n = shape[shape.len() - 1].clone();
+                let k = m.min(n);
+                let mut tau_shape: Vec<BigInt> = shape[..shape.len() - 2].to_vec();
+                tau_shape.push(k);
+                let tau_aval = AbstractValueRef::new(ShapedArray::new(
+                    tau_shape,
+                    comparison.dtype,
+                    false,
+                ));
+                let outputs: Vec<CoreIrValue> = vec![
+                    Arc::new(aval.clone()) as CoreIrValue,
+                    Arc::new(tau_aval) as CoreIrValue,
+                ];
+                Ok(Arc::new(JaxprTuple::new(outputs)) as CoreIrValue)
+            },
+        ));
+        PrimitiveRef::new(primitive)
+    });
+    &GEQRF_P
+}
+
+/// `lax.linalg.geqrf(a)`: returns `(packed_reflectors, taus)`.
+pub fn geqrf(a: &CoreIrValue) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
+    let outputs = crate::_src::numpy::lax_numpy::apply_multi(
+        geqrf_p(),
+        std::slice::from_ref(a),
+        JaxprParams::default(),
+    )?;
+    if outputs.len() != 2 {
+        return Err(CoreIrError::Source(shape_error(format!(
+            "geqrf returned {} results but two were expected",
+            outputs.len()
+        ))));
+    }
+    Ok((outputs[0].clone(), outputs[1].clone()))
+}
+
+/// Source `householder_product_p`: builds Q from packed Householder reflectors.
+pub fn householder_product_p() -> &'static PrimitiveRef {
+    static HH_P: LazyLock<PrimitiveRef> = LazyLock::new(|| {
+        let primitive = Primitive::new("householder_product");
+        super::lax::register_param_abstract_eval(&primitive, |avals, _params| {
+            if avals.len() != 2 {
+                return Err(type_error("householder_product expects 2 operands"));
+            }
+            let a_cmp = avals[0]
+                .comparison()
+                .ok_or_else(|| type_error("householder_product requires shaped operands"))?;
+            let taus_cmp = avals[1]
+                .comparison()
+                .ok_or_else(|| type_error("householder_product requires shaped operands"))?;
+            let a_shape = &a_cmp.shape;
+            if a_shape.len() < 2 {
+                return Err(type_error(format!(
+                    "Input 0 to householder_product must have rank at least 2, but got shape={a_shape:?}"
+                )));
+            }
+            let m = a_shape[a_shape.len() - 2].clone();
+            let n = a_shape[a_shape.len() - 1].clone();
+            if m < n {
+                return Err(shape_error(format!(
+                    "The first argument to householder_product must have at least as many rows as columns, got shape {a_shape:?}"
+                )));
+            }
+            let k = taus_cmp
+                .shape
+                .last()
+                .cloned()
+                .unwrap_or_else(|| BigInt::from(0));
+            if k > m.clone().min(n) {
+                return Err(shape_error(
+                    "The second argument to householder_product must not have more rows than the minimum of the first argument's rows and columns.",
+                ));
+            }
+            Ok(avals[0].clone())
+        });
+        PrimitiveRef::new(primitive)
+    });
+    &HH_P
+}
+
+/// `lax.linalg.householder_product(a, taus)`.
+pub fn householder_product(
+    a: &CoreIrValue,
+    taus: &CoreIrValue,
+) -> Result<CoreIrValue, CoreIrError> {
+    crate::_src::numpy::lax_numpy::apply(
+        householder_product_p(),
+        &[a.clone(), taus.clone()],
+        JaxprParams::default(),
+    )
 }
 
 /// Source `lu_p`: LU decomposition returning `(lu, pivots, permutation)`.
@@ -130,6 +253,83 @@ pub fn cholesky_prim(
     // `apply` binds into an active trace, compiles through StableHLO on a device, and
     // otherwise runs the host kernel — one entry point for every operand kind.
     crate::_src::numpy::lax_numpy::apply(cholesky_p(), std::slice::from_ref(a), params)
+}
+
+/// `lax.linalg.qr(x, full_matrices=True)` (`jax/_src/lax/linalg.py::_qr_lowering`),
+/// composed of `geqrf` and `householder_product` (non-pivoted).
+pub fn qr(
+    x: &CoreIrValue,
+    full_matrices: bool,
+) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
+    let shape = crate::_src::numpy::lax_numpy::host_shape(x)?;
+    let rank = shape.len();
+    if rank < 2 {
+        return Err(CoreIrError::Source(shape_error(format!(
+            "Input 0 to qr must have rank at least 2, but got shape={shape:?}"
+        ))));
+    }
+    let dtype = crate::_src::numpy::lax_numpy::value_dtype(x)?;
+    if !matches!(
+        dtype,
+        DType::Float32 | DType::Float64 | DType::Complex64 | DType::Complex128
+    ) {
+        return Err(CoreIrError::Source(type_error(format!(
+            "qr does not accept dtype {dtype:?}"
+        ))));
+    }
+    let m = shape[rank - 2];
+    let n = shape[rank - 1];
+    let batch_shape = &shape[..rank - 2];
+    if m == 0 || n == 0 {
+        let k = if full_matrices { m } else { m.min(n) };
+        let rows = crate::_src::lax::lax::iota(DType::Int32, &[m, k], 0)?;
+        let cols = crate::_src::lax::lax::iota(DType::Int32, &[m, k], 1)?;
+        let eye_mask = crate::_src::lax::lax::eq(&rows, &cols)?;
+        let eye = crate::_src::numpy::lax_numpy::astype(&eye_mask, dtype)?;
+        let mut q_shape = batch_shape.to_vec();
+        q_shape.push(m);
+        q_shape.push(k);
+        let q = if batch_shape.is_empty() {
+            eye
+        } else {
+            crate::_src::lax::lax::broadcast_in_dim(
+                &eye,
+                &q_shape,
+                &[rank - 2, rank - 1],
+            )?
+        };
+        let mut r_shape = batch_shape.to_vec();
+        r_shape.push(k);
+        r_shape.push(n);
+        let r = crate::_src::numpy::array_creation::zeros(&r_shape, dtype)?;
+        return Ok((q, r));
+    }
+    let (r_raw, taus) = geqrf(x)?;
+    let slice_last2 = |rows_end: usize, cols_end: usize| -> Result<CoreIrValue, CoreIrError> {
+        let mut limits = shape.clone();
+        limits[rank - 2] = rows_end;
+        limits[rank - 1] = cols_end;
+        crate::_src::lax::lax::slice(&r_raw, &vec![0usize; rank], &limits, None)
+    };
+    let q = if m < n {
+        let rr = slice_last2(m, m)?;
+        householder_product(&rr, &taus)?
+    } else if full_matrices {
+        let mut config: Vec<(isize, isize, isize)> = vec![(0, 0, 0); rank];
+        config[rank - 1] = (0, (m - n) as isize, 0);
+        let zero = crate::_src::numpy::array_creation::zeros(&[], dtype)?;
+        let padded = crate::_src::lax::lax::pad(&r_raw, &zero, &config)?;
+        householder_product(&padded, &taus)?
+    } else {
+        householder_product(&r_raw, &taus)?
+    };
+    let r = if m >= n && !full_matrices {
+        slice_last2(n, n)?
+    } else {
+        r_raw.clone()
+    };
+    let r_upper = crate::_src::numpy::lax_numpy::triu(&r, 0)?;
+    Ok((q, r_upper))
 }
 
 /// `lax.linalg.lu(x)` (`jax/_src/lax/linalg.py`): binds `lu_p`, returning

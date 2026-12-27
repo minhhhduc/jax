@@ -1170,6 +1170,17 @@ fn eval_lax_primitive(
             let outputs = crate::scipy::linalg::lu_host(&arrays[0])?;
             Ok(EvalOutput::Multiple(outputs.into_iter().map(as_value).collect()))
         }
+        "geqrf" => {
+            require_args(arrays, 1, name)?;
+            let outputs = crate::scipy::linalg::geqrf_host(&arrays[0])?;
+            Ok(EvalOutput::Multiple(outputs.into_iter().map(as_value).collect()))
+        }
+        "householder_product" => {
+            require_args(arrays, 2, name)?;
+            let output =
+                crate::scipy::linalg::householder_product_host(&arrays[0], &arrays[1])?;
+            single(output)
+        }
         "fft" => {
             require_args(arrays, 1, name)?;
             let fft_type = params

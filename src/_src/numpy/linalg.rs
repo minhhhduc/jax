@@ -931,62 +931,24 @@ pub fn cholesky(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
 
 
 pub fn qr(a: &CoreIrValue, mode: &str) -> Result<(Option<CoreIrValue>, CoreIrValue), CoreIrError> {
-    let a = &promote_inexact(a)?;
+    let promoted = promote_inexact(a)?;
     match mode {
-        "reduced" | "full" => scipy_linalg::qr(a, "economic", false),
-        "r" => scipy_linalg::qr(a, "r", false),
-        "complete" => scipy_linalg::qr(a, "full", false),
         "raw" => {
-            let array = host(a)?;
-            let shape = array.shape();
-            if shape.len() != 2 {
-                return Err(value_error("qr supports 2-dimensional inputs"));
+            let (r, taus) = crate::_src::lax::linalg::geqrf(&promoted)?;
+            let transposed = crate::_src::numpy::lax_numpy::matrix_transpose(&r)?;
+            Ok((Some(transposed), taus))
+        }
+        "reduced" | "full" | "r" => {
+            let (q, r) = crate::_src::lax::linalg::qr(&promoted, false)?;
+            if mode == "r" {
+                Ok((None, r))
+            } else {
+                Ok((Some(q), r))
             }
-            let (m, n) = (shape[0], shape[1]);
-            let k = m.min(n);
-            // Store Householder vectors and R in column-major layout (`[n, m]` row-major).
-            let mut data = float_values(array);
-            let mut tau = vec![0.0_f64; k];
-            for j in 0..k {
-                let mut norm_sq = 0.0_f64;
-                for i in j + 1..m {
-                    norm_sq += data[i * n + j] * data[i * n + j];
-                }
-                let alpha = data[j * n + j];
-                if norm_sq == 0.0 {
-                    tau[j] = 0.0;
-                } else {
-                    let norm_x = (alpha * alpha + norm_sq).sqrt();
-                    let beta = if alpha <= 0.0 { norm_x } else { -norm_x };
-                    tau[j] = (beta - alpha) / beta;
-                    let scale = 1.0 / (alpha - beta);
-                    data[j * n + j] = beta;
-                    for i in j + 1..m {
-                        data[i * n + j] *= scale;
-                    }
-                    for col in j + 1..n {
-                        let mut dot = data[j * n + col];
-                        for i in j + 1..m {
-                            dot += data[i * n + j] * data[i * n + col];
-                        }
-                        let factor = tau[j] * dot;
-                        data[j * n + col] -= factor;
-                        for i in j + 1..m {
-                            data[i * n + col] -= factor * data[i * n + j];
-                        }
-                    }
-                }
-            }
-            let mut h_t = Vec::with_capacity(n * m);
-            for col in 0..n {
-                for row in 0..m {
-                    h_t.push(data[row * n + col]);
-                }
-            }
-            Ok((
-                Some(build(&h_t, &[n, m], array.dtype())),
-                build(&tau, &[k], array.dtype()),
-            ))
+        }
+        "complete" => {
+            let (q, r) = crate::_src::lax::linalg::qr(&promoted, true)?;
+            Ok((Some(q), r))
         }
         other => Err(value_error(format!(
             "Unsupported QR decomposition mode '{other}'"

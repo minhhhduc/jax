@@ -799,6 +799,61 @@ fn fresh_ssa(next_ssa: &mut usize) -> String {
     name
 }
 
+/// CPU lowering for `geqrf_p`: `stablehlo.custom_call @lapack_<p>geqrf_ffi`.
+fn lower_geqrf_eqn(
+    invars: &[Atom],
+    outvars: &[Var],
+    env: &mut Vec<(Var, String)>,
+    body: &mut Vec<String>,
+    next_ssa: &mut usize,
+    platform: LoweringPlatform,
+) -> Result<(), CoreIrError> {
+    if invars.len() != 1 || outvars.len() != 2 {
+        return Err(value_error("geqrf expects one operand and two outputs"));
+    }
+    let (arg, aty) = resolve_atom(&invars[0], env, body, next_ssa)?;
+    let tau_ty = aval_to_ir_type(&outvars[1].aval())?;
+    let dtype = outvars[0]
+        .aval()
+        .comparison()
+        .map(|comparison| comparison.dtype)
+        .ok_or_else(|| value_error("geqrf output must be a shaped array"))?;
+    if platform != LoweringPlatform::Cpu
+        || !matches!(
+            dtype,
+            DType::Float32 | DType::Float64 | DType::Complex64 | DType::Complex128
+        )
+    {
+        return Err(not_implemented(
+            "mlir lowering: geqrf supports the CPU LAPACK custom call for float/complex dtypes only",
+        ));
+    }
+    let (dims, _elem) = parse_tensor_type(&aty)?;
+    let rank = dims.len();
+    if rank < 2 {
+        return Err(value_error("geqrf operand must have rank >= 2"));
+    }
+    let prefix = match dtype {
+        DType::Float32 => 's',
+        DType::Float64 => 'd',
+        DType::Complex64 => 'c',
+        _ => 'z',
+    };
+    let target = format!("lapack_{prefix}geqrf_ffi");
+    let batch_rank = rank - 2;
+    let call = fresh_ssa(next_ssa);
+    let line = format!(
+        "    {call}:2 = stablehlo.custom_call @{target}({arg}) {{backend_config = \"\", mhlo.backend_config = {{}}, mhlo.frontend_attributes = {{num_batch_dims = \"{batch_rank}\"}}, operand_layouts = [{}], output_operand_aliases = [#stablehlo.output_operand_alias<output_tuple_indices = [0], operand_index = 0, operand_tuple_indices = []>], result_layouts = [{}, {}]}} : ({aty}) -> ({aty}, {tau_ty})",
+        layout_attr_text(&column_major_matrix_layout(rank)),
+        layout_attr_text(&column_major_matrix_layout(rank)),
+        layout_attr_text(&row_major_layout(rank - 1)),
+    );
+    body.push(line);
+    env.push((outvars[0].clone(), format!("{call}#0")));
+    env.push((outvars[1].clone(), format!("{call}#1")));
+    Ok(())
+}
+
 /// CPU lowering for `lu_p` (`jax/_src/lax/linalg.py::_lu_cpu_gpu_lowering`):
 /// `stablehlo.custom_call @lapack_<p>getrf_ffi` for the packed factor + pivots + info,
 /// 0-based pivots, NaN masking on `info >= 0` failure, and `lu_pivots_to_permutation`
@@ -1105,6 +1160,9 @@ fn emit_eqn(
 
     if name == "lu" {
         return lower_lu_eqn(&invars, &outvars, env, body, next_ssa, platform);
+    }
+    if name == "geqrf" {
+        return lower_geqrf_eqn(&invars, &outvars, env, body, next_ssa, platform);
     }
 
     if matches!(name.as_str(), "sort" | "top_k") {
@@ -2040,6 +2098,46 @@ fn emit_eqn(
                     "    {out_name} = stablehlo.fft {arg}, type = {fft_type}, length = [{lengths}] : ({aty}) -> {out_ty}"
                 )
             }
+        }
+        "householder_product" => {
+            if invars.len() != 2 {
+                return Err(value_error("householder_product expects 2 operands"));
+            }
+            let (a, aty) = resolve_atom(&invars[0], env, body, next_ssa)?;
+            let (tau, tau_ty) = resolve_atom(&invars[1], env, body, next_ssa)?;
+            let dtype = outvars[0]
+                .aval()
+                .comparison()
+                .map(|comparison| comparison.dtype)
+                .ok_or_else(|| value_error("householder_product output must be a shaped array"))?;
+            if platform != LoweringPlatform::Cpu
+                || !matches!(
+                    dtype,
+                    DType::Float32 | DType::Float64 | DType::Complex64 | DType::Complex128
+                )
+            {
+                return Err(not_implemented(
+                    "mlir lowering: householder_product supports the CPU LAPACK custom call for float/complex dtypes only",
+                ));
+            }
+            let (dims, _elem) = parse_tensor_type(&aty)?;
+            let rank = dims.len();
+            if rank < 2 {
+                return Err(value_error("householder_product operand must have rank >= 2"));
+            }
+            let batch_rank = rank - 2;
+            let target = match dtype {
+                DType::Float32 => "lapack_sorgqr_ffi",
+                DType::Float64 => "lapack_dorgqr_ffi",
+                DType::Complex64 => "lapack_cungqr_ffi",
+                _ => "lapack_zungqr_ffi",
+            };
+            format!(
+                "    {out_name} = stablehlo.custom_call @{target}({a}, {tau}) {{backend_config = \"\", mhlo.backend_config = {{}}, mhlo.frontend_attributes = {{num_batch_dims = \"{batch_rank}\"}}, operand_layouts = [{}, {}], output_operand_aliases = [#stablehlo.output_operand_alias<output_tuple_indices = [], operand_index = 0, operand_tuple_indices = []>], result_layouts = [{}]}} : ({aty}, {tau_ty}) -> {out_ty}",
+                layout_attr_text(&column_major_matrix_layout(rank)),
+                layout_attr_text(&row_major_layout(rank - 1)),
+                layout_attr_text(&column_major_matrix_layout(rank)),
+            )
         }
         "cholesky" => {
             if invars.len() != 1 {

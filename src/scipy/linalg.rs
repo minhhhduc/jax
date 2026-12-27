@@ -399,6 +399,272 @@ pub(crate) fn lu_host(input: &HostArray) -> Result<Vec<HostArray>, CoreIrError> 
     ])
 }
 
+fn host_from_f64(values: Vec<f64>, shape: &[usize], dtype: DType) -> Result<HostArray, CoreIrError> {
+    use crate::_src::host_array::HostStorage;
+    let storage = match dtype {
+        DType::Float64 => HostStorage::F64(values),
+        DType::Float32 => HostStorage::F32(values.into_iter().map(|v| v as f32).collect()),
+        other => return Err(value_error(format!("unsupported host dtype {other:?}"))),
+    };
+    HostArray::from_storage(shape.to_vec(), storage).map_err(|e| value_error(e.to_string()))
+}
+
+fn host_from_complex(
+    values: Vec<num_complex::Complex64>,
+    shape: &[usize],
+    dtype: DType,
+) -> Result<HostArray, CoreIrError> {
+    use crate::_src::host_array::HostStorage;
+    let storage = if dtype == DType::Complex128 {
+        HostStorage::C128(values)
+    } else {
+        HostStorage::C64(
+            values
+                .into_iter()
+                .map(|z| num_complex::Complex32::new(z.re as f32, z.im as f32))
+                .collect(),
+        )
+    };
+    HostArray::from_storage(shape.to_vec(), storage).map_err(|e| value_error(e.to_string()))
+}
+
+/// Host `geqrf` factorization: returns `(packed_reflectors, taus)`.
+pub(crate) fn geqrf_host(input: &HostArray) -> Result<Vec<HostArray>, CoreIrError> {
+    let shape = input.shape().to_vec();
+    if shape.len() < 2 {
+        return Err(value_error(format!(
+            "Input 0 to geqrf must have rank at least 2, but got shape={shape:?}"
+        )));
+    }
+    let m = shape[shape.len() - 2];
+    let n = shape[shape.len() - 1];
+    let k = m.min(n);
+    let batch_shape = &shape[..shape.len() - 2];
+    let batch_count: usize = batch_shape.iter().product();
+    let mut tau_shape = batch_shape.to_vec();
+    tau_shape.push(k);
+    let dtype = input.dtype();
+    match dtype {
+        DType::Float32 | DType::Float64 => {
+            let mut data = float_data(input);
+            let mut taus = vec![0.0f64; batch_count * k];
+            for b in 0..batch_count {
+                let block = &mut data[b * m * n..(b + 1) * m * n];
+                let tau = &mut taus[b * k..(b + 1) * k];
+                for j in 0..k {
+                    if m - j <= 1 {
+                        tau[j] = 0.0;
+                        continue;
+                    }
+                    let mut norm2 = 0.0;
+                    for r in j..m {
+                        norm2 += block[r * n + j] * block[r * n + j];
+                    }
+                    let norm = norm2.sqrt();
+                    if norm == 0.0 {
+                        tau[j] = 0.0;
+                        continue;
+                    }
+                    let alpha = block[j * n + j];
+                    let beta = if alpha >= 0.0 { -norm } else { norm };
+                    let tau_j = (beta - alpha) / beta;
+                    tau[j] = tau_j;
+                    let denom = alpha - beta;
+                    let mut v = vec![0.0f64; m - j];
+                    v[0] = 1.0;
+                    for r in (j + 1)..m {
+                        v[r - j] = block[r * n + j] / denom;
+                    }
+                    block[j * n + j] = beta;
+                    for r in (j + 1)..m {
+                        block[r * n + j] = v[r - j];
+                    }
+                    if tau_j != 0.0 {
+                        for c in (j + 1)..n {
+                            let mut dot = 0.0;
+                            for r in j..m {
+                                dot += v[r - j] * block[r * n + c];
+                            }
+                            let scale = tau_j * dot;
+                            for r in j..m {
+                                block[r * n + c] -= scale * v[r - j];
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(vec![
+                host_from_f64(data, &shape, dtype)?,
+                host_from_f64(taus, &tau_shape, dtype)?,
+            ])
+        }
+        DType::Complex64 | DType::Complex128 => {
+            let mut data = complex_data(input);
+            let mut taus = vec![num_complex::Complex64::new(0.0, 0.0); batch_count * k];
+            for b in 0..batch_count {
+                let block = &mut data[b * m * n..(b + 1) * m * n];
+                let tau = &mut taus[b * k..(b + 1) * k];
+                for j in 0..k {
+                    if m - j <= 1 {
+                        tau[j] = num_complex::Complex64::new(0.0, 0.0);
+                        continue;
+                    }
+                    let mut norm2 = 0.0;
+                    for r in j..m {
+                        norm2 += block[r * n + j].norm_sqr();
+                    }
+                    let norm = norm2.sqrt();
+                    if norm == 0.0 {
+                        tau[j] = num_complex::Complex64::new(0.0, 0.0);
+                        continue;
+                    }
+                    let alpha = block[j * n + j];
+                    let phase = if alpha.norm() > 0.0 {
+                        alpha / alpha.norm()
+                    } else {
+                        num_complex::Complex64::new(1.0, 0.0)
+                    };
+                    let beta = -phase * norm;
+                    let tau_j = (beta - alpha) / beta;
+                    tau[j] = tau_j;
+                    let denom = alpha - beta;
+                    let mut v = vec![num_complex::Complex64::new(0.0, 0.0); m - j];
+                    v[0] = num_complex::Complex64::new(1.0, 0.0);
+                    for r in (j + 1)..m {
+                        v[r - j] = block[r * n + j] / denom;
+                    }
+                    block[j * n + j] = beta;
+                    for r in (j + 1)..m {
+                        block[r * n + j] = v[r - j];
+                    }
+                    if tau_j.norm() != 0.0 {
+                        for c in (j + 1)..n {
+                            let mut dot = num_complex::Complex64::new(0.0, 0.0);
+                            for r in j..m {
+                                dot += v[r - j].conj() * block[r * n + c];
+                            }
+                            let scale = tau_j * dot;
+                            for r in j..m {
+                                block[r * n + c] -= scale * v[r - j];
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(vec![
+                host_from_complex(data, &shape, dtype)?,
+                host_from_complex(taus, &tau_shape, dtype)?,
+            ])
+        }
+        other => Err(value_error(format!(
+            "geqrf host eval requires a float/complex matrix, got {other:?}"
+        ))),
+    }
+}
+
+/// Host `householder_product` (`orgqr`/`ungqr`): builds Q from packed reflectors.
+pub(crate) fn householder_product_host(
+    a: &HostArray,
+    taus: &HostArray,
+) -> Result<HostArray, CoreIrError> {
+    let shape = a.shape().to_vec();
+    if shape.len() < 2 {
+        return Err(value_error(format!(
+            "Input 0 to householder_product must have rank at least 2, but got shape={shape:?}"
+        )));
+    }
+    let m = shape[shape.len() - 2];
+    let n = shape[shape.len() - 1];
+    if m < n {
+        return Err(value_error(format!(
+            "The first argument to householder_product must have at least as many rows as columns, got shape {shape:?}"
+        )));
+    }
+    let tau_shape = taus.shape().to_vec();
+    let k = tau_shape.last().copied().unwrap_or(0);
+    if k > m.min(n) {
+        return Err(value_error(
+            "The second argument to householder_product must not have more rows than the minimum of the first argument's rows and columns.",
+        ));
+    }
+    let batch_shape = &shape[..shape.len() - 2];
+    let batch_count: usize = batch_shape.iter().product();
+    let dtype = a.dtype();
+    match dtype {
+        DType::Float32 | DType::Float64 => {
+            let source = float_data(a);
+            let tau_data = float_data(taus);
+            let mut out = vec![0.0f64; batch_count * m * n];
+            for b in 0..batch_count {
+                let src = &source[b * m * n..(b + 1) * m * n];
+                let tau = &tau_data[b * k..(b + 1) * k];
+                let q = &mut out[b * m * n..(b + 1) * m * n];
+                for r in 0..m {
+                    for c in 0..n {
+                        if r == c {
+                            q[r * n + c] = 1.0;
+                        }
+                    }
+                }
+                for j in (0..k).rev() {
+                    let mut v = vec![0.0f64; m - j];
+                    v[0] = 1.0;
+                    for r in (j + 1)..m {
+                        v[r - j] = src[r * n + j];
+                    }
+                    for c in 0..n {
+                        let mut dot = 0.0;
+                        for r in j..m {
+                            dot += v[r - j] * q[r * n + c];
+                        }
+                        let scale = tau[j] * dot;
+                        for r in j..m {
+                            q[r * n + c] -= scale * v[r - j];
+                        }
+                    }
+                }
+            }
+            host_from_f64(out, &shape, dtype)
+        }
+        DType::Complex64 | DType::Complex128 => {
+            let source = complex_data(a);
+            let tau_data = complex_data(taus);
+            let mut out = vec![num_complex::Complex64::new(0.0, 0.0); batch_count * m * n];
+            for b in 0..batch_count {
+                let src = &source[b * m * n..(b + 1) * m * n];
+                let tau = &tau_data[b * k..(b + 1) * k];
+                let q = &mut out[b * m * n..(b + 1) * m * n];
+                for r in 0..m {
+                    if r < n {
+                        q[r * n + r] = num_complex::Complex64::new(1.0, 0.0);
+                    }
+                }
+                for j in (0..k).rev() {
+                    let mut v = vec![num_complex::Complex64::new(0.0, 0.0); m - j];
+                    v[0] = num_complex::Complex64::new(1.0, 0.0);
+                    for r in (j + 1)..m {
+                        v[r - j] = src[r * n + j];
+                    }
+                    for c in 0..n {
+                        let mut dot = num_complex::Complex64::new(0.0, 0.0);
+                        for r in j..m {
+                            dot += v[r - j].conj() * q[r * n + c];
+                        }
+                        let scale = tau[j] * dot;
+                        for r in j..m {
+                            q[r * n + c] -= scale * v[r - j];
+                        }
+                    }
+                }
+            }
+            host_from_complex(out, &shape, dtype)
+        }
+        other => Err(value_error(format!(
+            "householder_product host eval requires a float/complex matrix, got {other:?}"
+        ))),
+    }
+}
+
 fn matrix_shape(array: &HostArray) -> Result<(Vec<usize>, usize, usize), CoreIrError> {
     let shape = array.shape().to_vec();
     if shape.len() < 2 {
@@ -1012,6 +1278,16 @@ fn qr_core(
     pivoting: bool,
 ) -> Result<(Option<CoreIrValue>, CoreIrValue), CoreIrError> {
     let mode = QrMode::parse(mode)?;
+    if !pivoting {
+        // Python `jax/_src/scipy/linalg.py::_qr` over `lax.linalg.qr`.
+        let promoted = crate::_src::numpy::linalg::promote_inexact(a)?;
+        let full = mode != QrMode::Economic;
+        let (q, r) = crate::_src::lax::linalg::qr(&promoted, full)?;
+        if mode == QrMode::R {
+            return Ok((None, r));
+        }
+        return Ok((Some(q), r));
+    }
     let matrix = host(a)?;
     let shape = matrix.shape().to_vec();
     if shape.len() != 2 {
@@ -1024,25 +1300,7 @@ fn qr_core(
     let full = mode == QrMode::Full;
     let r_rows = if full { m } else { k };
     let q_cols = if full { m } else { k };
-    if pivoting {
-        let fact = mat.col_piv_qr();
-        let r_values = if full {
-            linalg_adapter::mat_to_row_major(fact.R())
-        } else {
-            linalg_adapter::mat_to_row_major(fact.thin_R())
-        };
-        let r_array = build(r_values, &[r_rows, n], matrix.dtype());
-        if mode == QrMode::R {
-            return Ok((None, r_array));
-        }
-        let q_values = if full {
-            linalg_adapter::mat_to_row_major(fact.compute_Q().as_ref())
-        } else {
-            linalg_adapter::mat_to_row_major(fact.compute_thin_Q().as_ref())
-        };
-        return Ok((Some(build(q_values, &[m, q_cols], matrix.dtype())), r_array));
-    }
-    let fact = mat.qr();
+    let fact = mat.col_piv_qr();
     let r_values = if full {
         linalg_adapter::mat_to_row_major(fact.R())
     } else {
