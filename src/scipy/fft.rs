@@ -1,220 +1,338 @@
-//! Port of `jax/_src/scipy/fft.py`: the type-2 DCT family over host arrays.
+//! Port of `jax/_src/scipy/fft.py`: the type-2 DCT family.
 //!
-//! The source expresses `dct` through `jnp.fft.rfft`; here the same transform
-//! is evaluated with the direct cosine sum, which is exact up to floating
-//! point evaluation order. `norm` follows scipy: `None`/`"backward"` use the
-//! unnormalised pair and `"ortho"` the orthonormal pair.
+//! `dct`/`idct` compose the same primitives as the source — interleave/slice/rev, `lax.fft`
+//! (rfft/irfft), the `W4 = exp(-i*pi*k/N)` twiddle and the deinterleave — so the transform
+//! traces, compiles through StableHLO, and rounds like the Python path. Type 2 is the only
+//! type JAX implements, matching the source's `NotImplementedError`.
 
 use std::sync::Arc;
 
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
-use crate::_src::host_array::{HostArray, Num, nums_to_storage, storage_to_nums};
+use crate::_src::host_array::HostArray;
+use crate::_src::lax::eval::host_shape;
+use crate::_src::lax::fft::{fft as fft_prim, FftType};
+use crate::_src::lax::lax::{
+    complex, concatenate, cos_p, div_p, eq_p, iota, mul_p, neg_p, select, sin_p, slice, sqrt_p,
+    sub_p, transpose,
+};
+use crate::_src::numpy::lax_numpy::{
+    astype, binary, broadcast_to, canonicalize_axis, expand_dims, reshape, unary, value_dtype,
+};
+use crate::_src::numpy::ufuncs::{imag, real};
 use crate::numpy::NumpyOperand;
 
-
-fn host(array: &CoreIrValue) -> Result<&HostArray, CoreIrError> {
-    (&**array as &dyn std::any::Any)
-        .downcast_ref::<HostArray>()
-        .ok_or_else(|| value_error("expected a host array"))
+fn not_implemented_type() -> CoreIrError {
+    CoreIrError::Source(SourceError::new(
+        SourceErrorClass::NotImplementedError,
+        "Only DCT type 2 is implemented.",
+    ))
 }
 
-fn complex_parts(values: &[Num]) -> (Vec<f64>, Vec<f64>) {
-    let mut real = Vec::with_capacity(values.len());
-    let mut imag = Vec::with_capacity(values.len());
-    for value in values {
-        if let Num::C(re, im) = value {
-            real.push(*re);
-            imag.push(*im);
-        } else {
-            real.push(crate::_src::host_array::num_to_f64(*value));
-            imag.push(0.0);
-        }
+fn normalize_norm(name: &str, norm: Option<&str>) -> Result<&'static str, CoreIrError> {
+    match norm {
+        None | Some("backward") => Ok("backward"),
+        Some("ortho") => Ok("ortho"),
+        Some(other) => Err(value_error(format!(
+            "jax.scipy.fft.{name}: norm='{other}' is not implemented"
+        ))),
     }
-    (real, imag)
 }
 
-fn build(values: Vec<Num>, shape: &[usize], dtype: DType) -> CoreIrValue {
-    Arc::new(
-        HostArray::from_storage(shape.to_vec(), nums_to_storage(&values, dtype))
-            .expect("fft result shape matches the buffer"),
-    ) as CoreIrValue
-}
-
-fn float_dtype(input: DType) -> DType {
-    match input {
+fn real_dtype(dtype: DType) -> DType {
+    match dtype {
         DType::Float64 | DType::Complex128 => DType::Float64,
         _ => DType::Float32,
     }
 }
 
-/// Type-2 DCT / IDCT along a single lane using SIMD $O(N \log N)$ `rustfft`.
-fn dct_lane(values: &[f64], length: usize, norm: &str, transform: bool) -> Vec<f64> {
-    use num_complex::Complex64;
-    use rustfft::FftPlanner;
-
-    if length == 0 {
-        return Vec::new();
-    }
-    let mut output = vec![0.0; length];
-    let n_f = length as f64;
-    let half_angle = std::f64::consts::PI / (2.0 * n_f);
-    let mut planner = FftPlanner::<f64>::new();
-
-    if transform {
-        // Makhoul's O(N log N) DCT-II via N-point FFT of reordered even/odd indices.
-        let mut buf = vec![Complex64::new(0.0, 0.0); length];
-        for i in 0..length {
-            let src = if i < length.div_ceil(2) {
-                2 * i
-            } else {
-                2 * (length - i) - 1
-            };
-            let v = values.get(src).copied().unwrap_or(0.0);
-            buf[i] = Complex64::new(v, 0.0);
-        }
-        planner.plan_fft_forward(length).process(&mut buf);
-        for (k, slot) in output.iter_mut().enumerate() {
-            let theta = -half_angle * k as f64;
-            let twiddle = Complex64::new(theta.cos(), theta.sin());
-            let sum = (buf[k] * twiddle).re;
-            *slot = match norm {
-                "ortho" if k == 0 => sum / n_f.sqrt(),
-                "ortho" => sum * (2.0 / n_f).sqrt(),
-                _ => 2.0 * sum,
-            };
-        }
-    } else {
-        // Inverse DCT-II (DCT-III) via N-point inverse FFT of twiddled spectrum.
-        let mut buf = vec![Complex64::new(0.0, 0.0); length];
-        for k in 0..length {
-            let yk = values.get(k).copied().unwrap_or(0.0);
-            let scaled = match norm {
-                "ortho" if k == 0 => yk / n_f.sqrt(),
-                "ortho" => yk * (2.0 / n_f).sqrt(),
-                _ if k == 0 => yk / (2.0 * n_f),
-                _ => yk / n_f,
-            };
-            let theta = half_angle * k as f64;
-            buf[k] = Complex64::new(theta.cos(), theta.sin()) * scaled;
-        }
-        // Standard Makhoul scaling puts 0.5 factor on k=0 vs k>0 when using full IFFT:
-        // Wait: X_0 is real and sum_{k=1}^{N-1} is doubled by Hermitian symmetry.
-        // Using forward DFT on half-spectrum: re(buf[0] + sum_{k=1}^{N-1} buf[k] * exp(...)).
-        // Exact match with N-point inverse FFT (unscaled):
-        planner.plan_fft_inverse(length).process(&mut buf);
-        for i in 0..length {
-            let dst = if i < length.div_ceil(2) {
-                2 * i
-            } else {
-                2 * (length - i) - 1
-            };
-            output[dst] = buf[i].re;
-        }
-    }
-    output
+/// A constant array of `value` with `shape` (Python array literals such as `2`).
+fn constant(dtype: DType, value: f64, shape: &[usize]) -> Result<CoreIrValue, CoreIrError> {
+    let scalar: CoreIrValue = match real_dtype(dtype) {
+        DType::Float64 => Arc::new(HostArray::from_vec_f64(vec![value])) as CoreIrValue,
+        _ => Arc::new(HostArray::from_vec_f32(vec![value as f32])) as CoreIrValue,
+    };
+    broadcast_to(&astype(&scalar, real_dtype(dtype))?, shape)
 }
 
-fn transform_axis(
+/// A zero array of `shape` in `dtype`; `v - v` folds on any backend.
+fn zeros(shape: &[usize], dtype: DType) -> Result<CoreIrValue, CoreIrError> {
+    let values = iota(real_dtype(dtype), shape, 0)?;
+    binary(sub_p(), &values, &values)
+}
+
+fn unary_op(
+    primitive: &'static crate::_src::core::PrimitiveRef,
     x: &CoreIrValue,
-    axis: isize,
-    n: Option<usize>,
-    norm: &str,
-    inverse: bool,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let array = host(x)?;
-    let shape = array.shape().to_vec();
+    unary(primitive, x)
+}
+
+fn slice_axis(
+    x: &CoreIrValue,
+    axis: usize,
+    start: usize,
+    limit: usize,
+    stride: usize,
+) -> Result<CoreIrValue, CoreIrError> {
+    let shape = host_shape(x)?;
+    let mut starts = vec![0usize; shape.len()];
+    let mut limits = shape.clone();
+    let mut strides = vec![1usize; shape.len()];
+    starts[axis] = start;
+    limits[axis] = limit;
+    strides[axis] = stride;
+    slice(x, &starts, &limits, Some(&strides))
+}
+
+/// `lax.pad(x, 0, ...)` along one axis, expressed as a concatenation with zeros.
+fn pad_axis(
+    x: &CoreIrValue,
+    axis: usize,
+    low: usize,
+    high: usize,
+    dtype: DType,
+) -> Result<CoreIrValue, CoreIrError> {
+    if low == 0 && high == 0 {
+        return Ok(CoreIrValue::clone(x));
+    }
+    let shape = host_shape(x)?;
+    let mut parts: Vec<CoreIrValue> = Vec::new();
+    if low > 0 {
+        let mut padded = shape.clone();
+        padded[axis] = low;
+        parts.push(zeros(&padded, dtype)?);
+    }
+    parts.push(CoreIrValue::clone(x));
+    if high > 0 {
+        let mut padded = shape.clone();
+        padded[axis] = high;
+        parts.push(zeros(&padded, dtype)?);
+    }
+    concatenate(&parts, axis)
+}
+
+/// Resize along one axis: truncate (slice) or zero-pad to `length`, as `n`/`s` do upstream.
+fn resize_axis(x: &CoreIrValue, axis: usize, length: usize) -> Result<CoreIrValue, CoreIrError> {
+    let shape = host_shape(x)?;
+    match length.cmp(&shape[axis]) {
+        std::cmp::Ordering::Equal => Ok(CoreIrValue::clone(x)),
+        std::cmp::Ordering::Less => {
+            let mut limits = shape.clone();
+            limits[axis] = length;
+            let starts = vec![0usize; shape.len()];
+            slice(x, &starts, &limits, None)
+        }
+        std::cmp::Ordering::Greater => {
+            let extra = length - shape[axis];
+            let dtype = value_dtype(x)?;
+            pad_axis(x, axis, 0, extra, dtype)
+        }
+    }
+}
+
+/// Cast to the FFT dtype (`float32`/`float64`), as `to_inexact_dtype` plus rfft's narrowing.
+fn to_fft_dtype(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    astype(x, real_dtype(value_dtype(x)?))
+}
+
+/// `_dct_interleave`: `concat([x[..., ::2], rev(x[..., 1::2])], axis)`.
+fn dct_interleave(x: &CoreIrValue, axis: usize) -> Result<CoreIrValue, CoreIrError> {
+    let n = host_shape(x)?[axis];
+    let v0 = slice_axis(x, axis, 0, n, 2)?;
+    let v1 = slice_axis(x, axis, 1, n, 2)?;
+    let v1 = crate::_src::lax::lax::rev(&v1, &[axis])?;
+    concatenate(&[v0, v1], axis)
+}
+
+/// `_dct_deinterleave`: the inverse of [`dct_interleave`].
+fn dct_deinterleave(x: &CoreIrValue, axis: usize) -> Result<CoreIrValue, CoreIrError> {
+    let shape = host_shape(x)?;
+    let n = shape[axis];
+    let num_even = (n + 1) / 2;
+    let v0 = slice_axis(x, axis, 0, num_even, 1)?;
+    let v1 = slice_axis(x, axis, num_even, n, 1)?;
+    let v1 = crate::_src::lax::lax::rev(&v1, &[axis])?;
+    let v1 = if n % 2 == 1 {
+        let dtype = value_dtype(x)?;
+        pad_axis(&v1, axis, 0, 1, dtype)?
+    } else {
+        v1
+    };
+    let stacked = concatenate(
+        &[
+            expand_dims(&v0, axis as isize + 1)?,
+            expand_dims(&v1, axis as isize + 1)?,
+        ],
+        axis + 1,
+    )?;
+    let mut reshaped: Vec<isize> = shape.iter().map(|&d| d as isize).collect();
+    reshaped[axis] = (2 * num_even) as isize;
+    let stacked = reshape(&stacked, &reshaped)?;
+    slice_axis(&stacked, axis, 0, n, 1)
+}
+
+/// Run an FFT along `axis` by moving it to the trailing position (the primitive consumes the
+/// last `fft_lengths` dimensions) and moving the result back.
+fn fft_along_axis(
+    x: &CoreIrValue,
+    axis: usize,
+    fft_type: FftType,
+    length: usize,
+) -> Result<CoreIrValue, CoreIrError> {
+    let rank = host_shape(x)?.len();
+    let mut perm: Vec<usize> = (0..rank).filter(|&dim| dim != axis).collect();
+    perm.push(axis);
+    let mut inverse = vec![0usize; rank];
+    for (position, &dim) in perm.iter().enumerate() {
+        inverse[dim] = position;
+    }
+    let moved = transpose(x, &perm)?;
+    let transformed = fft_prim(&moved, fft_type, &[length])?;
+    transpose(&transformed, &inverse)
+}
+
+/// `_W4(N, k) = exp(-i*pi*k/N)` as `cos(theta) + i*sin(theta)`.
+fn w4(k: &CoreIrValue, n: usize, sign: f64) -> Result<CoreIrValue, CoreIrError> {
+    let shape = host_shape(k)?;
+    let dtype = value_dtype(k)?;
+    let theta = binary(
+        mul_p(),
+        &astype(k, real_dtype(dtype))?,
+        // `_W4(N, k) = exp(-.5j*pi*k/N)`
+        &constant(dtype, sign * std::f64::consts::PI / (2.0 * n as f64), &shape)?,
+    )?;
+    complex(
+        &unary_op(cos_p(), &theta)?,
+        &unary_op(sin_p(), &theta)?,
+    )
+}
+
+/// `_dct_ortho_norm`: divide by `sqrt(factor * N)` with `factor = [4, 2, 2, ...]`.
+fn dct_ortho_norm(out: &CoreIrValue, axis: usize) -> Result<CoreIrValue, CoreIrError> {
+    let shape = host_shape(out)?;
+    let length = shape[axis];
+    let dtype = value_dtype(out)?;
+    let mut factor_shape = vec![1usize; shape.len()];
+    factor_shape[axis] = length;
+    let is_first = binary(
+        eq_p(),
+        &iota(DType::Int32, &factor_shape, axis)?,
+        &zeros(&factor_shape, DType::Int32)?,
+    )?;
+    let factor = select(
+        &is_first,
+        &constant(dtype, 4.0, &factor_shape)?,
+        &constant(dtype, 2.0, &factor_shape)?,
+    )?;
+    let scale = unary_op(
+        sqrt_p(),
+        &binary(
+            mul_p(),
+            &factor,
+            &constant(dtype, length as f64, &factor_shape)?,
+        )?,
+    )?;
+    binary(div_p(), out, &scale)
+}
+
+fn dct_like(
+    x: &CoreIrValue,
+    n: Option<usize>,
+    axis: isize,
+    norm: &str,
+) -> Result<CoreIrValue, CoreIrError> {
+    let shape = host_shape(x)?;
     if shape.is_empty() {
         return Err(value_error("dct requires an array with at least one axis"));
     }
-    let rank = shape.len();
-    let axis = if axis < 0 {
-        (rank as isize + axis) as usize
-    } else {
-        axis as usize
+    let axis = canonicalize_axis(axis, shape.len())?;
+    let resized = match n {
+        Some(length) => resize_axis(x, axis, length)?,
+        None => CoreIrValue::clone(x),
     };
-    if axis >= rank {
-        return Err(value_error("axis is out of bounds"));
+    let x = to_fft_dtype(&resized)?;
+    let n_len = host_shape(&x)?[axis];
+    let v = dct_interleave(&x, axis)?;
+    let spectrum = fft_along_axis(&v, axis, FftType::RFFT, n_len)?;
+    let dtype = value_dtype(&spectrum)?;
+    let bins = n_len / 2 + 1;
+    let mut k_shape = vec![1usize; host_shape(&spectrum)?.len()];
+    k_shape[axis] = bins;
+    let k = iota(real_dtype(dtype), &k_shape, axis)?;
+    let twiddled = binary(mul_p(), &spectrum, &w4(&k, n_len, -1.0)?)?;
+    let tail = unary_op(neg_p(), &imag(&twiddled)?)?;
+    let tail = slice_axis(&tail, axis, 1, (n_len + 1) / 2, 1)?;
+    let tail = crate::_src::lax::lax::rev(&tail, &[axis])?;
+    let combined = concatenate(&[real(&twiddled)?, tail], axis)?;
+    let out = binary(
+        mul_p(),
+        &combined,
+        &constant(dtype, 2.0, &host_shape(&combined)?)?,
+    )?;
+    if norm == "ortho" {
+        dct_ortho_norm(&out, axis)
+    } else {
+        Ok(out)
     }
-    let length = n.unwrap_or(shape[axis]);
-    let mut resized = shape.clone();
-    resized[axis] = length;
-    let strides_in = crate::_src::host_array::row_major_strides(&shape);
-    let strides_out = crate::_src::host_array::row_major_strides(&resized);
-    let lanes: usize = shape.iter().product::<usize>() / shape[axis].max(1);
-    let (real_values, imag_values) = complex_parts(&storage_to_nums(array.storage()));
-    let mut real_out = vec![0.0; resized.iter().product::<usize>()];
-    let mut imag_out = vec![0.0; real_out.len()];
-    let kept_dims: Vec<usize> = (0..rank).filter(|&dim| dim != axis).collect();
-    let kept_shape: Vec<usize> = kept_dims.iter().map(|&dim| shape[dim]).collect();
-    let kept_strides = crate::_src::host_array::row_major_strides(&kept_shape);
-    for lane in 0..lanes {
-        let mut lane_real = vec![0.0; length];
-        let mut lane_imag = vec![0.0; length];
-        let mut base = 0usize;
-        let mut remainder = lane;
-        for (position, &dim) in kept_dims.iter().enumerate() {
-            let coordinate = remainder.checked_div(kept_strides[position]).unwrap_or(0);
-            remainder %= kept_strides[position].max(1);
-            base += coordinate * strides_in[dim];
-        }
-        for index in 0..shape[axis].min(length) {
-            lane_real[index] = real_values[base + index * strides_in[axis]];
-            lane_imag[index] = imag_values[base + index * strides_in[axis]];
-        }
-        let transformed_real = dct_lane(&lane_real, length, norm, !inverse);
-        let transformed_imag = dct_lane(&lane_imag, length, norm, !inverse);
-        let mut base = 0usize;
-        let mut remainder = lane;
-        for (position, &dim) in kept_dims.iter().enumerate() {
-            let coordinate = remainder.checked_div(kept_strides[position]).unwrap_or(0);
-            remainder %= kept_strides[position].max(1);
-            base += coordinate * strides_out[dim];
-        }
-        for index in 0..length {
-            real_out[base + index * strides_out[axis]] = transformed_real[index];
-            imag_out[base + index * strides_out[axis]] = transformed_imag[index];
-        }
-    }
-    let complex_input = matches!(array.dtype(), DType::Complex64 | DType::Complex128);
-    let dtype = if complex_input {
-        if float_dtype(array.dtype()) == DType::Float64 {
-            DType::Complex128
-        } else {
-            DType::Complex64
-        }
-    } else {
-        float_dtype(array.dtype())
-    };
-    let values: Vec<Num> = if complex_input {
-        real_out
-            .into_iter()
-            .zip(imag_out)
-            .map(|(re, im)| Num::C(re, im))
-            .collect()
-    } else {
-        real_out.into_iter().map(Num::F).collect()
-    };
-    Ok(build(values, &resized, dtype))
 }
 
-fn check_norm(name: &str, norm: &str) -> Result<(), CoreIrError> {
-    if !matches!(norm, "backward" | "ortho" | "none") {
-        return Err(value_error(format!(
-            "jax.scipy.fft.{name}: norm='{norm}' is not implemented"
-        )));
+fn idct_like(
+    x: &CoreIrValue,
+    n: Option<usize>,
+    axis: isize,
+    norm: &str,
+) -> Result<CoreIrValue, CoreIrError> {
+    let shape = host_shape(x)?;
+    if shape.is_empty() {
+        return Err(value_error("idct requires an array with at least one axis"));
     }
-    Ok(())
-}
-
-fn normalize_norm<'a>(name: &str, norm: Option<&'a str>) -> Result<&'a str, CoreIrError> {
-    match norm {
-        None => Ok("none"),
-        Some(value @ ("backward" | "ortho")) => Ok(value),
-        Some(other) => Err(value_error(format!(
-            "jax.scipy.fft.{name}: norm='{other}' is not implemented"
-        ))),
-    }
+    let axis = canonicalize_axis(axis, shape.len())?;
+    let resized = match n {
+        Some(length) => resize_axis(x, axis, length)?,
+        None => CoreIrValue::clone(x),
+    };
+    let x = to_fft_dtype(&resized)?;
+    let dtype = value_dtype(&x)?;
+    let n_len = host_shape(&x)?[axis];
+    let x = if norm == "ortho" {
+        let mut k_shape = vec![1usize; host_shape(&x)?.len()];
+        k_shape[axis] = n_len;
+        let is_first = binary(
+            eq_p(),
+            &iota(DType::Int32, &k_shape, axis)?,
+            &zeros(&k_shape, DType::Int32)?,
+        )?;
+        let scale = select(
+            &is_first,
+            &constant(dtype, (4.0 * n_len as f64).sqrt(), &k_shape)?,
+            &constant(dtype, (2.0 * n_len as f64).sqrt(), &k_shape)?,
+        )?;
+        binary(mul_p(), &x, &scale)?
+    } else {
+        x
+    };
+    let num_bins = n_len / 2 + 1;
+    let re = slice_axis(&x, axis, 0, num_bins, 1)?;
+    let im = slice_axis(&x, axis, (n_len + 1) / 2, n_len, 1)?;
+    let im = crate::_src::lax::lax::rev(&im, &[axis])?;
+    let im = pad_axis(&im, axis, 1, 0, dtype)?;
+    let mut k_shape = vec![1usize; host_shape(&re)?.len()];
+    k_shape[axis] = num_bins;
+    let k = iota(real_dtype(dtype), &k_shape, axis)?;
+    let twiddle = binary(
+        mul_p(),
+        &w4(&k, n_len, -1.0)?,
+        &constant(dtype, 0.5, &k_shape)?,
+    )?;
+    let twiddle = crate::_src::numpy::ufuncs::conj(&twiddle)?;
+    let spectrum = binary(
+        mul_p(),
+        &complex(&re, &unary_op(neg_p(), &im)?)?,
+        &twiddle,
+    )?;
+    let v = fft_along_axis(&spectrum, axis, FftType::IRFFT, n_len)?;
+    dct_deinterleave(&v, axis)
 }
 
 /// `jax.scipy.fft.dct` (type 2 only, as in the source).
@@ -225,10 +343,10 @@ pub fn dct<X: NumpyOperand + ?Sized>(
     axis: isize,
     norm: Option<&str>,
 ) -> X::Output {
-    X::finish(x.core_value().and_then(|v| dct_core(&v, type_, n, axis, norm)))
+    X::finish(x.core_value().and_then(|v| dct_checked(&v, type_, n, axis, norm)))
 }
 
-fn dct_core(
+fn dct_checked(
     x: &CoreIrValue,
     type_: i32,
     n: Option<usize>,
@@ -236,13 +354,16 @@ fn dct_core(
     norm: Option<&str>,
 ) -> Result<CoreIrValue, CoreIrError> {
     if type_ != 2 {
-        return Err(CoreIrError::Source(SourceError::new(
-            SourceErrorClass::NotImplementedError,
-            "Only DCT type 2 is implemented.",
-        )));
+        return Err(not_implemented_type());
     }
     let norm = normalize_norm("dct", norm)?;
-    transform_axis(x, axis, n, norm, false)
+    if matches!(value_dtype(x)?, DType::Complex64 | DType::Complex128) {
+        return complex(
+            &dct_like(&real(x)?, n, axis, norm)?,
+            &dct_like(&imag(x)?, n, axis, norm)?,
+        );
+    }
+    dct_like(x, n, axis, norm)
 }
 
 /// `jax.scipy.fft.idct` (type 2 only, as in the source).
@@ -253,10 +374,10 @@ pub fn idct<X: NumpyOperand + ?Sized>(
     axis: isize,
     norm: Option<&str>,
 ) -> X::Output {
-    X::finish(x.core_value().and_then(|v| idct_core(&v, type_, n, axis, norm)))
+    X::finish(x.core_value().and_then(|v| idct_checked(&v, type_, n, axis, norm)))
 }
 
-fn idct_core(
+fn idct_checked(
     x: &CoreIrValue,
     type_: i32,
     n: Option<usize>,
@@ -264,13 +385,16 @@ fn idct_core(
     norm: Option<&str>,
 ) -> Result<CoreIrValue, CoreIrError> {
     if type_ != 2 {
-        return Err(CoreIrError::Source(SourceError::new(
-            SourceErrorClass::NotImplementedError,
-            "Only DCT type 2 is implemented.",
-        )));
+        return Err(not_implemented_type());
     }
     let norm = normalize_norm("idct", norm)?;
-    transform_axis(x, axis, n, norm, true)
+    if matches!(value_dtype(x)?, DType::Complex64 | DType::Complex128) {
+        return complex(
+            &idct_like(&real(x)?, n, axis, norm)?,
+            &idct_like(&imag(x)?, n, axis, norm)?,
+        );
+    }
+    idct_like(x, n, axis, norm)
 }
 
 /// `jax.scipy.fft.dctn`: compose 1-D DCTs over `axes` (default all axes).
@@ -281,10 +405,10 @@ pub fn dctn<X: NumpyOperand + ?Sized>(
     axes: Option<&[isize]>,
     norm: Option<&str>,
 ) -> X::Output {
-    X::finish(x.core_value().and_then(|v| dctn_core(&v, type_, s, axes, norm)))
+    X::finish(x.core_value().and_then(|v| dctn_checked(&v, type_, s, axes, norm)))
 }
 
-fn dctn_core(
+fn dctn_checked(
     x: &CoreIrValue,
     type_: i32,
     s: Option<&[usize]>,
@@ -302,10 +426,10 @@ pub fn idctn<X: NumpyOperand + ?Sized>(
     axes: Option<&[isize]>,
     norm: Option<&str>,
 ) -> X::Output {
-    X::finish(x.core_value().and_then(|v| idctn_core(&v, type_, s, axes, norm)))
+    X::finish(x.core_value().and_then(|v| idctn_checked(&v, type_, s, axes, norm)))
 }
 
-fn idctn_core(
+fn idctn_checked(
     x: &CoreIrValue,
     type_: i32,
     s: Option<&[usize]>,
@@ -325,13 +449,9 @@ fn transform_nd(
     name: &str,
 ) -> Result<CoreIrValue, CoreIrError> {
     if type_ != 2 {
-        return Err(CoreIrError::Source(SourceError::new(
-            SourceErrorClass::NotImplementedError,
-            "Only DCT type 2 is implemented.",
-        )));
+        return Err(not_implemented_type());
     }
-    let array = host(x)?;
-    let rank = array.shape().len();
+    let rank = host_shape(x)?.len();
     if let Some(sizes) = s
         && sizes.len() > rank
     {
@@ -340,267 +460,51 @@ fn transform_nd(
             sizes.len()
         )));
     }
-    let axes: Vec<isize> = match axes {
-        None => (0..rank as isize).collect(),
-        Some(axes) => axes.to_vec(),
+    let axes: Vec<usize> = match (axes, s) {
+        (Some(axes), _) => axes
+            .iter()
+            .map(|&axis| canonicalize_axis(axis, rank))
+            .collect::<Result<_, _>>()?,
+        (None, Some(sizes)) => (rank - sizes.len()..rank).collect(),
+        (None, None) => (0..rank).collect(),
     };
-    if let Some(sizes) = s
-        && sizes.len() != axes.len()
-    {
-        return Err(value_error("s must have one length per transformed axis"));
-    }
     let norm = normalize_norm(name, norm)?;
-    let mut current = Arc::new(host(x)?.clone()) as CoreIrValue;
-    for (position, &axis) in axes.iter().enumerate() {
-        let length = s.map(|sizes| sizes[position]);
-        current = transform_axis(&current, axis, length, norm, inverse)?;
+    if matches!(value_dtype(x)?, DType::Complex64 | DType::Complex128) {
+        let axes_as_isize: Vec<isize> = axes.iter().map(|&axis| axis as isize).collect();
+        return complex(
+            &transform_nd(
+                &real(x)?,
+                type_,
+                s,
+                Some(&axes_as_isize),
+                Some(norm),
+                inverse,
+                name,
+            )?,
+            &transform_nd(
+                &imag(x)?,
+                type_,
+                s,
+                Some(&axes_as_isize),
+                Some(norm),
+                inverse,
+                name,
+            )?,
+        );
     }
-    Ok(current)
-}
-
-/// Type-2 DST / IDST along one lane, reduced to SIMD $O(N \log N)$ `dct_lane`
-/// via the sign-flip identity `DST-II(x)[k] = DCT-II((-1)^n x[n])[N - 1 - k]`.
-fn dst_lane(values: &[f64], length: usize, norm: &str, forward: bool) -> Vec<f64> {
-    if length == 0 {
-        return Vec::new();
-    }
-    if forward {
-        let flipped: Vec<f64> = (0..length)
-            .map(|n| {
-                let v = values.get(n).copied().unwrap_or(0.0);
-                if n % 2 == 0 { v } else { -v }
-            })
-            .collect();
-        let mut dct = dct_lane(&flipped, length, norm, true);
-        dct.reverse();
-        dct
-    } else {
-        let mut rev = vec![0.0; length];
-        for k in 0..length {
-            rev[length - 1 - k] = values.get(k).copied().unwrap_or(0.0);
-        }
-        let mut out = dct_lane(&rev, length, norm, false);
-        for (n, v) in out.iter_mut().enumerate() {
-            if n % 2 == 1 {
-                *v = -*v;
-            }
-        }
-        out
-    }
-}
-
-fn transform_dst_axis(
-    x: &CoreIrValue,
-    axis: isize,
-    n: Option<usize>,
-    norm: &str,
-    inverse: bool,
-) -> Result<CoreIrValue, CoreIrError> {
-    let array = host(x)?;
-    let shape = array.shape().to_vec();
-    if shape.is_empty() {
-        return Err(value_error("dst requires an array with at least one axis"));
-    }
-    let rank = shape.len();
-    let axis = if axis < 0 {
-        (rank as isize + axis) as usize
-    } else {
-        axis as usize
-    };
-    if axis >= rank {
-        return Err(value_error("axis is out of bounds"));
-    }
-    let length = n.unwrap_or(shape[axis]);
-    let mut resized = shape.clone();
-    resized[axis] = length;
-    let strides_in = crate::_src::host_array::row_major_strides(&shape);
-    let strides_out = crate::_src::host_array::row_major_strides(&resized);
-    let lanes: usize = shape.iter().product::<usize>() / shape[axis].max(1);
-    let (real_values, imag_values) = complex_parts(&storage_to_nums(array.storage()));
-    let mut real_out = vec![0.0; resized.iter().product::<usize>()];
-    let mut imag_out = vec![0.0; real_out.len()];
-    let kept_dims: Vec<usize> = (0..rank).filter(|&dim| dim != axis).collect();
-    let kept_shape: Vec<usize> = kept_dims.iter().map(|&dim| shape[dim]).collect();
-    let kept_strides = crate::_src::host_array::row_major_strides(&kept_shape);
-    for lane in 0..lanes {
-        let mut lane_real = vec![0.0; length];
-        let mut lane_imag = vec![0.0; length];
-        let mut base = 0usize;
-        let mut remainder = lane;
-        for (position, &dim) in kept_dims.iter().enumerate() {
-            let coordinate = remainder.checked_div(kept_strides[position]).unwrap_or(0);
-            remainder %= kept_strides[position].max(1);
-            base += coordinate * strides_in[dim];
-        }
-        for index in 0..shape[axis].min(length) {
-            lane_real[index] = real_values[base + index * strides_in[axis]];
-            lane_imag[index] = imag_values[base + index * strides_in[axis]];
-        }
-        let transformed_real = dst_lane(&lane_real, length, norm, !inverse);
-        let transformed_imag = dst_lane(&lane_imag, length, norm, !inverse);
-        let mut base = 0usize;
-        let mut remainder = lane;
-        for (position, &dim) in kept_dims.iter().enumerate() {
-            let coordinate = remainder.checked_div(kept_strides[position]).unwrap_or(0);
-            remainder %= kept_strides[position].max(1);
-            base += coordinate * strides_out[dim];
-        }
-        for index in 0..length {
-            real_out[base + index * strides_out[axis]] = transformed_real[index];
-            imag_out[base + index * strides_out[axis]] = transformed_imag[index];
+    // `s` resizes every transformed axis up front, exactly like the source's pad step.
+    let mut current = CoreIrValue::clone(x);
+    if let Some(sizes) = s {
+        for (axis, &length) in axes.iter().zip(sizes.iter()) {
+            current = resize_axis(&current, *axis, length)?;
         }
     }
-    let complex_input = matches!(array.dtype(), DType::Complex64 | DType::Complex128);
-    let dtype = if complex_input {
-        if float_dtype(array.dtype()) == DType::Float64 {
-            DType::Complex128
+    for &axis in &axes {
+        current = if inverse {
+            idct_like(&current, None, axis as isize, norm)?
         } else {
-            DType::Complex64
-        }
-    } else {
-        float_dtype(array.dtype())
-    };
-    let values: Vec<Num> = if complex_input {
-        real_out
-            .into_iter()
-            .zip(imag_out)
-            .map(|(re, im)| Num::C(re, im))
-            .collect()
-    } else {
-        real_out.into_iter().map(Num::F).collect()
-    };
-    Ok(build(values, &resized, dtype))
-}
-
-/// `jax.scipy.fft.dst` (type 2 only).
-pub fn dst<X: NumpyOperand + ?Sized>(
-    x: &X,
-    type_: i32,
-    n: Option<usize>,
-    axis: isize,
-    norm: Option<&str>,
-) -> X::Output {
-    X::finish(x.core_value().and_then(|v| dst_core(&v, type_, n, axis, norm)))
-}
-
-fn dst_core(
-    x: &CoreIrValue,
-    type_: i32,
-    n: Option<usize>,
-    axis: isize,
-    norm: Option<&str>,
-) -> Result<CoreIrValue, CoreIrError> {
-    if type_ != 2 {
-        return Err(CoreIrError::Source(SourceError::new(
-            SourceErrorClass::NotImplementedError,
-            format!("jax.scipy.fft.dst: type {type_} is not implemented"),
-        )));
-    }
-    let norm = norm.unwrap_or("none");
-    check_norm("dst", norm)?;
-    transform_dst_axis(x, axis, n, norm, false)
-}
-
-/// `jax.scipy.fft.idst` (type 2 only).
-pub fn idst<X: NumpyOperand + ?Sized>(
-    x: &X,
-    type_: i32,
-    n: Option<usize>,
-    axis: isize,
-    norm: Option<&str>,
-) -> X::Output {
-    X::finish(x.core_value().and_then(|v| idst_core(&v, type_, n, axis, norm)))
-}
-
-fn idst_core(
-    x: &CoreIrValue,
-    type_: i32,
-    n: Option<usize>,
-    axis: isize,
-    norm: Option<&str>,
-) -> Result<CoreIrValue, CoreIrError> {
-    if type_ != 2 {
-        return Err(CoreIrError::Source(SourceError::new(
-            SourceErrorClass::NotImplementedError,
-            format!("jax.scipy.fft.idst: type {type_} is not implemented"),
-        )));
-    }
-    let norm = norm.unwrap_or("none");
-    check_norm("idst", norm)?;
-    transform_dst_axis(x, axis, n, norm, true)
-}
-
-/// `jax.scipy.fft.dstn`: compose 1-D type-2 DSTs over `axes` (default all axes).
-pub fn dstn<X: NumpyOperand + ?Sized>(
-    x: &X,
-    type_: i32,
-    s: Option<&[usize]>,
-    axes: Option<&[isize]>,
-    norm: Option<&str>,
-) -> X::Output {
-    X::finish(x.core_value().and_then(|v| dstn_core(&v, type_, s, axes, norm)))
-}
-
-fn dstn_core(
-    x: &CoreIrValue,
-    type_: i32,
-    s: Option<&[usize]>,
-    axes: Option<&[isize]>,
-    norm: Option<&str>,
-) -> Result<CoreIrValue, CoreIrError> {
-    transform_dst_nd(x, type_, s, axes, norm, false)
-}
-
-/// `jax.scipy.fft.idstn`.
-pub fn idstn<X: NumpyOperand + ?Sized>(
-    x: &X,
-    type_: i32,
-    s: Option<&[usize]>,
-    axes: Option<&[isize]>,
-    norm: Option<&str>,
-) -> X::Output {
-    X::finish(x.core_value().and_then(|v| idstn_core(&v, type_, s, axes, norm)))
-}
-
-fn idstn_core(
-    x: &CoreIrValue,
-    type_: i32,
-    s: Option<&[usize]>,
-    axes: Option<&[isize]>,
-    norm: Option<&str>,
-) -> Result<CoreIrValue, CoreIrError> {
-    transform_dst_nd(x, type_, s, axes, norm, true)
-}
-
-fn transform_dst_nd(
-    x: &CoreIrValue,
-    type_: i32,
-    s: Option<&[usize]>,
-    axes: Option<&[isize]>,
-    norm: Option<&str>,
-    inverse: bool,
-) -> Result<CoreIrValue, CoreIrError> {
-    if type_ != 2 {
-        return Err(CoreIrError::Source(SourceError::new(
-            SourceErrorClass::NotImplementedError,
-            format!("jax.scipy.fft.dstn: type {type_} is not implemented"),
-        )));
-    }
-    let array = host(x)?;
-    let rank = array.shape().len();
-    let axes: Vec<isize> = match axes {
-        None => (0..rank as isize).collect(),
-        Some(axes) => axes.to_vec(),
-    };
-    if let Some(sizes) = s
-        && sizes.len() != axes.len()
-    {
-        return Err(value_error("s must have one length per transformed axis"));
-    }
-    let mut current = Arc::new(host(x)?.clone()) as CoreIrValue;
-    for (position, &axis) in axes.iter().enumerate() {
-        let length = s.map(|sizes| sizes[position]);
-        current = transform_dst_axis(&current, axis, length, norm.unwrap_or("none"), inverse)?;
+            dct_like(&current, None, axis as isize, norm)?
+        };
     }
     Ok(current)
 }

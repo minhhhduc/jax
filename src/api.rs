@@ -1564,13 +1564,8 @@ mod tests {
         let d = fft::dct(&v, 2, None, -1, Some("ortho"));
         let r = fft::idct(&d, 2, None, -1, Some("ortho"));
         assert_eq!(r.shape(), &[4]);
-        let ds = fft::dst(&v, 2, None, -1, Some("ortho"));
-        let rs = fft::idst(&ds, 2, None, -1, Some("ortho"));
-        assert_eq!(rs.shape(), &[4]);
-
         let m2 = jnp::array([[1.0_f32, 2.0], [3.0, 4.0]]);
         assert_eq!(fft::idctn(&fft::dctn(&m2, 2, None, None, Some("ortho")), 2, None, None, Some("ortho")).shape(), &[2, 2]);
-        assert_eq!(fft::idstn(&fft::dstn(&m2, 2, None, None, Some("ortho")), 2, None, None, Some("ortho")).shape(), &[2, 2]);
 
         let k = jnp::array([1.0_f32, 2.0]);
         assert_eq!(signal::convolve(&v, &k, "same").shape(), &[4]);
