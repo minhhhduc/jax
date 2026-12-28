@@ -22,7 +22,7 @@ use std::fmt;
 use num_bigint::BigInt;
 use num_complex::{Complex32, Complex64};
 
-use ndarray::{Array2, ArrayD, ArrayViewD, Axis, IxDyn, Slice, Zip};
+use ndarray::{Array2, ArrayD, ArrayViewD, Axis, IxDyn, Slice, SliceInfoElem, Zip};
 
 use super::core::CoreIrValue;
 use super::dtypes::DType;
@@ -3843,53 +3843,19 @@ impl NdArrayValue {
             .zip(pads.iter())
             .map(|(size, (before, after))| size + before + after)
             .collect();
-        let out_size: usize = out_shape.iter().product();
-        let mut values = vec![fill_values[0]; out_size];
-        let out_strides = row_major_strides(&out_shape);
-        let in_strides = row_major_strides(&self.shape);
-        let in_values = storage_to_nums(&self.storage);
-        #[allow(clippy::too_many_arguments)]
-        fn walk(
-            dim: usize,
-            in_shape: &[usize],
-            pads: &[(usize, usize)],
-            out_strides: &[usize],
-            in_strides: &[usize],
-            offset_inner: usize,
-            offset_out: usize,
-            in_values: &[Num],
-            out_values: &mut [Num],
-        ) {
-            if dim == in_shape.len() {
-                out_values[offset_out] = in_values[offset_inner];
-                return;
-            }
-            for index in 0..in_shape[dim] {
-                walk(
-                    dim + 1,
-                    in_shape,
-                    pads,
-                    out_strides,
-                    in_strides,
-                    offset_inner + index * in_strides[dim],
-                    offset_out + (pads[dim].0 + index) * out_strides[dim],
-                    in_values,
-                    out_values,
-                );
-            }
-        }
-        walk(
-            0,
-            &self.shape,
-            pads,
-            &out_strides,
-            &in_strides,
-            0,
-            0,
-            &in_values,
-            &mut values,
-        );
-        Self::from_parts(out_shape, nums_to_storage(&values, self.dtype()))
+        let mut out = ArrayD::from_elem(IxDyn(&out_shape), fill_values[0]);
+        let slices: Vec<SliceInfoElem> = self
+            .shape
+            .iter()
+            .zip(pads.iter())
+            .map(|(size, (before, _))| SliceInfoElem::Slice {
+                start: *before as isize,
+                end: Some((*before + *size) as isize),
+                step: 1,
+            })
+            .collect();
+        out.slice_mut(&slices[..]).assign(&self.as_ndarray());
+        Ok(Self::from_ndarray(out, self.dtype()))
     }
 
     /// Source basic slicing with `(start, stop)` ranges per dimension.
@@ -3957,26 +3923,18 @@ impl NdArrayValue {
                 )));
             }
         }
-        let mut values = storage_to_nums(&self.storage);
-        let update_values = storage_to_nums(update.storage());
-        let in_strides = row_major_strides(&self.shape);
-        let update_size = update.size();
-        for (flat, update_value) in update_values.iter().enumerate().take(update_size) {
-            let mut remainder = flat;
-            let mut offset = 0usize;
-            for dim in (0..self.ndim()).rev() {
-                let dim_size = update.shape()[dim];
-                let coordinate = if dim_size == 0 {
-                    0
-                } else {
-                    remainder % dim_size
-                };
-                remainder /= dim_size.max(1);
-                offset += (starts[dim] + coordinate) * in_strides[dim];
-            }
-            values[offset] = *update_value;
-        }
-        Self::from_parts(self.shape.clone(), nums_to_storage(&values, self.dtype()))
+        let mut out = self.as_ndarray();
+        let slices: Vec<SliceInfoElem> = starts
+            .iter()
+            .zip(update.shape().iter())
+            .map(|(start, size)| SliceInfoElem::Slice {
+                start: *start as isize,
+                end: Some((*start + *size) as isize),
+                step: 1,
+            })
+            .collect();
+        out.slice_mut(&slices[..]).assign(&update.as_ndarray());
+        Ok(Self::from_ndarray(out, self.dtype()))
     }
 
     /// Apply a scalar real function elementwise (`np.<ufunc>` reference math).
