@@ -426,6 +426,85 @@ pub fn eigh(
     Ok((outputs[0].clone(), outputs[1].clone()))
 }
 
+/// Source `eig_p`: general eigendecomposition returning eigenvalues and
+/// optional left/right eigenvectors.
+pub fn eig_p() -> &'static PrimitiveRef {
+    static EIG_P: LazyLock<PrimitiveRef> = LazyLock::new(|| {
+        let primitive = Primitive::new("eig");
+        primitive.set_multiple_results(true);
+        primitive.def_abstract_eval(Arc::new(
+            |args: &[CoreIrValue], params: &JaxprParams| {
+                if args.len() != 1 {
+                    return Err(CoreIrError::Source(type_error("eig expects exactly 1 operand")));
+                }
+                let aval = super::lax::value_as_aval(&args[0])?;
+                let comparison = aval.comparison().ok_or_else(|| {
+                    CoreIrError::Source(type_error("eig requires a shaped array"))
+                })?;
+                if !matches!(
+                    comparison.dtype,
+                    DType::Float32 | DType::Float64 | DType::Complex64 | DType::Complex128
+                ) {
+                    return Err(CoreIrError::Source(type_error(format!(
+                        "eig does not accept dtype {:?}",
+                        comparison.dtype
+                    ))));
+                }
+                let shape = &comparison.shape;
+                if shape.len() < 2 || shape[shape.len() - 2] != shape[shape.len() - 1] {
+                    return Err(CoreIrError::Source(shape_error(format!(
+                        "The input to eig must be a square matrix. Got shape {shape:?}."
+                    ))));
+                }
+                let compute_left =
+                    super::lax::param_bool(params, "compute_left_eigenvectors").map_err(CoreIrError::Source)?.unwrap_or(true);
+                let compute_right =
+                    super::lax::param_bool(params, "compute_right_eigenvectors").map_err(CoreIrError::Source)?.unwrap_or(true);
+                let complex_dtype = crate::_src::dtypes::to_complex_dtype(comparison.dtype);
+                let w_aval = AbstractValueRef::new(ShapedArray::new(
+                    shape[..shape.len() - 1].to_vec(),
+                    complex_dtype,
+                    false,
+                ));
+                let vec_aval = AbstractValueRef::new(ShapedArray::new(
+                    shape.clone(),
+                    complex_dtype,
+                    false,
+                ));
+                let mut outputs: Vec<CoreIrValue> = vec![Arc::new(w_aval) as CoreIrValue];
+                if compute_left {
+                    outputs.push(Arc::new(vec_aval.clone()) as CoreIrValue);
+                }
+                if compute_right {
+                    outputs.push(Arc::new(vec_aval) as CoreIrValue);
+                }
+                Ok(Arc::new(JaxprTuple::new(outputs)) as CoreIrValue)
+            },
+        ));
+        PrimitiveRef::new(primitive)
+    });
+    &EIG_P
+}
+
+/// `lax.linalg.eig(x, compute_left_eigenvectors, compute_right_eigenvectors)`.
+pub fn eig(
+    x: &CoreIrValue,
+    compute_left_eigenvectors: bool,
+    compute_right_eigenvectors: bool,
+) -> Result<Vec<CoreIrValue>, CoreIrError> {
+    let mut params = indexmap::IndexMap::new();
+    params.insert(
+        "compute_left_eigenvectors".to_owned(),
+        Arc::new(compute_left_eigenvectors) as CoreIrValue,
+    );
+    params.insert(
+        "compute_right_eigenvectors".to_owned(),
+        Arc::new(compute_right_eigenvectors) as CoreIrValue,
+    );
+    let params: JaxprParams = Arc::new(std::sync::RwLock::new(params));
+    crate::_src::numpy::lax_numpy::apply_multi(eig_p(), std::slice::from_ref(x), params)
+}
+
 /// Source `geqrf_p`: Householder QR factorization returning `(packed_reflectors, taus)`.
 pub fn geqrf_p() -> &'static PrimitiveRef {
     static GEQRF_P: LazyLock<PrimitiveRef> = LazyLock::new(|| {

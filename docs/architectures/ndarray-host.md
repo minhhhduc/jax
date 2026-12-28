@@ -24,6 +24,10 @@ preserved native components or their existing crates/FFI handlers; missing
 native lowering is an explicit provider/backend gap, not permission to add a
 host fallback or fast path.
 
+The Pallas HLO interpreter remains a reference interpreter over host values;
+its `eval_primitive_host` calls are not a public eager execution fallback and
+are outside the translated public-operation path.
+
 ## Coverage and constraints
 
 * Use `ndarray` arrays/views for supported numeric/bool/complex dtypes; reject

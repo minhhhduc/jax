@@ -394,6 +394,17 @@ pub fn fft(
     fft_type: FftType,
     fft_lengths: &[usize],
 ) -> Result<CoreIrValue, CoreIrError> {
+    let input_dtype = crate::_src::numpy::lax_numpy::value_dtype(x)?;
+    let target_dtype = if fft_type == FftType::RFFT {
+        crate::_src::dtypes::to_inexact_dtype(input_dtype)
+    } else {
+        crate::_src::dtypes::to_complex_dtype(input_dtype)
+    };
+    let x = if input_dtype == target_dtype {
+        Arc::clone(x)
+    } else {
+        crate::_src::numpy::lax_numpy::astype(x, target_dtype)?
+    };
     let params: JaxprParams = Arc::new(std::sync::RwLock::new(indexmap::IndexMap::new()));
     {
         let mut guard = params.write().expect("fft params lock poisoned");
@@ -408,7 +419,7 @@ pub fn fft(
     }
     // `apply` binds into an active trace, compiles through StableHLO on a device, and
     // otherwise runs the host kernel — one entry point for every operand kind.
-    crate::_src::numpy::lax_numpy::apply(fft_p(), std::slice::from_ref(x), params)
+    crate::_src::numpy::lax_numpy::apply(fft_p(), std::slice::from_ref(&x), params)
 }
 
 pub(crate) fn fft_host_eval(

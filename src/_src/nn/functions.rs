@@ -320,7 +320,13 @@ pub fn gelu(x: &CoreIrValue, approximate: bool) -> Result<CoreIrValue, SourceErr
 
 /// Stable `log_softmax` along the last axis (matching `jax/_src/nn/functions.py`).
 pub fn log_softmax(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
-    let x_max = jnp::max(x, Some(&[-1]), true).map_err(source_error)?;
+    let mut x_max = jnp::max(x, Some(&[-1]), true).map_err(source_error)?;
+    if value_dtype(x).map_err(source_error)? == DType::Uint64 {
+        // Python's `jnp.max(..., initial=-np.inf)` casts the initial value to
+        // uint64 as 2**63 under jit, so that value participates in the max.
+        let initial = scalar_of(DType::Uint64, 9223372036854775808.0)?;
+        x_max = jnp::maximum(&x_max, &initial).map_err(source_error)?;
+    }
     let x_max = crate::lax::stop_gradient(&x_max).map_err(source_error)?;
     let shifted = jnp::subtract(x, &x_max).map_err(source_error)?;
     let exp_shifted = jnp::exp(&shifted).map_err(source_error)?;

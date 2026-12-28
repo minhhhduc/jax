@@ -204,10 +204,30 @@ pub(super) fn lower(
                     fmt_dims(&lhs_contract),
                     fmt_dims(&rhs_contract)
                 ));
-                format!(
-                    "    {out_name} = stablehlo.dot_general {lhs}, {rhs}, {} : ({lty}, {rty}) -> {out_ty}",
-                    clauses.join(", ")
-                )
+                let precision = eqn
+                    .params()
+                    .read()
+                    .expect("params lock poisoned")
+                    .get("precision")
+                    .and_then(|value| value.downcast_ref::<String>())
+                    .cloned();
+                if let Some(precision) = precision {
+                    let dot_attr = format!(
+                        "#stablehlo.dot<lhs_batching_dimensions = [{}], rhs_batching_dimensions = [{}], lhs_contracting_dimensions = [{}], rhs_contracting_dimensions = [{}]>",
+                        fmt_dims(&lhs_batch),
+                        fmt_dims(&rhs_batch),
+                        fmt_dims(&lhs_contract),
+                        fmt_dims(&rhs_contract)
+                    );
+                    format!(
+                        "    {out_name} = \"stablehlo.dot_general\"({lhs}, {rhs}) {{dot_dimension_numbers = {dot_attr}, precision_config = [#stablehlo<precision {precision}>, #stablehlo<precision {precision}>]}} : ({lty}, {rty}) -> {out_ty}"
+                    )
+                } else {
+                    format!(
+                        "    {out_name} = stablehlo.dot_general {lhs}, {rhs}, {} : ({lty}, {rty}) -> {out_ty}",
+                        clauses.join(", ")
+                    )
+                }
             } else {
                 format!("    {out_name} = stablehlo.dot {lhs}, {rhs} : ({lty}, {rty}) -> {out_ty}")
             }

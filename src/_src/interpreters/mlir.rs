@@ -837,6 +837,9 @@ fn emit_eqn(
     if name == "eigh" {
         return lapack::lower_eigh_eqn(eqn, &invars, &outvars, env, body, next_ssa, platform);
     }
+    if name == "eig" {
+        return lapack::lower_eig_eqn(eqn, &invars, &outvars, env, body, next_ssa, platform);
+    }
     if name == "svd" {
         return lapack::lower_svd_eqn(eqn, &invars, &outvars, env, body, next_ssa, platform);
     }

@@ -270,6 +270,54 @@ fn solve_triangular_core(
     let pa = crate::_src::numpy::linalg::promote_inexact(a)?;
     let pb = crate::_src::numpy::linalg::promote_inexact(b)?;
     let (pa, pb) = crate::_src::numpy::lax_numpy::promote_binary_args(&pa, &pb)?;
+    let a_shape = crate::_src::numpy::lax_numpy::host_shape(&pa)?;
+    let b_shape = crate::_src::numpy::lax_numpy::host_shape(&pb)?;
+    if a_shape.len() < 2 {
+        return Err(value_error("Input a must be at least 2-dimensional"));
+    }
+    let n = a_shape[a_shape.len() - 1];
+    let a_batch = &a_shape[..a_shape.len() - 2];
+    let vector_rhs = b_shape.last() == Some(&n)
+        && (b_shape.len() == 1
+            || (b_shape.len() == a_shape.len() - 1 && &b_shape[..b_shape.len() - 1] == a_batch));
+    if vector_rhs {
+        let mut matrix_shape = b_shape.clone();
+        matrix_shape.push(1);
+        let mut b_matrix = crate::_src::numpy::lax_numpy::reshape(
+            &pb,
+            &matrix_shape.iter().map(|&d| d as isize).collect::<Vec<_>>(),
+        )?;
+        if b_shape.len() == 1 && !a_batch.is_empty() {
+            let mut target = a_batch.to_vec();
+            target.push(n);
+            target.push(1);
+            b_matrix = crate::_src::lax::lax::broadcast_in_dim(
+                &b_matrix,
+                &target,
+                &[a_batch.len(), a_batch.len() + 1],
+            )?;
+        }
+        let solution = crate::_src::lax::linalg::triangular_solve_full(
+            &pa,
+            &b_matrix,
+            true,
+            lower,
+            transposed,
+            false,
+            unit_diagonal,
+        )?;
+        let out_shape: Vec<isize> = if b_shape.len() == 1 {
+            a_batch
+                .iter()
+                .copied()
+                .chain(std::iter::once(n))
+                .map(|d| d as isize)
+                .collect()
+        } else {
+            b_shape.iter().map(|&d| d as isize).collect()
+        };
+        return crate::_src::numpy::lax_numpy::reshape(&solution, &out_shape);
+    }
     crate::_src::lax::linalg::triangular_solve_full(
         &pa,
         &pb,
@@ -590,7 +638,7 @@ pub(crate) fn expm_primitives(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrErro
     )?;
 
     let matmul = |x: &CoreIrValue, y: &CoreIrValue| -> Result<CoreIrValue, CoreIrError> {
-        crate::_src::numpy::tensor_contractions::matmul(x, y)
+        crate::_src::numpy::tensor_contractions::matmul_precise(x, y)
     };
     let mul_scalar = |x: &CoreIrValue, c: f64| -> Result<CoreIrValue, CoreIrError> {
         crate::_src::numpy::lax_numpy::binary(

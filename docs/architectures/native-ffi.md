@@ -142,13 +142,18 @@ buffers, compilation, or Python-free construction of a complete native backend.
 ## CPU LAPACK custom calls
 
 The CPU LAPACK primitives (`potrf`, `getrf`, `geqrf`, `orgqr`/`ungqr`, `geqp3`,
-`syevd`/`heevd`, `gesdd`, `trsm`, `gees`) lower to StableHLO
+`syevd`/`heevd`, `gesdd`, `trsm`, `gees`, `geev`) lower to StableHLO
 `custom_call @lapack_<p><routine>_ffi` in
 `src/_src/interpreters/mlir/lapack.rs`. `jaxlib/cpu/lapack_kernels.rs` registers
 the matching FFI handlers and calls the native LAPACK symbols supplied by the
 native library, matching the path Python JAX uses on CPU. Translated
 `jax.numpy.linalg` and `jax.scipy.linalg` code composes these primitives; it
 does not reimplement the factorizations or solvers on `ndarray_host` (R-29).
+
+Public eager operations require a real StableHLO/PJRT backend. On Windows hosts
+without the CPU PJRT plugin they return the explicit `requires a StableHLO/PJRT
+backend` error; Linux/WSL2 with `PJRT_CPU_PLUGIN_PATH` pointing at
+`pjrt_c_api_cpu_plugin.so` is the verified execution target (Q-04).
 
 ## Integrated client and device slice
 

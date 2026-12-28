@@ -56,11 +56,20 @@ pub const ORDERED: &[DTypeKind] = &[
     DTypeKind::RealFloating,
     DTypeKind::Bool,
 ];
+/// Source `_num | _bool` for `jnp` binary ufuncs that accept boolean values.
+pub const NUM_OR_BOOL: &[DTypeKind] = &[
+    DTypeKind::SignedInteger,
+    DTypeKind::UnsignedInteger,
+    DTypeKind::RealFloating,
+    DTypeKind::ComplexFloating,
+    DTypeKind::Bool,
+];
 /// Source `_float | _complex` (`standard_unop` input for `logistic`).
 pub const FLOAT_OR_COMPLEX: &[DTypeKind] =
     &[DTypeKind::RealFloating, DTypeKind::ComplexFloating];
 
 pub const BINARY_NUM: &[&[DTypeKind]] = &[NUM, NUM];
+pub const BINARY_NUM_OR_BOOL: &[&[DTypeKind]] = &[NUM_OR_BOOL, NUM_OR_BOOL];
 pub const BINARY_ANY: &[&[DTypeKind]] = &[ANY, ANY];
 pub const BINARY_ORDERED: &[&[DTypeKind]] = &[ORDERED, ORDERED];
 pub const BINARY_BOOL_OR_INT: &[&[DTypeKind]] = &[BOOL_OR_INT, BOOL_OR_INT];
@@ -152,7 +161,7 @@ macro_rules! make_getter {
     };
 }
 
-make_getter!(add_p, ADD_P, "add", BINARY_NUM, ResultKind::Input, true);
+make_getter!(add_p, ADD_P, "add", BINARY_NUM_OR_BOOL, ResultKind::Input, true);
 make_getter!(
     sub_p,
     SUB_P,
@@ -161,11 +170,11 @@ make_getter!(
     ResultKind::Input,
     true
 );
-make_getter!(mul_p, MUL_P, "mul", BINARY_NUM, ResultKind::Input, true);
+make_getter!(mul_p, MUL_P, "mul", BINARY_NUM_OR_BOOL, ResultKind::Input, true);
 make_getter!(rem_p, REM_P, "rem", BINARY_NUM, ResultKind::Input, true);
 make_getter!(div_p, DIV_P, "div", BINARY_NUM, ResultKind::Input, true);
-make_getter!(max_p, MAX_P, "max", BINARY_NUM, ResultKind::Input, true);
-make_getter!(min_p, MIN_P, "min", BINARY_NUM, ResultKind::Input, true);
+make_getter!(max_p, MAX_P, "max", BINARY_NUM_OR_BOOL, ResultKind::Input, true);
+make_getter!(min_p, MIN_P, "min", BINARY_NUM_OR_BOOL, ResultKind::Input, true);
 make_getter!(eq_p, EQ_P, "eq", BINARY_ANY, ResultKind::Bool, true);
 make_getter!(ne_p, NE_P, "ne", BINARY_ANY, ResultKind::Bool, true);
 make_getter!(ge_p, GE_P, "ge", BINARY_ORDERED, ResultKind::Bool, true);
@@ -248,9 +257,9 @@ make_getter!(log1p_p, LOG1P_P, "log1p", &[NUM], ResultKind::Input, true);
 make_getter!(log2_p, LOG2_P, "log2", &[NUM], ResultKind::Input, true);
 make_getter!(sqrt_p, SQRT_P, "sqrt", &[NUM], ResultKind::Input, true);
 make_getter!(cbrt_p, CBRT_P, "cbrt", &[NUM], ResultKind::Input, true);
-make_getter!(floor_p, FLOOR_P, "floor", &[NUM], ResultKind::Input, true);
-make_getter!(ceil_p, CEIL_P, "ceil", &[NUM], ResultKind::Input, true);
-make_getter!(round_p, ROUND_P, "round", &[NUM], ResultKind::Input, true);
+make_getter!(floor_p, FLOOR_P, "floor", &[NUM_OR_BOOL], ResultKind::Input, true);
+make_getter!(ceil_p, CEIL_P, "ceil", &[NUM_OR_BOOL], ResultKind::Input, true);
+make_getter!(round_p, ROUND_P, "round", &[NUM_OR_BOOL], ResultKind::Input, true);
 make_getter!(
     is_finite_p,
     IS_FINITE_P,

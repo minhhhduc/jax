@@ -6,6 +6,7 @@
 //! the bundled OpenBLAS), so CPU execution uses the same LAPACK implementation Python JAX uses.
 
 use crate::ffi_c_api::*;
+use num_complex::{Complex32, Complex64};
 use std::ffi::{CString, c_char, c_void};
 use std::sync::{LazyLock, OnceLock};
 
@@ -1323,6 +1324,535 @@ type GeesComplexFn = unsafe extern "C" fn(
     *mut i32,
 );
 
+//== Eigenvalue Decomposition (geev) ==//
+
+type SgeevFn = unsafe extern "C" fn(
+    *const c_char,
+    *const c_char,
+    *const i32,
+    *mut f32,
+    *const i32,
+    *mut f32,
+    *mut f32,
+    *mut f32,
+    *const i32,
+    *mut f32,
+    *const i32,
+    *mut f32,
+    *const i32,
+    *mut i32,
+);
+type DgeevFn = unsafe extern "C" fn(
+    *const c_char,
+    *const c_char,
+    *const i32,
+    *mut f64,
+    *const i32,
+    *mut f64,
+    *mut f64,
+    *mut f64,
+    *const i32,
+    *mut f64,
+    *const i32,
+    *mut f64,
+    *const i32,
+    *mut i32,
+);
+type CgeevFn = unsafe extern "C" fn(
+    *const c_char,
+    *const c_char,
+    *const i32,
+    *mut Complex32,
+    *const i32,
+    *mut Complex32,
+    *mut Complex32,
+    *const i32,
+    *mut Complex32,
+    *const i32,
+    *mut Complex32,
+    *const i32,
+    *mut f32,
+    *mut i32,
+);
+type ZgeevFn = unsafe extern "C" fn(
+    *const c_char,
+    *const c_char,
+    *const i32,
+    *mut Complex64,
+    *const i32,
+    *mut Complex64,
+    *mut Complex64,
+    *const i32,
+    *mut Complex64,
+    *const i32,
+    *mut Complex64,
+    *const i32,
+    *mut f64,
+    *mut i32,
+);
+
+unsafe fn zero_buffer(buffer: &XLA_FFI_Buffer, elem_size: usize) {
+    let numel = unsafe { buffer_numel(buffer) };
+    if numel > 0 && !buffer.data.is_null() {
+        unsafe { std::ptr::write_bytes(buffer.data as *mut u8, 0, numel * elem_size) };
+    }
+}
+
+unsafe fn unpack_real_eigenvectors_f32(
+    source: &[f32],
+    out: *mut u8,
+    n: usize,
+    wi: &[f32],
+) {
+    let out = out as *mut f32;
+    let mut column = 0usize;
+    while column < n {
+        if wi[column] == 0.0 {
+            for row in 0..n {
+                let base = (column * n + row) * 2;
+                unsafe {
+                    *out.add(base) = source[column * n + row];
+                    *out.add(base + 1) = 0.0;
+                }
+            }
+            column += 1;
+        } else if wi[column] > 0.0 && column + 1 < n {
+            for row in 0..n {
+                let re = source[column * n + row];
+                let im = source[(column + 1) * n + row];
+                let base = (column * n + row) * 2;
+                let conj = ((column + 1) * n + row) * 2;
+                unsafe {
+                    *out.add(base) = re;
+                    *out.add(base + 1) = im;
+                    *out.add(conj) = re;
+                    *out.add(conj + 1) = -im;
+                }
+            }
+            column += 2;
+        } else {
+            column += 1;
+        }
+    }
+}
+
+unsafe fn unpack_real_eigenvectors_f64(
+    source: &[f64],
+    out: *mut u8,
+    n: usize,
+    wi: &[f64],
+) {
+    let out = out as *mut f64;
+    let mut column = 0usize;
+    while column < n {
+        if wi[column] == 0.0 {
+            for row in 0..n {
+                let base = (column * n + row) * 2;
+                unsafe {
+                    *out.add(base) = source[column * n + row];
+                    *out.add(base + 1) = 0.0;
+                }
+            }
+            column += 1;
+        } else if wi[column] > 0.0 && column + 1 < n {
+            for row in 0..n {
+                let re = source[column * n + row];
+                let im = source[(column + 1) * n + row];
+                let base = (column * n + row) * 2;
+                let conj = ((column + 1) * n + row) * 2;
+                unsafe {
+                    *out.add(base) = re;
+                    *out.add(base + 1) = im;
+                    *out.add(conj) = re;
+                    *out.add(conj + 1) = -im;
+                }
+            }
+            column += 2;
+        } else {
+            column += 1;
+        }
+    }
+}
+
+unsafe fn eig_real_handler(
+    frame_ptr: *mut XLA_FFI_CallFrame,
+    prefix: &str,
+) -> FfiResult {
+    let frame = unsafe { &*frame_ptr };
+    let api = frame.api;
+    let Some(x) = (unsafe { arg_buffer(frame, 0) }) else {
+        return invalid_argument(api, "geev expects operand 0");
+    };
+    let Some(wr) = (unsafe { ret_buffer(frame, 0) }) else {
+        return invalid_argument(api, "geev expects result 0 (wr)");
+    };
+    let Some(wi) = (unsafe { ret_buffer(frame, 1) }) else {
+        return invalid_argument(api, "geev expects result 1 (wi)");
+    };
+    let Some(vl) = (unsafe { ret_buffer(frame, 2) }) else {
+        return invalid_argument(api, "geev expects result 2 (vl)");
+    };
+    let Some(vr) = (unsafe { ret_buffer(frame, 3) }) else {
+        return invalid_argument(api, "geev expects result 3 (vr)");
+    };
+    let Some(info) = (unsafe { ret_buffer(frame, 4) }) else {
+        return invalid_argument(api, "geev expects result 4 (info)");
+    };
+    let x = unsafe { &*x };
+    let wr_buf = unsafe { &*wr };
+    let wi_buf = unsafe { &*wi };
+    let vl_buf = unsafe { &*vl };
+    let vr_buf = unsafe { &*vr };
+    let info_buf = unsafe { &*info };
+    let dims = unsafe { buffer_dims(x) };
+    if dims.len() < 2 {
+        return invalid_argument(api, "geev expects a matrix operand");
+    }
+    let n = dims[dims.len() - 1];
+    if dims[dims.len() - 2] != n {
+        return invalid_argument(api, "geev expects a square matrix");
+    }
+    let batch: usize = dims[..dims.len() - 2].iter().product();
+    let compute_left = unsafe { attr_u8(frame, "compute_left", b'V') } == b'V';
+    let compute_right = unsafe { attr_u8(frame, "compute_right", b'V') } == b'V';
+    unsafe {
+        zero_buffer(vl_buf, 2 * if prefix == "s" { 4 } else { 8 });
+        zero_buffer(vr_buf, 2 * if prefix == "s" { 4 } else { 8 });
+        zero_buffer(info_buf, 4);
+    }
+    let Some(symbol) = lapack_symbol(&format!("{prefix}geev_")) else {
+        return unimplemented(api, "LAPACK geev is not available (set RUST_JAX_LAPACK_LIB)");
+    };
+    if n == 0 || batch == 0 {
+        return std::ptr::null_mut();
+    }
+    let n_i32 = n as i32;
+    let lda = n_i32;
+    let jobvl = if compute_left { b'V' } else { b'N' } as c_char;
+    let jobvr = if compute_right { b'V' } else { b'N' } as c_char;
+    let work_len = (6 * n + 2 * n * n).max(1);
+    let info_data = info_buf.data as *mut i32;
+    if prefix == "s" {
+        let routine: SgeevFn = unsafe { std::mem::transmute(symbol) };
+        let wr_data = wr_buf.data as *mut f32;
+        let wi_data = wi_buf.data as *mut f32;
+        for index in 0..batch {
+            let source = unsafe { (x.data as *const f32).add(index * n * n) };
+            let mut a_copy = vec![0.0f32; n * n];
+            unsafe { std::ptr::copy_nonoverlapping(source, a_copy.as_mut_ptr(), n * n) };
+            let mut wr_local = vec![0.0f32; n];
+            let mut wi_local = vec![0.0f32; n];
+            let mut work = vec![0.0f32; work_len];
+            let mut vl_work = vec![0.0f32; n * n];
+            let mut vr_work = vec![0.0f32; n * n];
+            let mut info_value: i32 = 0;
+            if a_copy.iter().all(|v| v.is_finite()) {
+                unsafe {
+                    routine(
+                        &jobvl,
+                        &jobvr,
+                        &n_i32,
+                        a_copy.as_mut_ptr(),
+                        &lda,
+                        wr_local.as_mut_ptr(),
+                        wi_local.as_mut_ptr(),
+                        vl_work.as_mut_ptr(),
+                        &lda,
+                        vr_work.as_mut_ptr(),
+                        &lda,
+                        work.as_mut_ptr(),
+                        &(work_len as i32),
+                        &mut info_value,
+                    );
+                }
+            } else {
+                info_value = -4;
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(wr_local.as_ptr(), wr_data.add(index * n), n);
+                std::ptr::copy_nonoverlapping(wi_local.as_ptr(), wi_data.add(index * n), n);
+                *info_data.add(index) = info_value;
+            }
+            if info_value == 0 {
+                if compute_left {
+                    unsafe {
+                        unpack_real_eigenvectors_f32(
+                            &vl_work,
+                            (vl_buf.data as *mut u8).add(index * n * n * 8),
+                            n,
+                            &wi_local,
+                        );
+                    }
+                }
+                if compute_right {
+                    unsafe {
+                        unpack_real_eigenvectors_f32(
+                            &vr_work,
+                            (vr_buf.data as *mut u8).add(index * n * n * 8),
+                            n,
+                            &wi_local,
+                        );
+                    }
+                }
+            }
+        }
+    } else {
+        let routine: DgeevFn = unsafe { std::mem::transmute(symbol) };
+        let wr_data = wr_buf.data as *mut f64;
+        let wi_data = wi_buf.data as *mut f64;
+        for index in 0..batch {
+            let source = unsafe { (x.data as *const f64).add(index * n * n) };
+            let mut a_copy = vec![0.0f64; n * n];
+            unsafe { std::ptr::copy_nonoverlapping(source, a_copy.as_mut_ptr(), n * n) };
+            let mut wr_local = vec![0.0f64; n];
+            let mut wi_local = vec![0.0f64; n];
+            let mut work = vec![0.0f64; work_len];
+            let mut vl_work = vec![0.0f64; n * n];
+            let mut vr_work = vec![0.0f64; n * n];
+            let mut info_value: i32 = 0;
+            if a_copy.iter().all(|v| v.is_finite()) {
+                unsafe {
+                    routine(
+                        &jobvl,
+                        &jobvr,
+                        &n_i32,
+                        a_copy.as_mut_ptr(),
+                        &lda,
+                        wr_local.as_mut_ptr(),
+                        wi_local.as_mut_ptr(),
+                        vl_work.as_mut_ptr(),
+                        &lda,
+                        vr_work.as_mut_ptr(),
+                        &lda,
+                        work.as_mut_ptr(),
+                        &(work_len as i32),
+                        &mut info_value,
+                    );
+                }
+            } else {
+                info_value = -4;
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(wr_local.as_ptr(), wr_data.add(index * n), n);
+                std::ptr::copy_nonoverlapping(wi_local.as_ptr(), wi_data.add(index * n), n);
+                *info_data.add(index) = info_value;
+            }
+            if info_value == 0 {
+                if compute_left {
+                    unsafe {
+                        unpack_real_eigenvectors_f64(
+                            &vl_work,
+                            (vl_buf.data as *mut u8).add(index * n * n * 16),
+                            n,
+                            &wi_local,
+                        );
+                    }
+                }
+                if compute_right {
+                    unsafe {
+                        unpack_real_eigenvectors_f64(
+                            &vr_work,
+                            (vr_buf.data as *mut u8).add(index * n * n * 16),
+                            n,
+                            &wi_local,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    std::ptr::null_mut()
+}
+
+unsafe fn eig_complex_handler(
+    frame_ptr: *mut XLA_FFI_CallFrame,
+    prefix: &str,
+) -> FfiResult {
+    let frame = unsafe { &*frame_ptr };
+    let api = frame.api;
+    let Some(x) = (unsafe { arg_buffer(frame, 0) }) else {
+        return invalid_argument(api, "geev expects operand 0");
+    };
+    let Some(w) = (unsafe { ret_buffer(frame, 0) }) else {
+        return invalid_argument(api, "geev expects result 0 (w)");
+    };
+    let Some(vl) = (unsafe { ret_buffer(frame, 1) }) else {
+        return invalid_argument(api, "geev expects result 1 (vl)");
+    };
+    let Some(vr) = (unsafe { ret_buffer(frame, 2) }) else {
+        return invalid_argument(api, "geev expects result 2 (vr)");
+    };
+    let Some(info) = (unsafe { ret_buffer(frame, 3) }) else {
+        return invalid_argument(api, "geev expects result 3 (info)");
+    };
+    let x = unsafe { &*x };
+    let w_buf = unsafe { &*w };
+    let vl_buf = unsafe { &*vl };
+    let vr_buf = unsafe { &*vr };
+    let info_buf = unsafe { &*info };
+    let dims = unsafe { buffer_dims(x) };
+    if dims.len() < 2 {
+        return invalid_argument(api, "geev expects a matrix operand");
+    }
+    let n = dims[dims.len() - 1];
+    if dims[dims.len() - 2] != n {
+        return invalid_argument(api, "geev expects a square matrix");
+    }
+    let batch: usize = dims[..dims.len() - 2].iter().product();
+    let compute_left = unsafe { attr_u8(frame, "compute_left", b'V') } == b'V';
+    let compute_right = unsafe { attr_u8(frame, "compute_right", b'V') } == b'V';
+    let elem = if prefix == "c" { 8 } else { 16 };
+    unsafe {
+        zero_buffer(w_buf, elem);
+        zero_buffer(vl_buf, elem);
+        zero_buffer(vr_buf, elem);
+        zero_buffer(info_buf, 4);
+    }
+    let Some(symbol) = lapack_symbol(&format!("{prefix}geev_")) else {
+        return unimplemented(api, "LAPACK geev is not available (set RUST_JAX_LAPACK_LIB)");
+    };
+    if n == 0 || batch == 0 {
+        return std::ptr::null_mut();
+    }
+    let n_i32 = n as i32;
+    let lda = n_i32;
+    let jobvl = if compute_left { b'V' } else { b'N' } as c_char;
+    let jobvr = if compute_right { b'V' } else { b'N' } as c_char;
+    let work_len = (2 * n + n * n).max(1);
+    let info_data = info_buf.data as *mut i32;
+    if prefix == "c" {
+        let routine: CgeevFn = unsafe { std::mem::transmute(symbol) };
+        let w_data = w_buf.data as *mut Complex32;
+        for index in 0..batch {
+            let source = unsafe { (x.data as *const Complex32).add(index * n * n) };
+            let mut a_copy = vec![Complex32::new(0.0, 0.0); n * n];
+            unsafe { std::ptr::copy_nonoverlapping(source, a_copy.as_mut_ptr(), n * n) };
+            let mut w_local = vec![Complex32::new(0.0, 0.0); n];
+            let mut work = vec![Complex32::new(0.0, 0.0); work_len];
+            let mut rwork = vec![0.0f32; 2 * n];
+            let mut vl_work = vec![Complex32::new(0.0, 0.0); n * n];
+            let mut vr_work = vec![Complex32::new(0.0, 0.0); n * n];
+            let mut info_value: i32 = 0;
+            if a_copy
+                .iter()
+                .all(|z| z.re.is_finite() && z.im.is_finite())
+            {
+                unsafe {
+                    routine(
+                        &jobvl,
+                        &jobvr,
+                        &n_i32,
+                        a_copy.as_mut_ptr(),
+                        &lda,
+                        w_local.as_mut_ptr(),
+                        vl_work.as_mut_ptr(),
+                        &lda,
+                        vr_work.as_mut_ptr(),
+                        &lda,
+                        work.as_mut_ptr(),
+                        &(work_len as i32),
+                        rwork.as_mut_ptr(),
+                        &mut info_value,
+                    );
+                }
+            } else {
+                info_value = -4;
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(w_local.as_ptr(), w_data.add(index * n), n);
+                *info_data.add(index) = info_value;
+                if info_value == 0 {
+                    if compute_left {
+                        std::ptr::copy_nonoverlapping(
+                            vl_work.as_ptr(),
+                            (vl_buf.data as *mut Complex32).add(index * n * n),
+                            n * n,
+                        );
+                    }
+                    if compute_right {
+                        std::ptr::copy_nonoverlapping(
+                            vr_work.as_ptr(),
+                            (vr_buf.data as *mut Complex32).add(index * n * n),
+                            n * n,
+                        );
+                    }
+                }
+            }
+        }
+    } else {
+        let routine: ZgeevFn = unsafe { std::mem::transmute(symbol) };
+        let w_data = w_buf.data as *mut Complex64;
+        for index in 0..batch {
+            let source = unsafe { (x.data as *const Complex64).add(index * n * n) };
+            let mut a_copy = vec![Complex64::new(0.0, 0.0); n * n];
+            unsafe { std::ptr::copy_nonoverlapping(source, a_copy.as_mut_ptr(), n * n) };
+            let mut w_local = vec![Complex64::new(0.0, 0.0); n];
+            let mut work = vec![Complex64::new(0.0, 0.0); work_len];
+            let mut rwork = vec![0.0f64; 2 * n];
+            let mut vl_work = vec![Complex64::new(0.0, 0.0); n * n];
+            let mut vr_work = vec![Complex64::new(0.0, 0.0); n * n];
+            let mut info_value: i32 = 0;
+            if a_copy
+                .iter()
+                .all(|z| z.re.is_finite() && z.im.is_finite())
+            {
+                unsafe {
+                    routine(
+                        &jobvl,
+                        &jobvr,
+                        &n_i32,
+                        a_copy.as_mut_ptr(),
+                        &lda,
+                        w_local.as_mut_ptr(),
+                        vl_work.as_mut_ptr(),
+                        &lda,
+                        vr_work.as_mut_ptr(),
+                        &lda,
+                        work.as_mut_ptr(),
+                        &(work_len as i32),
+                        rwork.as_mut_ptr(),
+                        &mut info_value,
+                    );
+                }
+            } else {
+                info_value = -4;
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(w_local.as_ptr(), w_data.add(index * n), n);
+                *info_data.add(index) = info_value;
+                if info_value == 0 {
+                    if compute_left {
+                        std::ptr::copy_nonoverlapping(
+                            vl_work.as_ptr(),
+                            (vl_buf.data as *mut Complex64).add(index * n * n),
+                            n * n,
+                        );
+                    }
+                    if compute_right {
+                        std::ptr::copy_nonoverlapping(
+                            vr_work.as_ptr(),
+                            (vr_buf.data as *mut Complex64).add(index * n * n),
+                            n * n,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    std::ptr::null_mut()
+}
+
+unsafe fn eig_handler(
+    frame_ptr: *mut XLA_FFI_CallFrame,
+    prefix: &str,
+) -> FfiResult {
+    if prefix == "s" || prefix == "d" {
+        unsafe { eig_real_handler(frame_ptr, prefix) }
+    } else {
+        unsafe { eig_complex_handler(frame_ptr, prefix) }
+    }
+}
+
 unsafe fn schur_handler(
     frame_ptr: *mut XLA_FFI_CallFrame,
     prefix: &str,
@@ -1749,6 +2279,28 @@ schur_handlers!(
     (lapack_zgees_ffi, "z", 16, true),
 );
 
+macro_rules! eig_handlers {
+    ($(($name:ident, $prefix:literal)),* $(,)?) => {
+        $(
+            unsafe extern "C" fn $name(
+                frame: *mut XLA_FFI_CallFrame,
+            ) -> *mut XLA_FFI_Error {
+                if unsafe { answer_metadata_query(&*frame) } {
+                    return std::ptr::null_mut();
+                }
+                unsafe { eig_handler(frame, $prefix) }
+            }
+        )*
+    };
+}
+
+eig_handlers!(
+    (lapack_sgeev_ffi, "s"),
+    (lapack_dgeev_ffi, "d"),
+    (lapack_cgeev_ffi, "c"),
+    (lapack_zgeev_ffi, "z"),
+);
+
 /// Implemented CPU LAPACK handlers, by custom-call target name.
 const HANDLERS: &[(&str, XLA_FFI_Handler)] = &[
     ("lapack_spotrf_ffi", lapack_spotrf_ffi),
@@ -1787,6 +2339,10 @@ const HANDLERS: &[(&str, XLA_FFI_Handler)] = &[
     ("lapack_dgees_ffi", lapack_dgees_ffi),
     ("lapack_cgees_ffi", lapack_cgees_ffi),
     ("lapack_zgees_ffi", lapack_zgees_ffi),
+    ("lapack_sgeev_ffi", lapack_sgeev_ffi),
+    ("lapack_dgeev_ffi", lapack_dgeev_ffi),
+    ("lapack_cgeev_ffi", lapack_cgeev_ffi),
+    ("lapack_zgeev_ffi", lapack_zgeev_ffi),
 ];
 
 // ---------------------------------------------------------------------------

@@ -16,6 +16,135 @@ use super::{
     LoweringPlatform,
 };
 
+/// CPU lowering for `eig_p`: `stablehlo.custom_call @lapack_<p>geev_ffi`.
+pub(super) fn lower_eig_eqn(
+    eqn: &JaxprEqn,
+    invars: &[Atom],
+    outvars: &[Var],
+    env: &mut Vec<(Var, String)>,
+    body: &mut Vec<String>,
+    next_ssa: &mut usize,
+    platform: LoweringPlatform,
+) -> Result<(), CoreIrError> {
+    if invars.len() != 1 {
+        return Err(value_error("eig expects 1 operand"));
+    }
+    let compute_left = extract_bool(eqn, "compute_left_eigenvectors", true)?;
+    let compute_right = extract_bool(eqn, "compute_right_eigenvectors", true)?;
+    let expected = 1 + usize::from(compute_left) + usize::from(compute_right);
+    if outvars.len() != expected {
+        return Err(value_error("eig output count does not match eigenvector options"));
+    }
+    let (arg, aty) = resolve_atom(&invars[0], env, body, next_ssa)?;
+    let (dims, elem) = parse_tensor_type(&aty)?;
+    if platform != LoweringPlatform::Cpu
+        || !matches!(elem.as_ref(), "f32" | "f64" | "complex<f32>" | "complex<f64>")
+    {
+        return Err(not_implemented(
+            "mlir lowering: eig supports the CPU LAPACK custom call for float/complex dtypes only",
+        ));
+    }
+    let rank = dims.len();
+    if rank < 2 {
+        return Err(value_error("eig operand must have rank >= 2"));
+    }
+    let shape: Vec<usize> = dims.iter().map(|&d| d.max(0) as usize).collect();
+    let n = shape[rank - 1];
+    if shape[rank - 2] != n {
+        return Err(value_error("eig operand must be square"));
+    }
+    let batch_rank = rank - 2;
+    let batch_big: Vec<BigInt> = shape[..batch_rank]
+        .iter()
+        .map(|&d| BigInt::from(d))
+        .collect();
+    let real = matches!(elem.as_ref(), "f32" | "f64");
+    let (prefix, real_dtype, complex_dtype) = match elem.as_ref() {
+        "f32" => ('s', DType::Float32, DType::Complex64),
+        "f64" => ('d', DType::Float64, DType::Complex128),
+        "complex<f32>" => ('c', DType::Float32, DType::Complex64),
+        _ => ('z', DType::Float64, DType::Complex128),
+    };
+    let target = format!("lapack_{prefix}geev_ffi");
+    let mut w_shape: Vec<BigInt> = batch_big.clone();
+    w_shape.push(BigInt::from(n));
+    let real_w_ty = aval_to_ir_type(&AbstractValueRef::new(ShapedArray::new(
+        w_shape.clone(),
+        real_dtype,
+        false,
+    )))?;
+    let shape_big: Vec<BigInt> = shape.iter().map(|&d| BigInt::from(d)).collect();
+    let complex_w_ty = aval_to_ir_type(&AbstractValueRef::new(ShapedArray::new(
+        w_shape,
+        complex_dtype,
+        false,
+    )))?;
+    let vec_ty = aval_to_ir_type(&AbstractValueRef::new(ShapedArray::new(
+        shape_big,
+        complex_dtype,
+        false,
+    )))?;
+    let info_ty = aval_to_ir_type(&AbstractValueRef::new(ShapedArray::new(
+        batch_big,
+        DType::Int32,
+        false,
+    )))?;
+    let col = layout_attr_text(&column_major_matrix_layout(rank));
+    let row_w = layout_attr_text(&row_major_layout(rank - 1));
+    let row_info = layout_attr_text(&row_major_layout(batch_rank));
+    let (result_count, result_types, result_layouts) = if real {
+        (
+            5,
+            format!("{real_w_ty}, {real_w_ty}, {vec_ty}, {vec_ty}, {info_ty}"),
+            format!("{row_w}, {row_w}, {col}, {col}, {row_info}"),
+        )
+    } else {
+        (
+            4,
+            format!("{complex_w_ty}, {vec_ty}, {vec_ty}, {info_ty}"),
+            format!("{row_w}, {col}, {col}, {row_info}"),
+        )
+    };
+    let left_attr: u8 = if compute_left { b'V' } else { b'N' };
+    let right_attr: u8 = if compute_right { b'V' } else { b'N' };
+    let call = fresh_ssa(next_ssa);
+    body.push(format!(
+        "    {call}:{result_count} = stablehlo.custom_call @{target}({arg}) {{backend_config = \"\", mhlo.backend_config = {{compute_left = {left_attr} : ui8, compute_right = {right_attr} : ui8}}, mhlo.frontend_attributes = {{num_batch_dims = \"{batch_rank}\"}}, operand_layouts = [{col}], result_layouts = [{result_layouts}]}} : ({aty}) -> ({result_types})"
+    ));
+    let mut out_names: Vec<String> = Vec::new();
+    let w_name = if real {
+        let wr = format!("{call}#0");
+        let wi = format!("{call}#1");
+        let name = fresh_ssa(next_ssa);
+        body.push(format!(
+            "    {name} = stablehlo.complex {wr}, {wi} : ({real_w_ty}, {real_w_ty}) -> {complex_w_ty}"
+        ));
+        name
+    } else {
+        format!("{call}#0")
+    };
+    out_names.push(w_name);
+    if real {
+        if compute_left {
+            out_names.push(format!("{call}#2"));
+        }
+        if compute_right {
+            out_names.push(format!("{call}#3"));
+        }
+    } else {
+        if compute_left {
+            out_names.push(format!("{call}#1"));
+        }
+        if compute_right {
+            out_names.push(format!("{call}#2"));
+        }
+    }
+    for (var, name) in outvars.iter().cloned().zip(out_names) {
+        env.push((var, name));
+    }
+    Ok(())
+}
+
 /// CPU lowering for `schur_p`: `stablehlo.custom_call @lapack_<p>gees_ffi`.
 pub(super) fn lower_schur_eqn(
     eqn: &JaxprEqn,

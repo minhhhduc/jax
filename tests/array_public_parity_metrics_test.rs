@@ -653,11 +653,16 @@ fn call_scalar(op: &str, a: &[Array], params: &Value) -> Result<Array, String> {
             None,
         ),
         "lax_select" => jl::select(&a[0], &a[1], &a[2]),
-        "lax_clamp" => jl::clamp(
-            &jnp::scalar_f64(p_f64(params, "min")),
-            &a[0],
-            &jnp::scalar_f64(p_f64(params, "max")),
-        ),
+        "lax_clamp" => {
+            let lo = p_f64(params, "min");
+            let hi = p_f64(params, "max");
+            let (minimum, maximum) = if a[0].dtype() == DType::Float32 {
+                (jnp::scalar_f32(lo as f32), jnp::scalar_f32(hi as f32))
+            } else {
+                (jnp::scalar_f64(lo), jnp::scalar_f64(hi))
+            };
+            jl::clamp(&minimum, &a[0], &maximum)
+        }
         "lax_pad" => {
             let cfg: Vec<(isize, isize, isize)> = params["config"]
                 .as_array()

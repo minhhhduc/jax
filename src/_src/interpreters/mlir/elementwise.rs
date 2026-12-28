@@ -37,6 +37,37 @@ pub(super) fn lower(
             let (lhs, lty) = resolve_atom(&invars[0], env, body, next_ssa)?;
             let (rhs, rty) = resolve_atom(&invars[1], env, body, next_ssa)?;
             let (lhs, rhs, lty) = multi_broadcast_in_dim(lhs, lty, rhs, rty, body, next_ssa)?;
+            let (_, elem_ty) = parse_tensor_type(&lty)?;
+            if elem_ty == "i1" {
+                let op = match name.as_str() {
+                    "add" | "max" => "or",
+                    "mul" | "min" => "and",
+                    _ => "",
+                };
+                if !op.is_empty() {
+                    return Ok(Some(format!(
+                        "    {out_name} = stablehlo.{op} {lhs}, {rhs} : {lty}"
+                    )));
+                }
+            }
+            if name == "pow"
+                && matches!(
+                    elem_ty,
+                    "i8" | "i16" | "i32" | "i64" | "ui8" | "ui16" | "ui32" | "ui64"
+                )
+            {
+                let mask = fresh_ssa(next_ssa);
+                body.push(format!(
+                    "    {mask} = stablehlo.constant dense<63> : {lty}"
+                ));
+                let masked = fresh_ssa(next_ssa);
+                body.push(format!(
+                    "    {masked} = stablehlo.and {rhs}, {mask} : {lty}"
+                ));
+                return Ok(Some(format!(
+                    "    {out_name} = stablehlo.power {lhs}, {masked} : {lty}"
+                )));
+            }
             let op = match name.as_str() {
                 "mul" => "multiply",
                 "sub" | "subtract" => "subtract",
@@ -105,14 +136,18 @@ pub(super) fn lower(
             }
             let (arg, aty) = resolve_atom(&invars[0], env, body, next_ssa)?;
             let (shape, elem_ty) = parse_tensor_type(&aty)?;
-            let floating = matches!(elem_ty, "f16" | "bf16" | "f32" | "f64");
-            let zero_lit = if floating { "0.0" } else { "0" };
             let scalar_ty = format!("tensor<{elem_ty}>");
-            let zero_name = format!("%v{}", *next_ssa);
-            *next_ssa += 1;
-            body.push(format!(
-                "    {zero_name} = stablehlo.constant dense<{zero_lit}> : {scalar_ty}"
-            ));
+            let zero_name = if elem_ty.starts_with("complex") {
+                emit_complex_scalar(body, next_ssa, &elem_ty, "0.0", "0.0")
+            } else {
+                let floating = matches!(elem_ty, "f16" | "bf16" | "f32" | "f64");
+                let zero_lit = if floating { "0.0" } else { "0" };
+                let name = fresh_ssa(next_ssa);
+                body.push(format!(
+                    "    {name} = stablehlo.constant dense<{zero_lit}> : {scalar_ty}"
+                ));
+                name
+            };
             let (zero_bcast, _) =
                 emit_broadcast_if_needed(zero_name, &scalar_ty, &shape, body, next_ssa)?;
             format!("    {out_name} = stablehlo.maximum {arg}, {zero_bcast} : {aty}")
@@ -124,11 +159,15 @@ pub(super) fn lower(
             let (arg, aty) = resolve_atom(&invars[0], env, body, next_ssa)?;
             let (shape, elem_ty) = parse_tensor_type(&aty)?;
             let scalar_ty = format!("tensor<{elem_ty}>");
-            let one_name = format!("%v{}", *next_ssa);
-            *next_ssa += 1;
-            body.push(format!(
-                "    {one_name} = stablehlo.constant dense<1.0> : {scalar_ty}"
-            ));
+            let one_name = if elem_ty.starts_with("complex") {
+                emit_complex_scalar(body, next_ssa, &elem_ty, "1.0", "0.0")
+            } else {
+                let name = fresh_ssa(next_ssa);
+                body.push(format!(
+                    "    {name} = stablehlo.constant dense<1.0> : {scalar_ty}"
+                ));
+                name
+            };
             let (one_bcast, _) =
                 emit_broadcast_if_needed(one_name, &scalar_ty, &shape, body, next_ssa)?;
             format!("    {out_name} = stablehlo.divide {one_bcast}, {arg} : {aty}")
@@ -165,6 +204,41 @@ pub(super) fn lower(
                 return Err(value_error(format!("{name} expects 1 operand")));
             }
             let (arg, aty) = resolve_atom(&invars[0], env, body, next_ssa)?;
+            let (shape, elem_ty) = parse_tensor_type(&aty)?;
+            let floating_elem = matches!(elem_ty, "f16" | "bf16" | "f32" | "f64");
+            if matches!(name.as_str(), "ceil" | "floor") && !floating_elem {
+                return Ok(Some(format!(
+                    "    {out_name} = stablehlo.convert {arg} : ({aty}) -> {out_ty}"
+                )));
+            }
+            if name == "abs" && (elem_ty == "i1" || elem_ty.starts_with("ui")) {
+                return Ok(Some(format!(
+                    "    {out_name} = stablehlo.convert {arg} : ({aty}) -> {out_ty}"
+                )));
+            }
+            if name == "sign" && elem_ty.starts_with("ui") {
+                let scalar_ty = format!("tensor<{elem_ty}>");
+                let zero_name = fresh_ssa(next_ssa);
+                body.push(format!(
+                    "    {zero_name} = stablehlo.constant dense<0> : {scalar_ty}"
+                ));
+                let (zero_bcast, _) =
+                    emit_broadcast_if_needed(zero_name, &scalar_ty, &shape, body, next_ssa)?;
+                let one_name = fresh_ssa(next_ssa);
+                body.push(format!(
+                    "    {one_name} = stablehlo.constant dense<1> : {scalar_ty}"
+                ));
+                let (one_bcast, _) =
+                    emit_broadcast_if_needed(one_name, &scalar_ty, &shape, body, next_ssa)?;
+                let pred_ty = out_ty.replacen(elem_ty, "i1", 1);
+                let cmp_name = fresh_ssa(next_ssa);
+                body.push(format!(
+                    "    {cmp_name} = stablehlo.compare NE, {arg}, {zero_bcast}, UNSIGNED : ({aty}, {aty}) -> {pred_ty}"
+                ));
+                return Ok(Some(format!(
+                    "    {out_name} = stablehlo.select {cmp_name}, {one_bcast}, {zero_bcast} : {pred_ty}, {out_ty}"
+                )));
+            }
             let complex_abs_line = if name == "abs" {
                 let (shape, elem) = parse_tensor_type(&aty)?;
                 if elem.starts_with("complex") {
@@ -225,16 +299,24 @@ pub(super) fn lower(
                 return Err(value_error("integer_pow expects 1 operand"));
             }
             let (arg, aty) = resolve_atom(&invars[0], env, body, next_ssa)?;
-            let (_, elem) = parse_tensor_type(&aty)?;
+            let (shape, elem) = parse_tensor_type(&aty)?;
             let floating = matches!(elem, "f16" | "bf16" | "f32" | "f64");
             let power = extract_int(eqn, "y")?;
             if power == 0 {
-                let one = if floating { "1.0" } else { "1" };
-                format!("    {out_name} = stablehlo.constant dense<{one}> : {aty}")
+                if elem.starts_with("complex") {
+                    let scalar = emit_complex_scalar(body, next_ssa, &elem, "1.0", "0.0");
+                    let scalar_ty = format!("tensor<{elem}>");
+                    let (broadcast, _) =
+                        emit_broadcast_if_needed(scalar, &scalar_ty, &shape, body, next_ssa)?;
+                    format!("    {out_name} = stablehlo.convert {broadcast} : ({aty}) -> {out_ty}")
+                } else {
+                    let one = if floating { "1.0" } else { "1" };
+                    format!("    {out_name} = stablehlo.constant dense<{one}> : {aty}")
+                }
             } else if power == 1 {
-                format!("    {out_name} = stablehlo.copy {arg} : {aty}")
+                format!("    {out_name} = stablehlo.convert {arg} : ({aty}) -> {out_ty}")
             } else if power < 0 {
-                if !floating {
+                if !floating && !elem.starts_with("complex") {
                     return Err(not_implemented(
                         "mlir lowering: integer_pow with negative exponent requires a floating operand",
                     ));
@@ -250,11 +332,19 @@ pub(super) fn lower(
                     ));
                     current = next;
                 }
-                let one_name = format!("%v{}", *next_ssa);
-                *next_ssa += 1;
-                lines.push(format!(
-                    "    {one_name} = stablehlo.constant dense<1.0> : {aty}"
-                ));
+                let one_name = if elem.starts_with("complex") {
+                    let scalar = emit_complex_scalar(body, next_ssa, &elem, "1.0", "0.0");
+                    let scalar_ty = format!("tensor<{elem}>");
+                    let (broadcast, _) =
+                        emit_broadcast_if_needed(scalar, &scalar_ty, &shape, body, next_ssa)?;
+                    broadcast
+                } else {
+                    let name = fresh_ssa(next_ssa);
+                    body.push(format!(
+                        "    {name} = stablehlo.constant dense<1.0> : {aty}"
+                    ));
+                    name
+                };
                 lines.push(format!(
                     "    {out_name} = stablehlo.divide {one_name}, {current} : {aty}"
                 ));
@@ -304,7 +394,12 @@ pub(super) fn lower(
                 return Err(value_error("round expects 1 operand"));
             }
             let (arg, aty) = resolve_atom(&invars[0], env, body, next_ssa)?;
-            emit_unary_same_type("round_nearest_afz", &out_name, &arg, &aty)
+            let (_, elem_ty) = parse_tensor_type(&aty)?;
+            if !matches!(elem_ty, "f16" | "bf16" | "f32" | "f64") {
+                format!("    {out_name} = stablehlo.convert {arg} : ({aty}) -> {out_ty}")
+            } else {
+                emit_unary_same_type("round_nearest_afz", &out_name, &arg, &aty)
+            }
         }
         "reduce_precision" => {
             if invars.len() != 1 {
@@ -368,13 +463,9 @@ pub(super) fn lower(
                         emit_broadcast_if_needed(on_true, &tty, &target, body, next_ssa)?;
                     let (which, pty) =
                         emit_broadcast_if_needed(which, &pty, &target, body, next_ssa)?;
-                    if pty == tty {
-                        format!("    {out_name} = stablehlo.select {which}, {on_true}, {on_false} : {tty}")
-                    } else {
-                        format!(
-                            "    {out_name} = stablehlo.select {which}, {on_true}, {on_false} : {pty}, {tty}"
-                        )
-                    }
+                    format!(
+                        "    {out_name} = stablehlo.select {which}, {on_true}, {on_false} : {pty}, {tty}"
+                    )
                 } else {
                     let cmp_type = if welem.starts_with("ui") {
                         "UNSIGNED"
@@ -419,4 +510,29 @@ pub(super) fn lower(
         _ => return Ok(None),
     };
     Ok(Some(line))
+}
+
+/// Emit a scalar complex constant and return its SSA name.
+pub(super) fn emit_complex_scalar(
+    body: &mut Vec<String>,
+    next_ssa: &mut usize,
+    elem_ty: &str,
+    real: &str,
+    imag: &str,
+) -> String {
+    let component = if elem_ty == "complex<f32>" { "f32" } else { "f64" };
+    let component_ty = format!("tensor<{component}>");
+    let real_name = fresh_ssa(next_ssa);
+    body.push(format!(
+        "    {real_name} = stablehlo.constant dense<{real}> : {component_ty}"
+    ));
+    let imag_name = fresh_ssa(next_ssa);
+    body.push(format!(
+        "    {imag_name} = stablehlo.constant dense<{imag}> : {component_ty}"
+    ));
+    let complex_name = fresh_ssa(next_ssa);
+    body.push(format!(
+        "    {complex_name} = stablehlo.complex {real_name}, {imag_name} : ({component_ty}, {component_ty}) -> tensor<{elem_ty}>"
+    ));
+    complex_name
 }
