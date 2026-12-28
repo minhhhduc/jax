@@ -2402,20 +2402,6 @@ pub enum ReduceOp {
     Mean,
 }
 
-impl ReduceOp {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Sum => "sum",
-            Self::Prod => "prod",
-            Self::Max => "maximum",
-            Self::Min => "minimum",
-            Self::Any => "any",
-            Self::All => "all",
-            Self::Mean => "mean",
-        }
-    }
-}
-
 fn normalize_axes(axes: Option<&[isize]>, ndim: usize) -> Result<Vec<usize>, NdArrayValueError> {
     let Some(axes) = axes else {
         return Ok((0..ndim).collect());
@@ -2446,6 +2432,65 @@ fn normalize_axes(axes: Option<&[isize]>, ndim: usize) -> Result<Vec<usize>, NdA
     }
     out.sort_unstable();
     Ok(out)
+}
+
+fn num_truth(value: Num) -> bool {
+    match value {
+        Num::I(inner) => inner != 0,
+        Num::U(inner) => inner != 0,
+        Num::F(inner) => inner != 0.0,
+        Num::C(re, im) => re != 0.0 || im != 0.0,
+    }
+}
+
+fn nan_num(dtype: DType) -> Num {
+    if is_complex_dtype(dtype) {
+        Num::C(f64::NAN, f64::NAN)
+    } else if is_float_dtype(dtype) {
+        Num::F(f64::NAN)
+    } else {
+        num_zero(dtype)
+    }
+}
+
+fn min_num(dtype: DType) -> Num {
+    if is_complex_dtype(dtype) {
+        Num::C(f64::NEG_INFINITY, f64::NEG_INFINITY)
+    } else if is_float_dtype(dtype) {
+        Num::F(f64::NEG_INFINITY)
+    } else if dtype == DType::Bool {
+        Num::I(0)
+    } else if is_signed_dtype(dtype) {
+        Num::I(-(1i128 << (int_bits(dtype) - 1)))
+    } else {
+        Num::U(0)
+    }
+}
+
+fn max_num(dtype: DType) -> Num {
+    if is_complex_dtype(dtype) {
+        Num::C(f64::INFINITY, f64::INFINITY)
+    } else if is_float_dtype(dtype) {
+        Num::F(f64::INFINITY)
+    } else if dtype == DType::Bool {
+        Num::I(1)
+    } else if is_signed_dtype(dtype) {
+        Num::I((1i128 << (int_bits(dtype) - 1)) - 1)
+    } else {
+        Num::U((1u128 << int_bits(dtype)) - 1)
+    }
+}
+
+fn mean_num(value: Num, dtype: DType, count: usize) -> Num {
+    if is_complex_dtype(dtype) {
+        let (re, im) = match value {
+            Num::C(re, im) => (re, im),
+            _ => (num_to_f64(value), 0.0),
+        };
+        Num::C(re / count as f64, im / count as f64)
+    } else {
+        Num::F(num_to_f64(value) / count as f64)
+    }
 }
 
 fn accumulation_dtype(op: ReduceOp, dtype: DType) -> DType {
@@ -2498,14 +2543,6 @@ pub(crate) fn num_ordering(left: Num, right: Num, dtype: DType) -> Option<std::c
         return Some(num_to_i128(left).cmp(&num_to_i128(right)));
     }
     Some(num_to_u128(left).cmp(&num_to_u128(right)))
-}
-
-fn num_is_nan(value: Num) -> bool {
-    match value {
-        Num::F(inner) => inner.is_nan(),
-        Num::C(re, im) => re.is_nan() || im.is_nan(),
-        _ => false,
-    }
 }
 
 fn num_zero(dtype: DType) -> Num {
@@ -2580,635 +2617,70 @@ impl NdArrayValue {
     /// Source reductions (`sum`, `prod`, `max`, `min`, `any`, `all`, `mean`).
     ///
     /// `axes == None` reduces every axis, like the source default.
-    pub fn reduce(
-        &self,
-        op: ReduceOp,
-        axes: Option<&[isize]>,
-        keepdims: bool,
-    ) -> Result<Self, NdArrayValueError> {
-        let axes = normalize_axes(axes, self.ndim())?;
-        let in_shape = self.shape.clone();
-        let mut out_shape = Vec::new();
-        for (dim, size) in in_shape.iter().enumerate() {
-            if axes.contains(&dim) {
-                if keepdims {
-                    out_shape.push(1);
-                }
-            } else {
-                out_shape.push(*size);
+    pub fn reduce(&self,
+    op: ReduceOp,
+    axes: Option<&[isize]>,
+    keepdims: bool,) -> Result<Self, NdArrayValueError> {
+            let axes = normalize_axes(axes, self.ndim())?;
+            let dtype = self.dtype();
+            let out_dtype = accumulation_dtype(op, dtype);
+            if matches!(op, ReduceOp::Max | ReduceOp::Min)
+                && axes.iter().any(|&axis| self.shape[axis] == 0)
+            {
+                return Err(NdArrayValueError::Message(
+                    "zero-size array to reduction operation which has no identity".to_owned(),
+                ));
             }
-        }
-        let out_size: usize = out_shape.iter().product();
-        let out_strides = row_major_strides(&out_shape);
-        let dim_out_stride: Vec<usize> = {
-            let mut position = 0usize;
-            in_shape
-                .iter()
-                .enumerate()
-                .map(|(dim, _size)| {
-                    if axes.contains(&dim) {
-                        if keepdims {
-                            position += 1;
+            let count: usize = axes.iter().map(|&axis| self.shape[axis]).product();
+            let mut array = match op {
+                ReduceOp::Any | ReduceOp::All => self.cast(DType::Bool)?.as_ndarray(),
+                ReduceOp::Sum | ReduceOp::Prod | ReduceOp::Mean => self.cast(out_dtype)?.as_ndarray(),
+                ReduceOp::Max | ReduceOp::Min => self.as_ndarray(),
+            };
+            let init = match op {
+                ReduceOp::Sum | ReduceOp::Mean => num_zero(out_dtype),
+                ReduceOp::Prod => num_one(out_dtype),
+                ReduceOp::Any => Num::I(0),
+                ReduceOp::All => Num::I(1),
+                ReduceOp::Max => min_num(out_dtype),
+                ReduceOp::Min => max_num(out_dtype),
+            };
+            let combine = |accumulator: Num, value: Num| -> Num {
+                match op {
+                    ReduceOp::Any => Num::I(i128::from(num_truth(accumulator) || num_truth(value))),
+                    ReduceOp::All => Num::I(i128::from(num_truth(accumulator) && num_truth(value))),
+                    ReduceOp::Sum | ReduceOp::Mean => num_add(accumulator, value, out_dtype),
+                    ReduceOp::Prod => num_mul(accumulator, value, out_dtype),
+                    ReduceOp::Max | ReduceOp::Min => {
+                        if is_nan_num(accumulator) || is_nan_num(value) {
+                            return nan_num(out_dtype);
                         }
-                        0
-                    } else {
-                        let stride = out_strides[position];
-                        position += 1;
-                        stride
+                        let keep_value = match num_ordering(value, accumulator, out_dtype) {
+                            Some(ordering) if op == ReduceOp::Max => ordering.is_gt(),
+                            Some(ordering) => ordering.is_lt(),
+                            None => false,
+                        };
+                        if keep_value { value } else { accumulator }
                     }
-                })
-                .collect()
-        };
-        let output_index = |flat: usize| -> usize {
-            let mut remainder = flat;
-            let mut offset = 0usize;
-            for dim in (0..in_shape.len()).rev() {
-                let size = in_shape[dim];
-                let coordinate = if size == 0 { 0 } else { remainder % size };
-                remainder /= size.max(1);
-                let stride = dim_out_stride[dim];
-                if stride != 0 {
-                    offset += coordinate * stride;
                 }
+            };
+            for axis in axes.iter().rev() {
+                array = array.fold_axis(Axis(*axis), init, |&accumulator, &value| combine(accumulator, value));
             }
-            offset
-        };
-        // Fast typed paths avoiding `Vec<Num>` allocations for hot dtypes.
-        match op {
-            ReduceOp::Any | ReduceOp::All => {
-                let is_all = op == ReduceOp::All;
-                if out_size == 0 {
-                    return Self::from_parts(out_shape, NdArrayStorage::Bool(Vec::new()));
-                }
-                if out_size == 1 {
-                    let result = match &self.storage {
-                        NdArrayStorage::Bool(v) => Some(if is_all {
-                            v.iter().all(|&x| x)
-                        } else {
-                            v.iter().any(|&x| x)
-                        }),
-                        NdArrayStorage::F64(v) => Some(if is_all {
-                            v.iter().all(|&x| x != 0.0)
-                        } else {
-                            v.iter().any(|&x| x != 0.0)
-                        }),
-                        NdArrayStorage::F32(v) => Some(if is_all {
-                            v.iter().all(|&x| x != 0.0)
-                        } else {
-                            v.iter().any(|&x| x != 0.0)
-                        }),
-                        NdArrayStorage::I64(v) => Some(if is_all {
-                            v.iter().all(|&x| x != 0)
-                        } else {
-                            v.iter().any(|&x| x != 0)
-                        }),
-                        NdArrayStorage::I32(v) => Some(if is_all {
-                            v.iter().all(|&x| x != 0)
-                        } else {
-                            v.iter().any(|&x| x != 0)
-                        }),
-                        _ => None,
-                    };
-                    if let Some(flag) = result {
-                        return Self::from_parts(out_shape, NdArrayStorage::Bool(vec![flag]));
-                    }
+            if op == ReduceOp::Mean {
+                if count == 0 {
+                    array.mapv_inplace(|_| nan_num(out_dtype));
                 } else {
-                    let mut out = vec![is_all; out_size];
-                    let handled = match &self.storage {
-                        NdArrayStorage::Bool(v) => {
-                            for (flat, &x) in v.iter().enumerate() {
-                                let slot = output_index(flat);
-                                if is_all {
-                                    out[slot] &= x;
-                                } else {
-                                    out[slot] |= x;
-                                }
-                            }
-                            true
-                        }
-                        NdArrayStorage::F64(v) => {
-                            for (flat, &x) in v.iter().enumerate() {
-                                let slot = output_index(flat);
-                                let t = x != 0.0;
-                                if is_all {
-                                    out[slot] &= t;
-                                } else {
-                                    out[slot] |= t;
-                                }
-                            }
-                            true
-                        }
-                        NdArrayStorage::F32(v) => {
-                            for (flat, &x) in v.iter().enumerate() {
-                                let slot = output_index(flat);
-                                let t = x != 0.0;
-                                if is_all {
-                                    out[slot] &= t;
-                                } else {
-                                    out[slot] |= t;
-                                }
-                            }
-                            true
-                        }
-                        NdArrayStorage::I64(v) => {
-                            for (flat, &x) in v.iter().enumerate() {
-                                let slot = output_index(flat);
-                                let t = x != 0;
-                                if is_all {
-                                    out[slot] &= t;
-                                } else {
-                                    out[slot] |= t;
-                                }
-                            }
-                            true
-                        }
-                        NdArrayStorage::I32(v) => {
-                            for (flat, &x) in v.iter().enumerate() {
-                                let slot = output_index(flat);
-                                let t = x != 0;
-                                if is_all {
-                                    out[slot] &= t;
-                                } else {
-                                    out[slot] |= t;
-                                }
-                            }
-                            true
-                        }
-                        _ => false,
-                    };
-                    if handled {
-                        return Self::from_parts(out_shape, NdArrayStorage::Bool(out));
-                    }
+                    array.mapv_inplace(|value| mean_num(value, out_dtype, count));
                 }
             }
-            ReduceOp::Sum | ReduceOp::Prod | ReduceOp::Mean if self.size() > 0 && out_size > 0 => {
-                let fast: Option<NdArrayStorage> = if out_size == 1 {
-                    match (&self.storage, op) {
-                        (NdArrayStorage::F64(v), ReduceOp::Sum) => {
-                            Some(NdArrayStorage::F64(vec![v.iter().copied().sum()]))
-                        }
-                        (NdArrayStorage::F64(v), ReduceOp::Prod) => {
-                            Some(NdArrayStorage::F64(vec![v.iter().copied().product()]))
-                        }
-                        (NdArrayStorage::F64(v), ReduceOp::Mean) => {
-                            let s: f64 = v.iter().copied().sum();
-                            Some(NdArrayStorage::F64(vec![s / v.len() as f64]))
-                        }
-                        (NdArrayStorage::F32(v), ReduceOp::Sum) => {
-                            let s: f64 = v.iter().map(|&x| f64::from(x)).sum();
-                            Some(NdArrayStorage::F32(vec![s as f32]))
-                        }
-                        (NdArrayStorage::F32(v), ReduceOp::Prod) => {
-                            let p: f64 = v.iter().map(|&x| f64::from(x)).product();
-                            Some(NdArrayStorage::F32(vec![p as f32]))
-                        }
-                        (NdArrayStorage::F32(v), ReduceOp::Mean) => {
-                            let s: f64 = v.iter().map(|&x| f64::from(x)).sum();
-                            Some(NdArrayStorage::F32(vec![(s / v.len() as f64) as f32]))
-                        }
-                        (NdArrayStorage::I64(v), ReduceOp::Sum) => {
-                            let s = v.iter().fold(0i64, |a, &b| a.wrapping_add(b));
-                            Some(NdArrayStorage::I64(vec![s]))
-                        }
-                        (NdArrayStorage::I64(v), ReduceOp::Prod) => {
-                            let p = v.iter().fold(1i64, |a, &b| a.wrapping_mul(b));
-                            Some(NdArrayStorage::I64(vec![p]))
-                        }
-                        (NdArrayStorage::I64(v), ReduceOp::Mean) => {
-                            let s: f64 = v.iter().map(|&x| x as f64).sum();
-                            Some(NdArrayStorage::F64(vec![s / v.len() as f64]))
-                        }
-                        (NdArrayStorage::I32(v), ReduceOp::Sum) => {
-                            let s = v.iter().fold(0i64, |a, &b| a.wrapping_add(i64::from(b)));
-                            Some(NdArrayStorage::I64(vec![s]))
-                        }
-                        (NdArrayStorage::I32(v), ReduceOp::Prod) => {
-                            let p = v.iter().fold(1i64, |a, &b| a.wrapping_mul(i64::from(b)));
-                            Some(NdArrayStorage::I64(vec![p]))
-                        }
-                        (NdArrayStorage::I32(v), ReduceOp::Mean) => {
-                            let s: f64 = v.iter().map(|&x| f64::from(x)).sum();
-                            Some(NdArrayStorage::F64(vec![s / v.len() as f64]))
-                        }
-                        (NdArrayStorage::Bool(v), ReduceOp::Sum) => {
-                            let s = v.iter().filter(|&&b| b).count() as i64;
-                            Some(NdArrayStorage::I64(vec![s]))
-                        }
-                        (NdArrayStorage::Bool(v), ReduceOp::Prod) => {
-                            let p = i64::from(v.iter().all(|&b| b));
-                            Some(NdArrayStorage::I64(vec![p]))
-                        }
-                        (NdArrayStorage::Bool(v), ReduceOp::Mean) => {
-                            let s = v.iter().filter(|&&b| b).count() as f64;
-                            Some(NdArrayStorage::F64(vec![s / v.len() as f64]))
-                        }
-                        _ => None,
-                    }
-                } else {
-                    let count_per_slot = self.size() / out_size;
-                    match (&self.storage, op) {
-                        (NdArrayStorage::F64(v), ReduceOp::Sum | ReduceOp::Mean) => {
-                            let mut out = vec![0.0f64; out_size];
-                            for (flat, &x) in v.iter().enumerate() {
-                                out[output_index(flat)] += x;
-                            }
-                            if op == ReduceOp::Mean {
-                                let denom = count_per_slot as f64;
-                                for val in &mut out {
-                                    *val /= denom;
-                                }
-                            }
-                            Some(NdArrayStorage::F64(out))
-                        }
-                        (NdArrayStorage::F64(v), ReduceOp::Prod) => {
-                            let mut out = vec![1.0f64; out_size];
-                            for (flat, &x) in v.iter().enumerate() {
-                                out[output_index(flat)] *= x;
-                            }
-                            Some(NdArrayStorage::F64(out))
-                        }
-                        (NdArrayStorage::F32(v), ReduceOp::Sum | ReduceOp::Mean) => {
-                            let mut out = vec![0.0f64; out_size];
-                            for (flat, &x) in v.iter().enumerate() {
-                                out[output_index(flat)] += f64::from(x);
-                            }
-                            if op == ReduceOp::Mean {
-                                let denom = count_per_slot as f64;
-                                Some(NdArrayStorage::F32(
-                                    out.into_iter().map(|val| (val / denom) as f32).collect(),
-                                ))
-                            } else {
-                                Some(NdArrayStorage::F32(
-                                    out.into_iter().map(|val| val as f32).collect(),
-                                ))
-                            }
-                        }
-                        (NdArrayStorage::F32(v), ReduceOp::Prod) => {
-                            let mut out = vec![1.0f64; out_size];
-                            for (flat, &x) in v.iter().enumerate() {
-                                out[output_index(flat)] *= f64::from(x);
-                            }
-                            Some(NdArrayStorage::F32(
-                                out.into_iter().map(|val| val as f32).collect(),
-                            ))
-                        }
-                        (NdArrayStorage::I64(v), ReduceOp::Sum) => {
-                            let mut out = vec![0i64; out_size];
-                            for (flat, &x) in v.iter().enumerate() {
-                                let slot = output_index(flat);
-                                out[slot] = out[slot].wrapping_add(x);
-                            }
-                            Some(NdArrayStorage::I64(out))
-                        }
-                        (NdArrayStorage::I64(v), ReduceOp::Prod) => {
-                            let mut out = vec![1i64; out_size];
-                            for (flat, &x) in v.iter().enumerate() {
-                                let slot = output_index(flat);
-                                out[slot] = out[slot].wrapping_mul(x);
-                            }
-                            Some(NdArrayStorage::I64(out))
-                        }
-                        (NdArrayStorage::I64(v), ReduceOp::Mean) => {
-                            let mut out = vec![0.0f64; out_size];
-                            for (flat, &x) in v.iter().enumerate() {
-                                out[output_index(flat)] += x as f64;
-                            }
-                            let denom = count_per_slot as f64;
-                            for val in &mut out {
-                                *val /= denom;
-                            }
-                            Some(NdArrayStorage::F64(out))
-                        }
-                        (NdArrayStorage::I32(v), ReduceOp::Sum) => {
-                            let mut out = vec![0i64; out_size];
-                            for (flat, &x) in v.iter().enumerate() {
-                                let slot = output_index(flat);
-                                out[slot] = out[slot].wrapping_add(i64::from(x));
-                            }
-                            Some(NdArrayStorage::I64(out))
-                        }
-                        (NdArrayStorage::I32(v), ReduceOp::Prod) => {
-                            let mut out = vec![1i64; out_size];
-                            for (flat, &x) in v.iter().enumerate() {
-                                let slot = output_index(flat);
-                                out[slot] = out[slot].wrapping_mul(i64::from(x));
-                            }
-                            Some(NdArrayStorage::I64(out))
-                        }
-                        (NdArrayStorage::I32(v), ReduceOp::Mean) => {
-                            let mut out = vec![0.0f64; out_size];
-                            for (flat, &x) in v.iter().enumerate() {
-                                out[output_index(flat)] += f64::from(x);
-                            }
-                            let denom = count_per_slot as f64;
-                            for val in &mut out {
-                                *val /= denom;
-                            }
-                            Some(NdArrayStorage::F64(out))
-                        }
-                        (NdArrayStorage::Bool(v), ReduceOp::Sum) => {
-                            let mut out = vec![0i64; out_size];
-                            for (flat, &x) in v.iter().enumerate() {
-                                out[output_index(flat)] += i64::from(x);
-                            }
-                            Some(NdArrayStorage::I64(out))
-                        }
-                        (NdArrayStorage::Bool(v), ReduceOp::Prod) => {
-                            let mut out = vec![1i64; out_size];
-                            for (flat, &x) in v.iter().enumerate() {
-                                if !x {
-                                    out[output_index(flat)] = 0;
-                                }
-                            }
-                            Some(NdArrayStorage::I64(out))
-                        }
-                        (NdArrayStorage::Bool(v), ReduceOp::Mean) => {
-                            let mut out = vec![0.0f64; out_size];
-                            for (flat, &x) in v.iter().enumerate() {
-                                if x {
-                                    out[output_index(flat)] += 1.0;
-                                }
-                            }
-                            let denom = count_per_slot as f64;
-                            for val in &mut out {
-                                *val /= denom;
-                            }
-                            Some(NdArrayStorage::F64(out))
-                        }
-                        _ => None,
-                    }
-                };
-                if let Some(storage) = fast {
-                    return Self::from_parts(out_shape, storage);
+            if keepdims {
+                for axis in &axes {
+                    array.insert_axis_inplace(Axis(*axis));
                 }
             }
-            ReduceOp::Max | ReduceOp::Min if self.size() > 0 && out_size > 0 => {
-                let is_max = op == ReduceOp::Max;
-                let fast: Option<NdArrayStorage> = if out_size == 1 {
-                    match &self.storage {
-                        NdArrayStorage::F64(v) => {
-                            let mut best = v[0];
-                            for &x in &v[1..] {
-                                if x.is_nan()
-                                    || (!best.is_nan()
-                                        && if is_max { x > best } else { x < best })
-                                {
-                                    best = x;
-                                }
-                            }
-                            Some(NdArrayStorage::F64(vec![best]))
-                        }
-                        NdArrayStorage::F32(v) => {
-                            let mut best = v[0];
-                            for &x in &v[1..] {
-                                if x.is_nan()
-                                    || (!best.is_nan()
-                                        && if is_max { x > best } else { x < best })
-                                {
-                                    best = x;
-                                }
-                            }
-                            Some(NdArrayStorage::F32(vec![best]))
-                        }
-                        NdArrayStorage::I64(v) => {
-                            let best = if is_max {
-                                *v.iter().max().unwrap()
-                            } else {
-                                *v.iter().min().unwrap()
-                            };
-                            Some(NdArrayStorage::I64(vec![best]))
-                        }
-                        NdArrayStorage::I32(v) => {
-                            let best = if is_max {
-                                *v.iter().max().unwrap()
-                            } else {
-                                *v.iter().min().unwrap()
-                            };
-                            Some(NdArrayStorage::I32(vec![best]))
-                        }
-                        NdArrayStorage::Bool(v) => {
-                            let best = if is_max {
-                                v.iter().any(|&b| b)
-                            } else {
-                                v.iter().all(|&b| b)
-                            };
-                            Some(NdArrayStorage::Bool(vec![best]))
-                        }
-                        _ => None,
-                    }
-                } else {
-                    match &self.storage {
-                        NdArrayStorage::F64(v) => {
-                            let mut best: Vec<Option<f64>> = vec![None; out_size];
-                            for (flat, &x) in v.iter().enumerate() {
-                                let slot = output_index(flat);
-                                best[slot] = Some(match best[slot] {
-                                    None => x,
-                                    Some(cur) => {
-                                        if x.is_nan()
-                                            || (!cur.is_nan()
-                                                && if is_max { x > cur } else { x < cur })
-                                        {
-                                            x
-                                        } else {
-                                            cur
-                                        }
-                                    }
-                                });
-                            }
-                            Some(NdArrayStorage::F64(
-                                best.into_iter().map(Option::unwrap).collect(),
-                            ))
-                        }
-                        NdArrayStorage::F32(v) => {
-                            let mut best: Vec<Option<f32>> = vec![None; out_size];
-                            for (flat, &x) in v.iter().enumerate() {
-                                let slot = output_index(flat);
-                                best[slot] = Some(match best[slot] {
-                                    None => x,
-                                    Some(cur) => {
-                                        if x.is_nan()
-                                            || (!cur.is_nan()
-                                                && if is_max { x > cur } else { x < cur })
-                                        {
-                                            x
-                                        } else {
-                                            cur
-                                        }
-                                    }
-                                });
-                            }
-                            Some(NdArrayStorage::F32(
-                                best.into_iter().map(Option::unwrap).collect(),
-                            ))
-                        }
-                        NdArrayStorage::I64(v) => {
-                            let mut best: Vec<Option<i64>> = vec![None; out_size];
-                            for (flat, &x) in v.iter().enumerate() {
-                                let slot = output_index(flat);
-                                best[slot] = Some(match best[slot] {
-                                    None => x,
-                                    Some(cur) => if is_max { cur.max(x) } else { cur.min(x) },
-                                });
-                            }
-                            Some(NdArrayStorage::I64(
-                                best.into_iter().map(Option::unwrap).collect(),
-                            ))
-                        }
-                        NdArrayStorage::I32(v) => {
-                            let mut best: Vec<Option<i32>> = vec![None; out_size];
-                            for (flat, &x) in v.iter().enumerate() {
-                                let slot = output_index(flat);
-                                best[slot] = Some(match best[slot] {
-                                    None => x,
-                                    Some(cur) => if is_max { cur.max(x) } else { cur.min(x) },
-                                });
-                            }
-                            Some(NdArrayStorage::I32(
-                                best.into_iter().map(Option::unwrap).collect(),
-                            ))
-                        }
-                        NdArrayStorage::Bool(v) => {
-                            let mut out = vec![!is_max; out_size];
-                            for (flat, &x) in v.iter().enumerate() {
-                                let slot = output_index(flat);
-                                if is_max {
-                                    out[slot] |= x;
-                                } else {
-                                    out[slot] &= x;
-                                }
-                            }
-                            Some(NdArrayStorage::Bool(out))
-                        }
-                        _ => None,
-                    }
-                };
-                if let Some(storage) = fast {
-                    return Self::from_parts(out_shape, storage);
-                }
-            }
-            _ => {}
+            Ok(Self::from_ndarray(array, out_dtype))
         }
-        let acc_dtype = accumulation_dtype(op, self.dtype());
-        let accumulated = self.cast_cow(acc_dtype)?;
-        let values = storage_to_nums(accumulated.storage());
-        match op {
-            ReduceOp::Any | ReduceOp::All => {
-                let mut out = vec![op == ReduceOp::All; out_size];
-                for (flat, value) in values.iter().enumerate() {
-                    let slot = output_index(flat);
-                    let truthy = bool_value(*value);
-                    if op == ReduceOp::All {
-                        out[slot] = out[slot] && truthy;
-                    } else {
-                        out[slot] = out[slot] || truthy;
-                    }
-                }
-                if out_size == 0 {
-                    out = Vec::new();
-                }
-                Self::from_parts(out_shape, NdArrayStorage::Bool(out))
-            }
-            ReduceOp::Sum | ReduceOp::Prod | ReduceOp::Mean => {
-                if self.size() == 0 && out_size != 0 {
-                    if op == ReduceOp::Mean {
-                        return Self::from_parts(
-                            out_shape,
-                            nums_to_storage(&vec![Num::F(f64::NAN); out_size], acc_dtype),
-                        );
-                    }
-                    let identity = if op == ReduceOp::Sum {
-                        num_zero(acc_dtype)
-                    } else {
-                        num_one(acc_dtype)
-                    };
-                    return Self::from_parts(
-                        out_shape,
-                        nums_to_storage(&vec![identity; out_size], acc_dtype),
-                    );
-                }
-                let mut out: Vec<Num> = (0..out_size)
-                    .map(|_| {
-                        if op == ReduceOp::Sum || op == ReduceOp::Mean {
-                            num_zero(acc_dtype)
-                        } else {
-                            num_one(acc_dtype)
-                        }
-                    })
-                    .collect();
-                let mut counts = vec![0usize; out_size];
-                for (flat, value) in values.iter().enumerate() {
-                    let slot = output_index(flat);
-                    out[slot] = if op == ReduceOp::Prod {
-                        num_mul(out[slot], *value, acc_dtype)
-                    } else {
-                        num_add(out[slot], *value, acc_dtype)
-                    };
-                    counts[slot] += 1;
-                }
-                if op == ReduceOp::Mean {
-                    for (slot, value) in out.iter_mut().enumerate() {
-                        if counts[slot] == 0 {
-                            *value = Num::F(f64::NAN);
-                        } else if is_complex_dtype(acc_dtype) {
-                            let complex = complex_from_num(*value) / counts[slot] as f64;
-                            *value = Num::C(complex.re, complex.im);
-                        } else {
-                            *value = Num::F(num_to_f64(*value) / counts[slot] as f64);
-                        }
-                    }
-                }
-                // NumPy keeps the accumulator dtype when it widens the input
-                // (integer sums/prods use the platform integers).
-                let out_dtype = acc_dtype;
-                if out_size == 0 && self.size() == 0 {
-                    return Self::from_parts(out_shape, NdArrayStorage::Bool(Vec::new()));
-                }
-                Self::from_parts(out_shape, nums_to_storage(&out, out_dtype))
-            }
-            ReduceOp::Max | ReduceOp::Min => {
-                if self.size() == 0 {
-                    return Err(NdArrayValueError::Message(format!(
-                        "zero-size array to reduction operation {} which has no identity",
-                        op.name()
-                    )));
-                }
-                let mut best: Vec<Option<Num>> = vec![None; out_size];
-                for (flat, value) in values.iter().enumerate() {
-                    let slot = output_index(flat);
-                    best[slot] = Some(match best[slot] {
-                        None => *value,
-                        Some(current) => {
-                            let ordering = num_ordering(*value, current, self.dtype());
-                            match ordering {
-                                None => {
-                                    // NaN participates like NumPy's reduction: it wins.
-                                    if num_is_nan(*value) { *value } else { current }
-                                }
-                                Some(std::cmp::Ordering::Greater) => {
-                                    if op == ReduceOp::Max {
-                                        *value
-                                    } else {
-                                        current
-                                    }
-                                }
-                                Some(std::cmp::Ordering::Less) => {
-                                    if op == ReduceOp::Max {
-                                        current
-                                    } else {
-                                        *value
-                                    }
-                                }
-                                Some(std::cmp::Ordering::Equal) => current,
-                            }
-                        }
-                    });
-                }
-                let out: Vec<Num> = best.into_iter().map(|value| value.unwrap()).collect();
-                Self::from_parts(out_shape, nums_to_storage(&out, self.dtype()))
-            }
-        }
-    }
 
     /// Source `np.sum`.
     pub fn sum(&self, axes: Option<&[isize]>, keepdims: bool) -> Result<Self, NdArrayValueError> {
