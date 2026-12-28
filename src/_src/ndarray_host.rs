@@ -2257,63 +2257,42 @@ impl NdArrayValue {
 
     fn unary_int(&self, operation: UnOp) -> Result<Self, NdArrayValueError> {
         let dtype = self.dtype();
-        match &self.storage {
-            NdArrayStorage::I64(values) => {
-                let out: Vec<i64> = match operation {
-                    UnOp::Negative => values.iter().map(|&v| v.wrapping_neg()).collect(),
-                    UnOp::Abs => values.iter().map(|&v| v.wrapping_abs()).collect(),
-                    UnOp::Sign => values
-                        .iter()
-                        .map(|&v| if v < 0 { -1 } else if v > 0 { 1 } else { 0 })
-                        .collect(),
-                    UnOp::Square => values.iter().map(|&v| v.wrapping_mul(v)).collect(),
-                    UnOp::BitwiseNot => values.iter().map(|&v| !v).collect(),
-                    UnOp::Conjugate => values.clone(),
-                    other => {
-                        return Err(NdArrayValueError::UnsupportedOperation {
-                            operation: other.name(),
-                            dtype,
-                        });
-                    }
-                };
-                return Self::from_parts(self.shape.clone(), NdArrayStorage::I64(out));
-            }
-            NdArrayStorage::I32(values) => {
-                let out: Vec<i32> = match operation {
-                    UnOp::Negative => values.iter().map(|&v| v.wrapping_neg()).collect(),
-                    UnOp::Abs => values.iter().map(|&v| v.wrapping_abs()).collect(),
-                    UnOp::Sign => values
-                        .iter()
-                        .map(|&v| if v < 0 { -1 } else if v > 0 { 1 } else { 0 })
-                        .collect(),
-                    UnOp::Square => values.iter().map(|&v| v.wrapping_mul(v)).collect(),
-                    UnOp::BitwiseNot => values.iter().map(|&v| !v).collect(),
-                    UnOp::Conjugate => values.clone(),
-                    other => {
-                        return Err(NdArrayValueError::UnsupportedOperation {
-                            operation: other.name(),
-                            dtype,
-                        });
-                    }
-                };
-                return Self::from_parts(self.shape.clone(), NdArrayStorage::I32(out));
-            }
-            _ => {}
+        if !matches!(
+            operation,
+            UnOp::Negative
+                | UnOp::Abs
+                | UnOp::Sign
+                | UnOp::Square
+                | UnOp::BitwiseNot
+                | UnOp::Conjugate
+        ) {
+            return Err(NdArrayValueError::UnsupportedOperation {
+                operation: operation.name(),
+                dtype,
+            });
         }
         let signed = is_signed_dtype(dtype);
         let bits = int_bits(dtype);
         let modulus = 1u128 << bits;
-        let values = bits_to_int(&self.storage);
-        let mut out = Vec::with_capacity(values.len());
-        for value in values {
-            let signed_value = value as i128;
+        let half = 1u128 << (bits - 1);
+        let out = self.as_ndarray().mapv(|value| {
+            let raw = match value {
+                Num::I(v) => (v as u128) % modulus,
+                Num::U(v) => v % modulus,
+                _ => unreachable!("integer storage contains non-integer Num"),
+            };
+            let signed_value = if signed && raw >= half {
+                raw as i128 - modulus as i128
+            } else {
+                raw as i128
+            };
             let result = match operation {
-                UnOp::Negative => value.wrapping_neg(),
+                UnOp::Negative => raw.wrapping_neg(),
                 UnOp::Abs => {
                     if signed && signed_value < 0 {
                         (signed_value.wrapping_neg() as u128) % modulus
                     } else {
-                        value
+                        raw
                     }
                 }
                 UnOp::Sign => {
@@ -2323,42 +2302,29 @@ impl NdArrayValue {
                             std::cmp::Ordering::Equal => 0,
                             std::cmp::Ordering::Greater => 1,
                         }
-                    } else if value == 0 {
+                    } else if raw == 0 {
                         0
                     } else {
                         1
                     }
                 }
-                UnOp::Square => value.wrapping_mul(value),
-                UnOp::BitwiseNot => (!value) % modulus,
-                UnOp::Conjugate => value,
-                other => {
-                    return Err(NdArrayValueError::UnsupportedOperation {
-                        operation: other.name(),
-                        dtype,
-                    });
-                }
+                UnOp::Square => raw.wrapping_mul(raw),
+                UnOp::BitwiseNot => (!raw) % modulus,
+                UnOp::Conjugate => raw,
+                _ => unreachable!("unsupported integer unary operation"),
             };
-            out.push(result % modulus);
-        }
-        let storage = if signed {
-            let half = 1u128 << (bits - 1);
-            let values: Vec<Num> = out
-                .into_iter()
-                .map(|value| {
-                    if value >= half {
-                        Num::I(value as i128 - modulus as i128)
-                    } else {
-                        Num::I(value as i128)
-                    }
-                })
-                .collect();
-            nums_to_storage(&values, dtype)
-        } else {
-            let values: Vec<Num> = out.into_iter().map(Num::U).collect();
-            nums_to_storage(&values, dtype)
-        };
-        Self::from_parts(self.shape.clone(), storage)
+            let result = result % modulus;
+            if signed {
+                if result >= half {
+                    Num::I(result as i128 - modulus as i128)
+                } else {
+                    Num::I(result as i128)
+                }
+            } else {
+                Num::U(result)
+            }
+        });
+        Ok(Self::from_ndarray(out, dtype))
     }
 
     fn unary_float(&self, operation: UnOp) -> Result<Self, NdArrayValueError> {
