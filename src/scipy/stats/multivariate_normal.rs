@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
-use crate::_src::host_array::{
-    broadcast_shapes, num_to_f64, nums_to_storage, storage_to_nums, HostArray, HostScalar, Num,
+use crate::_src::ndarray_host::{
+    broadcast_shapes, num_to_f64, nums_to_storage, storage_to_nums, NdArrayValue, NdArrayScalar, Num,
 };
 use crate::_src::scipy::stats::promote_args_inexact;
 use crate::numpy::lax_numpy as jnp;
@@ -19,13 +19,13 @@ fn not_implemented(message: impl Into<String>) -> CoreIrError {
     ))
 }
 
-fn host(array: &CoreIrValue) -> Result<&HostArray, CoreIrError> {
+fn host(array: &CoreIrValue) -> Result<&NdArrayValue, CoreIrError> {
     (&**array as &dyn std::any::Any)
-        .downcast_ref::<HostArray>()
+        .downcast_ref::<NdArrayValue>()
         .ok_or_else(|| value_error("expected a host array"))
 }
 
-fn to_f64_vec(array: &HostArray) -> Vec<f64> {
+fn to_f64_vec(array: &NdArrayValue) -> Vec<f64> {
     storage_to_nums(array.storage())
         .into_iter()
         .map(num_to_f64)
@@ -33,7 +33,7 @@ fn to_f64_vec(array: &HostArray) -> Vec<f64> {
 }
 
 fn typed(value: f32, dtype: DType) -> Result<CoreIrValue, CoreIrError> {
-    let scalar = HostArray::scalar(HostScalar::F32(value))
+    let scalar = NdArrayValue::scalar(NdArrayScalar::F32(value))
         .map_err(|error| value_error(error.to_string()))?;
     jnp::astype(&(Arc::new(scalar) as CoreIrValue), dtype)
 }
@@ -45,7 +45,7 @@ fn array_output(values: Vec<f64>, shape: &[usize], dtype: DType) -> CoreIrValue 
         DType::Float32
     };
     Arc::new(
-        HostArray::from_storage(
+        NdArrayValue::from_storage(
             shape.to_vec(),
             nums_to_storage(
                 &values.into_iter().map(Num::F).collect::<Vec<_>>(),

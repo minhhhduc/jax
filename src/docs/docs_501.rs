@@ -18,7 +18,7 @@ pub use crate::_src::compilation_cache_interface::{get, put, CacheInterface};
 pub use crate::_src::distributed::{
     current_state, initialize_with_options, DistributedInitOptions, DistributedState,
 };
-pub use crate::_src::host_array::{HostArray, HostArrayError};
+pub use crate::_src::ndarray_host::{NdArrayValue, NdArrayValueError};
 pub use crate::distributed::{initialize, is_initialized as distributed_is_initialized, shutdown};
 pub use crate::experimental::multihost_utils::{
     broadcast_one_to_all_f64, is_primary_process, process_allgather_f64,

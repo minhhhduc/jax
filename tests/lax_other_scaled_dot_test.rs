@@ -8,7 +8,7 @@ use jax::_src::core::{
     AbstractValueRef, CoreIrValue, ShapedArray, SourceError, SourceErrorClass,
 };
 use jax::_src::dtypes::DType;
-use jax::_src::host_array::{HostArray, HostStorage};
+use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use jax::_src::lax::convolution::{
     ConvDimensionNumbers, ConvDimensionNumbersSpec, PaddingSpec, conv_dimension_numbers,
     conv_general_dilated, spec_roles,
@@ -18,23 +18,23 @@ use num_bigint::BigInt;
 
 fn f32_arr(shape: &[usize], data: Vec<f32>) -> CoreIrValue {
     let dims: Vec<isize> = shape.iter().map(|dim| *dim as isize).collect();
-    Arc::new(HostArray::from_vec_f32(data).reshape(&dims).unwrap()) as CoreIrValue
+    Arc::new(NdArrayValue::from_vec_f32(data).reshape(&dims).unwrap()) as CoreIrValue
 }
 
 fn f32_data(value: &CoreIrValue) -> Vec<f32> {
     let host = (&**value as &dyn Any)
-        .downcast_ref::<HostArray>()
-        .expect("expected HostArray");
+        .downcast_ref::<NdArrayValue>()
+        .expect("expected NdArrayValue");
     match host.storage() {
-        HostStorage::F32(values) => values.clone(),
+        NdArrayStorage::F32(values) => values.clone(),
         other => panic!("expected f32 storage, got {other:?}"),
     }
 }
 
 fn shape_of(value: &CoreIrValue) -> Vec<usize> {
     let host = (&**value as &dyn Any)
-        .downcast_ref::<HostArray>()
-        .expect("expected HostArray");
+        .downcast_ref::<NdArrayValue>()
+        .expect("expected NdArrayValue");
     host.shape().to_vec()
 }
 
@@ -125,9 +125,9 @@ fn logaddexp_complex_branch_reports_the_maximum_provider_boundary() {
     // StableHLO nor the host-array substrate defines. The port keeps the
     // source composition and reports the provider boundary instead of
     // inventing a complex ordering.
-    let x1 = Arc::new(HostArray::from_vec_c64(vec![num_complex::Complex32::new(1.0, 1.0)]))
+    let x1 = Arc::new(NdArrayValue::from_vec_c64(vec![num_complex::Complex32::new(1.0, 1.0)]))
         as CoreIrValue;
-    let x2 = Arc::new(HostArray::from_vec_c64(vec![num_complex::Complex32::new(2.0, 0.5)]))
+    let x2 = Arc::new(NdArrayValue::from_vec_c64(vec![num_complex::Complex32::new(2.0, 0.5)]))
         as CoreIrValue;
     let error = other::logaddexp(&x1, &x2).unwrap_err();
     assert!(

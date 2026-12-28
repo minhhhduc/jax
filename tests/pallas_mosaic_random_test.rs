@@ -4,7 +4,7 @@ use std::any::Any;
 use std::sync::Arc;
 
 use jax::_src::core::{CoreIrValue, SourceError};
-use jax::_src::host_array::{HostArray, HostStorage};
+use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use jax::_src::pallas::core::GridAxis;
 use jax::_src::pallas::mosaic::random::{
     fold_in, random_bits, sample_block, seed_func, stateful_fold_in_error, to_pallas_key,
@@ -21,17 +21,17 @@ fn source_error(error: jax::_src::core::CoreIrError) -> SourceError {
 
 fn f32_data(value: &CoreIrValue) -> Vec<f32> {
     let host = (&**value as &dyn Any)
-        .downcast_ref::<HostArray>()
+        .downcast_ref::<NdArrayValue>()
         .expect("host array");
     match host.storage() {
-        HostStorage::F32(values) => values.clone(),
+        NdArrayStorage::F32(values) => values.clone(),
         other => panic!("expected f32 storage, got {other:?}"),
     }
 }
 
 fn shape_of(value: &CoreIrValue) -> Vec<usize> {
     (&**value as &dyn Any)
-        .downcast_ref::<HostArray>()
+        .downcast_ref::<NdArrayValue>()
         .expect("host array")
         .shape()
         .to_vec()
@@ -41,7 +41,7 @@ fn sampler(key: PrngKey, tile: &[usize]) -> Result<CoreIrValue, jax::_src::core:
     let size: usize = tile.iter().product();
     let data = vec![key.0[1] as f32; size];
     let dims: Vec<isize> = tile.iter().map(|&dim| dim as isize).collect();
-    let array = HostArray::from_vec_f32(data).reshape(&dims).unwrap();
+    let array = NdArrayValue::from_vec_f32(data).reshape(&dims).unwrap();
     Ok(Arc::new(array) as CoreIrValue)
 }
 

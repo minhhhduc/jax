@@ -13,7 +13,7 @@ use std::sync::{Arc, OnceLock};
 
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::extend::random::{define_prng_impl, PrngSpec};
-use crate::_src::host_array::HostArray;
+use crate::_src::ndarray_host::NdArrayValue;
 
 pub use core::*;
 pub use prng::PrngKey;
@@ -78,7 +78,7 @@ pub fn key(
         )));
     }
     resolve_prng_impl(dtype_name.or(impl_name))?;
-    Ok(Arc::new(HostArray::from_vec_u32(
+    Ok(Arc::new(NdArrayValue::from_vec_u32(
         crate::random::threefry2x32::threefry_seed(seed).to_vec(),
     )) as Key)
 }

@@ -1,7 +1,7 @@
 //! Port of `jax/_src/hashable_array.py`.
 //!
 //! The source wraps a copied, read-only external NumPy array. The port stores a
-//! dense [`HostArray`] copy (the approved reference/test host substrate) and
+//! dense [`NdArrayValue`] copy (the approved reference/test host substrate) and
 //! exposes the same hash `(shape, dtype, tobytes())` and equality contract.
 //!
 //! Narrowing: NumPy's `repr`/`str` summarize very large arrays; the port always
@@ -14,22 +14,22 @@ use std::hash::{Hash, Hasher};
 use num_complex::Complex64;
 
 use super::dtypes::DType;
-use super::host_array::{HostArray, HostStorage};
+use super::ndarray_host::{NdArrayValue, NdArrayStorage};
 
 /// Source `HashableArray`.
 #[derive(Clone, Debug)]
 pub struct HashableArray {
-    val: HostArray,
+    val: NdArrayValue,
 }
 
 impl HashableArray {
     /// Source `HashableArray(val)`: copies the host array and treats it as
     /// read-only (the port never exposes mutable storage).
-    pub fn new(val: &HostArray) -> Self {
+    pub fn new(val: &NdArrayValue) -> Self {
         Self { val: val.copy() }
     }
 
-    pub fn val(&self) -> &HostArray {
+    pub fn val(&self) -> &NdArrayValue {
         &self.val
     }
 
@@ -76,7 +76,7 @@ fn default_dtype(dtype: DType) -> bool {
 }
 
 /// Source `repr(np.array(...))` for the supported dtype set.
-pub fn array_repr(array: &HostArray) -> String {
+pub fn array_repr(array: &NdArrayValue) -> String {
     let body = nested_lists(array, true);
     if default_dtype(array.dtype()) {
         format!("array({body})")
@@ -86,18 +86,18 @@ pub fn array_repr(array: &HostArray) -> String {
 }
 
 /// Source `str(np.array(...))` for the supported dtype set.
-pub fn array_str(array: &HostArray) -> String {
+pub fn array_str(array: &NdArrayValue) -> String {
     nested_lists(array, false)
 }
 
-fn nested_lists(array: &HostArray, repr: bool) -> String {
+fn nested_lists(array: &NdArrayValue, repr: bool) -> String {
     if array.ndim() == 0 {
         return format_element(array, 0, repr);
     }
     build_nested(array, 0, 0, repr)
 }
 
-fn build_nested(array: &HostArray, base: usize, dim: usize, repr: bool) -> String {
+fn build_nested(array: &NdArrayValue, base: usize, dim: usize, repr: bool) -> String {
     let ndim = array.ndim();
     let size = array.shape()[dim];
     if dim == ndim - 1 {
@@ -115,30 +115,30 @@ fn build_nested(array: &HostArray, base: usize, dim: usize, repr: bool) -> Strin
     format!("[{}]", parts.join(separator))
 }
 
-fn format_element(array: &HostArray, index: usize, repr: bool) -> String {
+fn format_element(array: &NdArrayValue, index: usize, repr: bool) -> String {
     match array.storage() {
-        HostStorage::Bool(values) => {
+        NdArrayStorage::Bool(values) => {
             if values[index] {
                 " True".to_owned()
             } else {
                 "False".to_owned()
             }
         }
-        HostStorage::I8(values) => values[index].to_string(),
-        HostStorage::I16(values) => values[index].to_string(),
-        HostStorage::I32(values) => values[index].to_string(),
-        HostStorage::I64(values) => values[index].to_string(),
-        HostStorage::U8(values) => values[index].to_string(),
-        HostStorage::U16(values) => values[index].to_string(),
-        HostStorage::U32(values) => values[index].to_string(),
-        HostStorage::U64(values) => values[index].to_string(),
-        HostStorage::F32(values) => float_text(f64::from(values[index]), true, repr),
-        HostStorage::F64(values) => float_text(values[index], false, repr),
-        HostStorage::C64(values) => complex_text(
+        NdArrayStorage::I8(values) => values[index].to_string(),
+        NdArrayStorage::I16(values) => values[index].to_string(),
+        NdArrayStorage::I32(values) => values[index].to_string(),
+        NdArrayStorage::I64(values) => values[index].to_string(),
+        NdArrayStorage::U8(values) => values[index].to_string(),
+        NdArrayStorage::U16(values) => values[index].to_string(),
+        NdArrayStorage::U32(values) => values[index].to_string(),
+        NdArrayStorage::U64(values) => values[index].to_string(),
+        NdArrayStorage::F32(values) => float_text(f64::from(values[index]), true, repr),
+        NdArrayStorage::F64(values) => float_text(values[index], false, repr),
+        NdArrayStorage::C64(values) => complex_text(
             Complex64::new(f64::from(values[index].re), f64::from(values[index].im)),
             true,
         ),
-        HostStorage::C128(values) => complex_text(values[index], false),
+        NdArrayStorage::C128(values) => complex_text(values[index], false),
     }
 }
 

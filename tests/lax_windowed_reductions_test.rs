@@ -4,34 +4,34 @@ use std::any::Any;
 use std::sync::Arc;
 
 use jax::_src::core::{CoreIrValue, SourceError};
-use jax::_src::host_array::{HostArray, HostScalar, HostStorage};
+use jax::_src::ndarray_host::{NdArrayValue, NdArrayScalar, NdArrayStorage};
 use jax::_src::lax::convolution::PaddingSpec;
 use jax::_src::lax::windowed_reductions as wr;
 use jax::_src::lax::lax;
 
 fn f32_arr(shape: &[usize], data: Vec<f32>) -> CoreIrValue {
     let dims: Vec<isize> = shape.iter().map(|dim| *dim as isize).collect();
-    Arc::new(HostArray::from_vec_f32(data).reshape(&dims).unwrap()) as CoreIrValue
+    Arc::new(NdArrayValue::from_vec_f32(data).reshape(&dims).unwrap()) as CoreIrValue
 }
 
 fn f32_scalar(value: f32) -> CoreIrValue {
-    Arc::new(HostArray::scalar(HostScalar::F32(value)).unwrap()) as CoreIrValue
+    Arc::new(NdArrayValue::scalar(NdArrayScalar::F32(value)).unwrap()) as CoreIrValue
 }
 
 fn f32_data(value: &CoreIrValue) -> Vec<f32> {
     let host = (&**value as &dyn Any)
-        .downcast_ref::<HostArray>()
-        .expect("expected HostArray");
+        .downcast_ref::<NdArrayValue>()
+        .expect("expected NdArrayValue");
     match host.storage() {
-        HostStorage::F32(values) => values.clone(),
+        NdArrayStorage::F32(values) => values.clone(),
         other => panic!("expected f32 storage, got {other:?}"),
     }
 }
 
 fn shape_of(value: &CoreIrValue) -> Vec<usize> {
     let host = (&**value as &dyn Any)
-        .downcast_ref::<HostArray>()
-        .expect("expected HostArray");
+        .downcast_ref::<NdArrayValue>()
+        .expect("expected NdArrayValue");
     host.shape().to_vec()
 }
 

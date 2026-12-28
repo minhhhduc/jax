@@ -1,6 +1,6 @@
 use jax::_src::array::{Array, dtype_to_pjrt_type, pjrt_type_to_dtype};
 use jax::_src::dtypes::DType;
-use jax::_src::host_array::HostArray;
+use jax::_src::ndarray_host::NdArrayValue;
 use jaxlib::pjrt_buffer::PjrtBufferType;
 
 #[test]
@@ -26,7 +26,7 @@ fn dtype_pjrt_round_trip() {
 
 #[test]
 fn host_backed_array_metadata_and_aval() {
-    let host = HostArray::from_vec_f32(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+    let host = NdArrayValue::from_vec_f32(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
         .reshape(&[2, 3])
         .unwrap();
     let arr = Array::from_host(host);
@@ -48,11 +48,11 @@ fn host_backed_array_metadata_and_aval() {
 
 #[test]
 fn array_frontend_metadata_and_ready_contract() {
-    let scalar = Array::from_host(HostArray::from_vec_f32(vec![1.0]).reshape(&[]).unwrap());
+    let scalar = Array::from_host(NdArrayValue::from_vec_f32(vec![1.0]).reshape(&[]).unwrap());
     assert_eq!(scalar.len().unwrap_err().to_string(), "len() of unsized object");
 
     let array = Array::from_host(
-        HostArray::from_vec_f32(vec![1.0, 2.0, 3.0, 4.0])
+        NdArrayValue::from_vec_f32(vec![1.0, 2.0, 3.0, 4.0])
             .reshape(&[2, 2])
             .unwrap(),
     );

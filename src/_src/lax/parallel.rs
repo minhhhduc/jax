@@ -19,9 +19,9 @@ use crate::_src::core::{value_error,
     SourceError, SourceErrorClass,
 };
 use crate::_src::dtypes::DType;
-use crate::_src::host_array::{HostArray, HostScalar};
+use crate::_src::ndarray_host::{NdArrayValue, NdArrayScalar};
 
-use super::eval::value_as_host_array;
+use super::eval::value_as_ndarray_host;
 use super::lax;
 
 
@@ -34,7 +34,7 @@ fn type_error(message: impl Into<String>) -> CoreIrError {
 }
 
 fn dtype_of(value: &CoreIrValue) -> Result<DType, CoreIrError> {
-    value_as_host_array(value).map(|array| array.dtype())
+    value_as_ndarray_host(value).map(|array| array.dtype())
 }
 
 /// A collective axis name: a named mesh axis or a positional array axis.
@@ -326,17 +326,17 @@ pub fn pxor_p() -> &'static PrimitiveRef {
 fn const_like(example: &CoreIrValue, value: usize) -> Result<CoreIrValue, CoreIrError> {
     let dtype = dtype_of(example)?;
     let scalar = match dtype {
-        DType::Float32 => HostScalar::F32(value as f32),
-        DType::Float64 => HostScalar::F64(value as f64),
+        DType::Float32 => NdArrayScalar::F32(value as f32),
+        DType::Float64 => NdArrayScalar::F64(value as f64),
         DType::Complex64 | DType::Complex128 => {
-            HostScalar::F64(value as f64)
+            NdArrayScalar::F64(value as f64)
         }
         DType::Uint8 | DType::Uint16 | DType::Uint32 | DType::Uint64 => {
-            HostScalar::U64(value as u64)
+            NdArrayScalar::U64(value as u64)
         }
-        _ => HostScalar::I64(value as i64),
+        _ => NdArrayScalar::I64(value as i64),
     };
-    let array = HostArray::scalar(scalar)
+    let array = NdArrayValue::scalar(scalar)
         .and_then(|array| array.cast(dtype))
         .map_err(|error| {
             CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, error.to_string()))
@@ -355,10 +355,11 @@ fn bind_collective(
         entries.push(("axis_index_groups".to_owned(), groups));
     }
     let params: JaxprParams = Arc::new(std::sync::RwLock::new(entries.into_iter().collect()));
-    super::eval::eval_primitive_host(primitive, std::slice::from_ref(operand), params)?
-        .into_iter()
-        .next()
-        .ok_or_else(|| value_error("collective produced no result"))
+    Ok(crate::_src::numpy::lax_numpy::apply(
+        primitive,
+        std::slice::from_ref(operand),
+        params,
+    )?)
 }
 
 fn positional_axes(axes: &[AxisName]) -> Vec<usize> {

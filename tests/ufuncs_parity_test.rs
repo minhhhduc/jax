@@ -2,8 +2,8 @@
 //! Elementwise contracts in JAX numpy.ufuncs and numpy.lax_numpy.
 use jax::_src::{
     core::{CoreIrError, CoreIrValue, SourceErrorClass::*},
-    host_array::{HostArray, HostStorage as S},
-    lax::eval::value_as_host_array,
+    ndarray_host::{NdArrayValue, NdArrayStorage as S},
+    lax::eval::value_as_ndarray_host,
     numpy::{lax_numpy as np, ufuncs as u},
 };
 use num_complex::Complex32 as C;
@@ -13,10 +13,10 @@ fn ints() -> CoreIrValue {
     np::array_from_i32(&[-2, 0, 3], &[3]).unwrap()
 }
 fn complex() -> CoreIrValue {
-    Arc::new(HostArray::from_vec_c64(vec![C::new(1.5, -2.5)]))
+    Arc::new(NdArrayValue::from_vec_c64(vec![C::new(1.5, -2.5)]))
 }
 fn values(y: Output) -> S {
-    value_as_host_array(&y.unwrap()).unwrap().storage().clone()
+    value_as_ndarray_host(&y.unwrap()).unwrap().storage().clone()
 }
 macro_rules! unary{
  ($($op:ident => $y:expr),+ $(,)?)=>{$(
@@ -55,7 +55,7 @@ macro_rules! binary{
  #[test]fn $op(){
  let x=np::array_from_i32(&[-2,0,3],&[3,1]).unwrap();
  let y=np::array_from_i32(&[1,2],&[2]).unwrap();
- let out=value_as_host_array(&u::$op(&x,&y).unwrap()).unwrap();
+ let out=value_as_ndarray_host(&u::$op(&x,&y).unwrap()).unwrap();
  assert_eq!(out.shape(),&[3,2]);
  assert_eq!(out.storage(),&$y);
  }
@@ -140,8 +140,8 @@ fn floor_divide_rejects_complex() {
 }
 #[test]
 fn floor_divide_unsigned_preserves_precision() {
-    let x: CoreIrValue = Arc::new(HostArray::from_vec_u32(vec![u32::MAX]));
-    let y: CoreIrValue = Arc::new(HostArray::from_vec_u32(vec![2]));
+    let x: CoreIrValue = Arc::new(NdArrayValue::from_vec_u32(vec![u32::MAX]));
+    let y: CoreIrValue = Arc::new(NdArrayValue::from_vec_u32(vec![2]));
     assert_eq!(values(u::floor_divide(&x, &y)), S::U32(vec![2147483647]));
 }
 #[test]

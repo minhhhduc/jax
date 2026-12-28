@@ -260,7 +260,6 @@ pub fn is_name_primitive(call: &PolicyCall<'_>) -> bool {
 use std::sync::Once;
 
 use super::core::Primitive;
-use super::lax::eval::eval_primitive_host;
 
 /// Source `name_p`: an identity primitive carrying a policy-visible name.
 pub fn name_p() -> &'static PrimitiveRef {
@@ -294,8 +293,7 @@ fn name_params(name: &str) -> JaxprParams {
 
 /// Source `checkpoint_name`: identity at runtime, named for checkpoint policies.
 pub fn checkpoint_name(x: &CoreIrValue, name: &str) -> Result<CoreIrValue, CoreIrError> {
-    let mut out = eval_primitive_host(name_p(), std::slice::from_ref(x), name_params(name))?;
-    Ok(out.pop().expect("name returns one value"))
+    crate::_src::numpy::lax_numpy::apply(name_p(), std::slice::from_ref(x), name_params(name))
 }
 
 /// Source `checkpoint_name_fwd` (the same identity binding on the forward path).

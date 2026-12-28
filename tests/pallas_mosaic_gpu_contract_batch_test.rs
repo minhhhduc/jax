@@ -103,7 +103,7 @@ fn mosaic_gpu_distributed_descriptors_preserve_peer_and_barrier_contracts() {
     .is_err());
 
     let value: CoreIrValue = Arc::new(
-        jax::_src::host_array::HostArray::scalar(jax::_src::host_array::HostScalar::F32(0.0))
+        jax::_src::ndarray_host::NdArrayValue::scalar(jax::_src::ndarray_host::NdArrayScalar::F32(0.0))
             .unwrap(),
     );
     let reference = TransformedRef::new(RefTarget::Single(value), Vec::new()).unwrap();

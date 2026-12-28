@@ -12,7 +12,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::LazyLock;
 use std::time::Instant;
 
-use jax::_src::host_array::{HostArray, HostStorage};
+use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use jax::dtypes::DType;
 use jax::numpy as jnp;
 use jax::numpy::{fft as nfft, linalg as nla};
@@ -61,21 +61,21 @@ fn numbers(v: &Value) -> (&str, Vec<usize>, &Vec<Value>) {
     (dtype, shape, data)
 }
 
-fn decode(v: &Value) -> HostArray {
+fn decode(v: &Value) -> NdArrayValue {
     let (dtype, shape, data) = numbers(v);
     let storage = match dtype {
-        "bool" => HostStorage::Bool(data.iter().map(|x| x.as_bool().expect("bool")).collect()),
-        "i8" => HostStorage::I8(data.iter().map(|x| x.as_i64().expect("i8") as i8).collect()),
-        "i16" => HostStorage::I16(data.iter().map(|x| x.as_i64().expect("i16") as i16).collect()),
-        "i32" => HostStorage::I32(data.iter().map(|x| x.as_i64().expect("i32") as i32).collect()),
-        "i64" => HostStorage::I64(data.iter().map(|x| x.as_i64().expect("i64")).collect()),
-        "u8" => HostStorage::U8(data.iter().map(|x| x.as_u64().expect("u8") as u8).collect()),
-        "u16" => HostStorage::U16(data.iter().map(|x| x.as_u64().expect("u16") as u16).collect()),
-        "u32" => HostStorage::U32(data.iter().map(|x| x.as_u64().expect("u32") as u32).collect()),
-        "u64" => HostStorage::U64(data.iter().map(|x| x.as_u64().expect("u64")).collect()),
-        "f32" => HostStorage::F32(data.iter().map(|x| decode_f64(x) as f32).collect()),
-        "f64" => HostStorage::F64(data.iter().map(decode_f64).collect()),
-        "c64" => HostStorage::C64(
+        "bool" => NdArrayStorage::Bool(data.iter().map(|x| x.as_bool().expect("bool")).collect()),
+        "i8" => NdArrayStorage::I8(data.iter().map(|x| x.as_i64().expect("i8") as i8).collect()),
+        "i16" => NdArrayStorage::I16(data.iter().map(|x| x.as_i64().expect("i16") as i16).collect()),
+        "i32" => NdArrayStorage::I32(data.iter().map(|x| x.as_i64().expect("i32") as i32).collect()),
+        "i64" => NdArrayStorage::I64(data.iter().map(|x| x.as_i64().expect("i64")).collect()),
+        "u8" => NdArrayStorage::U8(data.iter().map(|x| x.as_u64().expect("u8") as u8).collect()),
+        "u16" => NdArrayStorage::U16(data.iter().map(|x| x.as_u64().expect("u16") as u16).collect()),
+        "u32" => NdArrayStorage::U32(data.iter().map(|x| x.as_u64().expect("u32") as u32).collect()),
+        "u64" => NdArrayStorage::U64(data.iter().map(|x| x.as_u64().expect("u64")).collect()),
+        "f32" => NdArrayStorage::F32(data.iter().map(|x| decode_f64(x) as f32).collect()),
+        "f64" => NdArrayStorage::F64(data.iter().map(decode_f64).collect()),
+        "c64" => NdArrayStorage::C64(
             data.iter()
                 .map(|p| {
                     let a = p.as_array().expect("complex pair");
@@ -83,7 +83,7 @@ fn decode(v: &Value) -> HostArray {
                 })
                 .collect(),
         ),
-        "c128" => HostStorage::C128(
+        "c128" => NdArrayStorage::C128(
             data.iter()
                 .map(|p| {
                     let a = p.as_array().expect("complex pair");
@@ -93,7 +93,7 @@ fn decode(v: &Value) -> HostArray {
         ),
         other => panic!("unexpected dtype {other}"),
     };
-    HostArray::from_storage(shape, storage).expect("host array")
+    NdArrayValue::from_storage(shape, storage).expect("host array")
 }
 
 /// Sample view used by every metric: real value plus imaginary part (0 for real dtypes).
@@ -103,27 +103,27 @@ struct Sample {
     im: f64,
 }
 
-fn samples(h: &HostArray) -> Vec<Sample> {
+fn samples(h: &NdArrayValue) -> Vec<Sample> {
     fn real(v: f64) -> Sample {
         Sample { re: v, im: 0.0 }
     }
     match h.storage() {
-        HostStorage::Bool(v) => v.iter().map(|&b| real(b as u8 as f64)).collect(),
-        HostStorage::I8(v) => v.iter().map(|&x| real(x as f64)).collect(),
-        HostStorage::I16(v) => v.iter().map(|&x| real(x as f64)).collect(),
-        HostStorage::I32(v) => v.iter().map(|&x| real(x as f64)).collect(),
-        HostStorage::I64(v) => v.iter().map(|&x| real(x as f64)).collect(),
-        HostStorage::U8(v) => v.iter().map(|&x| real(x as f64)).collect(),
-        HostStorage::U16(v) => v.iter().map(|&x| real(x as f64)).collect(),
-        HostStorage::U32(v) => v.iter().map(|&x| real(x as f64)).collect(),
-        HostStorage::U64(v) => v.iter().map(|&x| real(x as f64)).collect(),
-        HostStorage::F32(v) => v.iter().map(|&x| real(x as f64)).collect(),
-        HostStorage::F64(v) => v.iter().map(|&x| real(x)).collect(),
-        HostStorage::C64(v) => v
+        NdArrayStorage::Bool(v) => v.iter().map(|&b| real(b as u8 as f64)).collect(),
+        NdArrayStorage::I8(v) => v.iter().map(|&x| real(x as f64)).collect(),
+        NdArrayStorage::I16(v) => v.iter().map(|&x| real(x as f64)).collect(),
+        NdArrayStorage::I32(v) => v.iter().map(|&x| real(x as f64)).collect(),
+        NdArrayStorage::I64(v) => v.iter().map(|&x| real(x as f64)).collect(),
+        NdArrayStorage::U8(v) => v.iter().map(|&x| real(x as f64)).collect(),
+        NdArrayStorage::U16(v) => v.iter().map(|&x| real(x as f64)).collect(),
+        NdArrayStorage::U32(v) => v.iter().map(|&x| real(x as f64)).collect(),
+        NdArrayStorage::U64(v) => v.iter().map(|&x| real(x as f64)).collect(),
+        NdArrayStorage::F32(v) => v.iter().map(|&x| real(x as f64)).collect(),
+        NdArrayStorage::F64(v) => v.iter().map(|&x| real(x)).collect(),
+        NdArrayStorage::C64(v) => v
             .iter()
             .map(|x| Sample { re: x.re as f64, im: x.im as f64 })
             .collect(),
-        HostStorage::C128(v) => v
+        NdArrayStorage::C128(v) => v
             .iter()
             .map(|x| Sample { re: x.re, im: x.im })
             .collect(),
@@ -169,7 +169,7 @@ struct Metrics {
     n: usize,
 }
 
-fn metrics(actual: &HostArray, expected: &HostArray, dtype: &str) -> Result<Metrics, String> {
+fn metrics(actual: &NdArrayValue, expected: &NdArrayValue, dtype: &str) -> Result<Metrics, String> {
     if actual.shape() != expected.shape() {
         return Err(format!(
             "shape {:?} != {:?}",
@@ -688,7 +688,7 @@ fn call_scalar(op: &str, a: &[Array], params: &Value) -> Result<Array, String> {
     Ok(r)
 }
 
-fn align_decomp_sign_phase(op: &str, idx: usize, host: HostArray, exp: &HostArray) -> HostArray {
+fn align_decomp_sign_phase(op: &str, idx: usize, host: NdArrayValue, exp: &NdArrayValue) -> NdArrayValue {
     let by_row = op == "la_svd" && idx == 2;
     let is_vec = by_row
         || (op == "la_svd" && idx == 0)
@@ -705,7 +705,7 @@ fn align_decomp_sign_phase(op: &str, idx: usize, host: HostArray, exp: &HostArra
         return host;
     }
     let storage = match (host.storage(), exp.storage()) {
-        (HostStorage::F32(h), HostStorage::F32(e)) => {
+        (NdArrayStorage::F32(h), NdArrayStorage::F32(e)) => {
             let mut out = h.clone();
             for b in (0..out.len()).step_by(mat_len) {
                 if by_row {
@@ -732,9 +732,9 @@ fn align_decomp_sign_phase(op: &str, idx: usize, host: HostArray, exp: &HostArra
                     }
                 }
             }
-            HostStorage::F32(out)
+            NdArrayStorage::F32(out)
         }
-        (HostStorage::F64(h), HostStorage::F64(e)) => {
+        (NdArrayStorage::F64(h), NdArrayStorage::F64(e)) => {
             let mut out = h.clone();
             for b in (0..out.len()).step_by(mat_len) {
                 if by_row {
@@ -761,9 +761,9 @@ fn align_decomp_sign_phase(op: &str, idx: usize, host: HostArray, exp: &HostArra
                     }
                 }
             }
-            HostStorage::F64(out)
+            NdArrayStorage::F64(out)
         }
-        (HostStorage::C64(h), HostStorage::C64(e)) => {
+        (NdArrayStorage::C64(h), NdArrayStorage::C64(e)) => {
             let mut out = h.clone();
             for b in (0..out.len()).step_by(mat_len) {
                 let outer = if by_row { rows } else { cols };
@@ -787,9 +787,9 @@ fn align_decomp_sign_phase(op: &str, idx: usize, host: HostArray, exp: &HostArra
                     }
                 }
             }
-            HostStorage::C64(out)
+            NdArrayStorage::C64(out)
         }
-        (HostStorage::C128(h), HostStorage::C128(e)) => {
+        (NdArrayStorage::C128(h), NdArrayStorage::C128(e)) => {
             let mut out = h.clone();
             for b in (0..out.len()).step_by(mat_len) {
                 let outer = if by_row { rows } else { cols };
@@ -810,11 +810,11 @@ fn align_decomp_sign_phase(op: &str, idx: usize, host: HostArray, exp: &HostArra
                     }
                 }
             }
-            HostStorage::C128(out)
+            NdArrayStorage::C128(out)
         }
         _ => return host,
     };
-    HostArray::from_storage(shape, storage).unwrap_or(host)
+    NdArrayValue::from_storage(shape, storage).unwrap_or(host)
 }
 
 fn abs_tol(dtype: &str) -> f64 {
@@ -890,7 +890,7 @@ fn array_public_parity_per_op_per_dtype() {
                 .iter()
                 .map(|v| Array::from_host(decode(v)))
                 .collect();
-            let expected: Vec<HostArray> = match &case["output"] {
+            let expected: Vec<NdArrayValue> = match &case["output"] {
                 Value::Array(items) => items.iter().map(decode).collect(),
                 other => vec![decode(other)],
             };
@@ -1094,7 +1094,7 @@ fn latency_report() {
     }
 
     fn f32_array_of(data: Vec<f32>, shape: Vec<usize>) -> Array {
-        Array::from_host(HostArray::from_storage(shape, HostStorage::F32(data)).expect("host"))
+        Array::from_host(NdArrayValue::from_storage(shape, NdArrayStorage::F32(data)).expect("host"))
     }
 
     let n = 65_536usize;
@@ -1144,7 +1144,7 @@ fn latency_report_xla() {
     }
 
     fn put(data: Vec<f32>, shape: Vec<usize>) -> Array {
-        let host = HostArray::from_storage(shape, HostStorage::F32(data)).expect("host");
+        let host = NdArrayValue::from_storage(shape, NdArrayStorage::F32(data)).expect("host");
         jax::device_put_default(&host).expect("device_put")
     }
 
@@ -1164,8 +1164,8 @@ fn latency_report_xla() {
         out.block_until_ready().expect("ready");
         let host = out.to_host().expect("to_host");
         let values: Vec<f32> = match host.storage() {
-            HostStorage::F32(v) => v.clone(),
-            HostStorage::C64(v) => v.iter().map(|c| c.re).collect(),
+            NdArrayStorage::F32(v) => v.clone(),
+            NdArrayStorage::C64(v) => v.iter().map(|c| c.re).collect(),
             other => panic!("unexpected dtype {:?}", other.dtype()),
         };
         let sum: f64 = values.iter().map(|v| *v as f64).sum();

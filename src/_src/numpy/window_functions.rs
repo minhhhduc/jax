@@ -7,12 +7,12 @@ use std::f64::consts::PI;
 use std::sync::Arc;
 
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue};
-use crate::_src::host_array::HostArray;
+use crate::_src::ndarray_host::NdArrayValue;
 
 
 fn vec_to_value(data: Vec<f64>) -> CoreIrValue {
     let out: Vec<f32> = data.into_iter().map(|v| v as f32).collect();
-    Arc::new(HostArray::from_vec_f32(out)) as CoreIrValue
+    Arc::new(NdArrayValue::from_vec_f32(out)) as CoreIrValue
 }
 
 fn cospi(x: f64) -> f64 {

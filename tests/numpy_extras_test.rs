@@ -112,7 +112,7 @@ fn array_constructor_shape_contract_rejects_mismatched_values() {
     let value = array_with_shape(vec![1.0, 2.0, 3.0, 4.0], vec![2, 2]).unwrap();
     assert_eq!(
         (&*value as &dyn std::any::Any)
-            .downcast_ref::<jax::_src::host_array::HostArray>()
+            .downcast_ref::<jax::_src::ndarray_host::NdArrayValue>()
             .unwrap()
             .shape(),
         &[2, 2]

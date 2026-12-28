@@ -2,25 +2,25 @@ use std::any::Any;
 use std::sync::Arc;
 
 use jax::_src::core::CoreIrValue;
-use jax::_src::host_array::{HostArray, HostStorage};
+use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use jax::_src::lax::lax::{GatherDimensionNumbers, GatherScatterMode, gather};
 
-fn host(value: &CoreIrValue) -> &HostArray {
+fn host(value: &CoreIrValue) -> &NdArrayValue {
     (&**value as &dyn Any)
-        .downcast_ref::<HostArray>()
-        .expect("expected HostArray")
+        .downcast_ref::<NdArrayValue>()
+        .expect("expected NdArrayValue")
 }
 
 fn f32_data(value: &CoreIrValue) -> Vec<f32> {
     match host(value).storage() {
-        HostStorage::F32(values) => values.clone(),
+        NdArrayStorage::F32(values) => values.clone(),
         other => panic!("expected f32 storage, got {other:?}"),
     }
 }
 
 fn i32_index(shape: &[usize], data: Vec<i32>) -> CoreIrValue {
     let dims: Vec<isize> = shape.iter().map(|dim| *dim as isize).collect();
-    Arc::new(HostArray::from_vec_i32(data).reshape(&dims).unwrap()) as CoreIrValue
+    Arc::new(NdArrayValue::from_vec_i32(data).reshape(&dims).unwrap()) as CoreIrValue
 }
 
 fn rows(operand: &CoreIrValue, indices: &CoreIrValue, mode: GatherScatterMode) -> CoreIrValue {
@@ -43,7 +43,7 @@ fn rows(operand: &CoreIrValue, indices: &CoreIrValue, mode: GatherScatterMode) -
 #[test]
 fn gather_selects_rows_and_scalars() {
     let operand: CoreIrValue = Arc::new(
-        HostArray::from_vec_f32(vec![
+        NdArrayValue::from_vec_f32(vec![
             0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0,
         ])
         .reshape(&[3, 4])
@@ -58,7 +58,7 @@ fn gather_selects_rows_and_scalars() {
     );
 
     // Scalar extraction along a 1-D operand.
-    let vector: CoreIrValue = Arc::new(HostArray::from_vec_f32(vec![10.0, 20.0, 30.0]));
+    let vector: CoreIrValue = Arc::new(NdArrayValue::from_vec_f32(vec![10.0, 20.0, 30.0]));
     let indices = i32_index(&[2, 1], vec![1, 2]);
     let gathered = gather(
         &vector,
@@ -108,7 +108,7 @@ fn gather_selects_rows_and_scalars() {
 
 #[test]
 fn gather_modes_clip_fill_and_bounds() {
-    let vector: CoreIrValue = Arc::new(HostArray::from_vec_f32(vec![10.0, 20.0, 30.0]));
+    let vector: CoreIrValue = Arc::new(NdArrayValue::from_vec_f32(vec![10.0, 20.0, 30.0]));
     let numbers = GatherDimensionNumbers {
         offset_dims: vec![],
         collapsed_slice_dims: vec![0],

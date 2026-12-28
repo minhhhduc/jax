@@ -5,30 +5,30 @@ use std::sync::Arc;
 
 use jax::_src::core::{CoreIrValue, SourceErrorClass};
 use jax::_src::dtypes::DType;
-use jax::_src::host_array::HostArray;
+use jax::_src::ndarray_host::NdArrayValue;
 use jax::numpy::lax_numpy as jnp;
 
 fn arr(shape: &[usize], data: Vec<f32>) -> CoreIrValue {
     let dims: Vec<isize> = shape.iter().map(|dim| *dim as isize).collect();
-    Arc::new(HostArray::from_vec_f32(data).reshape(&dims).unwrap()) as CoreIrValue
+    Arc::new(NdArrayValue::from_vec_f32(data).reshape(&dims).unwrap()) as CoreIrValue
 }
 
-fn host(value: &CoreIrValue) -> &HostArray {
+fn host(value: &CoreIrValue) -> &NdArrayValue {
     (&**value as &dyn Any)
-        .downcast_ref::<HostArray>()
-        .expect("expected HostArray")
+        .downcast_ref::<NdArrayValue>()
+        .expect("expected NdArrayValue")
 }
 
 fn i32_data(value: &CoreIrValue) -> Vec<i32> {
     match host(value).storage() {
-        jax::_src::host_array::HostStorage::I32(values) => values.clone(),
+        jax::_src::ndarray_host::NdArrayStorage::I32(values) => values.clone(),
         other => panic!("expected i32 storage, got {other:?}"),
     }
 }
 
 fn f32_data(value: &CoreIrValue) -> Vec<f32> {
     match host(value).storage() {
-        jax::_src::host_array::HostStorage::F32(values) => values.clone(),
+        jax::_src::ndarray_host::NdArrayStorage::F32(values) => values.clone(),
         other => panic!("expected f32 storage, got {other:?}"),
     }
 }
@@ -107,7 +107,7 @@ fn comparisons_and_logical_ops_return_bool_arrays() {
     let y = arr(&[3], vec![2.0, 2.0, 1.0]);
 
     let mask = |value: CoreIrValue| match host(&value).storage() {
-        jax::_src::host_array::HostStorage::Bool(values) => values.clone(),
+        jax::_src::ndarray_host::NdArrayStorage::Bool(values) => values.clone(),
         other => panic!("expected bool storage, got {other:?}"),
     };
     assert_eq!(mask(jnp::equal(&x, &y).unwrap()), vec![false, true, false]);
@@ -221,11 +221,11 @@ fn reductions_match_host_kernel_values() {
 
     let mask = jnp::greater(&x, &arr(&[2, 2], vec![2.0, 2.0, 2.0, 2.0])).unwrap();
     match host(&jnp::any(&mask, None, false).unwrap()).storage() {
-        jax::_src::host_array::HostStorage::Bool(values) => assert_eq!(values, &vec![true]),
+        jax::_src::ndarray_host::NdArrayStorage::Bool(values) => assert_eq!(values, &vec![true]),
         other => panic!("expected bool storage, got {other:?}"),
     }
     match host(&jnp::all(&mask, None, false).unwrap()).storage() {
-        jax::_src::host_array::HostStorage::Bool(values) => assert_eq!(values, &vec![false]),
+        jax::_src::ndarray_host::NdArrayStorage::Bool(values) => assert_eq!(values, &vec![false]),
         other => panic!("expected bool storage, got {other:?}"),
     }
 }
@@ -240,7 +240,7 @@ fn creation_helpers_fill_expected_buffers() {
     assert_eq!(host(&ones).shape(), &[3]);
     close(&f32_data(&ones), &[1.0, 1.0, 1.0]);
 
-    let full = jnp::full(&[2], jax::_src::host_array::HostScalar::F32(2.5)).unwrap();
+    let full = jnp::full(&[2], jax::_src::ndarray_host::NdArrayScalar::F32(2.5)).unwrap();
     close(&f32_data(&full), &[2.5, 2.5]);
 
     let literal = jnp::array(vec![1.0, 2.0, 3.0]);
@@ -289,7 +289,7 @@ fn select_clip_and_isfinite_follow_lax_rules() {
 
     let finite = jnp::isfinite(&arr(&[3], vec![1.0, f32::INFINITY, f32::NAN])).unwrap();
     match host(&finite).storage() {
-        jax::_src::host_array::HostStorage::Bool(values) => {
+        jax::_src::ndarray_host::NdArrayStorage::Bool(values) => {
             assert_eq!(values, &vec![true, false, false])
         }
         other => panic!("expected bool storage, got {other:?}"),
@@ -479,7 +479,7 @@ fn argmax_and_argmin_reduce_with_numpy_tie_and_nan_rules() {
         &[1],
     );
 
-    let empty: CoreIrValue = Arc::new(HostArray::from_vec_f32(Vec::new()));
+    let empty: CoreIrValue = Arc::new(NdArrayValue::from_vec_f32(Vec::new()));
     let err = jnp::argmax(&empty, Some(0), DType::Int32).unwrap_err();
     assert_eq!(err.source_class(), Some(SourceErrorClass::ValueError));
 
@@ -638,12 +638,12 @@ fn diagonal_and_triangle_helpers_match_numpy() {
 fn isnan_and_isinf_use_host_predicates() {
     let values = arr(&[4], vec![1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY]);
     let nan_mask = match host(&jnp::isnan(&values).unwrap()).storage() {
-        jax::_src::host_array::HostStorage::Bool(values) => values.clone(),
+        jax::_src::ndarray_host::NdArrayStorage::Bool(values) => values.clone(),
         other => panic!("expected bool storage, got {other:?}"),
     };
     assert_eq!(nan_mask, vec![false, true, false, false]);
     let inf_mask = match host(&jnp::isinf(&values).unwrap()).storage() {
-        jax::_src::host_array::HostStorage::Bool(values) => values.clone(),
+        jax::_src::ndarray_host::NdArrayStorage::Bool(values) => values.clone(),
         other => panic!("expected bool storage, got {other:?}"),
     };
     assert_eq!(inf_mask, vec![false, false, true, true]);
@@ -657,11 +657,11 @@ fn clip_supports_single_sided_bounds() {
     let upper_only = jnp::clip(&values, None, Some(&arr(&[], vec![1.0]))).unwrap();
     close(&f32_data(&upper_only), &[-2.0, 0.5, 1.0]);
 
-    let ints: CoreIrValue = Arc::new(HostArray::from_vec_i32(vec![-5, 0, 7]));
+    let ints: CoreIrValue = Arc::new(NdArrayValue::from_vec_i32(vec![-5, 0, 7]));
     let int_zero = jnp::astype(&arr(&[], vec![0.0]), DType::Int32).unwrap();
     let clipped = jnp::clip(&ints, Some(&int_zero), None).unwrap();
     match host(&clipped).storage() {
-        jax::_src::host_array::HostStorage::I32(values) => {
+        jax::_src::ndarray_host::NdArrayStorage::I32(values) => {
             assert_eq!(values, &vec![0, 0, 7])
         }
         other => panic!("expected i32 storage, got {other:?}"),
@@ -673,7 +673,7 @@ fn clip_supports_single_sided_bounds() {
 
 #[test]
 fn creation_like_and_geomspace_helpers() {
-    use jax::_src::host_array::HostScalar;
+    use jax::_src::ndarray_host::NdArrayScalar;
     let template = arr(&[2, 2], vec![1.0, 2.0, 3.0, 4.0]);
 
     let zl = jnp::zeros_like(&template, None).unwrap();
@@ -683,12 +683,12 @@ fn creation_like_and_geomspace_helpers() {
     let ol = jnp::ones_like(&template, Some(DType::Int32)).unwrap();
     assert_eq!(host(&ol).shape(), &[2, 2]);
     match host(&ol).storage() {
-        jax::_src::host_array::HostStorage::I32(v) => assert_eq!(v, &vec![1, 1, 1, 1]),
-        jax::_src::host_array::HostStorage::I64(v) => assert_eq!(v, &vec![1, 1, 1, 1]),
+        jax::_src::ndarray_host::NdArrayStorage::I32(v) => assert_eq!(v, &vec![1, 1, 1, 1]),
+        jax::_src::ndarray_host::NdArrayStorage::I64(v) => assert_eq!(v, &vec![1, 1, 1, 1]),
         other => panic!("expected integer storage, got {other:?}"),
     }
 
-    let fl = jnp::full_like(&template, HostScalar::F32(7.0)).unwrap();
+    let fl = jnp::full_like(&template, NdArrayScalar::F32(7.0)).unwrap();
     close(&f32_data(&fl), &[7.0, 7.0, 7.0, 7.0]);
 
     let gs = jnp::geomspace(1.0, 100.0, 3, true, DType::Float32).unwrap();
@@ -804,18 +804,18 @@ fn creation_like_and_geomspace_helpers() {
     close(&f32_data(&jnp::average(&av_a, None, Some(&av_w), false).unwrap()), &[2.0]);
     let ic = jnp::isclose(&arr(&[2], vec![1.0, 2.0]), &arr(&[2], vec![1.0 + 1e-6, 3.0]), 1e-5, 1e-5).unwrap();
     match host(&ic).storage() {
-        jax::_src::host_array::HostStorage::Bool(v) => assert_eq!(v, &vec![true, false]),
+        jax::_src::ndarray_host::NdArrayStorage::Bool(v) => assert_eq!(v, &vec![true, false]),
         other => panic!("expected bool storage, got {other:?}"),
     }
     let ac = jnp::allclose(&arr(&[2], vec![1.0, 2.0]), &arr(&[2], vec![1.0 + 1e-6, 2.0]), 1e-5, 1e-5).unwrap();
     match host(&ac).storage() {
-        jax::_src::host_array::HostStorage::Bool(v) => assert_eq!(v, &vec![true]),
+        jax::_src::ndarray_host::NdArrayStorage::Bool(v) => assert_eq!(v, &vec![true]),
         other => panic!("expected bool storage, got {other:?}"),
     }
 
     let sb = jnp::signbit(&arr(&[3], vec![-1.0, 0.0, 2.0])).unwrap();
     match host(&sb).storage() {
-        jax::_src::host_array::HostStorage::Bool(v) => assert_eq!(v, &vec![true, false, false]),
+        jax::_src::ndarray_host::NdArrayStorage::Bool(v) => assert_eq!(v, &vec![true, false, false]),
         other => panic!("expected bool storage, got {other:?}"),
     }
     close(&f32_data(&jnp::sinc(&arr(&[2], vec![0.0, 1.0])).unwrap()), &[1.0, 0.0]);
@@ -868,7 +868,7 @@ fn batch_ufuncs_lax_helpers_and_nan_reductions() {
         &f32_data(
             &ufuncs::ldexp(
                 &arr(&[2], vec![1.0, 3.0]),
-                &(Arc::new(HostArray::from_vec_i32(vec![2, 1])) as CoreIrValue),
+                &(Arc::new(NdArrayValue::from_vec_i32(vec![2, 1])) as CoreIrValue),
             )
             .unwrap(),
         ),
@@ -967,7 +967,7 @@ fn batch_setops_stats_signal_and_grid() {
     close(&f32_data(&setops::setxor1d(&s1, &s2).unwrap()), &[1.0, 4.0]);
     let mem = setops::isin(&s1, &s2, false).unwrap();
     match host(&mem).storage() {
-        jax::_src::host_array::HostStorage::Bool(v) => assert_eq!(v, &vec![false, true, true, true]),
+        jax::_src::ndarray_host::NdArrayStorage::Bool(v) => assert_eq!(v, &vec![false, true, true, true]),
         other => panic!("expected bool storage, got {other:?}"),
     }
 
@@ -995,7 +995,7 @@ fn batch_setops_stats_signal_and_grid() {
     assert_eq!(
         i32_data(
             &lax_numpy::bincount(
-                &(Arc::new(HostArray::from_vec_i32(vec![0, 1, 1, 3])) as CoreIrValue),
+                &(Arc::new(NdArrayValue::from_vec_i32(vec![0, 1, 1, 3])) as CoreIrValue),
                 None,
                 0,
             )
@@ -1086,12 +1086,12 @@ fn batch_indices_and_filters() {
     assert!(!lax_numpy::isscalar(&arr(&[1], vec![1.0])).unwrap());
     let ic = lax_numpy::iscomplex(&arr(&[2], vec![1.0, 2.0])).unwrap();
     match host(&ic).storage() {
-        jax::_src::host_array::HostStorage::Bool(v) => assert_eq!(v, &vec![false, false]),
+        jax::_src::ndarray_host::NdArrayStorage::Bool(v) => assert_eq!(v, &vec![false, false]),
         other => panic!("expected bool storage, got {other:?}"),
     }
     let ir = lax_numpy::isreal(&arr(&[2], vec![1.0, 2.0])).unwrap();
     match host(&ir).storage() {
-        jax::_src::host_array::HostStorage::Bool(v) => assert_eq!(v, &vec![true, true]),
+        jax::_src::ndarray_host::NdArrayStorage::Bool(v) => assert_eq!(v, &vec![true, true]),
         other => panic!("expected bool storage, got {other:?}"),
     }
     close(&f32_data(&lax_numpy::ediff1d(&arr(&[4], vec![1.0, 2.0, 4.0, 7.0])).unwrap()), &[1.0, 2.0, 3.0]);
@@ -1124,20 +1124,20 @@ fn batch_indices_and_filters() {
     );
     let nz = reductions::count_nonzero(&arr(&[4], vec![0.0, 1.0, 0.0, 2.0]), None, false).unwrap();
     match host(&nz).storage() {
-        jax::_src::host_array::HostStorage::I32(v) => assert_eq!(v, &vec![2]),
-        jax::_src::host_array::HostStorage::I64(v) => assert_eq!(v, &vec![2]),
+        jax::_src::ndarray_host::NdArrayStorage::I32(v) => assert_eq!(v, &vec![2]),
+        jax::_src::ndarray_host::NdArrayStorage::I64(v) => assert_eq!(v, &vec![2]),
         other => panic!("expected int storage, got {other:?}"),
     }
 }
 
 #[test]
 fn bitwise_and_shift_ufuncs() {
-    use jax::_src::host_array::HostStorage;
+    use jax::_src::ndarray_host::NdArrayStorage;
     use jax::_src::numpy::ufuncs;
 
-    let a = Arc::new(HostArray::from_storage(vec![2], HostStorage::I32(vec![6, 3])).unwrap()) as CoreIrValue;
-    let b = Arc::new(HostArray::from_storage(vec![2], HostStorage::I32(vec![3, 5])).unwrap()) as CoreIrValue;
-    let s = Arc::new(HostArray::from_storage(vec![2], HostStorage::I32(vec![1, 2])).unwrap()) as CoreIrValue;
+    let a = Arc::new(NdArrayValue::from_storage(vec![2], NdArrayStorage::I32(vec![6, 3])).unwrap()) as CoreIrValue;
+    let b = Arc::new(NdArrayValue::from_storage(vec![2], NdArrayStorage::I32(vec![3, 5])).unwrap()) as CoreIrValue;
+    let s = Arc::new(NdArrayValue::from_storage(vec![2], NdArrayStorage::I32(vec![1, 2])).unwrap()) as CoreIrValue;
 
     assert_eq!(i32_data(&ufuncs::bitwise_and(&a, &b).unwrap()), vec![2, 1]);
     assert_eq!(i32_data(&ufuncs::bitwise_or(&a, &b).unwrap()), vec![7, 7]);
@@ -1163,19 +1163,19 @@ fn batch_shape_bits_and_partition() {
     let v = lax_numpy::vander(&arr(&[2], vec![2.0, 3.0]), Some(3), true).unwrap();
     assert_eq!(host(&v).shape(), &[2, 3]);
     close(&f32_data(&v), &[1.0, 2.0, 4.0, 1.0, 3.0, 9.0]);
-    let bits_in = Arc::new(HostArray::from_storage(
+    let bits_in = Arc::new(NdArrayValue::from_storage(
         vec![8],
-        jax::_src::host_array::HostStorage::U8(vec![1, 0, 1, 0, 0, 0, 0, 1]),
+        jax::_src::ndarray_host::NdArrayStorage::U8(vec![1, 0, 1, 0, 0, 0, 0, 1]),
     ).unwrap()) as CoreIrValue;
     let packed = lax_numpy::packbits(&bits_in, "big").unwrap();
     assert_eq!(
         host(&packed).storage(),
-        &jax::_src::host_array::HostStorage::U8(vec![0b1010_0001])
+        &jax::_src::ndarray_host::NdArrayStorage::U8(vec![0b1010_0001])
     );
     let unpacked = lax_numpy::unpackbits(&packed, "big").unwrap();
     assert_eq!(
         host(&unpacked).storage(),
-        &jax::_src::host_array::HostStorage::U8(vec![1, 0, 1, 0, 0, 0, 0, 1])
+        &jax::_src::ndarray_host::NdArrayStorage::U8(vec![1, 0, 1, 0, 0, 0, 0, 1])
     );
     close(&f32_data(&lax_numpy::delete(&arr(&[4], vec![1.0, 2.0, 3.0, 4.0]), &[1, -1]).unwrap()), &[1.0, 3.0]);
     close(&f32_data(&lax_numpy::insert(&arr(&[3], vec![1.0, 2.0, 3.0]), 1, &arr(&[2], vec![9.0, 8.0])).unwrap()), &[1.0, 9.0, 8.0, 2.0, 3.0]);
@@ -1189,7 +1189,7 @@ fn batch_shape_bits_and_partition() {
 
 #[test]
 fn batch_indexing_and_polynomial_roots() {
-    use jax::_src::host_array::HostStorage;
+    use jax::_src::ndarray_host::NdArrayStorage;
     use jax::_src::numpy::{indexing, polynomial};
 
     let a = arr(&[4], vec![1.0, 2.0, 3.0, 4.0]);
@@ -1217,37 +1217,37 @@ fn batch_indexing_and_polynomial_roots() {
 
     // Mixed complex / real true_divide splits real and imag (no NaN from complex division by inf).
     let c_inf = Arc::new(
-        HostArray::from_storage(
+        NdArrayValue::from_storage(
             vec![],
-            HostStorage::C64(vec![num_complex::Complex32::new(1.0, f32::INFINITY)]),
+            NdArrayStorage::C64(vec![num_complex::Complex32::new(1.0, f32::INFINITY)]),
         )
         .unwrap(),
     ) as CoreIrValue;
-    let r_two = Arc::new(HostArray::from_storage(vec![], HostStorage::F32(vec![2.0])).unwrap()) as CoreIrValue;
+    let r_two = Arc::new(NdArrayValue::from_storage(vec![], NdArrayStorage::F32(vec![2.0])).unwrap()) as CoreIrValue;
     let c_div = jnp::true_divide(&c_inf, &r_two).unwrap();
     assert_eq!(
         host(&c_div).storage(),
-        &HostStorage::C64(vec![num_complex::Complex32::new(0.5, f32::INFINITY)])
+        &NdArrayStorage::C64(vec![num_complex::Complex32::new(0.5, f32::INFINITY)])
     );
 
     // remainder / mod_ / divmod / true_divide / linspace int32 / quantile complex regressions
-    let i_neg7 = Arc::new(HostArray::from_storage(vec![], HostStorage::I32(vec![-7])).unwrap()) as CoreIrValue;
-    let i_3 = Arc::new(HostArray::from_storage(vec![], HostStorage::I32(vec![3])).unwrap()) as CoreIrValue;
-    let i_2 = Arc::new(HostArray::from_storage(vec![], HostStorage::I32(vec![2])).unwrap()) as CoreIrValue;
-    assert_eq!(host(&jnp::remainder(&i_neg7, &i_3).unwrap()).storage(), &HostStorage::I32(vec![2]));
-    assert_eq!(host(&jnp::mod_(&i_neg7, &i_3).unwrap()).storage(), &HostStorage::I32(vec![2]));
+    let i_neg7 = Arc::new(NdArrayValue::from_storage(vec![], NdArrayStorage::I32(vec![-7])).unwrap()) as CoreIrValue;
+    let i_3 = Arc::new(NdArrayValue::from_storage(vec![], NdArrayStorage::I32(vec![3])).unwrap()) as CoreIrValue;
+    let i_2 = Arc::new(NdArrayValue::from_storage(vec![], NdArrayStorage::I32(vec![2])).unwrap()) as CoreIrValue;
+    assert_eq!(host(&jnp::remainder(&i_neg7, &i_3).unwrap()).storage(), &NdArrayStorage::I32(vec![2]));
+    assert_eq!(host(&jnp::mod_(&i_neg7, &i_3).unwrap()).storage(), &NdArrayStorage::I32(vec![2]));
     let (q_dm, r_dm) = jnp::divmod(&i_neg7, &i_3).unwrap();
-    assert_eq!(host(&q_dm).storage(), &HostStorage::I32(vec![-3]));
-    assert_eq!(host(&r_dm).storage(), &HostStorage::I32(vec![2]));
+    assert_eq!(host(&q_dm).storage(), &NdArrayStorage::I32(vec![-3]));
+    assert_eq!(host(&r_dm).storage(), &NdArrayStorage::I32(vec![2]));
     close(&f32_data(&jnp::true_divide(&i_3, &i_2).unwrap()), &[1.5]);
     assert_eq!(
         host(&jnp::linspace(-1.0, 0.0, 3, true, DType::Int32).unwrap()).storage(),
-        &HostStorage::I32(vec![-1, -1, 0])
+        &NdArrayStorage::I32(vec![-1, -1, 0])
     );
     let c_arr = Arc::new(
-        HostArray::from_storage(
+        NdArrayValue::from_storage(
             vec![2],
-            HostStorage::C64(vec![num_complex::Complex32::new(1.0, 2.0), num_complex::Complex32::new(3.0, 4.0)]),
+            NdArrayStorage::C64(vec![num_complex::Complex32::new(1.0, 2.0), num_complex::Complex32::new(3.0, 4.0)]),
         )
         .unwrap(),
     ) as CoreIrValue;
@@ -1258,7 +1258,7 @@ fn batch_indexing_and_polynomial_roots() {
         &[1.0, 7.0, 3.0, 6.0],
     );
     let m = arr(&[2, 2], vec![1.0, 2.0, 3.0, 4.0]);
-    let idx = Arc::new(HostArray::from_storage(vec![2, 1], HostStorage::I32(vec![1, 0])).unwrap()) as CoreIrValue;
+    let idx = Arc::new(NdArrayValue::from_storage(vec![2, 1], NdArrayStorage::I32(vec![1, 0])).unwrap()) as CoreIrValue;
     let vals = arr(&[2, 1], vec![9.0, 8.0]);
     close(
         &f32_data(&indexing::put_along_axis(&m, &idx, &vals, 1).unwrap()),

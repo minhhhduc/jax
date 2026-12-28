@@ -2,20 +2,20 @@ use std::any::Any;
 use std::sync::Arc;
 
 use jax::_src::core::CoreIrValue;
-use jax::_src::host_array::{HostArray, HostStorage};
+use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use jax::scipy::fft;
 
 fn arr(shape: &[usize], data: Vec<f32>) -> CoreIrValue {
     let dims: Vec<isize> = shape.iter().map(|dim| *dim as isize).collect();
-    Arc::new(HostArray::from_vec_f32(data).reshape(&dims).unwrap()) as CoreIrValue
+    Arc::new(NdArrayValue::from_vec_f32(data).reshape(&dims).unwrap()) as CoreIrValue
 }
 
 fn data(value: &CoreIrValue) -> Vec<f32> {
     let host = (&**value as &dyn Any)
-        .downcast_ref::<HostArray>()
-        .expect("expected HostArray");
+        .downcast_ref::<NdArrayValue>()
+        .expect("expected NdArrayValue");
     match host.storage() {
-        HostStorage::F32(values) => values.clone(),
+        NdArrayStorage::F32(values) => values.clone(),
         other => panic!("expected f32 storage, got {other:?}"),
     }
 }
@@ -66,8 +66,8 @@ fn dctn_transforms_each_axis() {
     let matrix = arr(&[2, 3], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
     let transformed = fft::dctn(&matrix, 2, None, None, None).unwrap();
     let host = (&*transformed as &dyn Any)
-        .downcast_ref::<HostArray>()
-        .expect("expected HostArray");
+        .downcast_ref::<NdArrayValue>()
+        .expect("expected NdArrayValue");
     assert_eq!(host.shape(), &[2, 3]);
     let values = data(&transformed);
     // Axes compose in order (0 then 1): 2 * 2 * sum for entry 0.

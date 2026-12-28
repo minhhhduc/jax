@@ -11,8 +11,8 @@ use num_complex::{Complex32, Complex64};
 
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
-use crate::_src::host_array::{HostArray, HostArrayError, HostStorage};
-use crate::_src::lax::eval::value_as_host_array;
+use crate::_src::ndarray_host::{NdArrayValue, NdArrayValueError, NdArrayStorage};
+use crate::_src::lax::eval::value_as_ndarray_host;
 
 pub use crate::scipy::special::{beta, betainc, betaln, gammainc, gammaincc, gammaln};
 
@@ -29,7 +29,7 @@ const LANCZOS_COEFFS: [f64; 9] = [
     1.5056327351493116e-7,
 ];
 
-fn host_error(error: HostArrayError) -> CoreIrError {
+fn host_error(error: NdArrayValueError) -> CoreIrError {
     CoreIrError::Source(SourceError::new(
         SourceErrorClass::ValueError,
         error.to_string(),
@@ -93,7 +93,7 @@ fn complex_gamma_c128(z: Complex64) -> Complex64 {
 
 /// Source `gamma_real`: real gamma with integer promotion and signed poles.
 pub fn gamma_real(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let input = value_as_host_array(x)?;
+    let input = value_as_ndarray_host(x)?;
     if matches!(
         input.dtype(),
         DType::Complex32 | DType::Complex64 | DType::Complex128
@@ -117,9 +117,9 @@ pub fn gamma_real(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
 
 /// Compatibility entry point matching `jax.scipy.special.gamma` (real and complex).
 pub fn gamma(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let input = value_as_host_array(x)?;
+    let input = value_as_ndarray_host(x)?;
     match input.storage() {
-        HostStorage::C64(values) => {
+        NdArrayStorage::C64(values) => {
             let out: Vec<Complex32> = values
                 .iter()
                 .map(|&z| {
@@ -127,13 +127,13 @@ pub fn gamma(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
                     Complex32::new(res.re as f32, res.im as f32)
                 })
                 .collect();
-            let arr = HostArray::from_storage(input.shape().to_vec(), HostStorage::C64(out))
+            let arr = NdArrayValue::from_storage(input.shape().to_vec(), NdArrayStorage::C64(out))
                 .map_err(host_error)?;
             Ok(Arc::new(arr) as CoreIrValue)
         }
-        HostStorage::C128(values) => {
+        NdArrayStorage::C128(values) => {
             let out: Vec<Complex64> = values.iter().map(|&z| complex_gamma_c128(z)).collect();
-            let arr = HostArray::from_storage(input.shape().to_vec(), HostStorage::C128(out))
+            let arr = NdArrayValue::from_storage(input.shape().to_vec(), NdArrayStorage::C128(out))
                 .map_err(host_error)?;
             Ok(Arc::new(arr) as CoreIrValue)
         }

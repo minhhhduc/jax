@@ -595,7 +595,7 @@ fn im2col_and_extract_aliased_ref() {
     );
 
     let value: CoreIrValue = Arc::new(
-        jax::_src::host_array::HostArray::scalar(jax::_src::host_array::HostScalar::F32(0.0))
+        jax::_src::ndarray_host::NdArrayValue::scalar(jax::_src::ndarray_host::NdArrayScalar::F32(0.0))
             .unwrap(),
     );
     let reference = TransformedRef::new(RefTarget::Single(value), Vec::new()).unwrap();
@@ -819,7 +819,7 @@ fn wgmma_accumulator_ref_and_ref_extraction() {
     ));
 
     let value: CoreIrValue = Arc::new(
-        jax::_src::host_array::HostArray::scalar(jax::_src::host_array::HostScalar::F32(0.0))
+        jax::_src::ndarray_host::NdArrayValue::scalar(jax::_src::ndarray_host::NdArrayScalar::F32(0.0))
             .unwrap(),
     );
     let preinitialized = WGMMAAccumulatorRef::init((64, 32), DType::Float32, value.clone());

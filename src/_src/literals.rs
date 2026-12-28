@@ -13,7 +13,7 @@ use num_bigint::BigInt;
 
 use super::core::{CoreIrValue, ShapedArray};
 use super::dtypes::DType;
-use super::host_array::HostArray;
+use super::ndarray_host::NdArrayValue;
 
 /// Source `TypedInt`.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -107,12 +107,12 @@ pub struct TypedComplex {
 /// only preserves the tracing metadata that NumPy's ndarray subclass carries.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TypedNdArray {
-    value: HostArray,
+    value: NdArrayValue,
     aval: Option<ShapedArray>,
 }
 
 impl TypedNdArray {
-    pub fn new(value: HostArray, aval: Option<ShapedArray>) -> Self {
+    pub fn new(value: NdArrayValue, aval: Option<ShapedArray>) -> Self {
         Self { value, aval }
     }
 
@@ -134,7 +134,7 @@ impl TypedNdArray {
         self.aval().weak_type()
     }
 
-    pub fn val(&self) -> &HostArray {
+    pub fn val(&self) -> &NdArrayValue {
         &self.value
     }
 }

@@ -6,7 +6,7 @@ use num_complex::{Complex32, Complex64};
 
 use crate::_src::core::{CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::{self, DType};
-use crate::_src::host_array::{HostArray, HostStorage};
+use crate::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use crate::_src::lax::lax;
 use crate::_src::numpy::lax_numpy::{host_shape, value_dtype};
 use crate::_src::numpy::util::broadcast_shapes;
@@ -14,23 +14,23 @@ use crate::numpy::lax_numpy as jnp;
 
 fn scalar_of(dtype: DType, value: f64) -> Result<CoreIrValue, SourceError> {
     let storage = match dtype {
-        DType::Float64 => HostStorage::F64(vec![value]),
-        DType::Float32 => HostStorage::F32(vec![value as f32]),
-        DType::Complex128 => HostStorage::C128(vec![Complex64::new(value, 0.0)]),
-        DType::Complex64 => HostStorage::C64(vec![Complex32::new(value as f32, 0.0)]),
-        DType::Int64 => HostStorage::I64(vec![value as i64]),
-        DType::Int32 => HostStorage::I32(vec![value as i32]),
-        DType::Int16 => HostStorage::I16(vec![value as i16]),
-        DType::Int8 => HostStorage::I8(vec![value as i8]),
+        DType::Float64 => NdArrayStorage::F64(vec![value]),
+        DType::Float32 => NdArrayStorage::F32(vec![value as f32]),
+        DType::Complex128 => NdArrayStorage::C128(vec![Complex64::new(value, 0.0)]),
+        DType::Complex64 => NdArrayStorage::C64(vec![Complex32::new(value as f32, 0.0)]),
+        DType::Int64 => NdArrayStorage::I64(vec![value as i64]),
+        DType::Int32 => NdArrayStorage::I32(vec![value as i32]),
+        DType::Int16 => NdArrayStorage::I16(vec![value as i16]),
+        DType::Int8 => NdArrayStorage::I8(vec![value as i8]),
         // Unsigned literals wrap like numpy (`-1` -> 255 for uint8).
-        DType::Uint64 => HostStorage::U64(vec![(value as i128).rem_euclid(1i128 << 64) as u64]),
-        DType::Uint32 => HostStorage::U32(vec![(value as i128).rem_euclid(1i128 << 32) as u32]),
-        DType::Uint16 => HostStorage::U16(vec![(value as i128).rem_euclid(1i128 << 16) as u16]),
-        DType::Uint8 => HostStorage::U8(vec![(value as i128).rem_euclid(1i128 << 8) as u8]),
-        DType::Bool => HostStorage::Bool(vec![value != 0.0]),
-        _ => HostStorage::F32(vec![value as f32]),
+        DType::Uint64 => NdArrayStorage::U64(vec![(value as i128).rem_euclid(1i128 << 64) as u64]),
+        DType::Uint32 => NdArrayStorage::U32(vec![(value as i128).rem_euclid(1i128 << 32) as u32]),
+        DType::Uint16 => NdArrayStorage::U16(vec![(value as i128).rem_euclid(1i128 << 16) as u16]),
+        DType::Uint8 => NdArrayStorage::U8(vec![(value as i128).rem_euclid(1i128 << 8) as u8]),
+        DType::Bool => NdArrayStorage::Bool(vec![value != 0.0]),
+        _ => NdArrayStorage::F32(vec![value as f32]),
     };
-    let array = HostArray::from_storage(vec![], storage)
+    let array = NdArrayValue::from_storage(vec![], storage)
         .map_err(|error| SourceError::new(SourceErrorClass::ValueError, error.to_string()))?;
     Ok(Arc::new(array) as CoreIrValue)
 }
@@ -158,30 +158,30 @@ pub fn log1mexp(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
 
 fn map_f64_inexact(x: &CoreIrValue, f: impl Fn(f64) -> f64) -> Result<CoreIrValue, SourceError> {
     let host = (&**x as &dyn std::any::Any)
-        .downcast_ref::<HostArray>()
+        .downcast_ref::<NdArrayValue>()
         .ok_or_else(|| SourceError::new(SourceErrorClass::TypeError, "expected a host array"))?;
     let target = dtypes::to_inexact_dtype(host.dtype());
     let storage = match (host.storage(), target) {
-        (HostStorage::F64(values), _) => HostStorage::F64(values.iter().map(|&v| f(v)).collect()),
-        (HostStorage::F32(values), _) => {
-            HostStorage::F32(values.iter().map(|&v| f(f64::from(v)) as f32).collect())
+        (NdArrayStorage::F64(values), _) => NdArrayStorage::F64(values.iter().map(|&v| f(v)).collect()),
+        (NdArrayStorage::F32(values), _) => {
+            NdArrayStorage::F32(values.iter().map(|&v| f(f64::from(v)) as f32).collect())
         }
         (other, DType::Float64) => {
-            let out: Vec<f64> = crate::_src::host_array::storage_to_nums(other)
+            let out: Vec<f64> = crate::_src::ndarray_host::storage_to_nums(other)
                 .into_iter()
-                .map(|n| f(crate::_src::host_array::num_to_f64(n)))
+                .map(|n| f(crate::_src::ndarray_host::num_to_f64(n)))
                 .collect();
-            HostStorage::F64(out)
+            NdArrayStorage::F64(out)
         }
         (other, _) => {
-            let out: Vec<f32> = crate::_src::host_array::storage_to_nums(other)
+            let out: Vec<f32> = crate::_src::ndarray_host::storage_to_nums(other)
                 .into_iter()
-                .map(|n| f(crate::_src::host_array::num_to_f64(n)) as f32)
+                .map(|n| f(crate::_src::ndarray_host::num_to_f64(n)) as f32)
                 .collect();
-            HostStorage::F32(out)
+            NdArrayStorage::F32(out)
         }
     };
-    let out = HostArray::from_storage(host.shape().to_vec(), storage)
+    let out = NdArrayValue::from_storage(host.shape().to_vec(), storage)
         .map_err(|e| SourceError::new(SourceErrorClass::ValueError, e.to_string()))?;
     Ok(Arc::new(out) as CoreIrValue)
 }
@@ -197,18 +197,13 @@ pub fn relu(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
     } else {
         x
     };
-    let mut out = crate::_src::lax::eval::eval_primitive_host(
+    let out = crate::_src::numpy::lax_numpy::apply(
         lax::relu_p(),
         std::slice::from_ref(x),
         crate::_src::core::JaxprParams::default(),
     )
     .map_err(source_error)?;
-    out.pop().ok_or_else(|| {
-        SourceError::new(
-            SourceErrorClass::RuntimeError,
-            "relu returned no outputs",
-        )
-    })
+    Ok(out)
 }
 
 /// Leaky ReLU: `x` if `x >= 0`, else `negative_slope * x`.
@@ -325,22 +320,21 @@ pub fn gelu(x: &CoreIrValue, approximate: bool) -> Result<CoreIrValue, SourceErr
 
 /// Stable `log_softmax` along the last axis (matching `jax/_src/nn/functions.py`).
 pub fn log_softmax(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
-    let x_stop = crate::lax::stop_gradient(x).map_err(source_error)?;
-    let x_max = jnp::max(&x_stop, Some(&[-1]), true).map_err(source_error)?;
+    let x_max = jnp::max(x, Some(&[-1]), true).map_err(source_error)?;
+    let x_max = crate::lax::stop_gradient(&x_max).map_err(source_error)?;
     let shifted = jnp::subtract(x, &x_max).map_err(source_error)?;
-    let shifted = promote_to_inexact(&shifted)?;
-    let exp_shifted = lax::exp(&shifted).map_err(source_error)?;
+    let exp_shifted = jnp::exp(&shifted).map_err(source_error)?;
     let sum_exp = jnp::sum(&exp_shifted, Some(&[-1]), true).map_err(source_error)?;
-    let log_sum_exp = lax::log(&sum_exp).map_err(source_error)?;
+    let log_sum_exp = jnp::log(&sum_exp).map_err(source_error)?;
     jnp::subtract(&shifted, &log_sum_exp).map_err(source_error)
 }
 
-/// Stable `softmax` along the last axis (matching `jax/_src/nn/functions.py`).
+/// Stable `softmax` along the last axis (matching `jax/_src/ops/special.py::_softmax`).
 pub fn softmax(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
-    let x_stop = crate::lax::stop_gradient(x).map_err(source_error)?;
-    let x_max = jnp::max(&x_stop, Some(&[-1]), true).map_err(source_error)?;
-    let shifted = promote_to_inexact(&jnp::subtract(x, &x_max).map_err(source_error)?)?;
-    let unnormalized = lax::exp(&shifted).map_err(source_error)?;
+    let x_max = jnp::max(x, Some(&[-1]), true).map_err(source_error)?;
+    let x_max = crate::lax::stop_gradient(&x_max).map_err(source_error)?;
+    let shifted = jnp::subtract(x, &x_max).map_err(source_error)?;
+    let unnormalized = jnp::exp(&shifted).map_err(source_error)?;
     let denom = jnp::sum(&unnormalized, Some(&[-1]), true).map_err(source_error)?;
     div_exact(&unnormalized, &denom)
 }
@@ -671,7 +665,7 @@ pub fn dot_product_attention(
     let sc = scalar_of(dt, scale.unwrap_or_else(|| 1.0 / (d.max(1) as f64).sqrt()))?;
     let mut logits = jnp::multiply(&scores, &sc).map_err(source_error)?;
     if is_causal {
-        let mask_arr = HostArray::from_storage(vec![t, s], HostStorage::Bool(get_causal_mask(t, s)))
+        let mask_arr = NdArrayValue::from_storage(vec![t, s], NdArrayStorage::Bool(get_causal_mask(t, s)))
             .map_err(|e| SourceError::new(SourceErrorClass::ValueError, e.to_string()))?;
         let mask = Arc::new(mask_arr) as CoreIrValue;
         let neg_inf = scalar_of(dt, f64::NEG_INFINITY)?;
@@ -694,37 +688,37 @@ fn source_error(error: crate::_src::core::CoreIrError) -> SourceError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::_src::host_array::{HostArray, HostStorage};
+    use crate::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
     use std::sync::Arc;
 
     #[test]
     fn nan_propagation_and_inf_stability() {
-        let x = Arc::new(HostArray::from_vec_f32(vec![f32::NAN])) as CoreIrValue;
+        let x = Arc::new(NdArrayValue::from_vec_f32(vec![f32::NAN])) as CoreIrValue;
         for f in [relu, sparse_sigmoid, hard_tanh, relu6, hard_sigmoid, hard_silu] {
             let out = f(&x).unwrap();
-            let HostStorage::F32(v) = out.downcast_ref::<HostArray>().unwrap().storage() else { panic!() };
+            let NdArrayStorage::F32(v) = out.downcast_ref::<NdArrayValue>().unwrap().storage() else { panic!() };
             assert!(v[0].is_nan());
         }
         let c_out = celu(&x, 1.0).unwrap();
-        let HostStorage::F32(cv) = c_out.downcast_ref::<HostArray>().unwrap().storage() else { panic!() };
+        let NdArrayStorage::F32(cv) = c_out.downcast_ref::<NdArrayValue>().unwrap().storage() else { panic!() };
         assert!(cv[0].is_nan());
 
-        let infs = Arc::new(HostArray::from_vec_f32(vec![f32::NEG_INFINITY, f32::INFINITY])) as CoreIrValue;
+        let infs = Arc::new(NdArrayValue::from_vec_f32(vec![f32::NEG_INFINITY, f32::INFINITY])) as CoreIrValue;
         let ss_out = soft_sign(&infs).unwrap();
-        let HostStorage::F32(ss) = ss_out.downcast_ref::<HostArray>().unwrap().storage() else { panic!() };
+        let NdArrayStorage::F32(ss) = ss_out.downcast_ref::<NdArrayValue>().unwrap().storage() else { panic!() };
         assert_eq!(ss, &[-1.0, 1.0]);
         let sp_out = squareplus(&infs, 4.0).unwrap();
-        let HostStorage::F32(sp) = sp_out.downcast_ref::<HostArray>().unwrap().storage() else { panic!() };
+        let NdArrayStorage::F32(sp) = sp_out.downcast_ref::<NdArrayValue>().unwrap().storage() else { panic!() };
         assert_eq!(sp[0], 0.0);
         assert!(sp[1].is_infinite() && sp[1].is_sign_positive());
 
-        let neginf = Arc::new(HostArray::from_vec_f32(vec![f32::NEG_INFINITY, f32::NEG_INFINITY])) as CoreIrValue;
+        let neginf = Arc::new(NdArrayValue::from_vec_f32(vec![f32::NEG_INFINITY, f32::NEG_INFINITY])) as CoreIrValue;
         let lse_out = logsumexp(&neginf).unwrap();
-        let HostStorage::F32(lse) = lse_out.downcast_ref::<HostArray>().unwrap().storage() else { panic!() };
+        let NdArrayStorage::F32(lse) = lse_out.downcast_ref::<NdArrayValue>().unwrap().storage() else { panic!() };
         assert_eq!(lse, &[f32::NEG_INFINITY]);
         // JAX 0.12.1 log_softmax([-inf, -inf]) produces [NaN, NaN] from (-inf) - (-inf).
         let lsm_out = log_softmax(&neginf).unwrap();
-        let HostStorage::F32(lsm) = lsm_out.downcast_ref::<HostArray>().unwrap().storage() else { panic!() };
+        let NdArrayStorage::F32(lsm) = lsm_out.downcast_ref::<NdArrayValue>().unwrap().storage() else { panic!() };
         assert!(lsm.iter().all(|v| v.is_nan()));
     }
 
@@ -735,7 +729,7 @@ mod tests {
         use num_bigint::BigInt;
 
         let aval4 = ShapedArray::new(vec![BigInt::from(4)], DType::Float32, false);
-        let x = Arc::new(HostArray::from_vec_f32(vec![-1.0, 0.5, 2.0, 1.0])) as CoreIrValue;
+        let x = Arc::new(NdArrayValue::from_vec_f32(vec![-1.0, 0.5, 2.0, 1.0])) as CoreIrValue;
         // Traceable activations + reductions under BOTH make_jaxpr and grad.
         for f in [
             sigmoid,
@@ -770,7 +764,7 @@ mod tests {
                 }
             });
             let gv = JaxCallable::call1(&g, &x).unwrap();
-            assert_eq!(gv.downcast_ref::<HostArray>().unwrap().shape(), &[4]);
+            assert_eq!(gv.downcast_ref::<NdArrayValue>().unwrap().shape(), &[4]);
         }
 
         // Additional make_jaxpr-traceable functions (whose primitives don't all have AD rules yet).
@@ -792,7 +786,7 @@ mod tests {
         assert_eq!(
             JaxCallable::call1(&std_g, &x)
                 .unwrap()
-                .downcast_ref::<HostArray>()
+                .downcast_ref::<NdArrayValue>()
                 .unwrap()
                 .shape(),
             &[4]

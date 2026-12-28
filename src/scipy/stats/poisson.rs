@@ -3,14 +3,14 @@
 use std::sync::Arc;
 
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
-use crate::_src::host_array::{HostArray, HostScalar};
+use crate::_src::ndarray_host::{NdArrayValue, NdArrayScalar};
 use crate::_src::scipy::stats::promote_args_inexact;
 use crate::numpy::lax_numpy as jnp;
 use crate::scipy::special;
 
 fn scalar(value: f32) -> Result<CoreIrValue, CoreIrError> {
     Ok(
-        Arc::new(HostArray::scalar(HostScalar::F32(value)).map_err(|error| {
+        Arc::new(NdArrayValue::scalar(NdArrayScalar::F32(value)).map_err(|error| {
             CoreIrError::Source(SourceError::new(
                 SourceErrorClass::ValueError,
                 error.to_string(),
@@ -46,7 +46,7 @@ fn logpmf_core(
     let k = &promoted[0];
     let mu = &promoted[1];
     let loc = &promoted[2];
-    let dtype = crate::_src::lax::eval::value_as_host_array(k)?.dtype();
+    let dtype = crate::_src::lax::eval::value_as_ndarray_host(k)?.dtype();
     let zero = typed(0.0, dtype)?;
     let one = typed(1.0, dtype)?;
     let x = jnp::subtract(k, loc)?;
@@ -80,7 +80,7 @@ fn cdf_core(
     let k = &promoted[0];
     let mu = &promoted[1];
     let loc = &promoted[2];
-    let dtype = crate::_src::lax::eval::value_as_host_array(k)?.dtype();
+    let dtype = crate::_src::lax::eval::value_as_ndarray_host(k)?.dtype();
     let zero = typed(0.0, dtype)?;
     let one = typed(1.0, dtype)?;
     let x = jnp::subtract(k, loc)?;
@@ -94,7 +94,7 @@ fn entropy_sum(
     max_k: usize,
     upper: &CoreIrValue,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let dtype = crate::_src::lax::eval::value_as_host_array(mu)?.dtype();
+    let dtype = crate::_src::lax::eval::value_as_ndarray_host(mu)?.dtype();
     let k = crate::_src::lax::lax::iota(crate::_src::dtypes::DType::Int32, &[max_k], 0)?;
     let k = jnp::astype(&jnp::reshape(&k, &[max_k as isize, 1])?, dtype)?;
     let log_probs = logpmf(&k, mu, &typed(0.0, dtype)?)?;
@@ -109,7 +109,7 @@ fn entropy_core(mu: &CoreIrValue, loc: &CoreIrValue) -> Result<CoreIrValue, Core
     let promoted = promote_args_inexact(&[mu, loc])?;
     let mu = &promoted[0];
     let loc = &promoted[1];
-    let dtype = crate::_src::lax::eval::value_as_host_array(mu)?.dtype();
+    let dtype = crate::_src::lax::eval::value_as_ndarray_host(mu)?.dtype();
     let mu_shape = jnp::shape(mu)?;
     let loc_shape = jnp::shape(loc)?;
     let result_shape = jnp::broadcast_shapes(&[&mu_shape, &loc_shape])?;

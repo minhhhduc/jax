@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use jax::_src::array::Array;
 use jax::_src::core::{CoreIrError, CoreIrValue, ShapedArray};
 use jax::_src::dtypes::DType;
-use jax::_src::host_array::{HostArray, HostStorage};
-use jax::_src::lax::eval::value_as_host_array;
+use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
+use jax::_src::lax::eval::value_as_ndarray_host;
 use jax::_src::lax::lax;
 use jax::numpy::lax_numpy as jnp;
 use jax::{JaxCallable, device_put_default, disable_jit, grad, jit, vmap};
@@ -39,7 +39,7 @@ fn load_fixture() -> Value {
     serde_json::from_str(&text).expect("valid python_reference_56_v12.json")
 }
 
-fn decode_host(v: &Value) -> HostArray {
+fn decode_host(v: &Value) -> NdArrayValue {
     let shape: Vec<usize> = v["shape"]
         .as_array()
         .unwrap()
@@ -48,19 +48,19 @@ fn decode_host(v: &Value) -> HostArray {
         .collect();
     let data = v["data"].as_array().unwrap();
     let storage = match v["dtype"].as_str().unwrap() {
-        "f32" => HostStorage::F32(data.iter().map(|x| x.as_f64().unwrap() as f32).collect()),
-        "i32" => HostStorage::I32(data.iter().map(|x| x.as_i64().unwrap() as i32).collect()),
-        "bool" => HostStorage::Bool(data.iter().map(|x| x.as_bool().unwrap()).collect()),
+        "f32" => NdArrayStorage::F32(data.iter().map(|x| x.as_f64().unwrap() as f32).collect()),
+        "i32" => NdArrayStorage::I32(data.iter().map(|x| x.as_i64().unwrap() as i32).collect()),
+        "bool" => NdArrayStorage::Bool(data.iter().map(|x| x.as_bool().unwrap()).collect()),
         other => panic!("unexpected fixture dtype: {other}"),
     };
-    HostArray::from_storage(shape, storage).unwrap()
+    NdArrayValue::from_storage(shape, storage).unwrap()
 }
 
-fn shaped_of(h: &HostArray) -> ShapedArray {
+fn shaped_of(h: &NdArrayValue) -> ShapedArray {
     let dtype = match h.storage() {
-        HostStorage::F32(_) => DType::Float32,
-        HostStorage::I32(_) => DType::Int32,
-        HostStorage::Bool(_) => DType::Bool,
+        NdArrayStorage::F32(_) => DType::Float32,
+        NdArrayStorage::I32(_) => DType::Int32,
+        NdArrayStorage::Bool(_) => DType::Bool,
         other => panic!("unexpected host storage: {other:?}"),
     };
     ShapedArray::new(
@@ -112,18 +112,18 @@ fn dump_store() -> Option<&'static Mutex<serde_json::Map<String, Value>>> {
     .as_ref()
 }
 
-fn record_dump(label: &str, h: &HostArray) {
+fn record_dump(label: &str, h: &NdArrayValue) {
     let Some(store) = dump_store() else { return };
     let (dtype, data) = match h.storage() {
-        HostStorage::F32(v) => (
+        NdArrayStorage::F32(v) => (
             "f32",
             Value::Array(v.iter().map(|&x| serde_json::json!(x)).collect()),
         ),
-        HostStorage::I32(v) => (
+        NdArrayStorage::I32(v) => (
             "i32",
             Value::Array(v.iter().map(|&x| serde_json::json!(x)).collect()),
         ),
-        HostStorage::Bool(v) => (
+        NdArrayStorage::Bool(v) => (
             "bool",
             Value::Array(v.iter().map(|&x| serde_json::json!(x)).collect()),
         ),
@@ -149,7 +149,7 @@ fn is_tpu_mode() -> bool {
         .unwrap_or(false)
 }
 
-fn assert_host_matches(actual: &HostArray, expected: &HostArray, tol: f32, label: &str) {
+fn assert_host_matches(actual: &NdArrayValue, expected: &NdArrayValue, tol: f32, label: &str) {
     record_dump(label, actual);
     let eff_tol = if is_tpu_mode() { tol.max(0.3) } else { tol };
     assert_eq!(
@@ -160,7 +160,7 @@ fn assert_host_matches(actual: &HostArray, expected: &HostArray, tol: f32, label
         expected.shape()
     );
     match (actual.storage(), expected.storage()) {
-        (HostStorage::F32(a), HostStorage::F32(e)) => {
+        (NdArrayStorage::F32(a), NdArrayStorage::F32(e)) => {
             assert_eq!(a.len(), e.len(), "{label}: len mismatch");
             let mut max_err = 0.0_f32;
             for (i, (&av, &ev)) in a.iter().zip(e.iter()).enumerate() {
@@ -182,13 +182,13 @@ fn assert_host_matches(actual: &HostArray, expected: &HostArray, tol: f32, label
                 println!("[{label}] ok (max_err={max_err:.2e})");
             }
         }
-        (HostStorage::I32(a), HostStorage::I32(e)) => {
+        (NdArrayStorage::I32(a), NdArrayStorage::I32(e)) => {
             assert_eq!(a, e, "{label}: i32 mismatch");
             if has_plugin() {
                 println!("[{label}] ok (i32 exact)");
             }
         }
-        (HostStorage::Bool(a), HostStorage::Bool(e)) => {
+        (NdArrayStorage::Bool(a), NdArrayStorage::Bool(e)) => {
             assert_eq!(a, e, "{label}: bool mismatch");
             if has_plugin() {
                 println!("[{label}] ok (bool exact)");
@@ -200,8 +200,8 @@ fn assert_host_matches(actual: &HostArray, expected: &HostArray, tol: f32, label
 
 fn run_case<F>(
     label: &str,
-    inputs: &[HostArray],
-    expected: &HostArray,
+    inputs: &[NdArrayValue],
+    expected: &NdArrayValue,
     tol: f32,
     f: F,
 ) where
@@ -245,13 +245,13 @@ fn run_case<F>(
         let outs = disable_jit(|| j.call_values(&vals))
             .unwrap_or_else(|e| panic!("{label}: host eval failed: {e}"));
         assert_eq!(outs.len(), 1, "{label}: expected 1 output");
-        let actual = value_as_host_array(&outs[0])
-            .unwrap_or_else(|e| panic!("{label}: output is not a HostArray: {e}"));
+        let actual = value_as_ndarray_host(&outs[0])
+            .unwrap_or_else(|e| panic!("{label}: output is not a NdArrayValue: {e}"));
         assert_host_matches(&actual, expected, tol, label);
     }
 }
 
-fn lcg_f32(shape: &[usize], seed: u32, scale: f32) -> HostArray {
+fn lcg_f32(shape: &[usize], seed: u32, scale: f32) -> NdArrayValue {
     let n: usize = shape.iter().product();
     let mut vals = Vec::with_capacity(n);
     for i in 0..n {
@@ -259,7 +259,7 @@ fn lcg_f32(shape: &[usize], seed: u32, scale: f32) -> HostArray {
         let bits = idx.wrapping_mul(1_664_525).wrapping_add(1_013_904_223) & 0xFFFF;
         vals.push((bits as f32 / 32768.0_f32 - 1.0_f32) * scale);
     }
-    HostArray::from_storage(shape.to_vec(), HostStorage::F32(vals)).unwrap()
+    NdArrayValue::from_storage(shape.to_vec(), NdArrayStorage::F32(vals)).unwrap()
 }
 
 #[test]
@@ -277,9 +277,9 @@ fn python_reference_56_cases_match_python_jax_0_12_1() {
     let ia = inp("ia");
     let ib = inp("ib");
     let ib_nz = match ib.storage() {
-        HostStorage::I32(v) => HostArray::from_storage(
+        NdArrayStorage::I32(v) => NdArrayValue::from_storage(
             ib.shape().to_vec(),
-            HostStorage::I32(v.iter().map(|&n| if n == 0 { 1 } else { n }).collect()),
+            NdArrayStorage::I32(v.iter().map(|&n| if n == 0 { 1 } else { n }).collect()),
         )
         .unwrap(),
         _ => unreachable!(),

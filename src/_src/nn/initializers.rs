@@ -249,9 +249,9 @@ pub fn truncated_normal(
 ) -> Vec<f64> {
     use crate::_src::core::CoreIrValue;
     use crate::_src::dtypes::DType;
-    use crate::_src::host_array::{HostArray, HostStorage};
+    use crate::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
     use std::sync::Arc;
-    let key_val = Arc::new(HostArray::from_vec_u32(key.0.to_vec())) as CoreIrValue;
+    let key_val = Arc::new(NdArrayValue::from_vec_u32(key.0.to_vec())) as CoreIrValue;
     if let Ok(samples) = crate::random::core::truncated_normal(
         &key_val,
         lower,
@@ -259,8 +259,8 @@ pub fn truncated_normal(
         &[n],
         DType::Float64,
         "low",
-    ) && let Some(h) = samples.downcast_ref::<HostArray>()
-        && let HostStorage::F64(vs) = h.storage()
+    ) && let Some(h) = samples.downcast_ref::<NdArrayValue>()
+        && let NdArrayStorage::F64(vs) = h.storage()
     {
         return vs.iter().map(|&v| v * stddev).collect();
     }
@@ -275,7 +275,7 @@ pub fn truncated_normal(
 /// `jax.nn.initializers.orthogonal`: random orthogonal `(m, n)` matrix scaled by `scale` using `scipy::linalg::qr`.
 pub fn orthogonal(key: PrngKey, m: usize, n: usize, scale: f64) -> Vec<f64> {
     use crate::_src::core::CoreIrValue;
-    use crate::_src::host_array::{HostArray, HostStorage};
+    use crate::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
     if m == 0 || n == 0 {
         return Vec::new();
     }
@@ -284,16 +284,16 @@ pub fn orthogonal(key: PrngKey, m: usize, n: usize, scale: f64) -> Vec<f64> {
         .map(|v| v as f32)
         .collect();
     let arr = std::sync::Arc::new(
-        HostArray::from_storage(vec![m, n], HostStorage::F32(raw)).expect("m x n matrix"),
+        NdArrayValue::from_storage(vec![m, n], NdArrayStorage::F32(raw)).expect("m x n matrix"),
     ) as CoreIrValue;
     let (q_opt, _r) = crate::scipy::linalg::qr(&arr, "economic", false).expect("qr");
     let q = q_opt.expect("economic qr returns Q");
     let q_host = (&*q as &dyn std::any::Any)
-        .downcast_ref::<HostArray>()
+        .downcast_ref::<NdArrayValue>()
         .expect("host array");
-    crate::_src::host_array::storage_to_nums(q_host.storage())
+    crate::_src::ndarray_host::storage_to_nums(q_host.storage())
         .into_iter()
-        .map(|v| crate::_src::host_array::num_to_f64(v) * scale)
+        .map(|v| crate::_src::ndarray_host::num_to_f64(v) * scale)
         .collect()
 }
 

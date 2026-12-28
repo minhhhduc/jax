@@ -8,22 +8,22 @@ use std::sync::Arc;
 
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
-use crate::_src::host_array::{HostArray, HostStorage};
+use crate::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 
 fn type_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, message))
 }
 
 
-fn host(array: &CoreIrValue) -> Result<&HostArray, CoreIrError> {
+fn host(array: &CoreIrValue) -> Result<&NdArrayValue, CoreIrError> {
     (&**array as &dyn std::any::Any)
-        .downcast_ref::<HostArray>()
+        .downcast_ref::<NdArrayValue>()
         .ok_or_else(|| type_error("philox arguments must be host arrays"))
 }
 
 fn u32_values(array: &CoreIrValue) -> Result<Vec<u32>, CoreIrError> {
     match host(array)?.storage() {
-        HostStorage::U32(values) => Ok(values.clone()),
+        NdArrayStorage::U32(values) => Ok(values.clone()),
         other => Err(type_error(format!(
             "Philox arguments must have uint32 type, got {other:?}"
         ))),
@@ -45,7 +45,7 @@ fn mulhilo(multiplier: u32, value: u32) -> (u32, u32) {
     (product as u32, (product >> 32) as u32)
 }
 
-fn reshaped(array: HostArray, shape: &[usize]) -> Result<CoreIrValue, CoreIrError> {
+fn reshaped(array: NdArrayValue, shape: &[usize]) -> Result<CoreIrValue, CoreIrError> {
     let mut array = array;
     let mut target = shape.to_vec();
     if target.is_empty() {
@@ -83,9 +83,9 @@ fn combine_random_bits(
                     *slot ^= *value;
                 }
             }
-            HostArray::from_vec_u32(xor)
+            NdArrayValue::from_vec_u32(xor)
         }
-        64 => HostArray::from_vec_u64(concat_words(&words[0], &words[1])),
+        64 => NdArrayValue::from_vec_u64(concat_words(&words[0], &words[1])),
         width => {
             let mut xor = words[0].clone();
             for extra in &words[1..] {
@@ -95,9 +95,9 @@ fn combine_random_bits(
             }
             xor.truncate(size);
             if width == 8 {
-                HostArray::from_vec_u8(xor.iter().map(|&value| value as u8).collect())
+                NdArrayValue::from_vec_u8(xor.iter().map(|&value| value as u8).collect())
             } else {
-                HostArray::from_vec_u16(xor.iter().map(|&value| value as u16).collect())
+                NdArrayValue::from_vec_u16(xor.iter().map(|&value| value as u16).collect())
             }
         }
     };
@@ -145,7 +145,7 @@ pub mod philox2x32 {
     }
 
     fn key_value(key: [u32; 1]) -> CoreIrValue {
-        Arc::new(HostArray::from_vec_u32(key.to_vec())) as CoreIrValue
+        Arc::new(NdArrayValue::from_vec_u32(key.to_vec())) as CoreIrValue
     }
 
     /// `philox2x32_split`.
@@ -156,14 +156,14 @@ pub mod philox2x32 {
         let (out0, _) = hash(key[0], &vec![0; size], &counts);
         let mut out_shape = shape.to_vec();
         out_shape.push(1);
-        reshaped(HostArray::from_vec_u32(out0), &out_shape)
+        reshaped(NdArrayValue::from_vec_u32(out0), &out_shape)
     }
 
     /// `philox2x32_fold_in`.
     pub fn fold_in(key: &CoreIrValue, data: u32) -> Result<CoreIrValue, CoreIrError> {
         let key = check_key(key, NAME, 1)?;
         let (out0, _) = hash(key[0], &[0], &[data]);
-        reshaped(HostArray::from_vec_u32(vec![out0[0]]), &[1])
+        reshaped(NdArrayValue::from_vec_u32(vec![out0[0]]), &[1])
     }
 
     /// `philox2x32_raw_bits`.
@@ -176,8 +176,8 @@ pub mod philox2x32 {
         let counts: Vec<u32> = (0..size as u32).collect();
         let (out0, out1) = hash(key[0], &vec![0; size], &counts);
         Ok((
-            reshaped(HostArray::from_vec_u32(out0), shape)?,
-            reshaped(HostArray::from_vec_u32(out1), shape)?,
+            reshaped(NdArrayValue::from_vec_u32(out0), shape)?,
+            reshaped(NdArrayValue::from_vec_u32(out1), shape)?,
         ))
     }
 
@@ -265,7 +265,7 @@ pub mod philox4x32 {
     }
 
     fn key_of(values: &[u32]) -> CoreIrValue {
-        Arc::new(HostArray::from_vec_u32(values.to_vec())) as CoreIrValue
+        Arc::new(NdArrayValue::from_vec_u32(values.to_vec())) as CoreIrValue
     }
 
     /// `philox4x32_split`.
@@ -282,14 +282,14 @@ pub mod philox4x32 {
         }
         let mut out_shape = shape.to_vec();
         out_shape.push(2);
-        reshaped(HostArray::from_vec_u32(stacked), &out_shape)
+        reshaped(NdArrayValue::from_vec_u32(stacked), &out_shape)
     }
 
     /// `philox4x32_fold_in`.
     pub fn fold_in(key: &CoreIrValue, data: u32) -> Result<CoreIrValue, CoreIrError> {
         let key = check_key(key, NAME, 2)?;
         let (out0, out1, _, _) = hash(key[0], key[1], &[0], &[0], &[0], &[data]);
-        reshaped(HostArray::from_vec_u32(vec![out0[0], out1[0]]), &[2])
+        reshaped(NdArrayValue::from_vec_u32(vec![out0[0], out1[0]]), &[2])
     }
 
     /// `philox4x32_raw_bits`.
@@ -303,10 +303,10 @@ pub mod philox4x32 {
         let zeros = vec![0u32; size];
         let (out0, out1, out2, out3) = hash(key[0], key[1], &zeros, &counts, &zeros, &zeros);
         Ok((
-            reshaped(HostArray::from_vec_u32(out0), shape)?,
-            reshaped(HostArray::from_vec_u32(out1), shape)?,
-            reshaped(HostArray::from_vec_u32(out2), shape)?,
-            reshaped(HostArray::from_vec_u32(out3), shape)?,
+            reshaped(NdArrayValue::from_vec_u32(out0), shape)?,
+            reshaped(NdArrayValue::from_vec_u32(out1), shape)?,
+            reshaped(NdArrayValue::from_vec_u32(out2), shape)?,
+            reshaped(NdArrayValue::from_vec_u32(out3), shape)?,
         ))
     }
 

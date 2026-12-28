@@ -2,21 +2,21 @@ use std::any::Any;
 use std::sync::Arc;
 
 use jax::_src::core::CoreIrValue;
-use jax::_src::host_array::{HostArray, HostStorage};
+use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use jax::scipy::ndimage;
 
 fn arr(data: Vec<f32>) -> CoreIrValue {
-    Arc::new(HostArray::from_vec_f32(data)) as CoreIrValue
+    Arc::new(NdArrayValue::from_vec_f32(data)) as CoreIrValue
 }
 
 fn shaped(shape: &[isize], data: Vec<f32>) -> CoreIrValue {
-    Arc::new(HostArray::from_vec_f32(data).reshape(shape).unwrap()) as CoreIrValue
+    Arc::new(NdArrayValue::from_vec_f32(data).reshape(shape).unwrap()) as CoreIrValue
 }
 
 fn data(value: &CoreIrValue) -> Vec<f32> {
-    let h = (&**value as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    let h = (&**value as &dyn Any).downcast_ref::<NdArrayValue>().unwrap();
     match h.storage() {
-        HostStorage::F32(v) => v.clone(),
+        NdArrayStorage::F32(v) => v.clone(),
         other => panic!("expected f32 storage, got {other:?}"),
     }
 }

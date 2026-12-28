@@ -7,14 +7,14 @@
 use std::sync::Arc;
 
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
-use crate::_src::host_array::{HostArray, HostScalar};
+use crate::_src::ndarray_host::{NdArrayValue, NdArrayScalar};
 use crate::_src::scipy::stats::promote_args_inexact;
 use crate::numpy::lax_numpy as jnp;
 use crate::scipy::special;
 
 fn scalar(value: f32) -> Result<CoreIrValue, CoreIrError> {
     Ok(
-        Arc::new(HostArray::scalar(HostScalar::F32(value)).map_err(|error| {
+        Arc::new(NdArrayValue::scalar(NdArrayScalar::F32(value)).map_err(|error| {
             CoreIrError::Source(SourceError::new(
                 SourceErrorClass::ValueError,
                 error.to_string(),
@@ -38,7 +38,7 @@ fn logpdf_core(x: &CoreIrValue, kappa: &CoreIrValue) -> Result<CoreIrValue, Core
     let promoted = promote_args_inexact(&[x, kappa])?;
     let x = &promoted[0];
     let kappa = &promoted[1];
-    let dtype = crate::_src::lax::eval::value_as_host_array(x)?.dtype();
+    let dtype = crate::_src::lax::eval::value_as_ndarray_host(x)?.dtype();
     let zero = typed(0.0, dtype)?;
     let valid = jnp::greater_equal(kappa, &zero)?;
     let linear = jnp::multiply(kappa, &jnp::subtract(&jnp::cos(x)?, &jnp::sign(kappa)?)?)?;

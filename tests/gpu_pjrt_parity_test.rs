@@ -3,7 +3,7 @@
 
 use jax::_src::array::Array;
 use jax::_src::core::{CoreIrError, CoreIrValue};
-use jax::_src::host_array::{HostArray, HostStorage};
+use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use jax::_src::api::trace_to_jaxpr;
 use jax::_src::core::{Jaxpr, ShapedArray};
 use jax::_src::lax::lax;
@@ -61,27 +61,27 @@ fn gpu_h2d_d2h_and_device_placement() {
         return;
     }
 
-    let f = device_put_default(&HostArray::from_vec_f32(vec![1.5, -2.5, 3.0, 0.0])).unwrap();
+    let f = device_put_default(&NdArrayValue::from_vec_f32(vec![1.5, -2.5, 3.0, 0.0])).unwrap();
     assert!(f.is_on_device());
     assert_device_platform(&f, "h2d_f32");
     assert_close_f32(&f.as_f32_vec().unwrap(), &[1.5, -2.5, 3.0, 0.0], 0.0, "d2h_f32");
 
-    let i = device_put_default(&HostArray::from_vec_i32(vec![-7, 0, 3, 42])).unwrap();
+    let i = device_put_default(&NdArrayValue::from_vec_i32(vec![-7, 0, 3, 42])).unwrap();
     assert_device_platform(&i, "h2d_i32");
-    assert_eq!(i.to_host().unwrap().storage(), &HostStorage::I32(vec![-7, 0, 3, 42]));
+    assert_eq!(i.to_host().unwrap().storage(), &NdArrayStorage::I32(vec![-7, 0, 3, 42]));
 
-    let b = device_put_default(&HostArray::from_storage(vec![3], HostStorage::Bool(vec![true, false, true])).unwrap()).unwrap();
+    let b = device_put_default(&NdArrayValue::from_storage(vec![3], NdArrayStorage::Bool(vec![true, false, true])).unwrap()).unwrap();
     assert_device_platform(&b, "h2d_bool");
-    assert_eq!(b.to_host().unwrap().storage(), &HostStorage::Bool(vec![true, false, true]));
+    assert_eq!(b.to_host().unwrap().storage(), &NdArrayStorage::Bool(vec![true, false, true]));
 
     let c = device_put_default(
-        &HostArray::from_vec_c64(vec![Complex32::new(1.0, -2.0), Complex32::new(0.5, 4.0)]),
+        &NdArrayValue::from_vec_c64(vec![Complex32::new(1.0, -2.0), Complex32::new(0.5, 4.0)]),
     )
     .unwrap();
     assert_device_platform(&c, "h2d_c64");
     assert_eq!(
         c.to_host().unwrap().storage(),
-        &HostStorage::C64(vec![Complex32::new(1.0, -2.0), Complex32::new(0.5, 4.0)])
+        &NdArrayStorage::C64(vec![Complex32::new(1.0, -2.0), Complex32::new(0.5, 4.0)])
     );
 }
 
@@ -99,7 +99,7 @@ fn gpu_jit_elementwise_poly_and_cache_reuse() {
         Ok(vec![jnp::multiply(&sum, &jnp::scalar_f32(0.5))?])
     });
 
-    let x = device_put_default(&HostArray::from_vec_f32(vec![-2.0, -1.0, 0.0, 1.0, 3.0])).unwrap();
+    let x = device_put_default(&NdArrayValue::from_vec_f32(vec![-2.0, -1.0, 0.0, 1.0, 3.0])).unwrap();
     let out1 = f.call1(&x).unwrap();
     out1.block_until_ready().unwrap();
     assert_device_platform(&out1, "poly");
@@ -123,8 +123,8 @@ fn gpu_jit_where_pad_rev_reduce_and_sort() {
         let cond = jnp::greater(&args[0], &jnp::scalar_f32(0.0))?;
         Ok(vec![jnp::where_(&cond, &args[0], &args[1])?])
     });
-    let a = device_put_default(&HostArray::from_vec_f32(vec![-3.0, 2.0, 0.0, 5.0])).unwrap();
-    let b = device_put_default(&HostArray::from_vec_f32(vec![10.0, 20.0, 30.0, 40.0])).unwrap();
+    let a = device_put_default(&NdArrayValue::from_vec_f32(vec![-3.0, 2.0, 0.0, 5.0])).unwrap();
+    let b = device_put_default(&NdArrayValue::from_vec_f32(vec![10.0, 20.0, 30.0, 40.0])).unwrap();
     let w = f_where.call2(&a, &b).unwrap();
     assert_device_platform(&w, "where");
     assert_close_f32(&w.as_f32_vec().unwrap(), &[10.0, 2.0, 30.0, 5.0], 1e-5, "where");
@@ -135,7 +135,7 @@ fn gpu_jit_where_pad_rev_reduce_and_sort() {
         let reversed = lax::rev(&padded, &[0])?;
         Ok(vec![reversed])
     });
-    let v = device_put_default(&HostArray::from_vec_f32(vec![1.0, 2.0, 3.0])).unwrap();
+    let v = device_put_default(&NdArrayValue::from_vec_f32(vec![1.0, 2.0, 3.0])).unwrap();
     let pr = f_ops.call1(&v).unwrap();
     assert_device_platform(&pr, "pad_rev");
     assert_close_f32(&pr.as_f32_vec().unwrap(), &[-1.0, 3.0, 2.0, 1.0, -1.0], 1e-5, "pad_rev");
@@ -156,7 +156,7 @@ fn gpu_jit_where_pad_rev_reduce_and_sort() {
 
     // sort
     let f_sort = jit(|args: &[CoreIrValue]| lax::sort(args, 0, true, 1));
-    let uns = device_put_default(&HostArray::from_vec_f32(vec![4.0, -1.0, 3.0, 2.0])).unwrap();
+    let uns = device_put_default(&NdArrayValue::from_vec_f32(vec![4.0, -1.0, 3.0, 2.0])).unwrap();
     let sorted = f_sort.call1(&uns).unwrap();
     assert_device_platform(&sorted, "sort");
     assert_close_f32(&sorted.as_f32_vec().unwrap(), &[-1.0, 2.0, 3.0, 4.0], 1e-5, "sort");
@@ -170,13 +170,13 @@ fn gpu_jit_matmul_vmap_grad_and_relu_custom_jvp() {
     // matmul 2x3 @ 3x2
     let f_mm = jit(|args: &[CoreIrValue]| Ok(vec![jnp::matmul(&args[0], &args[1])?]));
     let lhs = device_put_default(
-        &HostArray::from_vec_f32(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+        &NdArrayValue::from_vec_f32(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
             .reshape(&[2, 3])
             .unwrap(),
     )
     .unwrap();
     let rhs = device_put_default(
-        &HostArray::from_vec_f32(vec![7.0, 8.0, 9.0, 10.0, 11.0, 12.0])
+        &NdArrayValue::from_vec_f32(vec![7.0, 8.0, 9.0, 10.0, 11.0, 12.0])
             .reshape(&[3, 2])
             .unwrap(),
     )
@@ -189,7 +189,7 @@ fn gpu_jit_matmul_vmap_grad_and_relu_custom_jvp() {
     let f_vg = jit(vmap(grad(|args: &[CoreIrValue]| {
         Ok(vec![jnp::multiply(&args[0], &args[0])?])
     })));
-    let vx = device_put_default(&HostArray::from_vec_f32(vec![-3.0, 0.0, 2.5, 4.0])).unwrap();
+    let vx = device_put_default(&NdArrayValue::from_vec_f32(vec![-3.0, 0.0, 2.5, 4.0])).unwrap();
     let vg = f_vg.call1(&vx).unwrap();
     assert_device_platform(&vg, "vmap_grad_sq");
     assert_close_f32(&vg.as_f32_vec().unwrap(), &[-6.0, 0.0, 5.0, 8.0], 1e-4, "vmap_grad_sq");
@@ -199,7 +199,7 @@ fn gpu_jit_matmul_vmap_grad_and_relu_custom_jvp() {
         let out = jax::_src::nn::functions::relu(&args[0]).map_err(CoreIrError::Source)?;
         Ok(vec![out])
     })));
-    let rx = device_put_default(&HostArray::from_vec_f32(vec![-2.0, 0.0, 3.0])).unwrap();
+    let rx = device_put_default(&NdArrayValue::from_vec_f32(vec![-2.0, 0.0, 3.0])).unwrap();
     let rg = f_relu_g.call1(&rx).unwrap();
     assert_device_platform(&rg, "vmap_grad_relu");
     assert_close_f32(&rg.as_f32_vec().unwrap(), &[0.0, 0.0, 1.0], 1e-4, "vmap_grad_relu");
@@ -211,30 +211,30 @@ fn gpu_jit_numpy_ufuncs_parity() {
         return;
     }
     let f_div = jit(|args: &[CoreIrValue]| Ok(vec![jnp::true_divide(&args[0], &args[1])?]));
-    let a = device_put_default(&HostArray::from_vec_i32(vec![3, -7])).unwrap();
-    let b = device_put_default(&HostArray::from_vec_i32(vec![2, 3])).unwrap();
+    let a = device_put_default(&NdArrayValue::from_vec_i32(vec![3, -7])).unwrap();
+    let b = device_put_default(&NdArrayValue::from_vec_i32(vec![2, 3])).unwrap();
     let d = f_div.call2(&a, &b).unwrap();
     assert_device_platform(&d, "true_divide_i32");
     assert_close_f32(&d.as_f32_vec().unwrap(), &[1.5, -7.0 / 3.0], 1e-5, "true_divide_i32");
 
     let f_rem = jit(|args: &[CoreIrValue]| Ok(vec![jnp::remainder(&args[0], &args[1])?]));
-    let x = device_put_default(&HostArray::from_vec_i32(vec![-7, 7, -7, 6])).unwrap();
-    let y = device_put_default(&HostArray::from_vec_i32(vec![3, -3, -3, -3])).unwrap();
+    let x = device_put_default(&NdArrayValue::from_vec_i32(vec![-7, 7, -7, 6])).unwrap();
+    let y = device_put_default(&NdArrayValue::from_vec_i32(vec![3, -3, -3, -3])).unwrap();
     let r = f_rem.call2(&x, &y).unwrap();
     assert_device_platform(&r, "remainder_i32");
-    assert_eq!(r.to_host().unwrap().storage(), &HostStorage::I32(vec![2, -2, -1, 0]));
+    assert_eq!(r.to_host().unwrap().storage(), &NdArrayStorage::I32(vec![2, -2, -1, 0]));
 
     let f_fmod = jit(|args: &[CoreIrValue]| Ok(vec![jnp::fmod(&args[0], &args[1])?]));
     let fm = f_fmod.call2(&x, &y).unwrap();
     assert_device_platform(&fm, "fmod_i32");
-    assert_eq!(fm.to_host().unwrap().storage(), &HostStorage::I32(vec![-1, 1, -1, 0]));
+    assert_eq!(fm.to_host().unwrap().storage(), &NdArrayStorage::I32(vec![-1, 1, -1, 0]));
 
     let f_land = jit(|args: &[CoreIrValue]| Ok(vec![jnp::logical_and(&args[0], &args[1])?]));
-    let l1 = device_put_default(&HostArray::from_vec_i32(vec![2, 0, -5])).unwrap();
-    let l2 = device_put_default(&HostArray::from_vec_i32(vec![1, 1, 0])).unwrap();
+    let l1 = device_put_default(&NdArrayValue::from_vec_i32(vec![2, 0, -5])).unwrap();
+    let l2 = device_put_default(&NdArrayValue::from_vec_i32(vec![1, 1, 0])).unwrap();
     let la = f_land.call2(&l1, &l2).unwrap();
     assert_device_platform(&la, "logical_and_i32");
-    assert_eq!(la.to_host().unwrap().storage(), &HostStorage::Bool(vec![true, false, false]));
+    assert_eq!(la.to_host().unwrap().storage(), &NdArrayStorage::Bool(vec![true, false, false]));
 }
 
 #[test]
@@ -382,8 +382,8 @@ fn gpu_heavy_matmul_and_batched_compute() {
     const ITERS: usize = 150;
     let elems = N * N;
 
-    let a_host = HostArray::from_storage(vec![N, N], HostStorage::F32(vec![1.0; elems])).unwrap();
-    let b_host = HostArray::from_storage(vec![N, N], HostStorage::F32(vec![0.5; elems])).unwrap();
+    let a_host = NdArrayValue::from_storage(vec![N, N], NdArrayStorage::F32(vec![1.0; elems])).unwrap();
+    let b_host = NdArrayValue::from_storage(vec![N, N], NdArrayStorage::F32(vec![0.5; elems])).unwrap();
     let a = device_put_default(&a_host).unwrap();
     let b = device_put_default(&b_host).unwrap();
     assert_device_platform(&a, "heavy_matmul_lhs");
@@ -426,7 +426,7 @@ fn gpu_heavy_matmul_and_batched_compute() {
         let sq = jnp::multiply(&args[0], &args[0])?;
         Ok(vec![lax::reduce_sum(&sq, &[0])?])
     })));
-    let x_host = HostArray::from_storage(vec![N, N], HostStorage::F32(vec![3.0; elems])).unwrap();
+    let x_host = NdArrayValue::from_storage(vec![N, N], NdArrayStorage::F32(vec![3.0; elems])).unwrap();
     let x = device_put_default(&x_host).unwrap();
     let g_warm = f_vg.call1(&x).unwrap();
     g_warm.block_until_ready().unwrap();
@@ -478,7 +478,7 @@ fn gpu_jit_gather_and_scatter() {
         )?;
         Ok(vec![gathered])
     });
-    let operand = device_put_default(&HostArray::from_vec_f32(vec![10., 20., 30.])).unwrap();
+    let operand = device_put_default(&NdArrayValue::from_vec_f32(vec![10., 20., 30.])).unwrap();
     let gathered = gather_fn.call1(&operand).unwrap();
     gathered.block_until_ready().unwrap();
     assert_device_platform(&gathered, "gather");
@@ -508,7 +508,7 @@ fn gpu_jit_gather_and_scatter() {
         )?;
         Ok(vec![scattered])
     });
-    let target = device_put_default(&HostArray::from_vec_f32(vec![0., 0., 0.])).unwrap();
+    let target = device_put_default(&NdArrayValue::from_vec_f32(vec![0., 0., 0.])).unwrap();
     let scattered = scatter_fn.call1(&target).unwrap();
     scattered.block_until_ready().unwrap();
     assert_device_platform(&scattered, "scatter");
@@ -560,7 +560,7 @@ fn gpu_jit_cond_and_while() {
     });
     for (input, expected) in [(-2.0f32, -20.0f32), (3.0, 300.0)] {
         let arg = device_put_default(
-            &HostArray::from_vec_f32(vec![input]).reshape(&[]).unwrap(),
+            &NdArrayValue::from_vec_f32(vec![input]).reshape(&[]).unwrap(),
         )
         .unwrap();
         let value = cond_fn.call1(&arg).unwrap();
@@ -582,7 +582,7 @@ fn gpu_jit_cond_and_while() {
     let while_fn = jit(move |args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
         lax::while_loop(&cond_jaxpr, &body_jaxpr, 0, 0, std::slice::from_ref(&args[0]))
     });
-    let start = device_put_default(&HostArray::from_vec_f32(vec![3.0]).reshape(&[]).unwrap()).unwrap();
+    let start = device_put_default(&NdArrayValue::from_vec_f32(vec![3.0]).reshape(&[]).unwrap()).unwrap();
     let looped = while_fn.call1(&start).unwrap();
     looped.block_until_ready().unwrap();
     assert_device_platform(&looped, "while");
@@ -599,7 +599,7 @@ fn gpu_jit_take() {
         Ok(vec![jnp::take(&args[0], &[0, -1, 5], Some(0))?])
     });
     let x = device_put_default(
-        &HostArray::from_vec_f32(vec![10., 20., 30.])
+        &NdArrayValue::from_vec_f32(vec![10., 20., 30.])
             .reshape(&[3, 1])
             .unwrap(),
     )
@@ -621,7 +621,7 @@ fn gpu_jit_cumsum() {
     let f = jit(|args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
         Ok(vec![jnp::cumsum(&args[0], Some(0), None)?])
     });
-    let x = device_put_default(&HostArray::from_vec_f32(vec![1., 2., 3., 4.])).unwrap();
+    let x = device_put_default(&NdArrayValue::from_vec_f32(vec![1., 2., 3., 4.])).unwrap();
     let value = f.call1(&x).unwrap();
     value.block_until_ready().unwrap();
     assert_device_platform(&value, "cumsum");
@@ -639,7 +639,7 @@ fn gpu_jit_nonzero() {
         Ok(vec![parts[0].clone()])
     });
     let x = device_put_default(
-        &HostArray::from_vec_f32(vec![0., 5., 0., 6., 0., 7.])
+        &NdArrayValue::from_vec_f32(vec![0., 5., 0., 6., 0., 7.])
             .reshape(&[2, 3])
             .unwrap(),
     )
@@ -648,7 +648,7 @@ fn gpu_jit_nonzero() {
     value.block_until_ready().unwrap();
     assert_device_platform(&value, "nonzero");
     let host = value.to_host().unwrap();
-    assert_eq!(host.storage(), &HostStorage::I32(vec![0, 1, 1, 9]));
+    assert_eq!(host.storage(), &NdArrayStorage::I32(vec![0, 1, 1, 9]));
 }
 
 #[test]
@@ -661,7 +661,7 @@ fn gpu_jit_rankdata() {
         Ok(vec![jax::scipy::stats::rankdata(&args[0], "average", Some(1))?])
     });
     let x = device_put_default(
-        &HostArray::from_vec_f32(vec![2., 3., 1., 1., 2., 1.])
+        &NdArrayValue::from_vec_f32(vec![2., 3., 1., 1., 2., 1.])
             .reshape(&[3, 2])
             .unwrap(),
     )
@@ -688,7 +688,7 @@ fn gpu_jit_mode() {
         Ok(vec![m.mode])
     });
     let x = device_put_default(
-        &HostArray::from_vec_i32(vec![2, 3, 1, 1, 2, 1])
+        &NdArrayValue::from_vec_i32(vec![2, 3, 1, 1, 2, 1])
             .reshape(&[3, 2])
             .unwrap(),
     )
@@ -696,7 +696,7 @@ fn gpu_jit_mode() {
     let value = f.call1(&x).unwrap();
     value.block_until_ready().unwrap();
     assert_device_platform(&value, "mode");
-    assert_eq!(value.to_host().unwrap().storage(), &HostStorage::I32(vec![2, 1, 1]));
+    assert_eq!(value.to_host().unwrap().storage(), &NdArrayStorage::I32(vec![2, 1, 1]));
 }
 
 #[test]
@@ -712,7 +712,7 @@ fn gpu_jit_cg() {
         let (solution, _) = jax::scipy::sparse::linalg::cg(&matrix, &rhs, 1e-5, 0., Some(20)).unwrap();
         Ok(vec![solution])
     });
-    let packed = device_put_default(&HostArray::from_vec_f32(vec![4., 1., 1., 3.])).unwrap();
+    let packed = device_put_default(&NdArrayValue::from_vec_f32(vec![4., 1., 1., 3.])).unwrap();
     let value = f.call1(&packed).unwrap();
     value.block_until_ready().unwrap();
     assert_device_platform(&value, "cg");
@@ -737,7 +737,7 @@ fn gpu_jit_bicgstab() {
         let (solution, _) = jax::scipy::sparse::linalg::bicgstab(&matrix, &rhs, 1e-6, 0.0, Some(30)).unwrap();
         Ok(vec![solution])
     });
-    let packed = device_put_default(&HostArray::from_vec_f32(vec![
+    let packed = device_put_default(&NdArrayValue::from_vec_f32(vec![
         4., 1., 0., 1., 3., 1., 0., 1., 2.,
     ]))
     .unwrap();

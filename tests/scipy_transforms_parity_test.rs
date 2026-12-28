@@ -1,8 +1,8 @@
 //! JAX 0.12.1 scipy.signal, ndimage and fft frontend contracts.
 use jax::_src::{
     core::{CoreIrError, CoreIrValue, SourceErrorClass::*},
-    host_array::HostStorage,
-    lax::eval::value_as_host_array,
+    ndarray_host::NdArrayStorage,
+    lax::eval::value_as_ndarray_host,
 };
 use jax::numpy::lax_numpy::{array_from_f32, array_from_i32};
 use jax::scipy::{fft, ndimage::map_coordinates_nd as sample, signal};
@@ -13,9 +13,9 @@ fn vector(xs: &[f32]) -> CoreIrValue {
 }
 #[track_caller]
 fn check(out: Output, shape: &[usize], expected: &[f32]) {
-    let a = value_as_host_array(&out.unwrap()).unwrap();
+    let a = value_as_ndarray_host(&out.unwrap()).unwrap();
     assert_eq!(a.shape(), shape);
-    assert_eq!(a.storage(), &HostStorage::F32(expected.to_vec()));
+    assert_eq!(a.storage(), &NdArrayStorage::F32(expected.to_vec()));
 }
 #[track_caller]
 fn error(out: Output, class: jax::_src::core::SourceErrorClass, msg: &str) {
@@ -124,8 +124,8 @@ fn constant_cast_before_integer_interpolation() {
     let x = array_from_i32(&[0], &[1]).unwrap();
     let y = sample(&x, &[vector(&[-0.4])], 1, "constant", 1.9).unwrap();
     assert_eq!(
-        value_as_host_array(&y).unwrap().storage(),
-        &HostStorage::I32(vec![0])
+        value_as_ndarray_host(&y).unwrap().storage(),
+        &NdArrayStorage::I32(vec![0])
     );
 }
 #[test]
@@ -133,8 +133,8 @@ fn sample_rounds_ties_away_from_zero() {
     let x = array_from_i32(&[-1, 0, 1], &[3]).unwrap();
     let y = sample(&x, &[vector(&[0.5, 1.5])], 1, "nearest", 0.).unwrap();
     assert_eq!(
-        value_as_host_array(&y).unwrap().storage(),
-        &HostStorage::I32(vec![-1, 1])
+        value_as_ndarray_host(&y).unwrap().storage(),
+        &NdArrayStorage::I32(vec![-1, 1])
     );
 }
 #[test]

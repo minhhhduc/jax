@@ -1,6 +1,6 @@
 //! Golden cases for jax/_src/lax_reference.py, including NumPy slicing semantics.
 use jax::_src::{
-    host_array::{HostArray as A, HostScalar, HostStorage as S},
+    ndarray_host::{NdArrayValue as A, NdArrayScalar, NdArrayStorage as S},
     lax_reference as lax,
 };
 const INF: f64 = f64::INFINITY;
@@ -143,7 +143,7 @@ fn dynamic_update_negative_start() {
 #[test]
 fn pad_crops_after_inserting_interior() {
     exact(
-        lax::pad(&floats(&[1., 2., 3.]), HostScalar::F64(-1.), &[(-1, 1, 1)]).unwrap(),
+        lax::pad(&floats(&[1., 2., 3.]), NdArrayScalar::F64(-1.), &[(-1, 1, 1)]).unwrap(),
         &[-1., 2., -1., 3., -1.],
     );
 }

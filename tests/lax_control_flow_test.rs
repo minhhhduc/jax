@@ -11,7 +11,7 @@ use jax::_src::core::{
     new_jaxpr_eqn, primitive,
 };
 use jax::_src::dtypes::DType;
-use jax::_src::host_array::{HostArray, HostScalar};
+use jax::_src::ndarray_host::{NdArrayValue, NdArrayScalar};
 use jax::_src::lax::lax;
 
 struct EmptyCtxProvider;
@@ -45,7 +45,7 @@ fn primitive_ref(name: &str) -> PrimitiveRef {
 
 fn f32_literal(value: f32) -> Atom {
     Atom::Literal(Literal::new(
-        Arc::new(HostArray::from_vec_f32(vec![value])) as CoreIrValue,
+        Arc::new(NdArrayValue::from_vec_f32(vec![value])) as CoreIrValue,
         aval(DType::Float32),
     ))
 }
@@ -76,15 +76,15 @@ fn unary_binary_jaxpr(name: &str) -> Jaxpr {
 }
 
 fn scalar_input(value: f32) -> CoreIrValue {
-    Arc::new(HostArray::scalar(HostScalar::F32(value)).unwrap()) as CoreIrValue
+    Arc::new(NdArrayValue::scalar(NdArrayScalar::F32(value)).unwrap()) as CoreIrValue
 }
 
 fn scalar_output(value: &CoreIrValue) -> f32 {
     let host = (&**value as &dyn std::any::Any)
-        .downcast_ref::<HostArray>()
-        .expect("expected HostArray");
+        .downcast_ref::<NdArrayValue>()
+        .expect("expected NdArrayValue");
     match host.scalar_value().expect("expected a scalar") {
-        HostScalar::F32(value) => value,
+        NdArrayScalar::F32(value) => value,
         other => panic!("unexpected scalar {other:?}"),
     }
 }
@@ -182,10 +182,10 @@ fn control_flow_runs_inside_a_larger_jaxpr() {
     )
     .unwrap();
     let args = [
-        Arc::new(HostArray::from_vec_i32(vec![1])) as CoreIrValue,
+        Arc::new(NdArrayValue::from_vec_i32(vec![1])) as CoreIrValue,
         scalar_input(3.0),
     ];
-    let mut provider = jax::_src::lax::eval::HostArrayEvalProvider;
+    let mut provider = jax::_src::lax::eval::NdArrayEvalProvider;
     let results = jax::_src::core::eval_jaxpr(&jaxpr, &[], &args, false, &mut provider).unwrap();
     assert_eq!(scalar_output(&results[0]), 3.0);
 }
@@ -217,15 +217,15 @@ fn reducer_jaxpr(name: &str) -> Jaxpr {
 }
 
 fn f32_vector(values: Vec<f32>) -> CoreIrValue {
-    Arc::new(HostArray::from_vec_f32(values)) as CoreIrValue
+    Arc::new(NdArrayValue::from_vec_f32(values)) as CoreIrValue
 }
 
 fn f32_values(value: &CoreIrValue) -> Vec<f32> {
     let host = (&**value as &dyn std::any::Any)
-        .downcast_ref::<HostArray>()
-        .expect("expected HostArray");
+        .downcast_ref::<NdArrayValue>()
+        .expect("expected NdArrayValue");
     match host.storage() {
-        jax::_src::host_array::HostStorage::F32(values) => values.clone(),
+        jax::_src::ndarray_host::NdArrayStorage::F32(values) => values.clone(),
         other => panic!("expected f32 storage, got {other:?}"),
     }
 }

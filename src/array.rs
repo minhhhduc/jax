@@ -11,7 +11,7 @@ use crate::_src::core::{
     AbstractValueRef, CoreIrError, CoreIrValue, ShapedArray, SourceError, SourceErrorClass,
 };
 use crate::_src::dtypes::{self, ArrayDType, DType, DTypeInput, DTypeKind, WeakScalar};
-use crate::_src::host_array::{HostArray, HostScalar};
+use crate::_src::ndarray_host::{NdArrayValue, NdArrayScalar};
 use crate::_src::interpreters::{ad, batching, partial_eval::DynamicJaxprTracer};
 use crate::_src::numpy::{lax_numpy, ufuncs};
 use jaxlib::pjrt_buffer::PjrtBuffer;
@@ -42,7 +42,7 @@ pub(crate) fn or_panic<T>(result: Result<T, CoreIrError>) -> T {
 }
 
 impl Array {
-    pub fn from_host(host: HostArray) -> Self {
+    pub fn from_host(host: NdArrayValue) -> Self {
         Self::from_native(NativeArray::from_host(host))
     }
 
@@ -79,7 +79,7 @@ impl Array {
     }
 
     pub(crate) fn from_core(value: CoreIrValue) -> Result<Self, CoreIrError> {
-        if let Some(host) = value.downcast_ref::<HostArray>() {
+        if let Some(host) = value.downcast_ref::<NdArrayValue>() {
             return Ok(Self::from_host(host.clone()));
         }
         if let Some(arr) = value.downcast_ref::<NativeArray>() {
@@ -165,7 +165,7 @@ impl Array {
     pub fn block_until_ready(&self) -> Result<(), CoreIrError> {
         self.native()?.block_until_ready()
     }
-    pub fn to_host(&self) -> Result<HostArray, CoreIrError> {
+    pub fn to_host(&self) -> Result<NdArrayValue, CoreIrError> {
         self.native()?.to_host()
     }
     pub fn as_f32_vec(&self) -> Result<Vec<f32>, CoreIrError> {
@@ -174,7 +174,7 @@ impl Array {
     pub fn as_f64_vec(&self) -> Result<Vec<f64>, CoreIrError> {
         let host = self.to_host()?;
         match host.storage() {
-            crate::_src::host_array::HostStorage::F64(values) => Ok(values.clone()),
+            crate::_src::ndarray_host::NdArrayStorage::F64(values) => Ok(values.clone()),
             other => Err(error(
                 SourceErrorClass::ValueError,
                 format!("as_f64_vec requires Float64 array, got {other:?}"),
@@ -184,7 +184,7 @@ impl Array {
     pub fn as_i32_vec(&self) -> Result<Vec<i32>, CoreIrError> {
         let host = self.to_host()?;
         match host.storage() {
-            crate::_src::host_array::HostStorage::I32(values) => Ok(values.clone()),
+            crate::_src::ndarray_host::NdArrayStorage::I32(values) => Ok(values.clone()),
             other => Err(error(
                 SourceErrorClass::ValueError,
                 format!("as_i32_vec requires Int32 array, got {other:?}"),
@@ -194,7 +194,7 @@ impl Array {
     pub fn as_i64_vec(&self) -> Result<Vec<i64>, CoreIrError> {
         let host = self.to_host()?;
         match host.storage() {
-            crate::_src::host_array::HostStorage::I64(values) => Ok(values.clone()),
+            crate::_src::ndarray_host::NdArrayStorage::I64(values) => Ok(values.clone()),
             other => Err(error(
                 SourceErrorClass::ValueError,
                 format!("as_i64_vec requires Int64 array, got {other:?}"),
@@ -204,14 +204,14 @@ impl Array {
     pub fn as_bool_vec(&self) -> Result<Vec<bool>, CoreIrError> {
         let host = self.to_host()?;
         match host.storage() {
-            crate::_src::host_array::HostStorage::Bool(values) => Ok(values.clone()),
+            crate::_src::ndarray_host::NdArrayStorage::Bool(values) => Ok(values.clone()),
             other => Err(error(
                 SourceErrorClass::ValueError,
                 format!("as_bool_vec requires Bool array, got {other:?}"),
             )),
         }
     }
-    pub fn as_host(&self) -> Option<&HostArray> {
+    pub fn as_host(&self) -> Option<&NdArrayValue> {
         self.as_native().and_then(NativeArray::as_host)
     }
     pub fn as_buffer(&self) -> Option<&PjrtBuffer> {
@@ -303,21 +303,21 @@ impl Array {
         )?)
     }
 
-    fn scalar_operand(&self, value: HostScalar) -> Self {
+    fn scalar_operand(&self, value: NdArrayScalar) -> Self {
         let scalar = or_panic(
-            HostArray::scalar(value)
+            NdArrayValue::scalar(value)
                 .map_err(|e| error(SourceErrorClass::ValueError, e.to_string())),
         );
         let weak = match value {
-            HostScalar::F32(_) | HostScalar::F64(_) => WeakScalar::Float,
-            HostScalar::I64(_) | HostScalar::U64(_) => WeakScalar::Int,
+            NdArrayScalar::F32(_) | NdArrayScalar::F64(_) => WeakScalar::Float,
+            NdArrayScalar::I64(_) | NdArrayScalar::U64(_) => WeakScalar::Int,
             _ => WeakScalar::Complex,
         };
         let dtype = or_panic(public_result_type(&[
             DTypeInput::Array(ArrayDType::strong(self.dtype)),
             DTypeInput::Weak(weak),
         ]));
-        if let HostScalar::I64(value) = value {
+        if let NdArrayScalar::I64(value) = value {
             let signed = dtype.kind() == DTypeKind::SignedInteger;
             if signed || dtype.kind() == DTypeKind::UnsignedInteger {
                 let bits = dtype.bits().expect("integer dtype has a bit width");
@@ -459,7 +459,7 @@ macro_rules! scalar_operator {
         impl $trait<$scalar> for &Array {
             type Output = Array;
             fn $op(self, rhs: $scalar) -> Array {
-                self.$op(self.scalar_operand(HostScalar::$variant(rhs.into())))
+                self.$op(self.scalar_operand(NdArrayScalar::$variant(rhs.into())))
             }
         }
         impl $trait<$scalar> for Array {
@@ -471,7 +471,7 @@ macro_rules! scalar_operator {
         impl $trait<&Array> for $scalar {
             type Output = Array;
             fn $op(self, rhs: &Array) -> Array {
-                rhs.scalar_operand(HostScalar::$variant(self.into()))
+                rhs.scalar_operand(NdArrayScalar::$variant(self.into()))
                     .$op(rhs)
             }
         }
@@ -501,7 +501,7 @@ mod tests {
     use super::*;
 
     fn array(values: &[f32]) -> Array {
-        Array::from_host(HostArray::from_vec_f32(values.to_vec()))
+        Array::from_host(NdArrayValue::from_vec_f32(values.to_vec()))
     }
 
     #[test]
@@ -568,21 +568,21 @@ mod tests {
 
     #[test]
     fn weak_integer_scalar_does_not_wrap_on_narrowing() {
-        let values = Array::from_host(HostArray::from_vec_i32(vec![1]));
+        let values = Array::from_host(NdArrayValue::from_vec_i32(vec![1]));
         let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| &values + i64::MAX))
             .unwrap_err();
         let message = panic.downcast_ref::<String>().unwrap();
         assert!(message.contains("too large to convert to int32"));
         assert_eq!(
             (values + 2_i64).to_host().unwrap().storage(),
-            &crate::_src::host_array::HostStorage::I32(vec![3])
+            &crate::_src::ndarray_host::NdArrayStorage::I32(vec![3])
         );
     }
 
     #[test]
     fn mixed_dtypes_and_integer_division_match_when_traced() {
         let floats = array(&[1.5, 2.5]);
-        let ints = Array::from_host(HostArray::from_vec_i32(vec![1, 2]));
+        let ints = Array::from_host(NdArrayValue::from_vec_i32(vec![1, 2]));
         assert_eq!((&floats + &ints).as_f32_vec().unwrap(), [2.5, 4.5]);
         assert_eq!((&ints / 2_i32).as_f32_vec().unwrap(), [0.5, 1.]);
         let weak_float = &ints + 0.5_f64;

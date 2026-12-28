@@ -7,7 +7,7 @@ use jax::_src::api::{
 };
 use jax::_src::core::SourceErrorClass;
 use jax::_src::dtypes::{DType, DTypeKind};
-use jax::_src::host_array::HostArray;
+use jax::_src::ndarray_host::NdArrayValue;
 use jax::_src::mesh::AxisType;
 use jax::_src::partition_spec::{PartitionInput, PartitionSpec};
 use jax::_src::shard_map::{
@@ -73,16 +73,16 @@ fn api_derivative_contracts_match_source_boundaries() {
 
 #[test]
 fn api_jvp_vmap_and_jacfwd_contracts_validate_before_tracing() {
-    let primal = Array::from_host(HostArray::from_vec_f32(vec![1.0, 2.0]));
-    let tangent = Array::from_host(HostArray::from_vec_f32(vec![3.0, 4.0]));
+    let primal = Array::from_host(NdArrayValue::from_vec_f32(vec![1.0, 2.0]));
+    let tangent = Array::from_host(NdArrayValue::from_vec_f32(vec![3.0, 4.0]));
     validate_jvp_contract(&[&primal], &[&tangent]).unwrap();
 
-    let wrong_dtype = Array::from_host(HostArray::from_vec_f64(vec![3.0, 4.0]));
+    let wrong_dtype = Array::from_host(NdArrayValue::from_vec_f64(vec![3.0, 4.0]));
     assert_eq!(
         error_class(validate_jvp_contract(&[&primal], &[&wrong_dtype])),
         SourceErrorClass::TypeError
     );
-    let wrong_shape = Array::from_host(HostArray::from_vec_f32(vec![3.0]));
+    let wrong_shape = Array::from_host(NdArrayValue::from_vec_f32(vec![3.0]));
     assert_eq!(
         error_class(validate_jvp_contract(&[&primal], &[&wrong_shape])),
         SourceErrorClass::ValueError

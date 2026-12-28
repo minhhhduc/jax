@@ -15,7 +15,7 @@ fn docs_101_directory_contract_is_complete() {
 
 #[test]
 fn docs_101_reuses_array_dtype_rusttree_and_random_contracts() {
-    let host = docs::HostArray::from_vec_f32(vec![1.0, 2.0, 3.0]);
+    let host = docs::NdArrayValue::from_vec_f32(vec![1.0, 2.0, 3.0]);
     let array = docs::Array::from_host(host);
     assert_eq!(array.shape(), &[3]);
     assert_eq!(array.dtype(), docs::DType::Float32);

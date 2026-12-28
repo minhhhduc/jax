@@ -15,12 +15,12 @@ use crate::_src::core::{value_error,
     ShapedArray, SourceError, SourceErrorClass,
 };
 use crate::_src::dtypes::{DType, DTypeKind, isdtype};
-use crate::_src::host_array::{HostArray, HostScalar};
+use crate::_src::ndarray_host::{NdArrayValue, NdArrayScalar};
 use crate::_src::interpreters::ad;
 use crate::_src::interpreters::batching::{self, BatchDim};
 
 use super::convolution::{PaddingSpec, conv_vjp_lhs_padding};
-use super::eval::value_as_host_array;
+use super::eval::value_as_ndarray_host;
 use super::lax;
 
 fn type_error(message: impl Into<String>) -> CoreIrError {
@@ -29,11 +29,11 @@ fn type_error(message: impl Into<String>) -> CoreIrError {
 
 
 fn shape_of(value: &CoreIrValue) -> Result<Vec<usize>, CoreIrError> {
-    value_as_host_array(value).map(|array| array.shape().to_vec())
+    value_as_ndarray_host(value).map(|array| array.shape().to_vec())
 }
 
 fn dtype_of(value: &CoreIrValue) -> Result<DType, CoreIrError> {
-    value_as_host_array(value).map(|array| array.dtype())
+    value_as_ndarray_host(value).map(|array| array.dtype())
 }
 
 fn bigints(values: &[usize]) -> Vec<BigInt> {
@@ -451,8 +451,8 @@ pub fn select_and_gather_add_p() -> &'static PrimitiveRef {
 
 /// Source `_get_max_identity`/`_get_min_identity` scalar.
 fn identity_scalar(dtype: DType, maximum: bool) -> Result<CoreIrValue, CoreIrError> {
-    let scalar = |value: HostScalar| {
-        HostArray::scalar(value)
+    let scalar = |value: NdArrayScalar| {
+        NdArrayValue::scalar(value)
             .map(|array| Arc::new(array) as CoreIrValue)
             .map_err(|error| {
                 CoreIrError::Source(SourceError::new(
@@ -462,23 +462,23 @@ fn identity_scalar(dtype: DType, maximum: bool) -> Result<CoreIrValue, CoreIrErr
             })
     };
     match dtype {
-        DType::Float32 => scalar(HostScalar::F32(if maximum {
+        DType::Float32 => scalar(NdArrayScalar::F32(if maximum {
             f32::NEG_INFINITY
         } else {
             f32::INFINITY
         })),
-        DType::Float64 => scalar(HostScalar::F64(if maximum {
+        DType::Float64 => scalar(NdArrayScalar::F64(if maximum {
             f64::NEG_INFINITY
         } else {
             f64::INFINITY
         })),
-        DType::Int8 | DType::Int16 | DType::Int32 | DType::Int64 => scalar(HostScalar::I64(
+        DType::Int8 | DType::Int16 | DType::Int32 | DType::Int64 => scalar(NdArrayScalar::I64(
             if maximum { i64::MIN } else { i64::MAX },
         )),
-        DType::Uint8 | DType::Uint16 | DType::Uint32 | DType::Uint64 => scalar(HostScalar::U64(
+        DType::Uint8 | DType::Uint16 | DType::Uint32 | DType::Uint64 => scalar(NdArrayScalar::U64(
             if maximum { u64::MIN } else { u64::MAX },
         )),
-        DType::Bool => scalar(HostScalar::Bool(!maximum)),
+        DType::Bool => scalar(NdArrayScalar::Bool(!maximum)),
         _ => Err(value_error(format!(
             "Unsupported dtype for {}: {}",
             if maximum { "max" } else { "min" },
@@ -488,14 +488,14 @@ fn identity_scalar(dtype: DType, maximum: bool) -> Result<CoreIrValue, CoreIrErr
 }
 
 fn is_identity_value(value: &CoreIrValue, maximum: bool) -> Result<bool, CoreIrError> {
-    let array = value_as_host_array(value)?;
-    let expected = value_as_host_array(&identity_scalar(array.dtype(), maximum)?)?;
+    let array = value_as_ndarray_host(value)?;
+    let expected = value_as_ndarray_host(&identity_scalar(array.dtype(), maximum)?)?;
     Ok(array.array_equal(&expected))
 }
 
 fn is_zero_value(value: &CoreIrValue) -> Result<bool, CoreIrError> {
-    let array = value_as_host_array(value)?;
-    let zero = HostArray::zeros(Vec::new(), array.dtype()).map_err(|error| {
+    let array = value_as_ndarray_host(value)?;
+    let zero = NdArrayValue::zeros(Vec::new(), array.dtype()).map_err(|error| {
         CoreIrError::Source(SourceError::new(
             SourceErrorClass::ValueError,
             error.to_string(),
@@ -560,10 +560,11 @@ fn apply_window_primitive(
         &base_dilation,
         &window_dilation,
     );
-    super::eval::eval_primitive_host(primitive, &[operand.clone()], params)?
-        .into_iter()
-        .next()
-        .ok_or_else(|| value_error("reduce_window produced no result"))
+    Ok(crate::_src::numpy::lax_numpy::apply(
+        primitive,
+        &[operand.clone()],
+        params,
+    )?)
 }
 
 /// Source `_reduce_window_sum`.
@@ -717,7 +718,7 @@ pub fn reduce_window(
         .unwrap_or_else(|| vec![1; rank]);
 
     let monoid = if operands.len() == 1
-        && value_as_host_array(&init_values[0])
+        && value_as_ndarray_host(&init_values[0])
             .map(|array| array.shape().is_empty())
             .unwrap_or(false)
     {
@@ -787,7 +788,7 @@ pub fn reduce_window(
     let mut args = Vec::with_capacity(operands.len() + init_values.len());
     args.extend(operands.iter().cloned());
     args.extend(init_values.iter().cloned());
-    super::eval::eval_primitive_host(lax::reduce_window_p(), &args, params)
+    crate::_src::numpy::lax_numpy::apply_multi(lax::reduce_window_p(), &args, params)
 }
 
 /// Source `_reduce_window_batch_rule`: insert the mapped batch axis as a
@@ -884,7 +885,7 @@ fn install_sum_rules(primitive: &Primitive) {
                 .zip(window_strides.iter())
                 .map(|(&(low, high), &stride)| (low, high, stride as isize - 1))
                 .collect();
-            let zero = Arc::new(HostArray::zeros(Vec::new(), dtype_of(&cotangent)?).map_err(
+            let zero = Arc::new(NdArrayValue::zeros(Vec::new(), dtype_of(&cotangent)?).map_err(
                 |error| {
                     CoreIrError::Source(SourceError::new(
                         SourceErrorClass::ValueError,

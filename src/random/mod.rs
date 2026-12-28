@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
-use crate::_src::host_array::{HostArray, HostStorage};
+use crate::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 
 use threefry2x32 as fry;
 
@@ -97,13 +97,13 @@ fn type_error(message: impl Into<String>) -> CoreIrError {
 }
 
 
-fn host(array: &CoreIrValue) -> Result<&HostArray, CoreIrError> {
+fn host(array: &CoreIrValue) -> Result<&NdArrayValue, CoreIrError> {
     (&**array as &dyn std::any::Any)
-        .downcast_ref::<HostArray>()
+        .downcast_ref::<NdArrayValue>()
         .ok_or_else(|| type_error("random arguments must be host arrays"))
 }
 
-fn host_array(array: HostArray) -> CoreIrValue {
+fn ndarray_host(array: NdArrayValue) -> CoreIrValue {
     Arc::new(array) as CoreIrValue
 }
 
@@ -210,14 +210,14 @@ fn random_seed_core(seeds: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
         };
     }
     match seeds_array.storage() {
-        HostStorage::I8(values) => push_seeds!(values, |value: i8| value as u64),
-        HostStorage::I16(values) => push_seeds!(values, |value: i16| value as u64),
-        HostStorage::I32(values) => push_seeds!(values, |value: i32| value as u64),
-        HostStorage::I64(values) => push_seeds!(values, |value: i64| value as u64),
-        HostStorage::U8(values) => push_seeds!(values, |value: u8| value as u64),
-        HostStorage::U16(values) => push_seeds!(values, |value: u16| value as u64),
-        HostStorage::U32(values) => push_seeds!(values, |value: u32| value as u64),
-        HostStorage::U64(values) => push_seeds!(values, |value: u64| value),
+        NdArrayStorage::I8(values) => push_seeds!(values, |value: i8| value as u64),
+        NdArrayStorage::I16(values) => push_seeds!(values, |value: i16| value as u64),
+        NdArrayStorage::I32(values) => push_seeds!(values, |value: i32| value as u64),
+        NdArrayStorage::I64(values) => push_seeds!(values, |value: i64| value as u64),
+        NdArrayStorage::U8(values) => push_seeds!(values, |value: u8| value as u64),
+        NdArrayStorage::U16(values) => push_seeds!(values, |value: u16| value as u64),
+        NdArrayStorage::U32(values) => push_seeds!(values, |value: u32| value as u64),
+        NdArrayStorage::U64(values) => push_seeds!(values, |value: u64| value),
         other => {
             return Err(type_error(format!(
                 "PRNG key seed must be an integer; got {other:?}"
@@ -226,14 +226,14 @@ fn random_seed_core(seeds: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     }
     let mut key_shape = seeds_array.shape().to_vec();
     key_shape.push(2);
-    let mut array = HostArray::from_vec_u32(keys);
+    let mut array = NdArrayValue::from_vec_u32(keys);
     if key_shape.len() > 1 {
         let shape: Vec<isize> = key_shape.iter().map(|&dim| dim as isize).collect();
         array = array
             .reshape(&shape)
             .map_err(|error| value_error(error.to_string()))?;
     }
-    Ok(host_array(array))
+    Ok(ndarray_host(array))
 }
 
 /// `random_seed`: map integer seeds to threefry keys of shape `seeds.shape + [2]`.
@@ -254,7 +254,7 @@ pub fn fold_in<A: crate::numpy::NumpyOperand + ?Sized>(key: &A, data: u32) -> A:
 /// Build a `jax::Array` PRNG key from a `u64` seed (convenience wrapper over `threefry_seed`).
 pub fn key(seed: u64) -> crate::Array {
     let pair = fry::threefry_seed(seed);
-    crate::Array::from_host(HostArray::from_vec_u32(vec![pair[0], pair[1]]))
+    crate::Array::from_host(NdArrayValue::from_vec_u32(vec![pair[0], pair[1]]))
 }
 
 /// Build a `jax::Array` PRNG key from a `u64` seed (compatibility alias for [`key`]).
@@ -544,7 +544,7 @@ mod tests {
         assert_eq!(b2[1].shape(), &[4]);
 
         // Backwards-compatibility with &CoreIrValue
-        let kc: CoreIrValue = Arc::new(HostArray::from_vec_u32(vec![0, 42]));
+        let kc: CoreIrValue = Arc::new(NdArrayValue::from_vec_u32(vec![0, 42]));
         let bc: Result<Vec<CoreIrValue>, CoreIrError> = bits(&kc, &[3], DType::Uint32, Some(2));
         assert_eq!(bc.unwrap().len(), 2);
         let cc: Result<CoreIrValue, CoreIrError> = choice(&kc, None, 5, &[3], true, None, "low");
@@ -637,7 +637,7 @@ mod tests {
         }
 
         // Higher-ranked fn-pointer &CoreIrValue backwards compatibility
-        let kc: CoreIrValue = Arc::new(HostArray::from_vec_u32(vec![0, 123]));
+        let kc: CoreIrValue = Arc::new(NdArrayValue::from_vec_u32(vec![0, 123]));
         let clone_fn: fn(&CoreIrValue) -> Result<CoreIrValue, CoreIrError> = clone;
         assert!(clone_fn(&kc).is_ok());
         let ks_fn: fn(&CoreIrValue) -> Result<Vec<usize>, CoreIrError> = keys_shape;
@@ -674,7 +674,7 @@ mod tests {
             isize,
             Option<&[usize]>,
         ) -> Result<CoreIrValue, CoreIrError> = categorical;
-        let logits_core: CoreIrValue = Arc::new(HostArray::from_vec_f32(vec![0.0, 1.0, 2.0]));
+        let logits_core: CoreIrValue = Arc::new(NdArrayValue::from_vec_f32(vec![0.0, 1.0, 2.0]));
         assert!(cat_fn(&kc, &logits_core, -1, Some(&[4])).is_ok());
         let mult_fn: fn(
             &CoreIrValue,
@@ -683,7 +683,7 @@ mod tests {
             Option<&[usize]>,
             DType,
         ) -> Result<CoreIrValue, CoreIrError> = multinomial;
-        let p_core: CoreIrValue = Arc::new(HostArray::from_vec_f32(vec![0.2, 0.3, 0.5]));
+        let p_core: CoreIrValue = Arc::new(NdArrayValue::from_vec_f32(vec![0.2, 0.3, 0.5]));
         assert!(mult_fn(&kc, 10, &p_core, Some(&[3]), DType::Int32).is_ok());
     }
 }

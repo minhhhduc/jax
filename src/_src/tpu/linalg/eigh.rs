@@ -4,7 +4,7 @@ use std::any::Any;
 use std::sync::Arc;
 
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
-use crate::_src::host_array::HostArray;
+use crate::_src::ndarray_host::NdArrayValue;
 use crate::_src::lax::lax::{Precision, PrecisionLike};
 use crate::scipy::linalg;
 
@@ -12,9 +12,9 @@ fn source_error(class: SourceErrorClass, message: impl Into<String>) -> CoreIrEr
     CoreIrError::Source(SourceError::new(class, message))
 }
 
-fn host(value: &CoreIrValue) -> Result<&HostArray, CoreIrError> {
+fn host(value: &CoreIrValue) -> Result<&NdArrayValue, CoreIrError> {
     (&**value as &dyn Any)
-        .downcast_ref::<HostArray>()
+        .downcast_ref::<NdArrayValue>()
         .ok_or_else(|| source_error(SourceErrorClass::TypeError, "expected a host array"))
 }
 

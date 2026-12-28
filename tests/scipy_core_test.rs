@@ -2,30 +2,30 @@ use std::any::Any;
 use std::sync::Arc;
 
 use jax::_src::core::CoreIrValue;
-use jax::_src::host_array::{HostArray, HostStorage};
+use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use jax::scipy::stats::core;
 
 fn arr(shape: &[usize], data: Vec<f32>) -> CoreIrValue {
     let dims: Vec<isize> = shape.iter().map(|dim| *dim as isize).collect();
-    Arc::new(HostArray::from_vec_f32(data).reshape(&dims).unwrap()) as CoreIrValue
+    Arc::new(NdArrayValue::from_vec_f32(data).reshape(&dims).unwrap()) as CoreIrValue
 }
 
-fn host(value: &CoreIrValue) -> &HostArray {
+fn host(value: &CoreIrValue) -> &NdArrayValue {
     (&**value as &dyn Any)
-        .downcast_ref::<HostArray>()
-        .expect("expected HostArray")
+        .downcast_ref::<NdArrayValue>()
+        .expect("expected NdArrayValue")
 }
 
 fn f32_data(value: &CoreIrValue) -> Vec<f32> {
     match host(value).storage() {
-        HostStorage::F32(values) => values.clone(),
+        NdArrayStorage::F32(values) => values.clone(),
         other => panic!("expected f32 storage, got {other:?}"),
     }
 }
 
 fn i32_data(value: &CoreIrValue) -> Vec<i32> {
     match host(value).storage() {
-        HostStorage::I32(values) => values.clone(),
+        NdArrayStorage::I32(values) => values.clone(),
         other => panic!("expected i32 storage, got {other:?}"),
     }
 }
@@ -131,10 +131,10 @@ fn mode_and_sem_match_reference_values() {
     close(f32_data(&omitted)[0], 0.5);
     assert!(core::sem(&rows, None, 1.0, "raise", false).is_err());
 
-    let integer = Arc::new(HostArray::from_storage(vec![2], HostStorage::I32(vec![1, 2])).unwrap())
+    let integer = Arc::new(NdArrayValue::from_storage(vec![2], NdArrayStorage::I32(vec![1, 2])).unwrap())
         as CoreIrValue;
     assert!(matches!(
         host(&core::sem(&integer, None, 1.0, "propagate", false).unwrap()).storage(),
-        HostStorage::F32(_)
+        NdArrayStorage::F32(_)
     ));
 }

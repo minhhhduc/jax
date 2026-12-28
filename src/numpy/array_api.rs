@@ -143,8 +143,8 @@ macro_rules! impl_asarray_core {
 impl_asarray_core!(
     CoreIrValue,
     &CoreIrValue,
-    crate::_src::host_array::HostArray,
-    &crate::_src::host_array::HostArray,
+    crate::_src::ndarray_host::NdArrayValue,
+    &crate::_src::ndarray_host::NdArrayValue,
     crate::_src::array::Array,
     &crate::_src::array::Array,
 );
@@ -936,7 +936,7 @@ op_with_args!(
     zeros_like(dtype: Option<DType>) => array_creation,
     ones_like(dtype: Option<DType>) => array_creation,
     empty_like(dtype: Option<DType>) => array_creation,
-    full_like(fill_value: crate::_src::host_array::HostScalar) => array_creation,
+    full_like(fill_value: crate::_src::ndarray_host::NdArrayScalar) => array_creation,
     nan_to_num(nan: f32, posinf: f32, neginf: f32) => ufuncs,
     prod(axis: Option<&[isize]>, keepdims: bool) => reductions,
     max(axis: Option<&[isize]>, keepdims: bool) => reductions,
@@ -1158,11 +1158,11 @@ pub fn eye_array(size: usize, dtype: DType) -> Array {
 }
 pub fn try_full_array(
     shape: &[usize],
-    value: crate::_src::host_array::HostScalar,
+    value: crate::_src::ndarray_host::NdArrayScalar,
 ) -> Result<Array, CoreIrError> {
     Array::from_core(array_creation::full(shape, value)?)
 }
-pub fn full_array(shape: &[usize], value: crate::_src::host_array::HostScalar) -> Array {
+pub fn full_array(shape: &[usize], value: crate::_src::ndarray_host::NdArrayScalar) -> Array {
     or_panic(try_full_array(shape, value))
 }
 
@@ -1404,7 +1404,7 @@ pub fn try_einsum_arrays(subscripts: &str, operands: &[&Array]) -> Result<Array,
     use crate::_src::dtypes::{
         ArrayDType, DTypeInput, canonicalize_dtype, lattice_builtin_result_type,
     };
-    use crate::_src::host_array::{HostArray, Num, num_to_f64, nums_to_storage, storage_to_nums};
+    use crate::_src::ndarray_host::{NdArrayValue, Num, num_to_f64, nums_to_storage, storage_to_nums};
 
     let mut prepared: Vec<(Vec<usize>, Vec<f64>)> = Vec::with_capacity(operands.len());
     let mut dtypes_in = Vec::with_capacity(operands.len());
@@ -1431,7 +1431,7 @@ pub fn try_einsum_arrays(subscripts: &str, operands: &[&Array]) -> Result<Array,
         canonicalize_dtype(&cfg, dt)
     };
     let nums: Vec<Num> = data.into_iter().map(Num::F).collect();
-    let host = HostArray::from_storage(shape, nums_to_storage(&nums, out_dtype))
+    let host = NdArrayValue::from_storage(shape, nums_to_storage(&nums, out_dtype))
         .map_err(|e| core::shape_error(e.to_string()))?;
     Ok(Array::from_host(host))
 }

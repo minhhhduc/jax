@@ -24,7 +24,7 @@ pub use crate::typing::{ArrayLike, DTypeLike};
 pub use crate::core::{MemorySpace, ShapeDtypeStruct};
 pub use crate::Array;
 pub use crate::_src::array::validate_per_device_array_contract;
-pub use crate::_src::host_array::HostArray;
+pub use crate::_src::ndarray_host::NdArrayValue;
 
 pub const DOCS_101: &[&str] = &[
     "arrays.md",

@@ -5,19 +5,19 @@ use std::sync::Arc;
 
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue};
 use crate::_src::dtypes::DType;
-use crate::_src::host_array::{HostArray, HostStorage, num_to_f64, storage_to_nums};
+use crate::_src::ndarray_host::{NdArrayValue, NdArrayStorage, num_to_f64, storage_to_nums};
 use crate::_src::linalg_adapter;
 use crate::scipy::linalg;
 
 
-fn host(value: &CoreIrValue) -> Result<&HostArray, CoreIrError> {
+fn host(value: &CoreIrValue) -> Result<&NdArrayValue, CoreIrError> {
     (&**value as &dyn Any)
-        .downcast_ref::<HostArray>()
+        .downcast_ref::<NdArrayValue>()
         .ok_or_else(|| value_error("expected a host array"))
 }
 
 fn build(values: Vec<f64>, shape: &[usize], dtype: DType) -> Result<CoreIrValue, CoreIrError> {
-    let array = HostArray::from_storage(shape.to_vec(), HostStorage::F64(values))
+    let array = NdArrayValue::from_storage(shape.to_vec(), NdArrayStorage::F64(values))
         .map_err(|error| value_error(error.to_string()))?;
     let array = array
         .cast(dtype)
@@ -25,7 +25,7 @@ fn build(values: Vec<f64>, shape: &[usize], dtype: DType) -> Result<CoreIrValue,
     Ok(Arc::new(array) as CoreIrValue)
 }
 
-fn float_data(array: &HostArray) -> Vec<f64> {
+fn float_data(array: &NdArrayValue) -> Vec<f64> {
     storage_to_nums(array.storage())
         .into_iter()
         .map(num_to_f64)

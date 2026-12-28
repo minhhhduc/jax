@@ -3,13 +3,13 @@
 use std::sync::Arc;
 
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
-use crate::_src::host_array::{HostArray, HostScalar};
+use crate::_src::ndarray_host::{NdArrayValue, NdArrayScalar};
 use crate::_src::scipy::stats::promote_args_inexact;
 use crate::numpy::lax_numpy as jnp;
 
 fn scalar(value: f32) -> Result<CoreIrValue, CoreIrError> {
     Ok(
-        Arc::new(HostArray::scalar(HostScalar::F32(value)).map_err(|error| {
+        Arc::new(NdArrayValue::scalar(NdArrayScalar::F32(value)).map_err(|error| {
             CoreIrError::Source(SourceError::new(
                 SourceErrorClass::ValueError,
                 error.to_string(),
@@ -55,7 +55,7 @@ fn logpdf_core(
     scale: &CoreIrValue,
 ) -> Result<CoreIrValue, CoreIrError> {
     let promoted = promote_args_inexact(&[x, loc, scale])?;
-    let dtype = crate::_src::lax::eval::value_as_host_array(&promoted[0])?.dtype();
+    let dtype = crate::_src::lax::eval::value_as_ndarray_host(&promoted[0])?.dtype();
     let y = scaled(&promoted[0], &promoted[1], &promoted[2])?;
     let normalize_term = jnp::log(&jnp::multiply(&typed(std::f32::consts::PI, dtype)?, scale)?)?;
     jnp::negative(&jnp::add(
@@ -78,7 +78,7 @@ fn cdf_core(
     scale: &CoreIrValue,
 ) -> Result<CoreIrValue, CoreIrError> {
     let promoted = promote_args_inexact(&[x, loc, scale])?;
-    let dtype = crate::_src::lax::eval::value_as_host_array(&promoted[0])?.dtype();
+    let dtype = crate::_src::lax::eval::value_as_ndarray_host(&promoted[0])?.dtype();
     let y = scaled(&promoted[0], &promoted[1], &promoted[2])?;
     let half = typed(0.5, dtype)?;
     let inv_pi = typed(1.0 / std::f32::consts::PI, dtype)?;
@@ -135,7 +135,7 @@ fn ppf_core(
     scale: &CoreIrValue,
 ) -> Result<CoreIrValue, CoreIrError> {
     let promoted = promote_args_inexact(&[q, loc, scale])?;
-    let dtype = crate::_src::lax::eval::value_as_host_array(&promoted[0])?.dtype();
+    let dtype = crate::_src::lax::eval::value_as_ndarray_host(&promoted[0])?.dtype();
     let zero = typed(0.0, dtype)?;
     let one = typed(1.0, dtype)?;
     let half = typed(0.5, dtype)?;

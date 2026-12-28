@@ -71,7 +71,7 @@ Top-level transformations and helpers are re-exported from the crate root (`jax:
 
 - **Transformations**: `jit`, `grad`, `value_and_grad`, `vmap`, `jvp`, `vjp`, `make_jaxpr`, `eval_shape`, `remat`, `checkpoint`, `custom_jvp`, `custom_vjp`, plus `*_with_options` variants and option builders (`JitOptions`, `GradOptions`, `VmapOptions`, `RematOptions`).
 - **Uniform callable trait (`JaxCallable`)**: implemented for every `Fn(&[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError>` and every transformation wrapper (`JitFn`, `GradFn`, `ValueAndGradFn`, `VmapFn`, `RematFn`, `VjpPullback`, `CustomJvp`, `CustomVjp`), with `call_values`, `call1`, and `call2` helpers. This lets transformations nest directly (`jit(grad(f))`, `vmap(grad(f))`, `grad(grad(f))`, `jit(vmap(grad(f)))`).
-- **Runtime, cache, and array ergonomics**: `clear_caches`, `disable_jit`, `default_cpu_backend` (lazily loads and caches the thread-local CPU `PjrtBackend` from `PJRT_CPU_PLUGIN_PATH` / `JAX_PJRT_PLUGIN_PATH`), `device_put_default`, `device_put`, `device_get`, `block_until_ready`, `Array::{to_host, as_f32_vec, block_until_ready}`, and `jnp::array` / `jnp::asarray` (via `IntoArray` for Rust scalars, slices, arrays, `Vec`s, `HostArray`, and `Array`).
+- **Runtime, cache, and array ergonomics**: `clear_caches`, `disable_jit`, `default_cpu_backend` (lazily loads and caches the thread-local CPU `PjrtBackend` from `PJRT_CPU_PLUGIN_PATH` / `JAX_PJRT_PLUGIN_PATH`), `device_put_default`, `device_put`, `device_get`, `block_until_ready`, `Array::{to_host, as_f32_vec, block_until_ready}`, and `jnp::array` / `jnp::asarray` (via `IntoArray` for Rust scalars, slices, arrays, `Vec`s, `NdArrayValue`, and `Array`).
 
 ## Arithmetic operators (`src/_src/core_ops.rs`)
 
@@ -79,7 +79,7 @@ Because `CoreIrValue` is a type alias (`Arc<dyn Any + Send + Sync>`), Rust's orp
 
 - `jax::JaxValue` wraps `CoreIrValue` at zero cost (with `Deref<Target = CoreIrValue>`, `jax::jax_val(&v)`, and `JaxValue::from_slice(args)`).
 - `jax::JaxExpr<T>` wraps `Result<T, CoreIrError>` as a local type returned by `+`, `-`, `*`, `/`, and unary `-`, allowing nested expressions with scalar operands and error propagation (`((&a + &b) * &a).into_core()?`, `(2.0_f32 * (&a + 1.0_f32)).into_core()?`, `(-(a + b)).into_core()?`) without panicking.
-- `HostArray` and `DynamicJaxprTracer` implement `std::ops::{Add, Sub, Mul, Div, Neg}` directly, returning `JaxExpr<HostArray>` / `JaxExpr<DynamicJaxprTracer>`.
+- `NdArrayValue` and `DynamicJaxprTracer` implement `std::ops::{Add, Sub, Mul, Div, Neg}` directly, returning `JaxExpr<NdArrayValue>` / `JaxExpr<DynamicJaxprTracer>`.
 - Every operator delegates to `jax::numpy::{add, subtract, multiply, divide, negative}`.
 
 ## Functions and macros share the core

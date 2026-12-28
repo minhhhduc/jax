@@ -11,7 +11,7 @@ use ndarray::{ArrayView1, ArrayView2};
 
 use crate::_src::dtypes::DType;
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue};
-use crate::_src::host_array::{HostArray, Num, num_to_f64, nums_to_storage, storage_to_nums};
+use crate::_src::ndarray_host::{NdArrayValue, Num, num_to_f64, nums_to_storage, storage_to_nums};
 
 
 /// GMRES's source-level solver selection.
@@ -77,13 +77,13 @@ impl IterativeSolveOptions {
     }
 }
 
-fn host(array: &CoreIrValue) -> Result<&HostArray, CoreIrError> {
+fn host(array: &CoreIrValue) -> Result<&NdArrayValue, CoreIrError> {
     (&**array as &dyn std::any::Any)
-        .downcast_ref::<HostArray>()
+        .downcast_ref::<NdArrayValue>()
         .ok_or_else(|| value_error("expected a host array"))
 }
 
-fn values(array: &HostArray) -> Vec<f64> {
+fn values(array: &NdArrayValue) -> Vec<f64> {
     storage_to_nums(array.storage())
         .into_iter()
         .map(num_to_f64)
@@ -317,14 +317,14 @@ fn cg_core(
 
 /// Rank-0 constant of `dtype` (float or int32 counters).
 fn cg_scalar(value: f64, dtype: DType) -> Result<CoreIrValue, CoreIrError> {
-    use crate::_src::host_array::HostStorage;
+    use crate::_src::ndarray_host::NdArrayStorage;
     let storage = match dtype {
-        DType::Float64 => HostStorage::F64(vec![value]),
-        DType::Int32 => HostStorage::I32(vec![value as i32]),
-        DType::Int64 => HostStorage::I64(vec![value as i64]),
-        _ => HostStorage::F32(vec![value as f32]),
+        DType::Float64 => NdArrayStorage::F64(vec![value]),
+        DType::Int32 => NdArrayStorage::I32(vec![value as i32]),
+        DType::Int64 => NdArrayStorage::I64(vec![value as i64]),
+        _ => NdArrayStorage::F32(vec![value as f32]),
     };
-    let array = HostArray::from_storage(Vec::new(), storage)
+    let array = NdArrayValue::from_storage(Vec::new(), storage)
         .map_err(|error| value_error(error.to_string()))?;
     Ok(Arc::new(array) as CoreIrValue)
 }
@@ -664,7 +664,7 @@ fn gmres_core(
         };
         let result: Vec<Num> = x.iter().map(|&value| Num::F(value)).collect();
         let x_array = Arc::new(
-            HostArray::from_storage(rhs_shape, nums_to_storage(&result, dtype))
+            NdArrayValue::from_storage(rhs_shape, nums_to_storage(&result, dtype))
                 .expect("gmres result shape matches the buffer"),
         ) as CoreIrValue;
         return Ok((x_array, None));
@@ -748,7 +748,7 @@ fn gmres_core(
         crate::_src::dtypes::DType::Float32
     };
     let x_array = Arc::new(
-        HostArray::from_storage(rhs_shape, nums_to_storage(&result, dtype))
+        NdArrayValue::from_storage(rhs_shape, nums_to_storage(&result, dtype))
             .expect("gmres result shape matches the buffer"),
     ) as CoreIrValue;
     Ok((x_array, None))

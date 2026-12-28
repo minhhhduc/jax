@@ -2,34 +2,34 @@ use std::any::Any;
 use std::sync::Arc;
 
 use jax::_src::core::CoreIrValue;
-use jax::_src::host_array::{HostArray, HostStorage};
+use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use jax::numpy;
 
 fn arr(shape: &[usize], data: Vec<i32>) -> CoreIrValue {
     let dims: Vec<isize> = shape.iter().map(|dim| *dim as isize).collect();
-    Arc::new(HostArray::from_vec_i32(data).reshape(&dims).unwrap()) as CoreIrValue
+    Arc::new(NdArrayValue::from_vec_i32(data).reshape(&dims).unwrap()) as CoreIrValue
 }
 
 fn farray(data: Vec<f32>) -> CoreIrValue {
-    Arc::new(HostArray::from_vec_f32(data)) as CoreIrValue
+    Arc::new(NdArrayValue::from_vec_f32(data)) as CoreIrValue
 }
 
-fn host(value: &CoreIrValue) -> &HostArray {
+fn host(value: &CoreIrValue) -> &NdArrayValue {
     (&**value as &dyn Any)
-        .downcast_ref::<HostArray>()
-        .expect("expected HostArray")
+        .downcast_ref::<NdArrayValue>()
+        .expect("expected NdArrayValue")
 }
 
 fn i32_data(value: &CoreIrValue) -> Vec<i32> {
     match host(value).storage() {
-        HostStorage::I32(values) => values.clone(),
+        NdArrayStorage::I32(values) => values.clone(),
         other => panic!("expected i32 storage, got {other:?}"),
     }
 }
 
 fn f32_data(value: &CoreIrValue) -> Vec<f32> {
     match host(value).storage() {
-        HostStorage::F32(values) => values.clone(),
+        NdArrayStorage::F32(values) => values.clone(),
         other => panic!("expected f32 storage, got {other:?}"),
     }
 }
@@ -99,8 +99,8 @@ fn setops_contract_preserves_common_dtype() {
     assert_eq!(host(&union).dtype(), jax::_src::dtypes::DType::Int32);
     assert_eq!(i32_data(&union), vec![1, 2, 3, 4]);
 
-    let left = Arc::new(HostArray::from_vec_f64(vec![1.0, 3.0])) as CoreIrValue;
-    let right = Arc::new(HostArray::from_vec_f64(vec![2.0, 3.0])) as CoreIrValue;
+    let left = Arc::new(NdArrayValue::from_vec_f64(vec![1.0, 3.0])) as CoreIrValue;
+    let right = Arc::new(NdArrayValue::from_vec_f64(vec![2.0, 3.0])) as CoreIrValue;
     let diff = numpy::setdiff1d(&left, &right).unwrap();
     assert_eq!(host(&diff).dtype(), jax::_src::dtypes::DType::Float64);
 }

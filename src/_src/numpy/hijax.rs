@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue};
 use crate::_src::dtypes::{DType, DTypeKind};
 
-use super::lax_numpy::host_array;
+use super::lax_numpy::ndarray_host;
 
 pub use crate::_src::hijax::HiPrimitiveSpec;
 
@@ -34,8 +34,8 @@ impl SearchSortedContract {
         method: &str,
         out_dtype: DType,
     ) -> Result<Self, CoreIrError> {
-        let sorted = host_array(sorted_arr)?;
-        let query = host_array(query)?;
+        let sorted = ndarray_host(sorted_arr)?;
+        let query = ndarray_host(query)?;
         if sorted.dtype() != query.dtype() {
             return Err(value_error(format!(
                 "dtypes of sorted_arr and query must match; got {} and {}",
@@ -120,7 +120,7 @@ impl NonzeroContract {
         fill_values: &[&CoreIrValue],
         out_dtype: DType,
     ) -> Result<Self, CoreIrError> {
-        let array = host_array(a)?;
+        let array = ndarray_host(a)?;
         if size < 0 {
             return Err(value_error(format!("size must be a positive integer; got size={size}")));
         }
@@ -146,7 +146,7 @@ impl NonzeroContract {
             )));
         }
         for fill_value in fill_values {
-            let fill = host_array(fill_value)?;
+            let fill = ndarray_host(fill_value)?;
             if !fill.shape().is_empty() {
                 return Err(value_error("fill_value must be a scalar or tuple of scalars"));
             }

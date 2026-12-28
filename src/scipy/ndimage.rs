@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::{DType, DTypeKind};
-use crate::_src::host_array::HostArray;
+use crate::_src::ndarray_host::NdArrayValue;
 use crate::_src::lax::lax::{
     add_p, floor_p, ge_p, lt_p, mul_p, round_p, sub_p,
 };
@@ -129,7 +129,7 @@ fn map_coordinates_nd_core(
     let mut coordinate_shape: Vec<usize> = Vec::new();
     for coordinate in coordinates {
         let shape = crate::_src::lax::eval::host_shape(coordinate)?;
-        coordinate_shape = crate::_src::host_array::broadcast_shapes(&coordinate_shape, &shape)
+        coordinate_shape = crate::_src::ndarray_host::broadcast_shapes(&coordinate_shape, &shape)
             .map_err(|error| value_error(error.to_string()))?;
     }
     let coordinate_shape_i64: Vec<isize> =
@@ -336,12 +336,12 @@ fn fix_index(index: CoreIrValue, size: usize, mode: &str) -> Result<CoreIrValue,
 /// Rank-0 constant of `dtype`.
 fn ndimage_constant(dtype: DType, value: f64) -> Result<CoreIrValue, CoreIrError> {
     let scalar: CoreIrValue = match dtype {
-        DType::Float64 => Arc::new(HostArray::from_vec_f64(vec![value])) as CoreIrValue,
-        DType::Int64 => Arc::new(HostArray::from_vec_i64(vec![value as i64])) as CoreIrValue,
-        DType::Int32 => Arc::new(HostArray::from_vec_i32(vec![value as i32])) as CoreIrValue,
-        DType::Bool => Arc::new(HostArray::from_vec_i32(vec![(value != 0.0) as i32]))
+        DType::Float64 => Arc::new(NdArrayValue::from_vec_f64(vec![value])) as CoreIrValue,
+        DType::Int64 => Arc::new(NdArrayValue::from_vec_i64(vec![value as i64])) as CoreIrValue,
+        DType::Int32 => Arc::new(NdArrayValue::from_vec_i32(vec![value as i32])) as CoreIrValue,
+        DType::Bool => Arc::new(NdArrayValue::from_vec_i32(vec![(value != 0.0) as i32]))
             as CoreIrValue,
-        _ => Arc::new(HostArray::from_vec_f32(vec![value as f32])) as CoreIrValue,
+        _ => Arc::new(NdArrayValue::from_vec_f32(vec![value as f32])) as CoreIrValue,
     };
     let scalar = if matches!(dtype, DType::Bool) {
         crate::_src::numpy::lax_numpy::astype(&scalar, DType::Bool)?

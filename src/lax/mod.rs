@@ -12,7 +12,7 @@ use crate::_src::core::{
     SourceErrorClass,
 };
 use crate::_src::dtypes::DType;
-use crate::_src::host_array::{HostArray, HostScalar};
+use crate::_src::ndarray_host::{NdArrayValue, NdArrayScalar};
 use crate::_src::interpreters::{ad, batching};
 use crate::_src::lax::convolution as core_conv;
 use crate::_src::lax::eval as core_eval;
@@ -627,8 +627,8 @@ impl LaxReducer for core_ref::ReduceComputation {
         init_value: &CoreIrValue,
         dimensions: &[usize],
     ) -> Result<CoreIrValue, CoreIrError> {
-        let host_op = core_eval::value_as_host_array(operand)?;
-        let host_init = core_eval::value_as_host_array(init_value)?;
+        let host_op = core_eval::value_as_ndarray_host(operand)?;
+        let host_init = core_eval::value_as_ndarray_host(init_value)?;
         let init_scalar = host_init.scalar_value().map_err(|e| {
             CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, e.to_string()))
         })?;
@@ -797,7 +797,7 @@ impl<T: NumpyOperand + ?Sized> DynamicIndex for T {
 
 impl DynamicIndex for isize {
     fn index_core_value(&self) -> Result<CoreIrValue, CoreIrError> {
-        HostArray::scalar(HostScalar::I64(*self as i64))
+        NdArrayValue::scalar(NdArrayScalar::I64(*self as i64))
             .map(|a| Arc::new(a) as CoreIrValue)
             .map_err(|e| {
                 CoreIrError::Source(SourceError::new(
@@ -1317,8 +1317,8 @@ impl SwitchIndex for Array {
             .scalar_value()
             .map_err(|_| "switch index must be a scalar")?
         {
-            HostScalar::I64(v) => Ok(v as isize),
-            HostScalar::U64(v) => Ok(v as isize),
+            NdArrayScalar::I64(v) => Ok(v as isize),
+            NdArrayScalar::U64(v) => Ok(v as isize),
             _ => Err("switch index must have an integer dtype"),
         }
     }
@@ -1500,7 +1500,7 @@ fn scalar_array_bool(array: &Array) -> Result<Option<bool>, CoreIrError> {
     match host.scalar_value().map_err(|e| {
         CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, e.to_string()))
     })? {
-        HostScalar::Bool(b) => Ok(Some(b)),
+        NdArrayScalar::Bool(b) => Ok(Some(b)),
         other => Err(CoreIrError::Source(SourceError::new(
             SourceErrorClass::TypeError,
             format!("predicate must have bool dtype, got {other:?}"),
@@ -1634,7 +1634,7 @@ pub fn native_boundary(operation: &'static str) -> CoreIrError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::_src::host_array::HostStorage;
+    use crate::_src::ndarray_host::NdArrayStorage;
     use crate::{Array, numpy as jnp};
 
     fn f32s(a: &Array) -> Vec<f32> {
@@ -1643,14 +1643,14 @@ mod tests {
 
     fn i32s(a: &Array) -> Vec<i32> {
         match a.to_host().unwrap().storage() {
-            HostStorage::I32(v) => v.clone(),
+            NdArrayStorage::I32(v) => v.clone(),
             other => panic!("expected i32 storage, got {other:?}"),
         }
     }
 
     fn bools(a: &Array) -> Vec<bool> {
         match a.to_host().unwrap().storage() {
-            HostStorage::Bool(v) => v.clone(),
+            NdArrayStorage::Bool(v) => v.clone(),
             other => panic!("expected bool storage, got {other:?}"),
         }
     }

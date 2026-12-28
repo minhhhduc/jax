@@ -1,7 +1,7 @@
 use std::any::Any;
 
 use jax::{
-    _src::{core::CoreIrError, dtypes::DType, host_array::HostArray},
+    _src::{core::CoreIrError, dtypes::DType, ndarray_host::NdArrayValue},
     numpy,
 };
 
@@ -19,8 +19,8 @@ fn public_numpy_facade_reexports_source_modules_and_contracts() {
     assert_eq!(numpy::polyval(&[2.0, 1.0], 3.0), 7.0);
     let window = numpy::blackman(3).unwrap();
     let host = (&*window as &dyn Any)
-        .downcast_ref::<HostArray>()
-        .expect("expected HostArray");
+        .downcast_ref::<NdArrayValue>()
+        .expect("expected NdArrayValue");
     assert_eq!(host.shape(), &[3]);
     assert_eq!(numpy::UfuncInfo::new("add", 2, 1, None).nargs(), 2);
 }

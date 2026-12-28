@@ -13,7 +13,7 @@ fn warning_test_lock() -> std::sync::MutexGuard<'static, ()> {
 
 use jax::_src::dtypes::{
     ArrayDType, DType, DTypeInput, DTypeKind, DtypeConfig, DtypeError, DtypePromotionError,
-    DtypeResult, ExplicitX64Mode, ExtendedDType, FinfoValueError, HostScalarType,
+    DtypeResult, ExplicitX64Mode, ExtendedDType, FinfoValueError, NdArrayScalarType,
     NumpyDtypePromotion, PrimalTangentDType, WeakScalar, canonicalize_dtype,
     canonicalize_explicit_dtype, canonicalize_explicit_dtype_with_name, default_complex_dtype,
     default_float_dtype, default_int_dtype, default_uint_dtype, isdtype, issubdtype, itemsize_bits,
@@ -147,12 +147,12 @@ fn explicit_x64_modes_are_not_silently_collapsed() {
 fn host_int_range_is_checked_without_narrowing_python_ints() {
     let config = DtypeConfig::default();
     assert_eq!(
-        scalar_type_to_dtype(&config, HostScalarType::Int, Some(&BigInt::from(42))).unwrap(),
+        scalar_type_to_dtype(&config, NdArrayScalarType::Int, Some(&BigInt::from(42))).unwrap(),
         DType::Int32
     );
     let too_large = BigInt::from(1_u8) << 40;
     assert!(matches!(
-        scalar_type_to_dtype(&config, HostScalarType::Int, Some(&too_large)),
+        scalar_type_to_dtype(&config, NdArrayScalarType::Int, Some(&too_large)),
         Err(DtypeError::IntegerOverflow { .. })
     ));
 }
@@ -555,7 +555,7 @@ fn dtype_bang_forms_forward_to_canonical_functions() {
     let _ = jax::macros::_src::dtypes::to_inexact_dtype!(DType::Int32);
     let _ = jax::macros::_src::dtypes::to_floating_dtype!(DType::Complex64);
     let _ = jax::macros::_src::dtypes::to_complex_dtype!(DType::Float32);
-    let _ = jax::macros::_src::dtypes::scalar_type_to_dtype!(&config, HostScalarType::Int, None);
+    let _ = jax::macros::_src::dtypes::scalar_type_to_dtype!(&config, NdArrayScalarType::Int, None);
     let _ = jax::macros::_src::dtypes::scalar_type_of!(DType::Int32);
     let _ = jax::macros::_src::dtypes::check_valid_dtype!(DType::Int32);
     let _ = jax::macros::_src::dtypes::issubdtype!(DType::Int32, DTypeKind::Numeric);

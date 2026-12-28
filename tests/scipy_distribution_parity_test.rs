@@ -5,16 +5,16 @@
 //! Parameters follow the source order, including explicit location and scale.
 
 use jax::_src::core::{CoreIrError, CoreIrValue};
-use jax::_src::host_array::HostStorage;
-use jax::_src::lax::eval::value_as_host_array;
+use jax::_src::ndarray_host::NdArrayStorage;
+use jax::_src::lax::eval::value_as_ndarray_host;
 use jax::numpy::lax_numpy::{array_from_f32, array_from_i32, scalar_f32 as s, scalar_i32_val};
 use jax::scipy::{special, stats};
 
 #[track_caller]
 fn check(result: Result<CoreIrValue, CoreIrError>, expected: f32) {
-    let out = value_as_host_array(&result.unwrap()).unwrap();
+    let out = value_as_ndarray_host(&result.unwrap()).unwrap();
     assert!(out.shape().is_empty(), "{out:?}");
-    let HostStorage::F32(values) = out.storage() else {
+    let NdArrayStorage::F32(values) = out.storage() else {
         panic!("expected float32, got {:?}", out.dtype());
     };
     let actual = values[0];
@@ -279,14 +279,14 @@ fn rank_ties_and_mode() {
     let x = array_from_f32(&[2., 1., 2., 4.], &[4]).unwrap();
     let ranks = stats::rankdata(&x, "average", None).unwrap();
     assert_eq!(
-        value_as_host_array(&ranks).unwrap().storage(),
-        &HostStorage::F32(vec![2.5, 1., 2.5, 4.])
+        value_as_ndarray_host(&ranks).unwrap().storage(),
+        &NdArrayStorage::F32(vec![2.5, 1., 2.5, 4.])
     );
     let mode = stats::mode(&x, None, "propagate", false).unwrap();
     check(Ok(mode.mode), 2.);
     assert_eq!(
-        value_as_host_array(&mode.count).unwrap().storage(),
-        &HostStorage::I32(vec![2])
+        value_as_ndarray_host(&mode.count).unwrap().storage(),
+        &NdArrayStorage::I32(vec![2])
     );
 }
 
@@ -343,7 +343,7 @@ fn poisson_entropy_is_translation_invariant() {
 
 mod special_edges {
     use super::*;
-    use jax::_src::{core::SourceErrorClass, host_array::HostArray};
+    use jax::_src::{core::SourceErrorClass, ndarray_host::NdArrayValue};
     use num_complex::Complex32;
     use std::sync::Arc;
 
@@ -474,7 +474,7 @@ mod special_edges {
         }
     }
     fn complex() -> CoreIrValue {
-        Arc::new(HostArray::from_vec_c64(vec![Complex32::new(1., 1.)]))
+        Arc::new(NdArrayValue::from_vec_c64(vec![Complex32::new(1., 1.)]))
     }
     #[track_caller]
     fn complex_error(result: Result<CoreIrValue, CoreIrError>, name: &str) {
@@ -517,11 +517,11 @@ mod statistics_edges {
         ] {
             for axis in [0, -2] {
                 let v = stats::rankdata(&x, method, Some(axis)).unwrap();
-                let h = value_as_host_array(&v).unwrap();
+                let h = value_as_ndarray_host(&v).unwrap();
                 assert_eq!(h.shape(), [3, 2]);
                 assert_eq!(
                     h.storage(),
-                    &HostStorage::F32(ranks.to_vec()),
+                    &NdArrayStorage::F32(ranks.to_vec()),
                     "{method} {axis}"
                 );
             }
@@ -532,8 +532,8 @@ mod statistics_edges {
     fn rank_nan_only_contaminates_its_lane() {
         let x = array_from_f32(&[1., f32::NAN, 2., 1.], &[2, 2]).unwrap();
         let v = stats::rankdata(&x, "average", Some(-1)).unwrap();
-        let h = value_as_host_array(&v).unwrap();
-        let HostStorage::F32(v) = h.storage() else {
+        let h = value_as_ndarray_host(&v).unwrap();
+        let NdArrayStorage::F32(v) = h.storage() else {
             panic!()
         };
         assert!(v[0].is_nan() && v[1].is_nan());
@@ -548,9 +548,9 @@ mod statistics_edges {
     fn mode_empty_axis_float_counts() {
         let x = array_from_i32(&[], &[2, 0]).unwrap();
         let m = stats::mode(&x, Some(-1), "propagate", true).unwrap();
-        let h = value_as_host_array(&m.count).unwrap();
+        let h = value_as_ndarray_host(&m.count).unwrap();
         assert_eq!(h.shape(), [2, 1]);
-        assert_eq!(h.storage(), &HostStorage::F32(vec![0., 0.]));
+        assert_eq!(h.storage(), &NdArrayStorage::F32(vec![0., 0.]));
     }
     #[test]
     fn mode_nan_is_one_unique_value() {
@@ -558,8 +558,8 @@ mod statistics_edges {
         let m = stats::mode(&x, None, "propagate", false).unwrap();
         check(Ok(m.mode), f32::NAN);
         assert_eq!(
-            value_as_host_array(&m.count).unwrap().storage(),
-            &HostStorage::I32(vec![2])
+            value_as_ndarray_host(&m.count).unwrap().storage(),
+            &NdArrayStorage::I32(vec![2])
         );
     }
     #[test]
@@ -575,9 +575,9 @@ mod statistics_edges {
         let x = array_from_i32(&[3, 2, 3, 2], &[2, 2]).unwrap();
         let m = stats::mode(&x, None, "propagate", true).unwrap();
         for v in [m.mode, m.count] {
-            let h = value_as_host_array(&v).unwrap();
+            let h = value_as_ndarray_host(&v).unwrap();
             assert_eq!(h.shape(), [1, 1]);
-            assert_eq!(h.storage(), &HostStorage::I32(vec![2]));
+            assert_eq!(h.storage(), &NdArrayStorage::I32(vec![2]));
         }
     }
     #[track_caller]

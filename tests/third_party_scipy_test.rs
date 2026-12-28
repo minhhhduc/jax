@@ -2,19 +2,19 @@ use std::sync::Arc;
 
 use jax::_src::core::CoreIrValue;
 use jax::_src::dtypes::DType;
-use jax::_src::host_array::{HostArray, HostStorage};
+use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use jax::_src::third_party::scipy::interpolate::RegularGridInterpolator;
 use jax::_src::third_party::scipy::linalg::{funm, funm_default};
 use jax::_src::third_party::scipy::signal_helper::{_median_bias, _triage_segments, WindowSpec};
 use jax::_src::third_party::scipy::special::{fresnel, sincospisquaredhalf};
 
-fn host(shape: Vec<usize>, storage: HostStorage) -> CoreIrValue {
-    Arc::new(HostArray::from_storage(shape, storage).unwrap()) as CoreIrValue
+fn host(shape: Vec<usize>, storage: NdArrayStorage) -> CoreIrValue {
+    Arc::new(NdArrayValue::from_storage(shape, storage).unwrap()) as CoreIrValue
 }
 
-fn as_host(value: &CoreIrValue) -> &HostArray {
+fn as_host(value: &CoreIrValue) -> &NdArrayValue {
     (&**value as &dyn std::any::Any)
-        .downcast_ref::<HostArray>()
+        .downcast_ref::<NdArrayValue>()
         .unwrap()
 }
 
@@ -67,10 +67,10 @@ fn regular_grid_interpolator_preserves_linear_nearest_and_fill_contracts() {
 
 #[test]
 fn funm_uses_complex_schur_and_honors_disp() {
-    let input = host(vec![2, 2], HostStorage::F64(vec![1.0, 0.0, 0.0, 2.0]));
+    let input = host(vec![2, 2], NdArrayStorage::F64(vec![1.0, 0.0, 0.0, 2.0]));
     let result = funm(&input, |value| value.exp(), false).unwrap();
     assert!(result.error.is_some());
-    let HostStorage::C128(values) = as_host(&result.value).storage() else {
+    let NdArrayStorage::C128(values) = as_host(&result.value).storage() else {
         panic!("funm must return a complex host matrix")
     };
     assert!((values[0].re - 1.0_f64.exp()).abs() < 1e-12);
@@ -100,22 +100,22 @@ fn signal_helpers_match_periodic_hann_and_median_bias() {
 
 #[test]
 fn special_helpers_return_source_order_and_dtype() {
-    let input = host(vec![1], HostStorage::F64(vec![0.5]));
+    let input = host(vec![1], NdArrayStorage::F64(vec![0.5]));
     let (sinpi, cospi) = sincospisquaredhalf(&input).unwrap();
-    let HostStorage::F64(sin_values) = as_host(&sinpi).storage() else {
+    let NdArrayStorage::F64(sin_values) = as_host(&sinpi).storage() else {
         panic!("sincospisquaredhalf must preserve f64")
     };
-    let HostStorage::F64(cos_values) = as_host(&cospi).storage() else {
+    let NdArrayStorage::F64(cos_values) = as_host(&cospi).storage() else {
         panic!("sincospisquaredhalf must preserve f64")
     };
     assert!((sin_values[0] - (std::f64::consts::PI / 8.0).sin()).abs() < 1e-12);
     assert!((cos_values[0] - (std::f64::consts::PI / 8.0).cos()).abs() < 1e-12);
 
     let (s, c) = fresnel(&input).unwrap();
-    let HostStorage::F64(s_values) = as_host(&s).storage() else {
+    let NdArrayStorage::F64(s_values) = as_host(&s).storage() else {
         panic!("fresnel must preserve f64")
     };
-    let HostStorage::F64(c_values) = as_host(&c).storage() else {
+    let NdArrayStorage::F64(c_values) = as_host(&c).storage() else {
         panic!("fresnel must preserve f64")
     };
     assert!((s_values[0] - 0.06473243285999929).abs() < 1e-10);
@@ -124,9 +124,9 @@ fn special_helpers_return_source_order_and_dtype() {
 
 #[test]
 fn fresnel_promotes_integer_inputs_like_promote_args_inexact() {
-    let input = host(vec![2], HostStorage::I32(vec![0, 1]));
+    let input = host(vec![2], NdArrayStorage::I32(vec![0, 1]));
     let (s, c) = fresnel(&input).unwrap();
-    assert!(matches!(as_host(&s).storage(), HostStorage::F32(_)));
-    assert!(matches!(as_host(&c).storage(), HostStorage::F32(_)));
+    assert!(matches!(as_host(&s).storage(), NdArrayStorage::F32(_)));
+    assert!(matches!(as_host(&c).storage(), NdArrayStorage::F32(_)));
     assert!(sincospisquaredhalf(&input).is_err());
 }

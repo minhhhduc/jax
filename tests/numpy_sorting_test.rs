@@ -2,30 +2,30 @@ use std::any::Any;
 use std::sync::Arc;
 
 use jax::_src::core::CoreIrValue;
-use jax::_src::host_array::{HostArray, HostStorage};
+use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use jax::numpy;
 
 fn arr(shape: &[usize], data: Vec<f32>) -> CoreIrValue {
     let dims: Vec<isize> = shape.iter().map(|dim| *dim as isize).collect();
-    Arc::new(HostArray::from_vec_f32(data).reshape(&dims).unwrap()) as CoreIrValue
+    Arc::new(NdArrayValue::from_vec_f32(data).reshape(&dims).unwrap()) as CoreIrValue
 }
 
-fn host(value: &CoreIrValue) -> &HostArray {
+fn host(value: &CoreIrValue) -> &NdArrayValue {
     (&**value as &dyn Any)
-        .downcast_ref::<HostArray>()
-        .expect("expected HostArray")
+        .downcast_ref::<NdArrayValue>()
+        .expect("expected NdArrayValue")
 }
 
 fn f32_data(value: &CoreIrValue) -> Vec<f32> {
     match host(value).storage() {
-        HostStorage::F32(values) => values.clone(),
+        NdArrayStorage::F32(values) => values.clone(),
         other => panic!("expected f32 storage, got {other:?}"),
     }
 }
 
 fn i32_data(value: &CoreIrValue) -> Vec<i32> {
     match host(value).storage() {
-        HostStorage::I32(values) => values.clone(),
+        NdArrayStorage::I32(values) => values.clone(),
         other => panic!("expected i32 storage, got {other:?}"),
     }
 }
@@ -65,21 +65,21 @@ fn numpy_sort_and_argsort_match_reference_values() {
 #[test]
 fn lexsort_take_along_axis_and_searchsorted() {
     // lexsort: the last key is primary.
-    let secondary: CoreIrValue = Arc::new(HostArray::from_vec_i32(vec![1, 1, 2]));
-    let primary: CoreIrValue = Arc::new(HostArray::from_vec_i32(vec![2, 1, 1]));
+    let secondary: CoreIrValue = Arc::new(NdArrayValue::from_vec_i32(vec![1, 1, 2]));
+    let primary: CoreIrValue = Arc::new(NdArrayValue::from_vec_i32(vec![2, 1, 1]));
     let order = numpy::lexsort(&[secondary, primary], -1, 16).unwrap();
     assert_eq!(i32_data(&order), vec![1, 2, 0]);
 
     // A single key behaves like argsort (docstring example).
-    let key: CoreIrValue = Arc::new(HostArray::from_vec_i32(vec![4, 2, 3, 2, 5]));
+    let key: CoreIrValue = Arc::new(NdArrayValue::from_vec_i32(vec![4, 2, 3, 2, 5]));
     let order = numpy::lexsort(&[key], -1, 16).unwrap();
     assert_eq!(i32_data(&order), vec![1, 3, 2, 0, 4]);
     assert!(numpy::lexsort(&[], -1, 16).is_err());
     assert!(
         numpy::lexsort(
             &[
-                Arc::new(HostArray::from_vec_i32(vec![1, 2])) as CoreIrValue,
-                Arc::new(HostArray::from_vec_i32(vec![1, 2, 3])) as CoreIrValue,
+                Arc::new(NdArrayValue::from_vec_i32(vec![1, 2])) as CoreIrValue,
+                Arc::new(NdArrayValue::from_vec_i32(vec![1, 2, 3])) as CoreIrValue,
             ],
             -1,
             16
@@ -97,7 +97,7 @@ fn lexsort_take_along_axis_and_searchsorted() {
     let vector = arr(&[3], vec![10.0, 20.0, 30.0]);
     let wrapped = numpy::take_along_axis(
         &vector,
-        &(Arc::new(HostArray::from_vec_i32(vec![-1, 0])) as CoreIrValue),
+        &(Arc::new(NdArrayValue::from_vec_i32(vec![-1, 0])) as CoreIrValue),
         Some(0),
         true,
         "fill",
@@ -105,7 +105,7 @@ fn lexsort_take_along_axis_and_searchsorted() {
     )
     .unwrap();
     assert_eq!(f32_data(&wrapped), vec![30.0, 10.0]);
-    let out_of_bounds = Arc::new(HostArray::from_vec_i32(vec![5])) as CoreIrValue;
+    let out_of_bounds = Arc::new(NdArrayValue::from_vec_i32(vec![5])) as CoreIrValue;
     let filled =
         numpy::take_along_axis(&vector, &out_of_bounds, Some(0), true, "fill", None).unwrap();
     assert!(f32_data(&filled)[0].is_nan());
@@ -114,18 +114,18 @@ fn lexsort_take_along_axis_and_searchsorted() {
     assert_eq!(f32_data(&clipped), vec![30.0]);
 
     // searchsorted left/right and an explicit sorter.
-    let sorted: CoreIrValue = Arc::new(HostArray::from_vec_i32(vec![1, 3, 3, 5]));
-    let queries: CoreIrValue = Arc::new(HostArray::from_vec_i32(vec![0, 3, 4, 6]));
+    let sorted: CoreIrValue = Arc::new(NdArrayValue::from_vec_i32(vec![1, 3, 3, 5]));
+    let queries: CoreIrValue = Arc::new(NdArrayValue::from_vec_i32(vec![0, 3, 4, 6]));
     let left = numpy::searchsorted(&sorted, &queries, "left", None).unwrap();
     assert_eq!(i32_data(&left), vec![0, 1, 3, 4]);
     let right = numpy::searchsorted(&sorted, &queries, "right", None).unwrap();
     assert_eq!(i32_data(&right), vec![0, 3, 3, 4]);
 
-    let unsorted: CoreIrValue = Arc::new(HostArray::from_vec_i32(vec![3, 1, 5]));
-    let sorter: CoreIrValue = Arc::new(HostArray::from_vec_i32(vec![1, 0, 2]));
+    let unsorted: CoreIrValue = Arc::new(NdArrayValue::from_vec_i32(vec![3, 1, 5]));
+    let sorter: CoreIrValue = Arc::new(NdArrayValue::from_vec_i32(vec![1, 0, 2]));
     let via_sorter = numpy::searchsorted(
         &unsorted,
-        &(Arc::new(HostArray::from_vec_i32(vec![4])) as CoreIrValue),
+        &(Arc::new(NdArrayValue::from_vec_i32(vec![4])) as CoreIrValue),
         "left",
         Some(&sorter),
     )
@@ -135,15 +135,15 @@ fn lexsort_take_along_axis_and_searchsorted() {
 
 #[test]
 fn searchsorted_sorter_contract_rejects_invalid_indices() {
-    let sorted: CoreIrValue = Arc::new(HostArray::from_vec_i32(vec![1, 3, 5]));
-    let query: CoreIrValue = Arc::new(HostArray::from_vec_i32(vec![4]));
+    let sorted: CoreIrValue = Arc::new(NdArrayValue::from_vec_i32(vec![1, 3, 5]));
+    let query: CoreIrValue = Arc::new(NdArrayValue::from_vec_i32(vec![4]));
 
-    let wrong_shape: CoreIrValue = Arc::new(HostArray::from_vec_i32(vec![0, 1]));
+    let wrong_shape: CoreIrValue = Arc::new(NdArrayValue::from_vec_i32(vec![0, 1]));
     assert!(numpy::searchsorted(&sorted, &query, "left", Some(&wrong_shape)).is_err());
 
-    let negative: CoreIrValue = Arc::new(HostArray::from_vec_i32(vec![-1, 0, 1]));
+    let negative: CoreIrValue = Arc::new(NdArrayValue::from_vec_i32(vec![-1, 0, 1]));
     assert!(numpy::searchsorted(&sorted, &query, "left", Some(&negative)).is_err());
 
-    let non_integer: CoreIrValue = Arc::new(HostArray::from_vec_f32(vec![0.0, 1.0, 2.0]));
+    let non_integer: CoreIrValue = Arc::new(NdArrayValue::from_vec_f32(vec![0.0, 1.0, 2.0]));
     assert!(numpy::searchsorted(&sorted, &query, "left", Some(&non_integer)).is_err());
 }

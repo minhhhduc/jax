@@ -28,7 +28,7 @@ pub fn broadcast_shapes(shapes: &[&[usize]]) -> Result<Vec<usize>, CoreIrError> 
     };
     let mut result = first.to_vec();
     for shape in &shapes[1..] {
-        result = crate::_src::host_array::broadcast_shapes(&result, shape).map_err(|error| {
+        result = crate::_src::ndarray_host::broadcast_shapes(&result, shape).map_err(|error| {
             CoreIrError::Source(SourceError::new(
                 SourceErrorClass::ValueError,
                 error.to_string(),

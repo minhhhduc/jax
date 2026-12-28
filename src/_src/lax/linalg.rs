@@ -135,9 +135,9 @@ pub fn svd_p() -> &'static PrimitiveRef {
 
 fn scalar_i32(value: i32) -> CoreIrValue {
     std::sync::Arc::new(
-        crate::_src::host_array::HostArray::from_storage(
+        crate::_src::ndarray_host::NdArrayValue::from_storage(
             Vec::new(),
-            crate::_src::host_array::HostStorage::I32(vec![value]),
+            crate::_src::ndarray_host::NdArrayStorage::I32(vec![value]),
         )
         .expect("scalar i32 shape"),
     ) as CoreIrValue
@@ -957,13 +957,13 @@ fn linalg_scalar(
     value: f64,
     dtype: crate::_src::dtypes::DType,
 ) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
-    use crate::_src::host_array::{HostArray, HostStorage};
+    use crate::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
     let storage = if matches!(dtype, crate::_src::dtypes::DType::Float64) {
-        HostStorage::F64(vec![value])
+        NdArrayStorage::F64(vec![value])
     } else {
-        HostStorage::F32(vec![value as f32])
+        NdArrayStorage::F32(vec![value as f32])
     };
-    let array = HostArray::from_storage(Vec::new(), storage).map_err(|error| {
+    let array = NdArrayValue::from_storage(Vec::new(), storage).map_err(|error| {
         super::super::core::CoreIrError::Source(SourceError::new(
             SourceErrorClass::ValueError,
             error.to_string(),

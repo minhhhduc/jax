@@ -399,11 +399,11 @@ impl Wrapped {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::_src::host_array::HostArray;
+    use crate::_src::ndarray_host::NdArrayValue;
 
     #[test]
     fn lowered_distinguishes_zero_arg_jaxpr_from_raw_mlir() {
-        let arg = Array::from_host(HostArray::from_vec_f32(vec![1.0]));
+        let arg = Array::from_host(NdArrayValue::from_vec_f32(vec![1.0]));
         let raw = Lowered::from_mlir_text("raw", "module {}");
         assert!(!raw.known_arity);
         assert!(validate_stage_args_with_arity(raw.known_arity, &raw.args_info, &[&arg]).is_ok());

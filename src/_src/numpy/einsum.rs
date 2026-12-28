@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use ndarray::{ArrayD, IxDyn};
 
 use crate::_src::core::{value_error, CoreIrError};
-use crate::_src::host_array::row_major_strides;
+use crate::_src::ndarray_host::row_major_strides;
 
 
 fn expand_ellipsis(

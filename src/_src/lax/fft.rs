@@ -11,7 +11,7 @@ use super::super::core::{
     SourceError, SourceErrorClass,
 };
 use super::super::dtypes::DType;
-use super::super::host_array::{HostArray, HostArrayError, HostStorage};
+use super::super::ndarray_host::{NdArrayValue, NdArrayValueError, NdArrayStorage};
 
 /// Describes which FFT operation to perform.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -112,13 +112,13 @@ impl FftType {
 }
 
 
-fn host_error(error: HostArrayError) -> CoreIrError {
+fn host_error(error: NdArrayValueError) -> CoreIrError {
     value_error(error.to_string())
 }
 
-fn host(value: &CoreIrValue) -> Result<&HostArray, CoreIrError> {
+fn host(value: &CoreIrValue) -> Result<&NdArrayValue, CoreIrError> {
     (&**value as &dyn std::any::Any)
-        .downcast_ref::<HostArray>()
+        .downcast_ref::<NdArrayValue>()
         .ok_or_else(|| value_error("expected a host array"))
 }
 
@@ -143,13 +143,13 @@ fn real_dtype(dtype: DType) -> DType {
     }
 }
 
-fn complex_values(array: &HostArray) -> Result<Vec<Complex64>, CoreIrError> {
+fn complex_values(array: &NdArrayValue) -> Result<Vec<Complex64>, CoreIrError> {
     Ok(match array.storage() {
-        HostStorage::C64(values) => values
+        NdArrayStorage::C64(values) => values
             .iter()
             .map(|value| Complex64::new(f64::from(value.re), f64::from(value.im)))
             .collect(),
-        HostStorage::C128(values) => values.clone(),
+        NdArrayStorage::C128(values) => values.clone(),
         other => {
             return Err(value_error(format!(
                 "expected complex FFT input, got {}",
@@ -159,13 +159,13 @@ fn complex_values(array: &HostArray) -> Result<Vec<Complex64>, CoreIrError> {
     })
 }
 
-fn real_values(array: &HostArray) -> Result<Vec<Complex64>, CoreIrError> {
+fn real_values(array: &NdArrayValue) -> Result<Vec<Complex64>, CoreIrError> {
     Ok(match array.storage() {
-        HostStorage::F32(values) => values
+        NdArrayStorage::F32(values) => values
             .iter()
             .map(|value| Complex64::new(f64::from(*value), 0.0))
             .collect(),
-        HostStorage::F64(values) => values
+        NdArrayStorage::F64(values) => values
             .iter()
             .map(|value| Complex64::new(*value, 0.0))
             .collect(),
@@ -182,31 +182,31 @@ fn output_complex(
     values: Vec<Complex64>,
     shape: &[usize],
     dtype: DType,
-) -> Result<HostArray, CoreIrError> {
+) -> Result<NdArrayValue, CoreIrError> {
     let storage = if dtype == DType::Complex128 {
-        HostStorage::C128(values)
+        NdArrayStorage::C128(values)
     } else {
-        HostStorage::C64(
+        NdArrayStorage::C64(
             values
                 .into_iter()
                 .map(|value| Complex32::new(value.re as f32, value.im as f32))
                 .collect(),
         )
     };
-    HostArray::from_storage(shape.to_vec(), storage).map_err(host_error)
+    NdArrayValue::from_storage(shape.to_vec(), storage).map_err(host_error)
 }
 
 fn output_real(
     values: Vec<Complex64>,
     shape: &[usize],
     dtype: DType,
-) -> Result<HostArray, CoreIrError> {
+) -> Result<NdArrayValue, CoreIrError> {
     let storage = if dtype == DType::Float64 {
-        HostStorage::F64(values.into_iter().map(|value| value.re).collect())
+        NdArrayStorage::F64(values.into_iter().map(|value| value.re).collect())
     } else {
-        HostStorage::F32(values.into_iter().map(|value| value.re as f32).collect())
+        NdArrayStorage::F32(values.into_iter().map(|value| value.re as f32).collect())
     };
-    HostArray::from_storage(shape.to_vec(), storage).map_err(host_error)
+    NdArrayValue::from_storage(shape.to_vec(), storage).map_err(host_error)
 }
 
 fn axis_transform_f32(values: &mut [Complex32], shape: &[usize], axis: usize, inverse: bool) {
@@ -439,7 +439,7 @@ pub(crate) fn fft_host_eval(
                 FftType::FFT | FftType::IFFT => {
                     let converted = input.cast(complex_output_dtype).map_err(host_error)?;
                     let vals = match converted.storage() {
-                        HostStorage::C64(v) => v.clone(),
+                        NdArrayStorage::C64(v) => v.clone(),
                         _ => return Err(value_error("expected complex64 FFT input")),
                     };
                     (vals, input.shape().to_vec(), true)
@@ -447,7 +447,7 @@ pub(crate) fn fft_host_eval(
                 FftType::RFFT => {
                     let converted = input.cast(real_output_dtype).map_err(host_error)?;
                     let vals = match converted.storage() {
-                        HostStorage::F32(v) => v.iter().map(|&r| Complex32::new(r, 0.0)).collect(),
+                        NdArrayStorage::F32(v) => v.iter().map(|&r| Complex32::new(r, 0.0)).collect(),
                         _ => return Err(value_error("expected float32 RFFT input")),
                     };
                     (vals, input.shape().to_vec(), true)
@@ -455,7 +455,7 @@ pub(crate) fn fft_host_eval(
                 FftType::IRFFT => {
                     let converted = input.cast(complex_output_dtype).map_err(host_error)?;
                     let src = match converted.storage() {
-                        HostStorage::C64(v) => v,
+                        NdArrayStorage::C64(v) => v,
                         _ => return Err(value_error("expected complex64 IRFFT input")),
                     };
                     let mut shape = input.shape().to_vec();
@@ -502,11 +502,11 @@ pub(crate) fn fft_host_eval(
             values = out;
         }
         let result = if complex_output {
-            HostArray::from_storage(shape, HostStorage::C64(values)).map_err(host_error)?
+            NdArrayValue::from_storage(shape, NdArrayStorage::C64(values)).map_err(host_error)?
         } else {
-            HostArray::from_storage(
+            NdArrayValue::from_storage(
                 shape,
-                HostStorage::F32(values.into_iter().map(|v| v.re).collect()),
+                NdArrayStorage::F32(values.into_iter().map(|v| v.re).collect()),
             )
             .map_err(host_error)?
         };

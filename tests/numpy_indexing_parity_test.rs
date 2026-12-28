@@ -2,8 +2,8 @@
 use jax::_src::{
     core::{CoreIrError, CoreIrValue, SourceErrorClass},
     dtypes::DType,
-    host_array::{HostArray, HostScalar, HostStorage as S},
-    lax::eval::value_as_host_array,
+    ndarray_host::{NdArrayValue, NdArrayScalar, NdArrayStorage as S},
+    lax::eval::value_as_ndarray_host,
     numpy::{array_creation as create, indexing as ix, lax_numpy as np},
 };
 use std::sync::Arc;
@@ -16,7 +16,7 @@ fn matrix() -> CoreIrValue {
 }
 #[track_caller]
 fn check(out: Output, shape: &[usize], expected: S) {
-    let h = value_as_host_array(&out.unwrap()).unwrap();
+    let h = value_as_ndarray_host(&out.unwrap()).unwrap();
     assert_eq!(h.shape(), shape);
     assert_eq!(h.storage(), &expected);
 }
@@ -31,7 +31,7 @@ fn error(e: CoreIrError, msg: &str) {
 #[test]
 fn full_like_uses_prototype_dtype() {
     check(
-        create::full_like(&matrix(), HostScalar::F32(1.75)),
+        create::full_like(&matrix(), NdArrayScalar::F32(1.75)),
         &[2, 3],
         S::I32(vec![1; 6]),
     );
@@ -52,7 +52,7 @@ macro_rules! creation {
                     create::ones(shape, dtype),
                     create::ones_like(&x, None),
                 ] {
-                    let a = value_as_host_array(&y.unwrap()).unwrap();
+                    let a = value_as_ndarray_host(&y.unwrap()).unwrap();
                     assert_eq!(a.shape(), shape);
                     assert_eq!(a.dtype(), dtype);
                 }
@@ -138,7 +138,7 @@ fn geomspace_negative_interval() {
 #[test]
 fn geomspace_opposite_signs_real_domain() {
     let x = create::geomspace(1., -1., 3, true, DType::Float32).unwrap();
-    let h = value_as_host_array(&x).unwrap();
+    let h = value_as_ndarray_host(&x).unwrap();
     let S::F32(v) = h.storage() else {
         panic!("expected float32")
     };
@@ -197,7 +197,7 @@ fn diff_broadcasts_scalar_prepend() {
 }
 #[test]
 fn diff_boolean_compares_neighbors() {
-    let x: CoreIrValue = Arc::new(HostArray::from_vec_bool(vec![true, false, false, true]));
+    let x: CoreIrValue = Arc::new(NdArrayValue::from_vec_bool(vec![true, false, false, true]));
     check(
         ix::diff(&x, 1, 0, None, None),
         &[3],
@@ -206,7 +206,7 @@ fn diff_boolean_compares_neighbors() {
 }
 #[test]
 fn diff_unsigned_wraps() {
-    let x: CoreIrValue = Arc::new(HostArray::from_vec_u8(vec![1, 0]));
+    let x: CoreIrValue = Arc::new(NdArrayValue::from_vec_u8(vec![1, 0]));
     check(ix::diff(&x, 1, 0, None, None), &[1], S::U8(vec![255]));
 }
 #[test]

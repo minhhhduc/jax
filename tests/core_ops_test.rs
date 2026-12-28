@@ -4,10 +4,10 @@ use jax::_src::api::{make_jaxpr, trace_to_jaxpr};
 use jax::_src::core::{Atom, CoreIrValue, ShapedArray};
 use jax::_src::core_ops::{JaxValue, jax_val};
 use jax::_src::dtypes::DType;
-use jax::_src::host_array::{HostArray, HostStorage};
+use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use jax::_src::interpreters::mlir::lower_jaxpr_to_stablehlo;
 use jax::_src::interpreters::partial_eval::DynamicJaxprTracer;
-use jax::_src::lax::eval::value_as_host_array;
+use jax::_src::lax::eval::value_as_ndarray_host;
 use jax::numpy as jnp;
 use num_bigint::BigInt;
 
@@ -19,38 +19,38 @@ fn shaped(dims: &[usize], dtype: DType) -> ShapedArray {
     )
 }
 
-fn host_f32(dims: &[usize], data: Vec<f32>) -> HostArray {
-    HostArray::from_storage(dims.to_vec(), HostStorage::F32(data)).unwrap()
+fn host_f32(dims: &[usize], data: Vec<f32>) -> NdArrayValue {
+    NdArrayValue::from_storage(dims.to_vec(), NdArrayStorage::F32(data)).unwrap()
 }
 
-fn host_f64(dims: &[usize], data: Vec<f64>) -> HostArray {
-    HostArray::from_storage(dims.to_vec(), HostStorage::F64(data)).unwrap()
+fn host_f64(dims: &[usize], data: Vec<f64>) -> NdArrayValue {
+    NdArrayValue::from_storage(dims.to_vec(), NdArrayStorage::F64(data)).unwrap()
 }
 
-fn host_i64(dims: &[usize], data: Vec<i64>) -> HostArray {
-    HostArray::from_storage(dims.to_vec(), HostStorage::I64(data)).unwrap()
+fn host_i64(dims: &[usize], data: Vec<i64>) -> NdArrayValue {
+    NdArrayValue::from_storage(dims.to_vec(), NdArrayStorage::I64(data)).unwrap()
 }
 
 fn f32_values(val: &CoreIrValue) -> Vec<f32> {
-    let arr = value_as_host_array(val).unwrap();
+    let arr = value_as_ndarray_host(val).unwrap();
     match arr.storage() {
-        HostStorage::F32(v) => v.clone(),
+        NdArrayStorage::F32(v) => v.clone(),
         other => panic!("expected F32 storage, got {other:?}"),
     }
 }
 
 fn f64_values(val: &CoreIrValue) -> Vec<f64> {
-    let arr = value_as_host_array(val).unwrap();
+    let arr = value_as_ndarray_host(val).unwrap();
     match arr.storage() {
-        HostStorage::F64(v) => v.clone(),
+        NdArrayStorage::F64(v) => v.clone(),
         other => panic!("expected F64 storage, got {other:?}"),
     }
 }
 
 fn i64_values(val: &CoreIrValue) -> Vec<i64> {
-    let arr = value_as_host_array(val).unwrap();
+    let arr = value_as_ndarray_host(val).unwrap();
     match arr.storage() {
-        HostStorage::I64(v) => v.clone(),
+        NdArrayStorage::I64(v) => v.clone(),
         other => panic!("expected I64 storage, got {other:?}"),
     }
 }
@@ -314,35 +314,35 @@ fn host_jax_value_eager_arithmetic_and_scalars() {
 }
 
 #[test]
-fn host_array_direct_operators_delegate_to_jnp() {
+fn ndarray_host_direct_operators_delegate_to_jnp() {
     let x = host_f32(&[4], vec![1.0, 2.0, 3.0, 4.0]);
     let y = host_f32(&[4], vec![10.0, 20.0, 30.0, 40.0]);
 
     let out = ((&x + &y) * &x).unwrap();
     assert_eq!(
         out.storage(),
-        &HostStorage::F32(vec![11.0, 44.0, 99.0, 176.0])
+        &NdArrayStorage::F32(vec![11.0, 44.0, 99.0, 176.0])
     );
 
     let sub_div = ((&y - &x) / &x).unwrap();
-    assert_eq!(sub_div.storage(), &HostStorage::F32(vec![9.0, 9.0, 9.0, 9.0]));
+    assert_eq!(sub_div.storage(), &NdArrayStorage::F32(vec![9.0, 9.0, 9.0, 9.0]));
 
     let neg = (-&x).unwrap();
     assert_eq!(
         neg.storage(),
-        &HostStorage::F32(vec![-1.0, -2.0, -3.0, -4.0])
+        &NdArrayStorage::F32(vec![-1.0, -2.0, -3.0, -4.0])
     );
 
     let scalar_expr = (2.0_f32 * (&x + 1.0_f32)).unwrap();
     assert_eq!(
         scalar_expr.storage(),
-        &HostStorage::F32(vec![4.0, 6.0, 8.0, 10.0])
+        &NdArrayStorage::F32(vec![4.0, 6.0, 8.0, 10.0])
     );
 
     let res_res = ((&x + &y) * (&y - &x)).unwrap();
     assert_eq!(
         res_res.storage(),
-        &HostStorage::F32(vec![99.0, 396.0, 891.0, 1584.0])
+        &NdArrayStorage::F32(vec![99.0, 396.0, 891.0, 1584.0])
     );
 }
 
@@ -414,7 +414,7 @@ fn operator_errors_propagate_cleanly_without_panicking() {
     assert!(((&a + &b) + 1.0_f32).is_err());
     assert!(((&a + &b) * (&a - &b)).is_err());
 
-    // Incompatible HostArray shapes
+    // Incompatible NdArrayValue shapes
     let ha = host_f32(&[2, 3], vec![1.0; 6]);
     let hb = host_f32(&[4, 5], vec![1.0; 20]);
     assert!((&ha + &hb).is_err());
@@ -456,7 +456,7 @@ fn jax_value_conversions_deref_and_debug() {
     // Roundtrip conversions & Debug formatting
     let raw: CoreIrValue = CoreIrValue::from(&v);
     let v2 = JaxValue::from(&raw);
-    assert!(format!("{v2:?}").contains("JaxValue::HostArray"));
+    assert!(format!("{v2:?}").contains("JaxValue::NdArrayValue"));
     let raw2: CoreIrValue = v2.into();
     assert_eq!(f32_values(&raw2), vec![0.0, 1.0]);
 }

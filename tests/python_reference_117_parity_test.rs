@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use jax::_src::core::CoreIrValue;
-use jax::_src::host_array::{HostArray, HostStorage};
-use jax::_src::lax::eval::value_as_host_array;
+use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
+use jax::_src::lax::eval::value_as_ndarray_host;
 use jax::_src::nn::functions as nn;
 use jax::_src::numpy::{linalg as nla, reductions as red, setops, sorting};
 use jax::numpy::fft;
@@ -20,7 +20,7 @@ fn fixture() -> Value {
     serde_json::from_str(&text).expect("parse python_reference_117_v12.json")
 }
 
-fn decode(v: &Value) -> HostArray {
+fn decode(v: &Value) -> NdArrayValue {
     let shape: Vec<usize> = v["shape"]
         .as_array()
         .unwrap()
@@ -29,7 +29,7 @@ fn decode(v: &Value) -> HostArray {
         .collect();
     let data = v["data"].as_array().unwrap();
     let storage = match v["dtype"].as_str().unwrap() {
-        "f32" => HostStorage::F32(
+        "f32" => NdArrayStorage::F32(
             data.iter()
                 .map(|x| match x {
                     Value::Null => f32::NAN,
@@ -39,7 +39,7 @@ fn decode(v: &Value) -> HostArray {
                 })
                 .collect(),
         ),
-        "c64" => HostStorage::C64(
+        "c64" => NdArrayStorage::C64(
             data.iter()
                 .map(|p| {
                     let arr = p.as_array().unwrap();
@@ -47,18 +47,18 @@ fn decode(v: &Value) -> HostArray {
                 })
                 .collect(),
         ),
-        "i32" => HostStorage::I32(data.iter().map(|x| x.as_i64().unwrap() as i32).collect()),
-        "bool" => HostStorage::Bool(data.iter().map(|x| x.as_bool().unwrap()).collect()),
+        "i32" => NdArrayStorage::I32(data.iter().map(|x| x.as_i64().unwrap() as i32).collect()),
+        "bool" => NdArrayStorage::Bool(data.iter().map(|x| x.as_bool().unwrap()).collect()),
         other => panic!("unexpected dtype: {other}"),
     };
-    HostArray::from_storage(shape, storage).unwrap()
+    NdArrayValue::from_storage(shape, storage).unwrap()
 }
 
 fn val(fx: &Value, key: &str) -> CoreIrValue {
     Arc::new(decode(&fx["inputs"][key])) as CoreIrValue
 }
 
-fn exp(fx: &Value, key: &str) -> HostArray {
+fn exp(fx: &Value, key: &str) -> NdArrayValue {
     decode(&fx["outputs"][key])
 }
 
@@ -66,7 +66,7 @@ fn check(
     errors: &mut Vec<String>,
     label: &str,
     actual_res: Result<CoreIrValue, String>,
-    expected: &HostArray,
+    expected: &NdArrayValue,
     tol: f32,
 ) {
     let actual_val = match actual_res {
@@ -76,10 +76,10 @@ fn check(
             return;
         }
     };
-    let actual = match value_as_host_array(&actual_val) {
+    let actual = match value_as_ndarray_host(&actual_val) {
         Ok(h) => h,
         Err(e) => {
-            errors.push(format!("{label}: not HostArray ({e})"));
+            errors.push(format!("{label}: not NdArrayValue ({e})"));
             return;
         }
     };
@@ -92,7 +92,7 @@ fn check(
         return;
     }
     match (actual.storage(), expected.storage()) {
-        (HostStorage::F32(a), HostStorage::F32(e)) => {
+        (NdArrayStorage::F32(a), NdArrayStorage::F32(e)) => {
             for (i, (&av, &ev)) in a.iter().zip(e.iter()).enumerate() {
                 if ev.is_nan() {
                     if !av.is_nan() {
@@ -113,7 +113,7 @@ fn check(
                 }
             }
         }
-        (HostStorage::C64(a), HostStorage::C64(e)) => {
+        (NdArrayStorage::C64(a), NdArrayStorage::C64(e)) => {
             for (i, (&av, &ev)) in a.iter().zip(e.iter()).enumerate() {
                 let diff = (av - ev).norm();
                 if diff > tol + tol * ev.norm() {
@@ -122,13 +122,13 @@ fn check(
                 }
             }
         }
-        (HostStorage::I32(a), HostStorage::I32(e)) => {
+        (NdArrayStorage::I32(a), NdArrayStorage::I32(e)) => {
             if a != e {
                 let pos = a.iter().zip(e.iter()).position(|(x, y)| x != y).unwrap_or(0);
                 errors.push(format!("{label}[{pos}]: {} != {}", a[pos], e[pos]));
             }
         }
-        (HostStorage::Bool(a), HostStorage::Bool(e)) => {
+        (NdArrayStorage::Bool(a), NdArrayStorage::Bool(e)) => {
             if a != e {
                 let pos = a.iter().zip(e.iter()).position(|(x, y)| x != y).unwrap_or(0);
                 errors.push(format!("{label}[{pos}]: {} != {}", a[pos], e[pos]));

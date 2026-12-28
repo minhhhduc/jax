@@ -26,6 +26,33 @@ use super::super::linear_util::{DebugInfo, ResultPaths};
 use super::super::source_info_util::{NameStack, SourceInfo};
 use super::super::util::{self, MergeValue, ToposortNode};
 
+thread_local! {
+    static ACTIVE_DYNAMIC_TRACE: RefCell<Option<TraceRef<DynamicJaxprTrace>>> =
+        const { RefCell::new(None) };
+}
+
+pub struct ActiveDynamicTraceGuard(Option<TraceRef<DynamicJaxprTrace>>);
+
+impl Drop for ActiveDynamicTraceGuard {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        ACTIVE_DYNAMIC_TRACE.with(|slot| {
+            *slot.borrow_mut() = previous;
+        });
+    }
+}
+
+pub fn push_active_dynamic_trace(
+    trace: Option<TraceRef<DynamicJaxprTrace>>,
+) -> ActiveDynamicTraceGuard {
+    let previous = ACTIVE_DYNAMIC_TRACE.with(|slot| slot.replace(trace));
+    ActiveDynamicTraceGuard(previous)
+}
+
+pub fn current_active_dynamic_trace() -> Option<TraceRef<DynamicJaxprTrace>> {
+    ACTIVE_DYNAMIC_TRACE.with(|slot| slot.borrow().clone())
+}
+
 /// Explicit provider boundary for host-value inspection and lowering rules
 /// required by partial evaluation.
 pub trait PartialEvalValueProvider: Send + Sync {
@@ -1170,6 +1197,7 @@ where
                 .push(Arc::new(dynamic_new_arg(&trace, aval.clone(), src.clone())) as CoreIrValue);
         }
     }
+    let _active = push_active_dynamic_trace(Some(trace.clone()));
     let ans = fun(&trace, &in_tracers)?;
 
     for (index, value) in ans.iter().enumerate() {
@@ -1735,6 +1763,7 @@ where
                 .push(Arc::new(dynamic_new_arg(&trace, aval.clone(), src.clone())) as CoreIrValue);
         }
     }
+    let _active = push_active_dynamic_trace(Some(trace.clone()));
     let ans = fun(&trace, &in_tracers)?;
     for value in &ans {
         if typeof_value(provider, value).is_err() {

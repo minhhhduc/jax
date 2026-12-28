@@ -2,31 +2,31 @@ use std::any::Any;
 use std::sync::Arc;
 
 use jax::_src::core::CoreIrValue;
-use jax::_src::host_array::{HostArray, HostStorage};
+use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use jax::scipy::stats::multivariate_normal;
 
 fn arr(shape: &[usize], data: Vec<f32>) -> CoreIrValue {
     let dims: Vec<isize> = shape.iter().map(|d| *d as isize).collect();
-    Arc::new(HostArray::from_vec_f32(data).reshape(&dims).unwrap()) as CoreIrValue
+    Arc::new(NdArrayValue::from_vec_f32(data).reshape(&dims).unwrap()) as CoreIrValue
 }
 
 fn int_arr(shape: &[usize], data: Vec<i32>) -> CoreIrValue {
-    Arc::new(HostArray::from_storage(shape.to_vec(), HostStorage::I32(data)).unwrap())
+    Arc::new(NdArrayValue::from_storage(shape.to_vec(), NdArrayStorage::I32(data)).unwrap())
         as CoreIrValue
 }
 
 fn scalar_val(value: &CoreIrValue) -> f32 {
-    let h = (&**value as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    let h = (&**value as &dyn Any).downcast_ref::<NdArrayValue>().unwrap();
     match h.storage() {
-        HostStorage::F32(v) => v[0],
+        NdArrayStorage::F32(v) => v[0],
         other => panic!("expected f32 scalar, got {other:?}"),
     }
 }
 
 fn f32_values(value: &CoreIrValue) -> Vec<f32> {
-    let h = (&**value as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    let h = (&**value as &dyn Any).downcast_ref::<NdArrayValue>().unwrap();
     match h.storage() {
-        HostStorage::F32(values) => values.clone(),
+        NdArrayStorage::F32(values) => values.clone(),
         other => panic!("expected f32 array, got {other:?}"),
     }
 }

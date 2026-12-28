@@ -15,11 +15,11 @@ use crate::_src::core::{
     SourceError, SourceErrorClass,
 };
 use crate::_src::dtypes::{self, DType, DtypeConfig, DynDType};
-use crate::_src::host_array::HostArray;
+use crate::_src::ndarray_host::NdArrayValue;
 use crate::_src::interpreters::batching::{self, BatchDim};
 use crate::_src::numpy::lax_numpy as jnp;
 
-use super::eval::value_as_host_array;
+use super::eval::value_as_ndarray_host;
 use super::lax::{self, DotDimensionNumbers};
 
 fn type_error(message: impl Into<String>) -> CoreIrError {
@@ -27,7 +27,7 @@ fn type_error(message: impl Into<String>) -> CoreIrError {
 }
 
 fn source_shape(value: &CoreIrValue) -> Result<Vec<usize>, CoreIrError> {
-    value_as_host_array(value).map(|array| array.shape().to_vec())
+    value_as_ndarray_host(value).map(|array| array.shape().to_vec())
 }
 
 /// Source `_validate_operand_scale`.
@@ -264,7 +264,7 @@ pub fn scaled_dot_impl(
     match preferred_element_type {
         None => Ok(result),
         Some(dtype) => {
-            if value_as_host_array(&result)?.dtype() == dtype {
+            if value_as_ndarray_host(&result)?.dtype() == dtype {
                 Ok(result)
             } else {
                 lax::convert_element_type(&result, dtype)
@@ -283,7 +283,7 @@ pub fn create_dummy_scale(
     for &axis in contracting_dims {
         shape[axis] = 1;
     }
-    let ones = HostArray::ones(shape, DType::Bfloat16).map_err(|error| {
+    let ones = NdArrayValue::ones(shape, DType::Bfloat16).map_err(|error| {
         CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, error.to_string()))
     })?;
     let ones = Arc::new(ones) as CoreIrValue;
@@ -445,12 +445,9 @@ pub fn scaled_dot(
         DynDType::Extended(_) => element_type,
     };
     let params = bind_params(&dimension_numbers, Some(element_type));
-    super::eval::eval_primitive_host(
+    Ok(crate::_src::numpy::lax_numpy::apply(
         scaled_dot_p(),
         &[lhs.clone(), rhs.clone(), lhs_scale, rhs_scale],
         params,
-    )?
-    .into_iter()
-    .next()
-    .ok_or_else(|| type_error("scaled_dot produced no result"))
+    )?)
 }

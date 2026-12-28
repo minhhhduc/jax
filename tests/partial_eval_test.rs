@@ -56,7 +56,7 @@ impl AbstractValue for ScalarAval {
 }
 
 #[derive(Debug, Clone)]
-struct HostScalar {
+struct NdArrayScalar {
     value: i64,
     literalable: bool,
 }
@@ -68,7 +68,7 @@ struct TestValueProvider;
 
 impl PartialEvalValueProvider for TestValueProvider {
     fn typeof_val(&self, val: &CoreIrValue) -> Result<AbstractValueRef, CoreIrError> {
-        if val.downcast_ref::<HostScalar>().is_some() {
+        if val.downcast_ref::<NdArrayScalar>().is_some() {
             Ok(AbstractValueRef::new(ScalarAval::new("i64[]")))
         } else {
             Err(CoreIrError::Source(SourceError::new(
@@ -79,13 +79,13 @@ impl PartialEvalValueProvider for TestValueProvider {
     }
 
     fn valid_jaxtype(&self, val: &CoreIrValue) -> bool {
-        val.downcast_ref::<HostScalar>()
+        val.downcast_ref::<NdArrayScalar>()
             .is_some_and(|scalar| scalar.value != i64::MIN)
             || val.downcast_ref::<InvalidHost>().is_none()
     }
 
     fn is_literalable(&self, val: &CoreIrValue) -> bool {
-        val.downcast_ref::<HostScalar>()
+        val.downcast_ref::<NdArrayScalar>()
             .is_some_and(|scalar| scalar.literalable)
     }
 }
@@ -205,7 +205,7 @@ fn partial_val_enforces_invariants_and_partitions() {
     let runtime_checked = TestRuntime::new(true);
     let runtime_unchecked = TestRuntime::new(false);
     let provider = TestValueProvider;
-    let scalar: CoreIrValue = Arc::new(HostScalar {
+    let scalar: CoreIrValue = Arc::new(NdArrayScalar {
         value: 7,
         literalable: true,
     });
@@ -380,11 +380,11 @@ fn jaxpr_trace_staging_truncation_and_primitive_dispatch() {
     assert!(foreign_const.is_known());
 
     // instantiate_const: literalable vs constvar
-    let lit_const: CoreIrValue = Arc::new(HostScalar {
+    let lit_const: CoreIrValue = Arc::new(NdArrayScalar {
         value: 3,
         literalable: true,
     });
-    let arr_const: CoreIrValue = Arc::new(HostScalar {
+    let arr_const: CoreIrValue = Arc::new(NdArrayScalar {
         value: 4,
         literalable: false,
     });
@@ -407,11 +407,11 @@ fn jaxpr_trace_staging_truncation_and_primitive_dispatch() {
     let add = primitive("add");
     let bind_called = Arc::new(AtomicBool::new(false));
     let bind_flag = Arc::clone(&bind_called);
-    let a: CoreIrValue = Arc::new(HostScalar {
+    let a: CoreIrValue = Arc::new(NdArrayScalar {
         value: 1,
         literalable: true,
     });
-    let b: CoreIrValue = Arc::new(HostScalar {
+    let b: CoreIrValue = Arc::new(NdArrayScalar {
         value: 2,
         literalable: true,
     });
@@ -426,7 +426,7 @@ fn jaxpr_trace_staging_truncation_and_primitive_dispatch() {
             bind_flag.store(true, Ordering::SeqCst);
             assert_eq!(consts.len(), 2);
             Ok(PrimitiveEvalOutput::Single(JaxprValue::Known(Arc::new(
-                HostScalar {
+                NdArrayScalar {
                     value: 3,
                     literalable: true,
                 },
@@ -512,7 +512,7 @@ fn tracers_to_jaxpr_handles_dropvar_const_dedup_freevar_effects_and_escapes() {
         ScalarAval::new("f32[]"),
         Some(JaxprTracerRecipe::LambdaBinding),
     );
-    let shared_const: CoreIrValue = Arc::new(HostScalar {
+    let shared_const: CoreIrValue = Arc::new(NdArrayScalar {
         value: 9,
         literalable: false,
     });
@@ -671,11 +671,11 @@ fn envvar_const_transforms_and_nounits_tracing_work() {
     let runtime = TestRuntime::new(false);
     let provider = TestValueProvider;
 
-    let const_val: CoreIrValue = Arc::new(HostScalar {
+    let const_val: CoreIrValue = Arc::new(NdArrayScalar {
         value: 11,
         literalable: false,
     });
-    let const_in: CoreIrValue = Arc::new(HostScalar {
+    let const_in: CoreIrValue = Arc::new(NdArrayScalar {
         value: 22,
         literalable: false,
     });
@@ -1226,11 +1226,11 @@ fn dce_jaxpr_consts_and_closed_call_rule_work() {
         ctx.clone(),
     );
 
-    let val0: CoreIrValue = Arc::new(HostScalar {
+    let val0: CoreIrValue = Arc::new(NdArrayScalar {
         value: 10,
         literalable: false,
     });
-    let val1: CoreIrValue = Arc::new(HostScalar {
+    let val1: CoreIrValue = Arc::new(NdArrayScalar {
         value: 20,
         literalable: false,
     });
@@ -1379,11 +1379,11 @@ fn dynamic_jaxpr_trace_auto_dce_const_finalization_and_progenitors() {
         runtime.current_source_info(),
     );
 
-    let dead_const: CoreIrValue = Arc::new(HostScalar {
+    let dead_const: CoreIrValue = Arc::new(NdArrayScalar {
         value: 99,
         literalable: false,
     });
-    let live_const: CoreIrValue = Arc::new(HostScalar {
+    let live_const: CoreIrValue = Arc::new(NdArrayScalar {
         value: 77,
         literalable: false,
     });
@@ -1872,7 +1872,7 @@ fn move_binders_preserves_attached_consts_and_strict_source_phases() {
     let constvar = Var::new(ScalarAval::new("const[]"));
     let first = Var::new(ScalarAval::new("first[]"));
     let second = Var::new(ScalarAval::new("second[]"));
-    let attached = Arc::new(HostScalar {
+    let attached = Arc::new(NdArrayScalar {
         value: 7,
         literalable: true,
     }) as CoreIrValue;

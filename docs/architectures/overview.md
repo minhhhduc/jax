@@ -27,8 +27,8 @@ These are logical boundaries, not a new directory tree or a decision to split th
 | Transformations | AD, JVP/VJP, batching, and primitive rules | `interpreters/ad.py`, `interpreters/batching.py` |
 | Operations | Python logic implementing numerical operations and APIs | `numpy/`, `scipy/`, `lax/`, `random/`, `nn/` |
 | Orchestration | JIT, caching, placement, sharding, and execution orchestration | `pjit.py`, `interpreters/pxla.py`, `compiler.py`, `shard_map.py` |
-| Lowering and integration | Translate program representations for compilers/backends; manage handles and errors across language boundaries | `interpreters/mlir.py`, `lib/`, Python wrappers in `jaxlib` |
+| Lowering and integration | Translate program representations for compilers/backends; manage handles and errors across language boundaries; CPU primitive lowering uses StableHLO/PJRT and native FFI handlers (including LAPACK custom calls), not Rust host kernels | `interpreters/mlir.py`, `lib/`, Python wrappers in `jaxlib` |
 | Preserved native components | Compilers, runtimes, kernels, and non-Python implementations | `jaxlib/`, XLA/PJRT dependencies, native plugins |
-| Tools and validation | Translate build logic, CI scripts, tests/helpers, benchmarks, examples, and Python in documentation into Rust | `build/`, `ci/`, `tests/`, `benchmarks/`, `examples/`, `docs/`, and other Python locations in the baseline |
+| Tools and validation | Translate build logic, CI scripts, tests/helpers, benchmarks, examples, and Python in documentation into Rust; do not alter Python-derived tests/fixtures to fit Rust | `build/`, `ci/`, `tests/`, `benchmarks/`, `examples/`, `docs/`, and other Python locations in the baseline |
 
 Modules imported through `jaxlib` differ in language and responsibility. Classify them by their actual implementations rather than treating the whole directory as one native block.

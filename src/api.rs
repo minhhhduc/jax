@@ -15,19 +15,19 @@ use crate::_src::core::{
     CoreIrError, CoreIrValue, Jaxpr, ShapedArray, SourceError, SourceErrorClass,
 };
 use crate::_src::dtypes::DType;
-use crate::_src::host_array::{HostArray, HostStorage};
+use crate::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use crate::_src::numpy::lax_numpy;
 use crate::Array;
 use crate::array::or_panic;
 
 /// Concrete array reference accepted by [`device_get`] and [`block_until_ready`].
 pub trait DeviceArrayRef {
-    fn to_host_array(&self) -> Result<HostArray, CoreIrError>;
+    fn to_ndarray_host(&self) -> Result<NdArrayValue, CoreIrError>;
     fn await_ready(&self) -> Result<(), CoreIrError>;
 }
 
 impl DeviceArrayRef for Array {
-    fn to_host_array(&self) -> Result<HostArray, CoreIrError> {
+    fn to_ndarray_host(&self) -> Result<NdArrayValue, CoreIrError> {
         match self.as_native() {
             Some(native) => core::device_get(native),
             None => self.to_host(),
@@ -43,7 +43,7 @@ impl DeviceArrayRef for Array {
 }
 
 impl DeviceArrayRef for crate::_src::array::Array {
-    fn to_host_array(&self) -> Result<HostArray, CoreIrError> {
+    fn to_ndarray_host(&self) -> Result<NdArrayValue, CoreIrError> {
         core::device_get(self)
     }
 
@@ -53,9 +53,9 @@ impl DeviceArrayRef for crate::_src::array::Array {
 }
 
 /// Copy a [`jax::Array`](Array) or native [`_src::array::Array`](crate::_src::array::Array)
-/// back to host storage as a [`HostArray`].
-pub fn device_get<A: DeviceArrayRef + ?Sized>(array: &A) -> Result<HostArray, CoreIrError> {
-    array.to_host_array()
+/// back to host storage as a [`NdArrayValue`].
+pub fn device_get<A: DeviceArrayRef + ?Sized>(array: &A) -> Result<NdArrayValue, CoreIrError> {
+    array.to_ndarray_host()
 }
 
 /// Block until a [`jax::Array`](Array) or native
@@ -701,7 +701,7 @@ fn call_jit<C: JaxCallable>(
                     let value = constants.get(i).ok_or_else(|| {
                         runtime_error(format!("missing const value for index {i}"))
                     })?;
-                    let host = crate::_src::lax::eval::value_as_host_array(value)?;
+                    let host = crate::_src::lax::eval::value_as_ndarray_host(value)?;
                     core::device_put(&client, &device, &host)
                 })
                 .collect::<Result<Vec<_>, CoreIrError>>()?;
@@ -1145,28 +1145,28 @@ fn basis_array(
             if let Some(i) = index {
                 data[i] = 1.0;
             }
-            HostStorage::F64(data)
+            NdArrayStorage::F64(data)
         }
         DType::Float32 => {
             let mut data = vec![0.0_f32; size];
             if let Some(i) = index {
                 data[i] = 1.0;
             }
-            HostStorage::F32(data)
+            NdArrayStorage::F32(data)
         }
         DType::Complex64 => {
             let mut data = vec![num_complex::Complex32::new(0.0, 0.0); size];
             if let Some(i) = index {
                 data[i] = num_complex::Complex32::new(1.0, 0.0);
             }
-            HostStorage::C64(data)
+            NdArrayStorage::C64(data)
         }
         DType::Complex128 => {
             let mut data = vec![num_complex::Complex64::new(0.0, 0.0); size];
             if let Some(i) = index {
                 data[i] = num_complex::Complex64::new(1.0, 0.0);
             }
-            HostStorage::C128(data)
+            NdArrayStorage::C128(data)
         }
         other => {
             return Err(CoreIrError::Source(SourceError::new(
@@ -1176,7 +1176,7 @@ fn basis_array(
         }
     };
     Ok(Arc::new(
-        HostArray::from_storage(shape.to_vec(), storage)
+        NdArrayValue::from_storage(shape.to_vec(), storage)
             .map_err(|e| runtime_error(e.to_string()))?,
     ) as CoreIrValue)
 }
@@ -1351,17 +1351,17 @@ mod tests {
             GradOptions, JaxCallable, grad, jvp, value_and_grad_with_options, vmap,
         };
         use crate::_src::core::{CoreIrError, CoreIrValue, JaxprParams};
-        use crate::_src::host_array::{HostArray, HostStorage};
+        use crate::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
         use crate::_src::lax::eval::eval_primitive_host;
         use crate::_src::lax::lax;
         use std::sync::Arc;
 
         let f32_scalar = |v: f32| -> CoreIrValue {
-            Arc::new(HostArray::from_storage(vec![], HostStorage::F32(vec![v])).unwrap())
+            Arc::new(NdArrayValue::from_storage(vec![], NdArrayStorage::F32(vec![v])).unwrap())
         };
         let to_f32 = |v: &CoreIrValue| -> Vec<f32> {
-            match v.downcast_ref::<HostArray>().unwrap().storage() {
-                HostStorage::F32(xs) => xs.clone(),
+            match v.downcast_ref::<NdArrayValue>().unwrap().storage() {
+                NdArrayStorage::F32(xs) => xs.clone(),
                 other => panic!("expected F32, got {other:?}"),
             }
         };
@@ -1469,7 +1469,7 @@ mod tests {
 
         // 5. vmap over reduce_max and rev
         let mat: CoreIrValue = Arc::new(
-            HostArray::from_storage(vec![2, 3], HostStorage::F32(vec![1.0, 5.0, 2.0, 9.0, 3.0, 4.0]))
+            NdArrayValue::from_storage(vec![2, 3], NdArrayStorage::F32(vec![1.0, 5.0, 2.0, 9.0, 3.0, 4.0]))
                 .unwrap(),
         );
         let row_max = |args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
@@ -1604,7 +1604,7 @@ mod tests {
     fn device_get_block_until_ready_and_array_trace_ad_helpers() {
         use crate::_src::array::Array as NativeArray;
         use crate::_src::dtypes::DType;
-        use crate::_src::host_array::{HostArray, HostStorage};
+        use crate::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
         use crate::numpy as jnp;
         use crate::{
             Array, block_until_ready, device_get, eval_shape_array, jvp_array, make_jaxpr_array,
@@ -1612,21 +1612,21 @@ mod tests {
         };
 
         // 1. Both `&jax::Array` and `&jax::_src::array::Array` work with identical return types.
-        let host = HostArray::from_vec_f32(vec![1.0, 2.0, 3.0]);
+        let host = NdArrayValue::from_vec_f32(vec![1.0, 2.0, 3.0]);
         let pub_arr = Array::from_host(host.clone());
         let native_arr = NativeArray::from_host(host);
         block_until_ready(&pub_arr).unwrap();
         block_until_ready(&native_arr).unwrap();
         assert_eq!(
             device_get(&pub_arr).unwrap().storage(),
-            &HostStorage::F32(vec![1.0, 2.0, 3.0])
+            &NdArrayStorage::F32(vec![1.0, 2.0, 3.0])
         );
         assert_eq!(
             device_get(&native_arr).unwrap().storage(),
-            &HostStorage::F32(vec![1.0, 2.0, 3.0])
+            &NdArrayStorage::F32(vec![1.0, 2.0, 3.0])
         );
-        let f_pub: fn(&Array) -> Result<HostArray, crate::_src::core::CoreIrError> = device_get;
-        let f_nat: fn(&NativeArray) -> Result<HostArray, crate::_src::core::CoreIrError> =
+        let f_pub: fn(&Array) -> Result<NdArrayValue, crate::_src::core::CoreIrError> = device_get;
+        let f_nat: fn(&NativeArray) -> Result<NdArrayValue, crate::_src::core::CoreIrError> =
             device_get;
         assert_eq!(f_pub(&pub_arr).unwrap().shape(), f_nat(&native_arr).unwrap().shape());
 

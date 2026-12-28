@@ -11,7 +11,7 @@ use jax::_src::core::{
     new_jaxpr_eqn, primitive,
 };
 use jax::_src::dtypes::DType;
-use jax::_src::host_array::{HostArray, HostScalar, HostStorage};
+use jax::_src::ndarray_host::{NdArrayValue, NdArrayScalar, NdArrayStorage};
 use jax::_src::pallas::utils::{
     pattern_match_scan_to_fori_loop, pattern_match_while_to_fori_loop, select_n_lowering_helper,
 };
@@ -47,7 +47,7 @@ fn primitive_ref(name: &str) -> PrimitiveRef {
 
 fn i32_literal(value: i32) -> Atom {
     Atom::Literal(Literal::new(
-        Arc::new(HostArray::from_vec_i32(vec![value])) as CoreIrValue,
+        Arc::new(NdArrayValue::from_vec_i32(vec![value])) as CoreIrValue,
         aval(DType::Int32),
     ))
 }
@@ -89,15 +89,15 @@ fn jaxpr(
 }
 
 fn f32_arr(data: Vec<f32>) -> CoreIrValue {
-    Arc::new(HostArray::from_vec_f32(data)) as CoreIrValue
+    Arc::new(NdArrayValue::from_vec_f32(data)) as CoreIrValue
 }
 
 fn i32_data(value: &CoreIrValue) -> Vec<i32> {
     let host = (&**value as &dyn std::any::Any)
-        .downcast_ref::<HostArray>()
+        .downcast_ref::<NdArrayValue>()
         .expect("host array");
     match host.storage() {
-        HostStorage::I32(values) => values.clone(),
+        NdArrayStorage::I32(values) => values.clone(),
         other => panic!("expected i32 storage, got {other:?}"),
     }
 }
@@ -106,20 +106,20 @@ fn i32_data(value: &CoreIrValue) -> Vec<i32> {
 fn select_n_lowering_helper_builds_a_balanced_select_tree() {
     let cases = [f32_arr(vec![10.0]), f32_arr(vec![20.0]), f32_arr(vec![30.0])];
     let pick = |which: i32| {
-        let which = Arc::new(HostArray::scalar(HostScalar::I64(i64::from(which))).unwrap()) as CoreIrValue;
+        let which = Arc::new(NdArrayValue::scalar(NdArrayScalar::I64(i64::from(which))).unwrap()) as CoreIrValue;
         let out = select_n_lowering_helper(&which, &cases).unwrap();
         let host = (&*out as &dyn std::any::Any)
-            .downcast_ref::<HostArray>()
+            .downcast_ref::<NdArrayValue>()
             .expect("host array");
         match host.storage() {
-            HostStorage::F32(values) => values[0],
+            NdArrayStorage::F32(values) => values[0],
             other => panic!("expected f32 storage, got {other:?}"),
         }
     };
     assert_eq!(pick(0), 10.0);
     assert_eq!(pick(1), 20.0);
     assert_eq!(pick(2), 30.0);
-    let which = Arc::new(HostArray::scalar(HostScalar::I64(0)).unwrap()) as CoreIrValue;
+    let which = Arc::new(NdArrayValue::scalar(NdArrayScalar::I64(0)).unwrap()) as CoreIrValue;
     assert!(select_n_lowering_helper(&which, &[]).is_err());
 }
 
@@ -341,17 +341,17 @@ fn while_pattern_reports_the_source_failure_reasons() {
 #[test]
 fn select_helper_and_i32_data_guard_compile() {
     // Keep the helper imports exercised independently of the tree shape.
-    assert_eq!(i32_data(&(Arc::new(HostArray::from_vec_i32(vec![1])) as CoreIrValue)), vec![1]);
+    assert_eq!(i32_data(&(Arc::new(NdArrayValue::from_vec_i32(vec![1])) as CoreIrValue)), vec![1]);
 }
 
 #[test]
 fn lowering_helpers_dispatch_by_dtype() {
     use jax::_src::pallas::utils::{erf_inv_lowering_helper, sign_lowering_helper};
 
-    let ints = Arc::new(HostArray::from_vec_i32(vec![-2, 0, 3])) as CoreIrValue;
+    let ints = Arc::new(NdArrayValue::from_vec_i32(vec![-2, 0, 3])) as CoreIrValue;
     let out = sign_lowering_helper(&ints).unwrap();
-    let HostStorage::I32(values) = (&*out as &dyn std::any::Any)
-        .downcast_ref::<HostArray>()
+    let NdArrayStorage::I32(values) = (&*out as &dyn std::any::Any)
+        .downcast_ref::<NdArrayValue>()
         .expect("host array")
         .storage()
     else {
@@ -359,10 +359,10 @@ fn lowering_helpers_dispatch_by_dtype() {
     };
     assert_eq!(values, &[-1, 0, 1]);
 
-    let uints = Arc::new(HostArray::from_vec_u8(vec![0, 5])) as CoreIrValue;
+    let uints = Arc::new(NdArrayValue::from_vec_u8(vec![0, 5])) as CoreIrValue;
     let out = sign_lowering_helper(&uints).unwrap();
-    let HostStorage::U8(values) = (&*out as &dyn std::any::Any)
-        .downcast_ref::<HostArray>()
+    let NdArrayStorage::U8(values) = (&*out as &dyn std::any::Any)
+        .downcast_ref::<NdArrayValue>()
         .expect("host array")
         .storage()
     else {
@@ -370,11 +370,11 @@ fn lowering_helpers_dispatch_by_dtype() {
     };
     assert_eq!(values, &[0, 1]);
 
-    let floats = Arc::new(HostArray::from_vec_f32(vec![-2.0, -0.0, 3.0, f32::NAN]))
+    let floats = Arc::new(NdArrayValue::from_vec_f32(vec![-2.0, -0.0, 3.0, f32::NAN]))
         as CoreIrValue;
     let out = sign_lowering_helper(&floats).unwrap();
-    let HostStorage::F32(values) = (&*out as &dyn std::any::Any)
-        .downcast_ref::<HostArray>()
+    let NdArrayStorage::F32(values) = (&*out as &dyn std::any::Any)
+        .downcast_ref::<NdArrayValue>()
         .expect("host array")
         .storage()
     else {

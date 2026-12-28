@@ -4,17 +4,17 @@ use std::any::Any;
 use std::sync::Arc;
 
 use jax::_src::core::CoreIrValue;
-use jax::_src::host_array::{HostArray, HostStorage};
+use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use jax::scipy::linalg::eigh;
 
 fn f64_arr(shape: &[usize], data: Vec<f64>) -> CoreIrValue {
     let dims: Vec<isize> = shape.iter().map(|d| *d as isize).collect();
-    Arc::new(HostArray::from_vec_f64(data).reshape(&dims).unwrap()) as CoreIrValue
+    Arc::new(NdArrayValue::from_vec_f64(data).reshape(&dims).unwrap()) as CoreIrValue
 }
 
 fn data(value: &CoreIrValue) -> Vec<f64> {
     let any = &**value as &dyn Any;
-    let host = if let Some(host) = any.downcast_ref::<HostArray>() {
+    let host = if let Some(host) = any.downcast_ref::<NdArrayValue>() {
         host.clone()
     } else if let Some(array) = any.downcast_ref::<jax::_src::array::Array>() {
         array.to_host().unwrap()
@@ -22,7 +22,7 @@ fn data(value: &CoreIrValue) -> Vec<f64> {
         panic!("expected host or device array");
     };
     match host.storage() {
-        HostStorage::F64(v) => v.clone(),
+        NdArrayStorage::F64(v) => v.clone(),
         other => panic!("expected f64, got {other:?}"),
     }
 }

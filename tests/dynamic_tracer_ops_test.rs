@@ -3,9 +3,9 @@ use std::sync::Arc;
 use jax::_src::api::{make_jaxpr, trace_to_jaxpr};
 use jax::_src::core::{Atom, CoreIrValue, ShapedArray};
 use jax::_src::dtypes::DType;
-use jax::_src::host_array::{HostArray, HostStorage};
+use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use jax::_src::interpreters::mlir::lower_jaxpr_to_stablehlo;
-use jax::_src::lax::eval::value_as_host_array;
+use jax::_src::lax::eval::value_as_ndarray_host;
 use jax::numpy::{
     abs, add, cos, divide, dot, exp, log, matmul, maximum, minimum, multiply, negative, sin, sqrt,
     subtract, tanh,
@@ -21,14 +21,14 @@ fn shaped(dims: &[usize], dtype: DType) -> ShapedArray {
 }
 
 fn host_f32(dims: &[usize], data: Vec<f32>) -> CoreIrValue {
-    let arr = HostArray::from_storage(dims.to_vec(), HostStorage::F32(data)).unwrap();
+    let arr = NdArrayValue::from_storage(dims.to_vec(), NdArrayStorage::F32(data)).unwrap();
     Arc::new(arr) as CoreIrValue
 }
 
 fn f32_values(val: &CoreIrValue) -> Vec<f32> {
-    let arr = value_as_host_array(val).unwrap();
+    let arr = value_as_ndarray_host(val).unwrap();
     match arr.storage() {
-        HostStorage::F32(v) => v.clone(),
+        NdArrayStorage::F32(v) => v.clone(),
         other => panic!("expected F32 storage, got {other:?}"),
     }
 }
@@ -212,7 +212,7 @@ fn trace_broadcasting_and_closed_over_const_and_shape_error() {
     assert!(mlir.contains("stablehlo.broadcast_in_dim"), "{mlir}");
     assert!(mlir.contains("stablehlo.add"), "{mlir}");
 
-    // Closed-over HostArray constant is hoisted into constvars / consts.
+    // Closed-over NdArrayValue constant is hoisted into constvars / consts.
     let bias = host_f32(&[4], vec![10.0, 20.0, 30.0, 40.0]);
     let (const_jaxpr, consts) = trace_to_jaxpr(
         |args| Ok(vec![add(&args[0], &bias)?]),
@@ -239,7 +239,7 @@ fn trace_broadcasting_and_closed_over_const_and_shape_error() {
 }
 
 #[test]
-fn eager_host_array_ops_remain_exact() {
+fn eager_ndarray_host_ops_remain_exact() {
     let x = host_f32(&[4], vec![1.0, 2.0, 3.0, 4.0]);
     let y = host_f32(&[4], vec![10.0, 20.0, 30.0, 40.0]);
 
@@ -261,7 +261,7 @@ fn eager_host_array_ops_remain_exact() {
     let a = host_f32(&[2, 3], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
     let b = host_f32(&[3, 2], vec![7.0, 8.0, 9.0, 10.0, 11.0, 12.0]);
     let mm = matmul(&a, &b).unwrap();
-    let mm_arr = value_as_host_array(&mm).unwrap();
+    let mm_arr = value_as_ndarray_host(&mm).unwrap();
     assert_eq!(mm_arr.shape(), &[2, 2]);
     assert_eq!(f32_values(&mm), vec![58.0, 64.0, 139.0, 154.0]);
 }

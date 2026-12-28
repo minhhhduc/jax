@@ -1,7 +1,7 @@
 //! JAX `Array` container bridging host arrays and PJRT device buffers
 //! (upstream `jax/_src/array.py`).
 //!
-//! `Array` stores either a [`HostArray`] (eager host substrate) or a
+//! `Array` stores either a [`NdArrayValue`] (eager host substrate) or a
 //! [`PjrtBuffer`] (owned handle on a real PJRT device). Unsupported dtypes and
 //! operations return explicit errors rather than widening or fabricating values.
 
@@ -13,7 +13,7 @@ use num_bigint::BigInt;
 
 use crate::_src::core::{value_error, AbstractValueRef, CoreIrError, ShapedArray, SourceError, SourceErrorClass};
 use crate::_src::dtypes::{DType, itemsize_bits};
-use crate::_src::host_array::HostArray;
+use crate::_src::ndarray_host::NdArrayValue;
 
 
 fn buffer_error(err: PjrtBufferError) -> CoreIrError {
@@ -102,7 +102,7 @@ pub fn validate_per_device_array_contract(
 
 #[derive(Clone)]
 enum ArrayStorage {
-    Host(HostArray),
+    Host(NdArrayValue),
     Device(PjrtBuffer),
 }
 
@@ -125,8 +125,8 @@ impl fmt::Debug for Array {
 }
 
 impl Array {
-    /// Wrap a [`HostArray`] as a host-backed [`Array`].
-    pub fn from_host(host: HostArray) -> Self {
+    /// Wrap a [`NdArrayValue`] as a host-backed [`Array`].
+    pub fn from_host(host: NdArrayValue) -> Self {
         let shape = host.shape().to_vec();
         let dtype = host.dtype();
         Self {
@@ -266,12 +266,12 @@ impl Array {
         AbstractValueRef::new(self.shaped_array())
     }
 
-    /// Materialize this array on the host as a [`HostArray`].
+    /// Materialize this array on the host as a [`NdArrayValue`].
     ///
     /// For eligible CPU PJRT buffers with default row-major layout, reads
     /// directly through [`PjrtBuffer::cpu_zero_copy_view`] before falling back
     /// to [`crate::_src::dispatch::device_to_host`].
-    pub fn to_host(&self) -> Result<HostArray, CoreIrError> {
+    pub fn to_host(&self) -> Result<NdArrayValue, CoreIrError> {
         match &self.storage {
             ArrayStorage::Host(host) => Ok(host.clone()),
             ArrayStorage::Device(buffer) => {
@@ -302,7 +302,7 @@ impl Array {
         }
         match &self.storage {
             ArrayStorage::Host(host) => match host.storage() {
-                crate::_src::host_array::HostStorage::F32(values) => Ok(values.clone()),
+                crate::_src::ndarray_host::NdArrayStorage::F32(values) => Ok(values.clone()),
                 _ => Err(value_error("host array storage mismatch for Float32")),
             },
             ArrayStorage::Device(buffer) => {
@@ -324,15 +324,15 @@ impl Array {
                 }
                 let host = crate::_src::dispatch::device_to_host(self)?;
                 match host.storage() {
-                    crate::_src::host_array::HostStorage::F32(values) => Ok(values.clone()),
+                    crate::_src::ndarray_host::NdArrayStorage::F32(values) => Ok(values.clone()),
                     _ => Err(value_error("device_get storage mismatch for Float32")),
                 }
             }
         }
     }
 
-    /// Return a reference to the backing [`HostArray`] if host-backed.
-    pub fn as_host(&self) -> Option<&HostArray> {
+    /// Return a reference to the backing [`NdArrayValue`] if host-backed.
+    pub fn as_host(&self) -> Option<&NdArrayValue> {
         match &self.storage {
             ArrayStorage::Host(host) => Some(host),
             ArrayStorage::Device(_) => None,

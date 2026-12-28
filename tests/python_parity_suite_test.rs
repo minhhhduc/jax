@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use jax::_src::core::{CoreIrError, CoreIrValue};
-use jax::_src::host_array::{HostArray, HostStorage};
-use jax::_src::lax::eval::value_as_host_array;
+use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
+use jax::_src::lax::eval::value_as_ndarray_host;
 use jax::_src::lax::lax;
 use jax::_src::nn::functions as nn;
 use jax::_src::numpy::{linalg as nla, reductions as red, setops, sorting};
@@ -119,10 +119,10 @@ fn encode_f32(v: f32) -> Value {
     }
 }
 
-fn encode_host(op: &str, h: &HostArray) -> Value {
+fn encode_host(op: &str, h: &NdArrayValue) -> Value {
     let (dtype, data) = match h.storage() {
-        HostStorage::F32(v) => ("f32", Value::Array(v.iter().map(|&x| encode_f32(x)).collect())),
-        HostStorage::C64(v) => (
+        NdArrayStorage::F32(v) => ("f32", Value::Array(v.iter().map(|&x| encode_f32(x)).collect())),
+        NdArrayStorage::C64(v) => (
             "c64",
             Value::Array(
                 v.iter()
@@ -130,8 +130,8 @@ fn encode_host(op: &str, h: &HostArray) -> Value {
                     .collect(),
             ),
         ),
-        HostStorage::I32(v) => ("i32", Value::Array(v.iter().map(|&x| json!(x)).collect())),
-        HostStorage::Bool(v) => ("bool", Value::Array(v.iter().map(|&x| json!(x)).collect())),
+        NdArrayStorage::I32(v) => ("i32", Value::Array(v.iter().map(|&x| json!(x)).collect())),
+        NdArrayStorage::Bool(v) => ("bool", Value::Array(v.iter().map(|&x| json!(x)).collect())),
         other => {
             return json!({
                 "op": op,
@@ -147,7 +147,7 @@ fn encode_host(op: &str, h: &HostArray) -> Value {
     })
 }
 
-fn record_dump_ok(idx: usize, op: &str, h: &HostArray) {
+fn record_dump_ok(idx: usize, op: &str, h: &NdArrayValue) {
     if let Some(store) = dump_store() {
         store.lock().unwrap().insert(idx, encode_host(op, h));
     }
@@ -185,7 +185,7 @@ fn flush_dump() {
         .unwrap_or_else(|e| panic!("failed to write {}: {e}", path.to_string_lossy()));
 }
 
-fn decode(v: &Value) -> HostArray {
+fn decode(v: &Value) -> NdArrayValue {
     let shape: Vec<usize> = v["shape"]
         .as_array()
         .unwrap()
@@ -194,8 +194,8 @@ fn decode(v: &Value) -> HostArray {
         .collect();
     let data = v["data"].as_array().unwrap();
     let storage = match v["dtype"].as_str().unwrap() {
-        "f32" => HostStorage::F32(data.iter().map(decode_f32).collect()),
-        "c64" => HostStorage::C64(
+        "f32" => NdArrayStorage::F32(data.iter().map(decode_f32).collect()),
+        "c64" => NdArrayStorage::C64(
             data.iter()
                 .map(|p| {
                     let arr = p.as_array().unwrap();
@@ -203,11 +203,11 @@ fn decode(v: &Value) -> HostArray {
                 })
                 .collect(),
         ),
-        "i32" => HostStorage::I32(data.iter().map(|x| x.as_i64().unwrap() as i32).collect()),
-        "bool" => HostStorage::Bool(data.iter().map(|x| x.as_bool().unwrap()).collect()),
+        "i32" => NdArrayStorage::I32(data.iter().map(|x| x.as_i64().unwrap() as i32).collect()),
+        "bool" => NdArrayStorage::Bool(data.iter().map(|x| x.as_bool().unwrap()).collect()),
         other => panic!("unexpected dtype: {other}"),
     };
-    HostArray::from_storage(shape, storage).unwrap()
+    NdArrayValue::from_storage(shape, storage).unwrap()
 }
 
 fn decode_f32(x: &Value) -> f32 {
@@ -528,7 +528,7 @@ fn eval_op(op: &str, a: &[CoreIrValue], params: &Value) -> Result<CoreIrValue, S
     }
 }
 
-fn check_host_eq(actual: &HostArray, expected: &HostArray, tol: f32) -> Result<(), String> {
+fn check_host_eq(actual: &NdArrayValue, expected: &NdArrayValue, tol: f32) -> Result<(), String> {
     if actual.shape() != expected.shape() {
         return Err(format!(
             "shape {:?} != {:?}",
@@ -537,7 +537,7 @@ fn check_host_eq(actual: &HostArray, expected: &HostArray, tol: f32) -> Result<(
         ));
     }
     match (actual.storage(), expected.storage()) {
-        (HostStorage::F32(a), HostStorage::F32(e)) => {
+        (NdArrayStorage::F32(a), NdArrayStorage::F32(e)) => {
             let mut bad = 0usize;
             let mut first = String::new();
             let mut max_err = 0.0_f32;
@@ -569,7 +569,7 @@ fn check_host_eq(actual: &HostArray, expected: &HostArray, tol: f32) -> Result<(
                 Ok(())
             }
         }
-        (HostStorage::C64(a), HostStorage::C64(e)) => {
+        (NdArrayStorage::C64(a), NdArrayStorage::C64(e)) => {
             let mut bad = 0usize;
             let mut first = String::new();
             let mut max_err = 0.0_f32;
@@ -601,7 +601,7 @@ fn check_host_eq(actual: &HostArray, expected: &HostArray, tol: f32) -> Result<(
                 Ok(())
             }
         }
-        (HostStorage::I32(a), HostStorage::I32(e)) => {
+        (NdArrayStorage::I32(a), NdArrayStorage::I32(e)) => {
             if a != e {
                 let bad = a.iter().zip(e.iter()).filter(|(x, y)| x != y).count();
                 let pos = a.iter().zip(e.iter()).position(|(x, y)| x != y).unwrap_or(0);
@@ -615,7 +615,7 @@ fn check_host_eq(actual: &HostArray, expected: &HostArray, tol: f32) -> Result<(
                 Ok(())
             }
         }
-        (HostStorage::Bool(a), HostStorage::Bool(e)) => {
+        (NdArrayStorage::Bool(a), NdArrayStorage::Bool(e)) => {
             if a != e {
                 let bad = a.iter().zip(e.iter()).filter(|(x, y)| x != y).count();
                 let pos = a.iter().zip(e.iter()).position(|(x, y)| x != y).unwrap_or(0);
@@ -659,7 +659,7 @@ fn run_group(group_name: &str, ops: &[&str]) {
         let params = case.get("params").unwrap_or(&Value::Null);
         let label = format!("{op}#{idx} shape={:?}", expected.shape());
 
-        match eval_op(op, &inputs, params).and_then(|v| value_as_host_array(&v).map_err(err_str)) {
+        match eval_op(op, &inputs, params).and_then(|v| value_as_ndarray_host(&v).map_err(err_str)) {
             Ok(actual) => {
                 record_dump_ok(idx, op, &actual);
                 match check_host_eq(&actual, &expected, tol) {

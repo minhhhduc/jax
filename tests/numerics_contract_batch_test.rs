@@ -1,11 +1,11 @@
-use jax::_src::host_array::{HostArray, HostStorage};
+use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use jax::_src::lax::{bessel, erf, exp_log, lgamma, trig};
 use jax::_src::lax_reference as refs;
 
-fn values(x: &HostArray) -> Vec<f64> {
+fn values(x: &NdArrayValue) -> Vec<f64> {
     match x.storage() {
-        HostStorage::F64(v) => v.clone(),
-        HostStorage::F32(v) => v.iter().map(|x| f64::from(*x)).collect(),
+        NdArrayStorage::F64(v) => v.clone(),
+        NdArrayStorage::F32(v) => v.iter().map(|x| f64::from(*x)).collect(),
         other => panic!("expected floating storage, got {:?}", other.dtype()),
     }
 }
@@ -16,7 +16,7 @@ fn close(actual: f64, expected: f64, tol: f64) {
 
 #[test]
 fn reference_exponential_logarithmic_trigonometric_contracts() {
-    let x = HostArray::from_vec_f64(vec![0.0, 0.5, 1.0]);
+    let x = NdArrayValue::from_vec_f64(vec![0.0, 0.5, 1.0]);
     let exp = values(&refs::exp(&x).unwrap());
     close(exp[0], 1.0, 1e-14);
     close(exp[1], 0.5_f64.exp(), 1e-14);
@@ -25,24 +25,24 @@ fn reference_exponential_logarithmic_trigonometric_contracts() {
     close(log[2], 0.0, 1e-14);
     close(values(&refs::expm1(&x).unwrap())[1], 0.5_f64.exp_m1(), 1e-14);
     close(values(&refs::log1p(&x).unwrap())[1], 0.5_f64.ln_1p(), 1e-14);
-    close(values(&refs::sqrt(&HostArray::from_vec_f64(vec![4.0])).unwrap())[0], 2.0, 1e-14);
-    close(values(&refs::cbrt(&HostArray::from_vec_f64(vec![27.0])).unwrap())[0], 3.0, 1e-14);
-    close(values(&refs::rsqrt(&HostArray::from_vec_f64(vec![4.0])).unwrap())[0], 0.5, 1e-14);
-    close(values(&refs::sinpi(&HostArray::from_vec_f64(vec![0.5])).unwrap())[0], 1.0, 1e-14);
-    close(values(&refs::cospi(&HostArray::from_vec_f64(vec![1.0])).unwrap())[0], -1.0, 1e-14);
+    close(values(&refs::sqrt(&NdArrayValue::from_vec_f64(vec![4.0])).unwrap())[0], 2.0, 1e-14);
+    close(values(&refs::cbrt(&NdArrayValue::from_vec_f64(vec![27.0])).unwrap())[0], 3.0, 1e-14);
+    close(values(&refs::rsqrt(&NdArrayValue::from_vec_f64(vec![4.0])).unwrap())[0], 0.5, 1e-14);
+    close(values(&refs::sinpi(&NdArrayValue::from_vec_f64(vec![0.5])).unwrap())[0], 1.0, 1e-14);
+    close(values(&refs::cospi(&NdArrayValue::from_vec_f64(vec![1.0])).unwrap())[0], -1.0, 1e-14);
 }
 
 #[test]
 fn reference_special_function_contracts() {
-    let x = HostArray::from_vec_f64(vec![0.0, 1.0]);
+    let x = NdArrayValue::from_vec_f64(vec![0.0, 1.0]);
     close(values(&refs::erf(&x).unwrap())[1], 0.842_700_792_949_714_9, 1e-14);
     close(values(&refs::erfc(&x).unwrap())[1], 0.157_299_207_050_285_13, 1e-14);
-    close(values(&refs::erf_inv(&refs::erf(&HostArray::from_vec_f64(vec![0.7])).unwrap()).unwrap())[0], 0.7, 1e-12);
-    close(values(&refs::lgamma(&HostArray::from_vec_f64(vec![5.0])).unwrap())[0], 24.0_f64.ln(), 1e-13);
-    close(values(&refs::digamma(&HostArray::from_vec_f64(vec![1.0])).unwrap())[0], -0.577_215_664_901_532_9, 1e-14);
-    close(values(&refs::igamma(&HostArray::from_vec_f64(vec![2.0]), &HostArray::from_vec_f64(vec![1.0])).unwrap())[0], 0.264_241_117_657_115_4, 1e-14);
-    close(values(&refs::bessel_i0e(&HostArray::from_vec_f64(vec![2.0])).unwrap())[0], 0.308_508_322_553_671, 1e-14);
-    close(values(&refs::bessel_i1e(&HostArray::from_vec_f64(vec![2.0])).unwrap())[0], 0.215_269_289_248_936_1, 1e-14);
+    close(values(&refs::erf_inv(&refs::erf(&NdArrayValue::from_vec_f64(vec![0.7])).unwrap()).unwrap())[0], 0.7, 1e-12);
+    close(values(&refs::lgamma(&NdArrayValue::from_vec_f64(vec![5.0])).unwrap())[0], 24.0_f64.ln(), 1e-13);
+    close(values(&refs::digamma(&NdArrayValue::from_vec_f64(vec![1.0])).unwrap())[0], -0.577_215_664_901_532_9, 1e-14);
+    close(values(&refs::igamma(&NdArrayValue::from_vec_f64(vec![2.0]), &NdArrayValue::from_vec_f64(vec![1.0])).unwrap())[0], 0.264_241_117_657_115_4, 1e-14);
+    close(values(&refs::bessel_i0e(&NdArrayValue::from_vec_f64(vec![2.0])).unwrap())[0], 0.308_508_322_553_671, 1e-14);
+    close(values(&refs::bessel_i1e(&NdArrayValue::from_vec_f64(vec![2.0])).unwrap())[0], 0.215_269_289_248_936_1, 1e-14);
 }
 
 #[test]
