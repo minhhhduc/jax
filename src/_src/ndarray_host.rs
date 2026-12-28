@@ -2363,89 +2363,91 @@ impl NdArrayValue {
 
     fn unary_float(&self, operation: UnOp) -> Result<Self, NdArrayValueError> {
         let dtype = self.dtype();
-        let storage = match &self.storage {
-            NdArrayStorage::F64(values) => {
-                let mut out = Vec::with_capacity(values.len());
-                match operation {
-                    UnOp::Negative => out.extend(values.iter().map(|&v| -v)),
-                    UnOp::Abs => out.extend(values.iter().map(|&v| v.abs())),
-                    UnOp::Sign => out.extend(values.iter().map(|&v| numpy_float_sign(v))),
-                    UnOp::Square => out.extend(values.iter().map(|&v| v * v)),
-                    UnOp::Sqrt => out.extend(values.iter().map(|&v| v.sqrt())),
-                    UnOp::Exp => out.extend(values.iter().map(|&v| v.exp())),
-                    UnOp::Log => out.extend(values.iter().map(|&v| v.ln())),
-                    UnOp::Sin => out.extend(values.iter().map(|&v| v.sin())),
-                    UnOp::Cos => out.extend(values.iter().map(|&v| v.cos())),
-                    UnOp::Tan => out.extend(values.iter().map(|&v| v.tan())),
-                    UnOp::Floor => out.extend(values.iter().map(|&v| v.floor())),
-                    UnOp::Ceil => out.extend(values.iter().map(|&v| v.ceil())),
-                    UnOp::Reciprocal => out.extend(values.iter().map(|&v| 1.0 / v)),
-                    UnOp::Conjugate => out.extend_from_slice(values),
-                    other => {
-                        return Err(NdArrayValueError::UnsupportedOperation {
-                            operation: other.name(),
-                            dtype,
-                        });
-                    }
-                }
-                NdArrayStorage::F64(out)
-            }
-            NdArrayStorage::F32(values) => {
-                let mut out = Vec::with_capacity(values.len());
-                match operation {
-                    UnOp::Negative => out.extend(values.iter().map(|&v| -v)),
-                    UnOp::Abs => out.extend(values.iter().map(|&v| v.abs())),
-                    UnOp::Sign => out.extend(values.iter().map(|&v| {
-                        if v.is_nan() {
-                            f32::NAN
-                        } else if v > 0.0 {
-                            1.0
-                        } else if v < 0.0 {
-                            -1.0
-                        } else {
-                            0.0
-                        }
-                    })),
-                    UnOp::Square => out.extend(values.iter().map(|&v| v * v)),
-                    UnOp::Sqrt => out.extend(values.iter().map(|&v| f64::from(v).sqrt() as f32)),
-                    UnOp::Exp => out.extend(values.iter().map(|&v| f64::from(v).exp() as f32)),
-                    UnOp::Log => out.extend(values.iter().map(|&v| f64::from(v).ln() as f32)),
-                    UnOp::Sin => out.extend(values.iter().map(|&v| f64::from(v).sin() as f32)),
-                    UnOp::Cos => out.extend(values.iter().map(|&v| f64::from(v).cos() as f32)),
-                    UnOp::Tan => out.extend(values.iter().map(|&v| f64::from(v).tan() as f32)),
-                    UnOp::Floor => out.extend(values.iter().map(|&v| v.floor())),
-                    UnOp::Ceil => out.extend(values.iter().map(|&v| v.ceil())),
-                    UnOp::Reciprocal => out.extend(values.iter().map(|&v| (1.0 / f64::from(v)) as f32)),
-                    UnOp::Conjugate => out.extend_from_slice(values),
-                    other => {
-                        return Err(NdArrayValueError::UnsupportedOperation {
-                            operation: other.name(),
-                            dtype,
-                        });
-                    }
-                }
-                NdArrayStorage::F32(out)
-            }
-            other => unreachable!("expected float storage, found {}", other.dtype()),
-        };
-        Self::from_parts(self.shape.clone(), storage)
+        if !matches!(
+            operation,
+            UnOp::Negative
+                | UnOp::Abs
+                | UnOp::Sign
+                | UnOp::Square
+                | UnOp::Sqrt
+                | UnOp::Exp
+                | UnOp::Log
+                | UnOp::Sin
+                | UnOp::Cos
+                | UnOp::Tan
+                | UnOp::Floor
+                | UnOp::Ceil
+                | UnOp::Reciprocal
+                | UnOp::Conjugate
+        ) {
+            return Err(NdArrayValueError::UnsupportedOperation {
+                operation: operation.name(),
+                dtype,
+            });
+        }
+        let array = self.as_ndarray();
+        let out = array.mapv(|value| {
+            let v = num_to_f64(value);
+            let result = match operation {
+                UnOp::Negative => -v,
+                UnOp::Abs => v.abs(),
+                UnOp::Sign => numpy_float_sign(v),
+                UnOp::Square => v * v,
+                UnOp::Sqrt => v.sqrt(),
+                UnOp::Exp => v.exp(),
+                UnOp::Log => v.ln(),
+                UnOp::Sin => v.sin(),
+                UnOp::Cos => v.cos(),
+                UnOp::Tan => v.tan(),
+                UnOp::Floor => v.floor(),
+                UnOp::Ceil => v.ceil(),
+                UnOp::Reciprocal => 1.0 / v,
+                UnOp::Conjugate => v,
+                _ => unreachable!("unsupported float unary operation"),
+            };
+            Num::F(result)
+        });
+        Ok(Self::from_ndarray(out, dtype))
     }
 
     fn unary_complex(&self, operation: UnOp) -> Result<Self, NdArrayValueError> {
         let dtype = self.dtype();
-        let values = complex_values(&self.storage);
+        let real_dtype = if dtype == DType::Complex64 {
+            DType::Float32
+        } else {
+            DType::Float64
+        };
         if operation == UnOp::Abs {
-            let magnitudes: Vec<f64> = values.iter().map(|value| value.norm()).collect();
-            let storage = if dtype == DType::Complex64 {
-                NdArrayStorage::F32(magnitudes.into_iter().map(|value| value as f32).collect())
-            } else {
-                NdArrayStorage::F64(magnitudes)
-            };
-            return Self::from_parts(self.shape.clone(), storage);
+            let out = self.as_ndarray().mapv(|value| {
+                let Num::C(re, im) = value else {
+                    unreachable!("complex storage contains non-complex Num")
+                };
+                Num::F((re * re + im * im).sqrt())
+            });
+            return Ok(Self::from_ndarray(out, real_dtype));
         }
-        let mut out = Vec::with_capacity(values.len());
-        for value in values {
-            out.push(match operation {
+        if !matches!(
+            operation,
+            UnOp::Negative
+                | UnOp::Conjugate
+                | UnOp::Sign
+                | UnOp::Square
+                | UnOp::Sqrt
+                | UnOp::Exp
+                | UnOp::Log
+                | UnOp::Reciprocal
+        ) {
+            return Err(NdArrayValueError::UnsupportedOperation {
+                operation: operation.name(),
+                dtype,
+            });
+        }
+        let out = self.as_ndarray().mapv(|value| {
+            let Num::C(re, im) = value else {
+                unreachable!("complex storage contains non-complex Num")
+            };
+            let value = Complex64::new(re, im);
+            let result = match operation {
                 UnOp::Negative => -value,
                 UnOp::Conjugate => value.conj(),
                 UnOp::Sign => {
@@ -2461,24 +2463,11 @@ impl NdArrayValue {
                 UnOp::Exp => value.exp(),
                 UnOp::Log => value.ln(),
                 UnOp::Reciprocal => Complex64::new(1.0, 0.0) / value,
-                other => {
-                    return Err(NdArrayValueError::UnsupportedOperation {
-                        operation: other.name(),
-                        dtype,
-                    });
-                }
-            });
-        }
-        let storage = if dtype == DType::Complex64 {
-            NdArrayStorage::C64(
-                out.into_iter()
-                    .map(|value| Complex32::new(value.re as f32, value.im as f32))
-                    .collect(),
-            )
-        } else {
-            NdArrayStorage::C128(out)
-        };
-        Self::from_parts(self.shape.clone(), storage)
+                _ => unreachable!("unsupported complex unary operation"),
+            };
+            Num::C(result.re, result.im)
+        });
+        Ok(Self::from_ndarray(out, dtype))
     }
 }
 
