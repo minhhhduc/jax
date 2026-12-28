@@ -250,12 +250,26 @@ pub(super) fn lower(
                 return Err(value_error("exp2 expects 1 operand"));
             }
             let (arg, aty) = resolve_atom(&invars[0], env, body, next_ssa)?;
-            let constant = format!("%v{}", *next_ssa);
-            *next_ssa += 1;
+            let (shape, elem_ty) = parse_tensor_type(&aty)?;
+            let constant = if elem_ty.starts_with("complex") {
+                let scalar =
+                    super::elementwise::emit_complex_scalar(body, next_ssa, &elem_ty, "0.6931471805599453", "0.0");
+                let scalar_ty = format!("tensor<{elem_ty}>");
+                let (broadcast, _) =
+                    emit_broadcast_if_needed(scalar, &scalar_ty, &shape, body, next_ssa)?;
+                broadcast
+            } else {
+                let name = format!("%v{}", *next_ssa);
+                *next_ssa += 1;
+                body.push(format!(
+                    "    {name} = stablehlo.constant dense<0.6931471805599453> : {aty}"
+                ));
+                name
+            };
             let scaled = format!("%v{}", *next_ssa);
             *next_ssa += 1;
             format!(
-                "    {constant} = stablehlo.constant dense<0.6931471805599453> : {aty}\n    {scaled} = stablehlo.multiply {arg}, {constant} : {aty}\n    {out_name} = stablehlo.exponential {scaled} : {out_ty}"
+                "    {scaled} = stablehlo.multiply {arg}, {constant} : {aty}\n    {out_name} = stablehlo.exponential {scaled} : {out_ty}"
             )
         }
         "log2" => {
@@ -263,12 +277,26 @@ pub(super) fn lower(
                 return Err(value_error("log2 expects 1 operand"));
             }
             let (arg, aty) = resolve_atom(&invars[0], env, body, next_ssa)?;
-            let constant = format!("%v{}", *next_ssa);
-            *next_ssa += 1;
+            let (shape, elem_ty) = parse_tensor_type(&aty)?;
+            let constant = if elem_ty.starts_with("complex") {
+                let scalar =
+                    super::elementwise::emit_complex_scalar(body, next_ssa, &elem_ty, "0.6931471805599453", "0.0");
+                let scalar_ty = format!("tensor<{elem_ty}>");
+                let (broadcast, _) =
+                    emit_broadcast_if_needed(scalar, &scalar_ty, &shape, body, next_ssa)?;
+                broadcast
+            } else {
+                let name = format!("%v{}", *next_ssa);
+                *next_ssa += 1;
+                body.push(format!(
+                    "    {name} = stablehlo.constant dense<0.6931471805599453> : {aty}"
+                ));
+                name
+            };
             let logged = format!("%v{}", *next_ssa);
             *next_ssa += 1;
             format!(
-                "    {constant} = stablehlo.constant dense<0.6931471805599453> : {aty}\n    {logged} = stablehlo.log {arg} : {aty}\n    {out_name} = stablehlo.divide {logged}, {constant} : {out_ty}"
+                "    {logged} = stablehlo.log {arg} : {aty}\n    {out_name} = stablehlo.divide {logged}, {constant} : {out_ty}"
             )
         }
         "name" => {

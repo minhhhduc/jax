@@ -779,22 +779,24 @@ fn dtype_eps(dtype: DType) -> f64 {
     }
 }
 
-/// `jnp.linalg.eig` requires the native LAPACK eig primitive; no host fallback.
+/// `jnp.linalg.eig` over the native LAPACK `geev` primitive.
 pub fn eig(a: &CoreIrValue) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
-    let _ = a;
-    Err(CoreIrError::Source(SourceError::new(
-        SourceErrorClass::NotImplementedError,
-        "jnp.linalg.eig requires the native lax.linalg.eig CPU lowering; host fallback is removed",
-    )))
+    let promoted = promote_inexact(a)?;
+    let outputs = crate::_src::lax::linalg::eig(&promoted, false, true)?;
+    if outputs.len() != 2 {
+        return Err(value_error("eig returned an unexpected number of results"));
+    }
+    Ok((outputs[0].clone(), outputs[1].clone()))
 }
 
-/// `jnp.linalg.eigvals` requires the native LAPACK eig primitive; no host fallback.
+/// `jnp.linalg.eigvals` over the native LAPACK `geev` primitive.
 pub fn eigvals(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let _ = a;
-    Err(CoreIrError::Source(SourceError::new(
-        SourceErrorClass::NotImplementedError,
-        "jnp.linalg.eigvals requires the native lax.linalg.eig CPU lowering; host fallback is removed",
-    )))
+    let promoted = promote_inexact(a)?;
+    let outputs = crate::_src::lax::linalg::eig(&promoted, false, false)?;
+    outputs
+        .into_iter()
+        .next()
+        .ok_or_else(|| value_error("eig returned no eigenvalues"))
 }
 
 /// `jnp.linalg.pinv`: Moore-Penrose pseudoinverse via `faer` thin SVD.

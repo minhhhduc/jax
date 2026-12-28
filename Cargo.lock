@@ -634,6 +634,7 @@ version = "0.1.4"
 dependencies = [
  "indexmap",
  "num-bigint 0.5.1",
+ "num-complex 0.4.6",
  "unicode-general-category",
 ]
 

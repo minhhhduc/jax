@@ -270,6 +270,54 @@ fn solve_triangular_core(
     let pa = crate::_src::numpy::linalg::promote_inexact(a)?;
     let pb = crate::_src::numpy::linalg::promote_inexact(b)?;
     let (pa, pb) = crate::_src::numpy::lax_numpy::promote_binary_args(&pa, &pb)?;
+    let a_shape = crate::_src::numpy::lax_numpy::host_shape(&pa)?;
+    let b_shape = crate::_src::numpy::lax_numpy::host_shape(&pb)?;
+    if a_shape.len() < 2 {
+        return Err(value_error("Input a must be at least 2-dimensional"));
+    }
+    let n = a_shape[a_shape.len() - 1];
+    let a_batch = &a_shape[..a_shape.len() - 2];
+    let vector_rhs = b_shape.last() == Some(&n)
+        && (b_shape.len() == 1
+            || (b_shape.len() == a_shape.len() - 1 && &b_shape[..b_shape.len() - 1] == a_batch));
+    if vector_rhs {
+        let mut matrix_shape = b_shape.clone();
+        matrix_shape.push(1);
+        let mut b_matrix = crate::_src::numpy::lax_numpy::reshape(
+            &pb,
+            &matrix_shape.iter().map(|&d| d as isize).collect::<Vec<_>>(),
+        )?;
+        if b_shape.len() == 1 && !a_batch.is_empty() {
+            let mut target = a_batch.to_vec();
+            target.push(n);
+            target.push(1);
+            b_matrix = crate::_src::lax::lax::broadcast_in_dim(
+                &b_matrix,
+                &target,
+                &[a_batch.len(), a_batch.len() + 1],
+            )?;
+        }
+        let solution = crate::_src::lax::linalg::triangular_solve_full(
+            &pa,
+            &b_matrix,
+            true,
+            lower,
+            transposed,
+            false,
+            unit_diagonal,
+        )?;
+        let out_shape: Vec<isize> = if b_shape.len() == 1 {
+            a_batch
+                .iter()
+                .copied()
+                .chain(std::iter::once(n))
+                .map(|d| d as isize)
+                .collect()
+        } else {
+            b_shape.iter().map(|&d| d as isize).collect()
+        };
+        return crate::_src::numpy::lax_numpy::reshape(&solution, &out_shape);
+    }
     crate::_src::lax::linalg::triangular_solve_full(
         &pa,
         &pb,
@@ -530,6 +578,116 @@ fn identity_batched(
 }
 
 /// Python `jax/_src/scipy/linalg.py::expm` composed of primitives.
+fn pade_uv(a: &CoreIrValue, order: usize) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
+    let shape = crate::_src::numpy::lax_numpy::host_shape(a)?;
+    let n = shape[shape.len() - 1];
+    let batch_shape = &shape[..shape.len() - 2];
+    let dtype = crate::_src::numpy::lax_numpy::value_dtype(a)?;
+    let identity = identity_batched(n, batch_shape, dtype)?;
+    let matmul = |x: &CoreIrValue, y: &CoreIrValue| -> Result<CoreIrValue, CoreIrError> {
+        crate::_src::numpy::tensor_contractions::matmul_precise(x, y)
+    };
+    let mul_scalar = |x: &CoreIrValue, c: f64| -> Result<CoreIrValue, CoreIrError> {
+        crate::_src::numpy::lax_numpy::binary(
+            crate::_src::lax::lax::mul_p(),
+            x,
+            &scalar_core(c, dtype),
+        )
+    };
+    let addm = |x: &CoreIrValue, y: &CoreIrValue| -> Result<CoreIrValue, CoreIrError> {
+        crate::_src::numpy::ufuncs::add(x, y)
+    };
+    let linear = |terms: &[(f64, &CoreIrValue)]| -> Result<CoreIrValue, CoreIrError> {
+        let mut iter = terms.iter();
+        let first = iter.next().expect("terms non-empty");
+        let mut acc = mul_scalar(first.1, first.0)?;
+        for (coeff, matrix) in iter {
+            let term = mul_scalar(matrix, *coeff)?;
+            acc = addm(&acc, &term)?;
+        }
+        Ok(acc)
+    };
+    let a2 = matmul(a, a)?;
+    if order == 3 {
+        let u = matmul(a, &linear(&[(1.0, &a2), (60.0, &identity)])?)?;
+        let v = linear(&[(12.0, &a2), (120.0, &identity)])?;
+        return Ok((u, v));
+    }
+    let a4 = matmul(&a2, &a2)?;
+    if order == 5 {
+        let u = matmul(
+            a,
+            &linear(&[(1.0, &a4), (420.0, &a2), (15120.0, &identity)])?,
+        )?;
+        let v = linear(&[(30.0, &a4), (3360.0, &a2), (30240.0, &identity)])?;
+        return Ok((u, v));
+    }
+    let a6 = matmul(&a4, &a2)?;
+    if order == 7 {
+        let u = matmul(
+            a,
+            &linear(&[
+                (1.0, &a6),
+                (1512.0, &a4),
+                (277200.0, &a2),
+                (8648640.0, &identity),
+            ])?,
+        )?;
+        let v = linear(&[
+            (56.0, &a6),
+            (25200.0, &a4),
+            (1995840.0, &a2),
+            (17297280.0, &identity),
+        ])?;
+        return Ok((u, v));
+    }
+    let a8 = matmul(&a6, &a2)?;
+    if order == 9 {
+        let u = matmul(
+            a,
+            &linear(&[
+                (1.0, &a8),
+                (3960.0, &a6),
+                (2162160.0, &a4),
+                (302702400.0, &a2),
+                (8821612800.0, &identity),
+            ])?,
+        )?;
+        let v = linear(&[
+            (90.0, &a8),
+            (110880.0, &a6),
+            (30270240.0, &a4),
+            (2075673600.0, &a2),
+            (17643225600.0, &identity),
+        ])?;
+        return Ok((u, v));
+    }
+    let inner_u = linear(&[(1.0, &a6), (16380.0, &a4), (40840800.0, &a2)])?;
+    let u = matmul(
+        a,
+        &addm(
+            &matmul(&a6, &inner_u)?,
+            &linear(&[
+                (33522128640.0, &a6),
+                (10559470521600.0, &a4),
+                (1187353796428800.0, &a2),
+                (32382376266240000.0, &identity),
+            ])?,
+        )?,
+    )?;
+    let inner_v = linear(&[(182.0, &a6), (960960.0, &a4), (1323241920.0, &a2)])?;
+    let v = addm(
+        &matmul(&a6, &inner_v)?,
+        &linear(&[
+            (670442572800.0, &a6),
+            (129060195264000.0, &a4),
+            (7771770303897600.0, &a2),
+            (64764752532480000.0, &identity),
+        ])?,
+    )?;
+    Ok((u, v))
+}
+
 pub(crate) fn expm_primitives(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let shape = crate::_src::numpy::lax_numpy::host_shape(a)?;
     if shape.len() < 2 || shape[shape.len() - 2] != shape[shape.len() - 1] {
@@ -557,7 +715,6 @@ pub(crate) fn expm_primitives(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrErro
     if n == 0 || batch_shape.iter().any(|&d| d == 0) {
         return crate::_src::numpy::array_creation::zeros(&shape, dtype);
     }
-    let identity = identity_batched(n, batch_shape, dtype)?;
     let abs_a = crate::_src::numpy::ufuncs::absolute(&promoted)?;
     let col_sums =
         crate::_src::numpy::reductions::sum(&abs_a, Some(&[-2]), false)?;
@@ -589,110 +746,7 @@ pub(crate) fn expm_primitives(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrErro
         &scale,
     )?;
 
-    let matmul = |x: &CoreIrValue, y: &CoreIrValue| -> Result<CoreIrValue, CoreIrError> {
-        crate::_src::numpy::tensor_contractions::matmul(x, y)
-    };
-    let mul_scalar = |x: &CoreIrValue, c: f64| -> Result<CoreIrValue, CoreIrError> {
-        crate::_src::numpy::lax_numpy::binary(
-            crate::_src::lax::lax::mul_p(),
-            x,
-            &scalar_core(c, dtype),
-        )
-    };
-    let addm = |x: &CoreIrValue, y: &CoreIrValue| -> Result<CoreIrValue, CoreIrError> {
-        crate::_src::numpy::ufuncs::add(x, y)
-    };
-    let linear = |terms: &[(f64, &CoreIrValue)]| -> Result<CoreIrValue, CoreIrError> {
-        let mut iter = terms.iter();
-        let first = iter.next().expect("terms non-empty");
-        let mut acc = mul_scalar(first.1, first.0)?;
-        for (coeff, matrix) in iter {
-            let term = mul_scalar(matrix, *coeff)?;
-            acc = addm(&acc, &term)?;
-        }
-        Ok(acc)
-    };
-
-    let a2 = matmul(&a_scaled, &a_scaled)?;
-    let a4 = matmul(&a2, &a2)?;
-    let a6 = matmul(&a4, &a2)?;
-    let a8 = matmul(&a6, &a2)?;
-
-    let u3 = matmul(
-        &a_scaled,
-        &linear(&[(1.0, &a2), (60.0, &identity)])?,
-    )?;
-    let v3 = linear(&[(12.0, &a2), (120.0, &identity)])?;
-    let u5 = matmul(
-        &a_scaled,
-        &linear(&[(1.0, &a4), (420.0, &a2), (15120.0, &identity)])?,
-    )?;
-    let v5 = linear(&[(30.0, &a4), (3360.0, &a2), (30240.0, &identity)])?;
-    let u7 = matmul(
-        &a_scaled,
-        &linear(&[
-            (1.0, &a6),
-            (1512.0, &a4),
-            (277200.0, &a2),
-            (8648640.0, &identity),
-        ])?,
-    )?;
-    let v7 = linear(&[
-        (56.0, &a6),
-        (25200.0, &a4),
-        (1995840.0, &a2),
-        (17297280.0, &identity),
-    ])?;
-    let u9 = matmul(
-        &a_scaled,
-        &linear(&[
-            (1.0, &a8),
-            (3960.0, &a6),
-            (2162160.0, &a4),
-            (302702400.0, &a2),
-            (8821612800.0, &identity),
-        ])?,
-    )?;
-    let v9 = linear(&[
-        (90.0, &a8),
-        (110880.0, &a6),
-        (30270240.0, &a4),
-        (2075673600.0, &a2),
-        (17643225600.0, &identity),
-    ])?;
-    let inner13_u = linear(&[(1.0, &a6), (16380.0, &a4), (40840800.0, &a2)])?;
-    let u13 = matmul(
-        &a_scaled,
-        &addm(
-            &matmul(&a6, &inner13_u)?,
-            &linear(&[
-                (33522128640.0, &a6),
-                (10559470521600.0, &a4),
-                (1187353796428800.0, &a2),
-                (32382376266240000.0, &identity),
-            ])?,
-        )?,
-    )?;
-    let inner13_v = linear(&[(182.0, &a6), (960960.0, &a4), (1323241920.0, &a2)])?;
-    let v13 = addm(
-        &matmul(&a6, &inner13_v)?,
-        &linear(&[
-            (670442572800.0, &a6),
-            (129060195264000.0, &a4),
-            (7771770303897600.0, &a2),
-            (64764752532480000.0, &identity),
-        ])?,
-    )?;
-
-    let bcast_pred = |pred: &CoreIrValue| -> Result<CoreIrValue, CoreIrError> {
-        if batch_shape.is_empty() {
-            Ok(pred.clone())
-        } else {
-            let dims: Vec<usize> = (0..batch_shape.len()).collect();
-            crate::_src::lax::lax::broadcast_in_dim(pred, &shape, &dims)
-        }
-    };
-    let thresholds: &[f64] = if is_f64 {
+    let conds: &[f64] = if real_dt == DType::Float64 {
         &[
             1.495585217958292e-2,
             2.539398330063230e-1,
@@ -702,25 +756,59 @@ pub(crate) fn expm_primitives(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrErro
     } else {
         &[4.258730016922831e-1, 1.880152677804762]
     };
-    let pair_list: Vec<(&CoreIrValue, &CoreIrValue)> = if is_f64 {
-        vec![(&u3, &v3), (&u5, &v5), (&u7, &v7), (&u9, &v9)]
+    let branch_orders: &[usize] = if real_dt == DType::Float64 {
+        &[3, 5, 7, 9, 13]
     } else {
-        vec![(&u3, &v3), (&u5, &v5)]
+        &[3, 5, 7]
     };
-    let mut u = if is_f64 { u13 } else { u7.clone() };
-    let mut v = if is_f64 { v13 } else { v7.clone() };
-    for index in (0..thresholds.len()).rev() {
-        let lt = crate::_src::numpy::ufuncs::less(
+    let mut branch_index = scalar_core(0.0, DType::Int32);
+    for cond in conds {
+        let ge = crate::_src::numpy::ufuncs::greater_equal(
             &a_l1,
-            &scalar_core(thresholds[index], real_dt),
+            &scalar_core(*cond, real_dt),
         )?;
-        let lt_b = bcast_pred(&lt)?;
-        let (iu, iv) = pair_list[index];
-        u = crate::_src::numpy::lax_numpy::where_(&lt_b, iu, &u)?;
-        v = crate::_src::numpy::lax_numpy::where_(&lt_b, iv, &v)?;
+        let ge_i = crate::_src::numpy::lax_numpy::astype(&ge, DType::Int32)?;
+        branch_index = crate::_src::numpy::ufuncs::add(&branch_index, &ge_i)?;
     }
-    let p = addm(&u, &v)?;
-    let q = crate::_src::numpy::ufuncs::subtract(&v, &u)?;
+    let branch_aval = crate::_src::core::ShapedArray::new(
+        shape
+            .iter()
+            .map(|&dim| num_bigint::BigInt::from(dim))
+            .collect(),
+        dtype,
+        false,
+    );
+    let mut branches = Vec::with_capacity(branch_orders.len());
+    for &order in branch_orders {
+        branches.push(crate::_src::api::make_jaxpr(
+            |args| {
+                let (u, v) = pade_uv(&args[0], order)?;
+                Ok(vec![u, v])
+            },
+            std::slice::from_ref(&branch_aval),
+        )?);
+    }
+    let selected =
+        crate::_src::lax::lax::cond_on(&branch_index, std::slice::from_ref(&a_scaled), &branches)?;
+    let (u_sw, v_sw) = (selected[0].clone(), selected[1].clone());
+
+    let matmul = |x: &CoreIrValue, y: &CoreIrValue| -> Result<CoreIrValue, CoreIrError> {
+        crate::_src::numpy::tensor_contractions::matmul_precise(x, y)
+    };
+    let addm = |x: &CoreIrValue, y: &CoreIrValue| -> Result<CoreIrValue, CoreIrError> {
+        crate::_src::numpy::ufuncs::add(x, y)
+    };
+
+    let bcast_pred = |pred: &CoreIrValue| -> Result<CoreIrValue, CoreIrError> {
+        if batch_shape.is_empty() {
+            Ok(pred.clone())
+        } else {
+            let dims: Vec<usize> = (0..batch_shape.len()).collect();
+            crate::_src::lax::lax::broadcast_in_dim(pred, &shape, &dims)
+        }
+    };
+    let p = addm(&u_sw, &v_sw)?;
+    let q = crate::_src::numpy::ufuncs::subtract(&v_sw, &u_sw)?;
     let mut r = crate::_src::lax::linalg::solve_matrix(&q, &p, false)?;
     for i in 0..16 {
         let squared = matmul(&r, &r)?;

@@ -15,6 +15,15 @@ fn bind_dot_general(
     rhs: &CoreIrValue,
     dims: &DotDimensionNumbers,
 ) -> Result<CoreIrValue, CoreIrError> {
+    bind_dot_general_precise(lhs, rhs, dims, None)
+}
+
+fn bind_dot_general_precise(
+    lhs: &CoreIrValue,
+    rhs: &CoreIrValue,
+    dims: &DotDimensionNumbers,
+    precision: Option<&str>,
+) -> Result<CoreIrValue, CoreIrError> {
     let pair = |a: &[usize], b: &[usize]| -> CoreIrValue {
         Arc::new(RustTreeTuple(vec![int_tuple(a), int_tuple(b)])) as CoreIrValue
     };
@@ -22,10 +31,14 @@ fn bind_dot_general(
         pair(&dims.0.0, &dims.0.1),
         pair(&dims.1.0, &dims.1.1),
     ])) as CoreIrValue;
+    let mut entries = vec![parameter("dimension_numbers", dim_nums)];
+    if let Some(precision) = precision {
+        entries.push(parameter("precision", Arc::new(precision.to_owned()) as CoreIrValue));
+    }
     apply(
         lax::dot_general_p(),
         &[lhs.clone(), rhs.clone()],
-        params(vec![parameter("dimension_numbers", dim_nums)]),
+        params(entries),
     )
 }
 
@@ -131,6 +144,21 @@ pub fn dot(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError>
 }
 
 pub fn matmul(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    matmul_with_precision(x, y, None)
+}
+
+pub(crate) fn matmul_precise(
+    x: &CoreIrValue,
+    y: &CoreIrValue,
+) -> Result<CoreIrValue, CoreIrError> {
+    matmul_with_precision(x, y, Some("HIGHEST"))
+}
+
+fn matmul_with_precision(
+    x: &CoreIrValue,
+    y: &CoreIrValue,
+    precision: Option<&str>,
+) -> Result<CoreIrValue, CoreIrError> {
     let x_shape = host_shape(x)?;
     let y_shape = host_shape(y)?;
     validate_matmul_shapes(&x_shape, &y_shape)?;
@@ -201,13 +229,14 @@ pub fn matmul(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrErr
     };
     let b_rank = batch_shape.len();
     let batch_dims: Vec<usize> = (0..b_rank).collect();
-    let out = bind_dot_general(
+    let out = bind_dot_general_precise(
         &x_b,
         &y_b,
         &(
             (vec![b_rank + 1], vec![b_rank]),
             (batch_dims.clone(), batch_dims),
         ),
+        precision,
     )?;
     if x_is_1d || y_is_1d {
         let s: Vec<isize> = final_shape.iter().map(|&d| d as isize).collect();

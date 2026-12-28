@@ -187,15 +187,48 @@ binary_op!(
     minimum => min_p,
     equal => eq_p,
     not_equal => ne_p,
-    less => lt_p,
-    less_equal => le_p,
-    greater => gt_p,
-    greater_equal => ge_p,
     bitwise_and => and_p,
     bitwise_or => or_p,
     bitwise_xor => xor_p,
     left_shift => shift_left_p,
     right_shift => shift_right_arithmetic_p,
+);
+
+fn complex_ordering(
+    x: &CoreIrValue,
+    y: &CoreIrValue,
+    real_op: &'static crate::_src::core::PrimitiveRef,
+    imag_op: &'static crate::_src::core::PrimitiveRef,
+) -> Result<CoreIrValue, CoreIrError> {
+    let xr = real(x)?;
+    let yr = real(y)?;
+    let xi = imag(x)?;
+    let yi = imag(y)?;
+    let real_eq = binary(lax::eq_p(), &xr, &yr)?;
+    let imag_cmp = binary(imag_op, &xi, &yi)?;
+    let real_cmp = binary(real_op, &xr, &yr)?;
+    super::lax_numpy::where_(&real_eq, &imag_cmp, &real_cmp)
+}
+
+macro_rules! comparison_op {
+    ($($name:ident, $prim:ident, $real:ident, $imag:ident),* $(,)?) => {
+        $(
+            pub fn $name(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+                if is_complex_dtype(value_dtype(x)?) || is_complex_dtype(value_dtype(y)?) {
+                    complex_ordering(x, y, lax::$real(), lax::$imag())
+                } else {
+                    binary(lax::$prim(), x, y)
+                }
+            }
+        )*
+    };
+}
+
+comparison_op!(
+    less, lt_p, lt_p, lt_p,
+    less_equal, le_p, le_p, le_p,
+    greater, gt_p, gt_p, gt_p,
+    greater_equal, ge_p, ge_p, ge_p,
 );
 
 pub fn power(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
