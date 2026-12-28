@@ -355,10 +355,11 @@ fn bind_collective(
         entries.push(("axis_index_groups".to_owned(), groups));
     }
     let params: JaxprParams = Arc::new(std::sync::RwLock::new(entries.into_iter().collect()));
-    super::eval::eval_primitive_host(primitive, std::slice::from_ref(operand), params)?
-        .into_iter()
-        .next()
-        .ok_or_else(|| value_error("collective produced no result"))
+    Ok(crate::_src::numpy::lax_numpy::apply(
+        primitive,
+        std::slice::from_ref(operand),
+        params,
+    )?)
 }
 
 fn positional_axes(axes: &[AxisName]) -> Vec<usize> {

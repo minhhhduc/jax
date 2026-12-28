@@ -560,10 +560,11 @@ fn apply_window_primitive(
         &base_dilation,
         &window_dilation,
     );
-    super::eval::eval_primitive_host(primitive, &[operand.clone()], params)?
-        .into_iter()
-        .next()
-        .ok_or_else(|| value_error("reduce_window produced no result"))
+    Ok(crate::_src::numpy::lax_numpy::apply(
+        primitive,
+        &[operand.clone()],
+        params,
+    )?)
 }
 
 /// Source `_reduce_window_sum`.
@@ -787,7 +788,7 @@ pub fn reduce_window(
     let mut args = Vec::with_capacity(operands.len() + init_values.len());
     args.extend(operands.iter().cloned());
     args.extend(init_values.iter().cloned());
-    super::eval::eval_primitive_host(lax::reduce_window_p(), &args, params)
+    crate::_src::numpy::lax_numpy::apply_multi(lax::reduce_window_p(), &args, params)
 }
 
 /// Source `_reduce_window_batch_rule`: insert the mapped batch axis as a

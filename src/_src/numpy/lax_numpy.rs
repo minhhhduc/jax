@@ -10,7 +10,7 @@ use crate::_src::core::{
 use crate::_src::dtypes::DType;
 use crate::_src::ndarray_host::{NdArrayValue, NdArrayScalar};
 use crate::_src::interpreters::partial_eval::DynamicJaxprTracer;
-use crate::_src::lax::eval::{aval_shape, eval_primitive_host};
+use crate::_src::lax::eval::{aval_shape, trace_primitive};
 use crate::_src::lax::lax;
 use crate::_src::tree_util::{RustTreeTuple, RustTreeValue};
 use num_bigint::BigInt;
@@ -52,18 +52,13 @@ pub(crate) fn apply(
 ) -> Result<CoreIrValue, CoreIrError> {
     // Python parity: a primitive called with concrete operands compiles and runs through
     // XLA (`apply_primitive` -> `jit(prim.bind)`), not a host kernel.
-    if let Some(result) = crate::_src::api::primitive_values(primitive, args, &parameters) {
-        let mut out = result?;
-        if out.len() != 1 {
-            return Err(shape_error(format!(
-                "{} returned {} results but one was expected",
-                primitive.name().map_err(CoreIrError::Source)?,
-                out.len()
-            )));
-        }
-        return Ok(out.pop().expect("one result"));
-    }
-    let mut out = eval_primitive_host(primitive, args, parameters)?;
+    let mut out = if let Some(staged) = trace_primitive(primitive, args, parameters.clone())? {
+        staged
+    } else if let Some(result) = crate::_src::api::primitive_values(primitive, args, &parameters) {
+        result?
+    } else {
+        return Err(no_dispatch_error(primitive));
+    };
     if out.len() != 1 {
         return Err(shape_error(format!(
             "{} returned {} results but one was expected",
@@ -80,10 +75,25 @@ pub(crate) fn apply_multi(
     args: &[CoreIrValue],
     parameters: JaxprParams,
 ) -> Result<Vec<CoreIrValue>, CoreIrError> {
+    if let Some(staged) = trace_primitive(primitive, args, parameters.clone())? {
+        return Ok(staged);
+    }
     if let Some(result) = crate::_src::api::primitive_values(primitive, args, &parameters) {
         return result;
     }
-    eval_primitive_host(primitive, args, parameters)
+    Err(no_dispatch_error(primitive))
+}
+
+fn no_dispatch_error(primitive: &PrimitiveRef) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(
+        SourceErrorClass::RuntimeError,
+        format!(
+            "primitive {} requires a StableHLO/PJRT backend; set PJRT_CPU_PLUGIN_PATH or use a device array",
+            primitive
+                .name()
+                .unwrap_or_else(|_| "<unknown>".to_owned())
+        ),
+    ))
 }
 
 pub(crate) fn unary(primitive: &PrimitiveRef, x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {

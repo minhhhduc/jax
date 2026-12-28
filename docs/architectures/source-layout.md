@@ -68,6 +68,7 @@ Current R-26 helper submodules:
   facade. `src/_src/interpreters/mlir/lapack.rs` owns the CPU LAPACK custom-call
   lowering, while `array_ops.rs`, `elementwise.rs`, and `indexing.rs` own the
   corresponding `emit_eqn` arm groups.
+* `src/_src/api.rs` remains the upstream-shaped API facade; `src/_src/api/jit.rs`, `transforms.rs`, `ad_rules.rs`, and `batch_rules.rs` are R-26 implementation submodules.
 * `src/_src/lax/mod.rs` and `src/_src/lax/control_flow/mod.rs` mirror the
   upstream package `__init__.py` re-exports; `src/lax/mod.rs` mirrors
   `jax/lax/__init__.py` and re-exports the translated `_src::lax` modules.

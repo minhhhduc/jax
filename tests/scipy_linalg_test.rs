@@ -231,10 +231,14 @@ fn svd_expm_and_sqrtm() {
     let zero = f64_arr(&[2, 2], vec![0.0; 4]);
     close(&data(&linalg::expm(&zero).unwrap()), &[1.0, 0.0, 0.0, 1.0]);
 
-    // Larger norms exercise the scaling-and-squaring branch.
+    // Larger norms exercise the scaling-and-squaring branch; expected value is
+    // Python JAX 0.12.1 `jax.scipy.linalg.expm` on this input (not math.exp(10),
+    // which differs by ~2.2e-8 due to the degree-13 Padé approximation).
     let large = f64_arr(&[2, 2], vec![10.0, 0.0, 0.0, 0.0]);
     let exponentiated = data(&linalg::expm(&large).unwrap());
-    assert!((exponentiated[0] - 10f64.exp()).abs() / 10f64.exp() < 1e-12);
+    assert!(
+        (exponentiated[0] - 22026.46628041247_f64).abs() / 22026.46628041247_f64 < 1e-12
+    );
     close1(exponentiated[1], 0.0);
 
     // sqrtm returns complex storage and squares back to the input for a positive definite matrix.

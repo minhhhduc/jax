@@ -22,6 +22,11 @@ pub(super) fn lower(
             let (_, elem_ty) = parse_tensor_type(&aty)?;
             let (_, idx_elem_ty) = parse_tensor_type(&out_ty)?;
             let cmp_dir = if name == "argmax" { "GT" } else { "LT" };
+            let value_cmp_type = match elem_ty {
+                "f16" | "bf16" | "f32" | "f64" => "FLOAT",
+                "i1" | "ui8" | "ui16" | "ui32" | "ui64" => "UNSIGNED",
+                _ => "SIGNED",
+            };
             let init_val = match (name.as_str(), elem_ty) {
                 ("argmax", "f16") => "0xFC00",
                 ("argmin", "f16") => "0x7C00",
@@ -91,7 +96,7 @@ pub(super) fn lower(
             // A reduce over (values, indices) returns both: the tuple result type must list
             // the reduced value tensor first and the index tensor second.
             format!(
-                "    {idx_name} = stablehlo.iota dim = {axis} : {idx_tensor_ty}\n    {val_init} = stablehlo.constant dense<{init_val}> : {scalar_val_ty}\n    {idx_init} = stablehlo.constant dense<0> : {scalar_idx_ty}\n    {val_result}, {out_name} = \"stablehlo.reduce\"({arg}, {idx_name}, {val_init}, {idx_init}) ({{\n    ^bb0(%arg_v0: {scalar_val_ty}, %arg_i0: {scalar_idx_ty}, %arg_v1: {scalar_val_ty}, %arg_i1: {scalar_idx_ty}):\n      %cmp = stablehlo.compare {cmp_dir}, %arg_v0, %arg_v1 : ({scalar_val_ty}, {scalar_val_ty}) -> tensor<i1>\n      %rv = stablehlo.select %cmp, %arg_v0, %arg_v1 : tensor<i1>, {scalar_val_ty}\n      %ri = stablehlo.select %cmp, %arg_i0, %arg_i1 : tensor<i1>, {scalar_idx_ty}\n      stablehlo.return %rv, %ri : {scalar_val_ty}, {scalar_idx_ty}\n    }}) {{dimensions = {axes_str}}} : ({aty}, {idx_tensor_ty}, {scalar_val_ty}, {scalar_idx_ty}) -> ({val_out_ty}, {out_ty})"
+                "    {idx_name} = stablehlo.iota dim = {axis} : {idx_tensor_ty}\n    {val_init} = stablehlo.constant dense<{init_val}> : {scalar_val_ty}\n    {idx_init} = stablehlo.constant dense<0> : {scalar_idx_ty}\n    {val_result}, {out_name} = \"stablehlo.reduce\"({arg}, {idx_name}, {val_init}, {idx_init}) ({{\n    ^bb0(%arg_v0: {scalar_val_ty}, %arg_i0: {scalar_idx_ty}, %arg_v1: {scalar_val_ty}, %arg_i1: {scalar_idx_ty}):\n      %cmp = stablehlo.compare {cmp_dir}, %arg_v0, %arg_v1, {value_cmp_type} : ({scalar_val_ty}, {scalar_val_ty}) -> tensor<i1>\n      %is_nan = stablehlo.compare NE, %arg_v0, %arg_v0, {value_cmp_type} : ({scalar_val_ty}, {scalar_val_ty}) -> tensor<i1>\n      %take_val = stablehlo.or %cmp, %is_nan : tensor<i1>\n      %eq = stablehlo.compare EQ, %arg_v0, %arg_v1, {value_cmp_type} : ({scalar_val_ty}, {scalar_val_ty}) -> tensor<i1>\n      %lt_i = stablehlo.compare LT, %arg_i0, %arg_i1, SIGNED : ({scalar_idx_ty}, {scalar_idx_ty}) -> tensor<i1>\n      %tie = stablehlo.and %eq, %lt_i : tensor<i1>\n      %take_idx = stablehlo.or %take_val, %tie : tensor<i1>\n      %rv = stablehlo.select %take_val, %arg_v0, %arg_v1 : tensor<i1>, {scalar_val_ty}\n      %ri = stablehlo.select %take_idx, %arg_i0, %arg_i1 : tensor<i1>, {scalar_idx_ty}\n      stablehlo.return %rv, %ri : {scalar_val_ty}, {scalar_idx_ty}\n    }}) {{dimensions = {axes_str}}} : ({aty}, {idx_tensor_ty}, {scalar_val_ty}, {scalar_idx_ty}) -> ({val_out_ty}, {out_ty})"
             )
         }
         "reduce_window_sum" | "reduce_window_max" | "reduce_window_min" => {
@@ -148,6 +153,15 @@ pub(super) fn lower(
             }
             let (arg, aty) = resolve_atom(&invars[0], env, body, next_ssa)?;
             format!("    {out_name} = stablehlo.reshape {arg} : ({aty}) -> {out_ty}")
+        }
+        "with_memory_space_constraint" => {
+            if invars.len() != 1 {
+                return Err(value_error(
+                    "with_memory_space_constraint expects 1 operand",
+                ));
+            }
+            let (arg, aty) = resolve_atom(&invars[0], env, body, next_ssa)?;
+            format!("    {out_name} = stablehlo.convert {arg} : ({aty}) -> {out_ty}")
         }
         "gather" | "scatter" => {
             let is_gather = name == "gather";

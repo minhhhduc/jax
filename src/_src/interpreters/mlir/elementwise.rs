@@ -146,6 +146,7 @@ pub(super) fn lower(
         | "floor"
         | "sign"
         | "not"
+        | "bitwise_not"
         | "cbrt"
         | "cosh"
         | "expm1"
@@ -197,6 +198,7 @@ pub(super) fn lower(
             } else {
                 let op = match name.as_str() {
                     "neg" => "negate",
+                    "bitwise_not" => "not",
                     "exp" => "exponential",
                     "sin" => "sine",
                     "cos" => "cosine",

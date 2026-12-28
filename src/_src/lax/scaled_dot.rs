@@ -445,12 +445,9 @@ pub fn scaled_dot(
         DynDType::Extended(_) => element_type,
     };
     let params = bind_params(&dimension_numbers, Some(element_type));
-    super::eval::eval_primitive_host(
+    Ok(crate::_src::numpy::lax_numpy::apply(
         scaled_dot_p(),
         &[lhs.clone(), rhs.clone(), lhs_scale, rhs_scale],
         params,
-    )?
-    .into_iter()
-    .next()
-    .ok_or_else(|| type_error("scaled_dot produced no result"))
+    )?)
 }

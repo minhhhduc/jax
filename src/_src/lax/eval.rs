@@ -1452,6 +1452,9 @@ fn find_dynamic_trace(
             }
         }
     }
+    if found.is_none() {
+        found = super::super::interpreters::partial_eval::current_active_dynamic_trace();
+    }
     Ok(found)
 }
 
@@ -1462,43 +1465,57 @@ fn find_dynamic_trace(
 /// Port-specific seam used by the `jax.numpy` and `jax.lax` layers: eager
 /// concrete operands evaluate directly on [`NdArrayValue`], while traced operands
 /// dispatch through [`dynamic_default_process_primitive`].
+/// Stage a primitive into the active dynamic trace if any operand is traced.
+/// Returns `None` for concrete operands; callers must route those through
+/// StableHLO/PJRT instead of host evaluation.
+pub fn trace_primitive(
+    primitive: &PrimitiveRef,
+    args: &[CoreIrValue],
+    params: JaxprParams,
+) -> Result<Option<Vec<CoreIrValue>>, CoreIrError> {
+    let Some(trace) = find_dynamic_trace(args)? else {
+        return Ok(None);
+    };
+    let prim = primitive
+        .as_primitive()
+        .ok_or_else(|| provider_error("dynamic tracing requires a concrete Primitive"))?;
+    let inputs = args
+        .iter()
+        .map(|arg| {
+            if let Some(tracer) = arg.downcast_ref::<DynamicJaxprTracer>() {
+                DynamicJaxprValue::Tracer(tracer.clone())
+            } else {
+                DynamicJaxprValue::Known(Arc::clone(arg))
+            }
+        })
+        .collect();
+    let out = dynamic_default_process_primitive(
+        &trace,
+        &prim,
+        inputs,
+        params,
+        None,
+        &HostPartialEvalValueProvider,
+        &HostPartialEvalRuntime,
+    )?;
+    Ok(Some(match out {
+        DynamicPrimitiveEvalOutput::Single(tracer) => {
+            vec![Arc::new(tracer) as CoreIrValue]
+        }
+        DynamicPrimitiveEvalOutput::Multiple(tracers) => tracers
+            .into_iter()
+            .map(|tracer| Arc::new(tracer) as CoreIrValue)
+            .collect(),
+    }))
+}
+
 pub fn eval_primitive_host(
     primitive: &PrimitiveRef,
     args: &[CoreIrValue],
     params: JaxprParams,
 ) -> Result<Vec<CoreIrValue>, CoreIrError> {
-    if let Some(trace) = find_dynamic_trace(args)? {
-        let prim = primitive
-            .as_primitive()
-            .ok_or_else(|| provider_error("dynamic tracing requires a concrete Primitive"))?;
-        let inputs = args
-            .iter()
-            .map(|arg| {
-                if let Some(tracer) = arg.downcast_ref::<DynamicJaxprTracer>() {
-                    DynamicJaxprValue::Tracer(tracer.clone())
-                } else {
-                    DynamicJaxprValue::Known(Arc::clone(arg))
-                }
-            })
-            .collect();
-        let out = dynamic_default_process_primitive(
-            &trace,
-            &prim,
-            inputs,
-            params,
-            None,
-            &HostPartialEvalValueProvider,
-            &HostPartialEvalRuntime,
-        )?;
-        return Ok(match out {
-            DynamicPrimitiveEvalOutput::Single(tracer) => {
-                vec![Arc::new(tracer) as CoreIrValue]
-            }
-            DynamicPrimitiveEvalOutput::Multiple(tracers) => tracers
-                .into_iter()
-                .map(|tracer| Arc::new(tracer) as CoreIrValue)
-                .collect(),
-        });
+    if let Some(out) = trace_primitive(primitive, args, params.clone())? {
+        return Ok(out);
     }
     let name = primitive.name().map_err(CoreIrError::Source)?;
     let arrays: Vec<NdArrayValue> = args.iter().map(as_array).collect::<Result<_, _>>()?;

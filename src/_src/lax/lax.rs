@@ -3260,9 +3260,7 @@ pub fn sort(
         ),
         ("num_keys", dimension_value(num_keys as isize)),
     ]);
-    // The eager host binding skips abstract evaluation, so `host_sort`
-    // re-checks the operand shapes, `num_keys` and the axis itself.
-    super::eval::eval_primitive_host(sort_p(), operands, params)
+    crate::_src::numpy::lax_numpy::apply_multi(sort_p(), operands, params)
 }
 
 /// `lax.sort_key_val`: sort `keys` and apply the same permutation to `values`.
@@ -3801,7 +3799,7 @@ pub fn cond_on(
     let mut args = Vec::with_capacity(operands.len() + 1);
     args.push(index_value);
     args.extend(operands.iter().cloned());
-    super::eval::eval_primitive_host(cond_p(), &args, params).map_err(|error| match error {
+    crate::_src::numpy::lax_numpy::apply_multi(cond_p(), &args, params).map_err(|error| match error {
         CoreIrError::Source(_) => error,
         other => CoreIrError::Source(SourceError::new(
             super::super::core::SourceErrorClass::ValueError,
@@ -3835,7 +3833,7 @@ pub fn while_loop(
             Arc::new(num_bigint::BigInt::from(body_nconsts)) as super::super::core::CoreIrValue,
         ),
     ]);
-    super::eval::eval_primitive_host(while_p(), operands, params)
+    crate::_src::numpy::lax_numpy::apply_multi(while_p(), operands, params)
 }
 
 /// Source `cond_p`.

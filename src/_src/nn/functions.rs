@@ -197,18 +197,13 @@ pub fn relu(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
     } else {
         x
     };
-    let mut out = crate::_src::lax::eval::eval_primitive_host(
+    let out = crate::_src::numpy::lax_numpy::apply(
         lax::relu_p(),
         std::slice::from_ref(x),
         crate::_src::core::JaxprParams::default(),
     )
     .map_err(source_error)?;
-    out.pop().ok_or_else(|| {
-        SourceError::new(
-            SourceErrorClass::RuntimeError,
-            "relu returned no outputs",
-        )
-    })
+    Ok(out)
 }
 
 /// Leaky ReLU: `x` if `x >= 0`, else `negative_slope * x`.

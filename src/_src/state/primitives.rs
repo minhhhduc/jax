@@ -638,14 +638,11 @@ pub fn with_memory_space_constraint(
         Arc::new(memory_space) as CoreIrValue,
     );
     let params = Arc::new(std::sync::RwLock::new(map));
-    let mut out = crate::_src::lax::eval::eval_primitive_host(
+    crate::_src::numpy::lax_numpy::apply(
         with_memory_space_constraint_p(),
         &[Arc::clone(x)],
         params,
-    )?;
-    Ok(out
-        .pop()
-        .expect("with_memory_space_constraint returns one value"))
+    )
 }
 
 /// Validate the source `pin(..., to=...)` target before native lowering.
