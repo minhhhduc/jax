@@ -1314,158 +1314,68 @@ fn binary_ints(
     operation: BinOp,
     dtype: DType,
 ) -> Result<NdArrayStorage, NdArrayValueError> {
-    if let (NdArrayStorage::I64(lv), NdArrayStorage::I64(rv)) = (left, right)
-        && dtype == DType::Int64
-    {
-        let mut out = Vec::with_capacity(lv.len());
-        for (&a, &b) in lv.iter().zip(rv.iter()) {
-            let v = match operation {
-                BinOp::Add => a.wrapping_add(b),
-                BinOp::Subtract => a.wrapping_sub(b),
-                BinOp::Multiply => a.wrapping_mul(b),
-                BinOp::Maximum => a.max(b),
-                BinOp::Minimum => a.min(b),
-                BinOp::BitwiseAnd => a & b,
-                BinOp::BitwiseOr => a | b,
-                BinOp::BitwiseXor => a ^ b,
-                // XLA: integer division by zero is all-ones, floored one further -> -2.
-                BinOp::FloorDivide => {
-                    if b == 0 {
-                        b.wrapping_sub(2)
-                    } else {
-                        let q = a.wrapping_div(b);
-                        let r = a.wrapping_rem(b);
-                        if r != 0 && ((r < 0) != (b < 0)) {
-                            q.wrapping_sub(1)
-                        } else {
-                            q
-                        }
-                    }
-                }
-                // XLA: remainder with a zero divisor is zero.
-                BinOp::Remainder => {
-                    if b == 0 {
-                        b
-                    } else {
-                        let r = a.wrapping_rem(b);
-                        if r != 0 && ((r < 0) != (b < 0)) {
-                            r.wrapping_add(b)
-                        } else {
-                            r
-                        }
-                    }
-                }
-                BinOp::Power => xla_int_power(a as i128, b as i128) as i64,
-                other => {
-                    return Err(NdArrayValueError::UnsupportedOperation {
-                        operation: other.name(),
-                        dtype,
-                    });
-                }
-            };
-            out.push(v);
-        }
-        return Ok(NdArrayStorage::I64(out));
+    if !matches!(
+        operation,
+        BinOp::Add
+            | BinOp::Subtract
+            | BinOp::Multiply
+            | BinOp::Maximum
+            | BinOp::Minimum
+            | BinOp::BitwiseAnd
+            | BinOp::BitwiseOr
+            | BinOp::BitwiseXor
+            | BinOp::FloorDivide
+            | BinOp::Remainder
+            | BinOp::Power
+    ) {
+        return Err(NdArrayValueError::UnsupportedOperation {
+            operation: operation.name(),
+            dtype,
+        });
     }
-    if let (NdArrayStorage::I32(lv), NdArrayStorage::I32(rv)) = (left, right)
-        && dtype == DType::Int32
-    {
-        let mut out = Vec::with_capacity(lv.len());
-        for (&a, &b) in lv.iter().zip(rv.iter()) {
-            let v = match operation {
-                BinOp::Add => a.wrapping_add(b),
-                BinOp::Subtract => a.wrapping_sub(b),
-                BinOp::Multiply => a.wrapping_mul(b),
-                BinOp::Maximum => a.max(b),
-                BinOp::Minimum => a.min(b),
-                BinOp::BitwiseAnd => a & b,
-                BinOp::BitwiseOr => a | b,
-                BinOp::BitwiseXor => a ^ b,
-                // XLA: integer division by zero is all-ones, floored one further -> -2.
-                BinOp::FloorDivide => {
-                    if b == 0 {
-                        b.wrapping_sub(2)
-                    } else {
-                        let q = a.wrapping_div(b);
-                        let r = a.wrapping_rem(b);
-                        if r != 0 && ((r < 0) != (b < 0)) {
-                            q.wrapping_sub(1)
-                        } else {
-                            q
-                        }
-                    }
-                }
-                // XLA: remainder with a zero divisor is zero.
-                BinOp::Remainder => {
-                    if b == 0 {
-                        b
-                    } else {
-                        let r = a.wrapping_rem(b);
-                        if r != 0 && ((r < 0) != (b < 0)) {
-                            r.wrapping_add(b)
-                        } else {
-                            r
-                        }
-                    }
-                }
-                BinOp::Power => xla_int_power(a as i128, b as i128) as i32,
-                other => {
-                    return Err(NdArrayValueError::UnsupportedOperation {
-                        operation: other.name(),
-                        dtype,
-                    });
-                }
-            };
-            out.push(v);
-        }
-        return Ok(NdArrayStorage::I32(out));
-    }
-    let left_values = bits_to_int(left);
-    let right_values = bits_to_int(right);
     let signed = is_signed_dtype(dtype);
     let bits = int_bits(dtype);
     let modulus = 1u128 << bits;
-    let mut results: Vec<u128> = Vec::with_capacity(left_values.len());
-    for (left, right) in left_values.iter().zip(right_values.iter()) {
-        let left_signed = *left as i128;
-        let right_signed = *right as i128;
+    let half = 1u128 << (bits - 1);
+    let to_signed = |raw: u128| -> i128 {
+        if signed && raw >= half {
+            raw as i128 - modulus as i128
+        } else {
+            raw as i128
+        }
+    };
+    let apply = |left: u128, right: u128| -> u128 {
+        let left = left % modulus;
+        let right = right % modulus;
+        let left_signed = to_signed(left);
+        let right_signed = to_signed(right);
         let value = match operation {
-            BinOp::Add => left.wrapping_add(*right),
-            BinOp::Subtract => left.wrapping_sub(*right),
-            BinOp::Multiply => left.wrapping_mul(*right),
+            BinOp::Add => left.wrapping_add(right),
+            BinOp::Subtract => left.wrapping_sub(right),
+            BinOp::Multiply => left.wrapping_mul(right),
             BinOp::Maximum => {
                 if signed {
-                    if left_signed >= right_signed {
-                        *left
-                    } else {
-                        *right
-                    }
+                    if left_signed >= right_signed { left } else { right }
                 } else if left >= right {
-                    *left
+                    left
                 } else {
-                    *right
+                    right
                 }
             }
             BinOp::Minimum => {
                 if signed {
-                    if left_signed <= right_signed {
-                        *left
-                    } else {
-                        *right
-                    }
+                    if left_signed <= right_signed { left } else { right }
                 } else if left <= right {
-                    *left
+                    left
                 } else {
-                    *right
+                    right
                 }
             }
             BinOp::BitwiseAnd => left & right,
             BinOp::BitwiseOr => left | right,
             BinOp::BitwiseXor => left ^ right,
             BinOp::FloorDivide => {
-                if *right == 0 {
-                    // XLA defines integer division by zero as all-ones (-1) and floors it one
-                    // further, so `jnp.floor_divide(x, 0)` is -2 for signed and max-1 for unsigned.
+                if right == 0 {
                     modulus.wrapping_sub(2)
                 } else if signed {
                     py_floor_div(left_signed, right_signed) as u128
@@ -1474,8 +1384,7 @@ fn binary_ints(
                 }
             }
             BinOp::Remainder => {
-                if *right == 0 {
-                    // XLA's remainder with a zero divisor is zero (`jnp.remainder(x, 0)`).
+                if right == 0 {
                     0
                 } else if signed {
                     py_remainder(left_signed, right_signed) as u128
@@ -1483,33 +1392,23 @@ fn binary_ints(
                     left % right
                 }
             }
-            BinOp::Power => xla_int_power(*left as i128, *right as i128) as u128,
-            other => {
-                return Err(NdArrayValueError::UnsupportedOperation {
-                    operation: other.name(),
-                    dtype,
-                });
+            BinOp::Power => {
+                let base = if signed { left_signed } else { left as i128 };
+                let exponent = if signed { right_signed } else { right as i128 };
+                xla_int_power(base, exponent) as u128
             }
+            _ => unreachable!("validated integer operation"),
         };
-        results.push(value % modulus);
-    }
-    Ok(if signed {
-        let half = 1u128 << (bits - 1);
-        let values: Vec<Num> = results
-            .into_iter()
-            .map(|value| {
-                if value >= half {
-                    Num::I(value as i128 - modulus as i128)
-                } else {
-                    Num::I(value as i128)
-                }
-            })
-            .collect();
-        nums_to_storage(&values, dtype)
-    } else {
-        let values: Vec<Num> = results.into_iter().map(Num::U).collect();
-        nums_to_storage(&values, dtype)
-    })
+        value % modulus
+    };
+    let lv = Array1::from_vec(bits_to_int(left));
+    let rv = Array1::from_vec(bits_to_int(right));
+    let out = Zip::from(&lv).and(&rv).map_collect(|&a, &b| apply(a, b));
+    let values: Vec<Num> = out
+        .iter()
+        .map(|&value| if signed { Num::I(to_signed(value)) } else { Num::U(value) })
+        .collect();
+    Ok(nums_to_storage(&values, dtype))
 }
 
 fn binary_floats(
