@@ -1707,97 +1707,55 @@ fn binary_complex(
     operation: BinOp,
     dtype: DType,
 ) -> Result<NdArrayStorage, NdArrayValueError> {
-    if dtype == DType::Complex64
-        && let (NdArrayStorage::C64(left_values), NdArrayStorage::C64(right_values)) = (left, right)
-    {
-        let mut out = Vec::with_capacity(left_values.len());
-        for (&left, &right) in left_values.iter().zip(right_values.iter()) {
-            out.push(match operation {
-                BinOp::Add => left + right,
-                BinOp::Subtract => left - right,
-                BinOp::Multiply => complex_mul_f32(left, right),
-                BinOp::TrueDivide => complex_div_f32(left, right),
-                BinOp::Power => left.powc(right),
-                BinOp::Maximum => {
-                    if if left.re == right.re {
-                        left.im > right.im
-                    } else {
-                        left.re > right.re
-                    } {
-                        left
-                    } else {
-                        right
-                    }
-                }
-                BinOp::Minimum => {
-                    if if left.re == right.re {
-                        left.im < right.im
-                    } else {
-                        left.re < right.re
-                    } {
-                        left
-                    } else {
-                        right
-                    }
-                }
-                other => {
-                    return Err(NdArrayValueError::UnsupportedOperation {
-                        operation: other.name(),
-                        dtype,
-                    });
-                }
-            });
-        }
-        return Ok(NdArrayStorage::C64(out));
+    if !matches!(
+        operation,
+        BinOp::Add
+            | BinOp::Subtract
+            | BinOp::Multiply
+            | BinOp::TrueDivide
+            | BinOp::Power
+            | BinOp::Maximum
+            | BinOp::Minimum
+    ) {
+        return Err(NdArrayValueError::UnsupportedOperation {
+            operation: operation.name(),
+            dtype,
+        });
     }
-    if dtype == DType::Complex128
-        && let (NdArrayStorage::C128(left_values), NdArrayStorage::C128(right_values)) = (left, right)
-    {
-        let mut out = Vec::with_capacity(left_values.len());
-        for (&left, &right) in left_values.iter().zip(right_values.iter()) {
-            out.push(match operation {
-                BinOp::Add => left + right,
-                BinOp::Subtract => left - right,
-                BinOp::Multiply => complex_mul_f64(left, right),
-                BinOp::TrueDivide => complex_div_f64(left, right),
-                BinOp::Power => left.powc(right),
-                BinOp::Maximum => {
-                    if if left.re == right.re {
-                        left.im > right.im
-                    } else {
-                        left.re > right.re
-                    } {
-                        left
-                    } else {
-                        right
-                    }
+    let apply_c64 = |left: Complex32, right: Complex32| -> Complex32 {
+        match operation {
+            BinOp::Add => left + right,
+            BinOp::Subtract => left - right,
+            BinOp::Multiply => complex_mul_f32(left, right),
+            BinOp::TrueDivide => complex_div_f32(left, right),
+            BinOp::Power => left.powc(right),
+            BinOp::Maximum => {
+                if if left.re == right.re {
+                    left.im > right.im
+                } else {
+                    left.re > right.re
+                } {
+                    left
+                } else {
+                    right
                 }
-                BinOp::Minimum => {
-                    if if left.re == right.re {
-                        left.im < right.im
-                    } else {
-                        left.re < right.re
-                    } {
-                        left
-                    } else {
-                        right
-                    }
+            }
+            BinOp::Minimum => {
+                if if left.re == right.re {
+                    left.im < right.im
+                } else {
+                    left.re < right.re
+                } {
+                    left
+                } else {
+                    right
                 }
-                other => {
-                    return Err(NdArrayValueError::UnsupportedOperation {
-                        operation: other.name(),
-                        dtype,
-                    });
-                }
-            });
+            }
+            _ => unreachable!("validated complex operation"),
         }
-        return Ok(NdArrayStorage::C128(out));
-    }
-    let left_values = complex_values(left);
-    let right_values = complex_values(right);
-    let mut out = Vec::with_capacity(left_values.len());
-    for (&left, &right) in left_values.iter().zip(right_values.iter()) {
-        out.push(match operation {
+    };
+    let apply_c128 = |left: Complex64, right: Complex64| -> Complex64 {
+        match operation {
             BinOp::Add => left + right,
             BinOp::Subtract => left - right,
             BinOp::Multiply => complex_mul_f64(left, right),
@@ -1825,23 +1783,34 @@ fn binary_complex(
                     right
                 }
             }
-            other => {
-                return Err(NdArrayValueError::UnsupportedOperation {
-                    operation: other.name(),
-                    dtype,
-                });
-            }
-        });
+            _ => unreachable!("validated complex operation"),
+        }
+    };
+    if dtype == DType::Complex64
+        && let (NdArrayStorage::C64(lv), NdArrayStorage::C64(rv)) = (left, right)
+    {
+        let lv = Array1::from_vec(lv.clone());
+        let rv = Array1::from_vec(rv.clone());
+        let out = Zip::from(&lv).and(&rv).map_collect(|&a, &b| apply_c64(a, b));
+        return Ok(NdArrayStorage::C64(out.to_vec()));
     }
-    Ok(if dtype == DType::Complex64 {
-        NdArrayStorage::C64(
-            out.into_iter()
-                .map(|value| Complex32::new(value.re as f32, value.im as f32))
-                .collect(),
-        )
-    } else {
-        NdArrayStorage::C128(out)
-    })
+    if dtype == DType::Complex128
+        && let (NdArrayStorage::C128(lv), NdArrayStorage::C128(rv)) = (left, right)
+    {
+        let lv = Array1::from_vec(lv.clone());
+        let rv = Array1::from_vec(rv.clone());
+        let out = Zip::from(&lv).and(&rv).map_collect(|&a, &b| apply_c128(a, b));
+        return Ok(NdArrayStorage::C128(out.to_vec()));
+    }
+    let lv = Array1::from_vec(complex_values(left));
+    let rv = Array1::from_vec(complex_values(right));
+    let out = Zip::from(&lv)
+        .and(&rv)
+        .map_collect(|&a, &b| {
+            let value = apply_c128(a, b);
+            Num::C(value.re, value.im)
+        });
+    Ok(nums_to_storage(&out.to_vec(), dtype))
 }
 
 fn compare_storage(
