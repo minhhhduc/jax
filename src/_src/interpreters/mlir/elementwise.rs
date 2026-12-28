@@ -461,8 +461,11 @@ pub(super) fn lower(
                         emit_broadcast_if_needed(on_false, &fty, &target, body, next_ssa)?;
                     let (on_true, tty) =
                         emit_broadcast_if_needed(on_true, &tty, &target, body, next_ssa)?;
-                    let (which, pty) =
-                        emit_broadcast_if_needed(which, &pty, &target, body, next_ssa)?;
+                    let (which, pty) = if wshape.is_empty() || wshape == target {
+                        (which, pty)
+                    } else {
+                        emit_broadcast_if_needed(which, &pty, &target, body, next_ssa)?
+                    };
                     format!(
                         "    {out_name} = stablehlo.select {which}, {on_true}, {on_false} : {pty}, {tty}"
                     )

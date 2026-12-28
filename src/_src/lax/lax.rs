@@ -2084,6 +2084,17 @@ pub fn clamp_abstract_eval(avals: &[&AbstractValueRef]) -> Result<AbstractValueR
     let minimum = operand_comparison(avals[0])?;
     let operand = operand_comparison(avals[1])?;
     let maximum = operand_comparison(avals[2])?;
+    if minimum.dtype != operand.dtype || maximum.dtype != operand.dtype {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            format!(
+                "lax.clamp requires arguments to have the same dtypes, got {}, {}, {}.",
+                utils::dtype_to_string(minimum.dtype),
+                utils::dtype_to_string(operand.dtype),
+                utils::dtype_to_string(maximum.dtype)
+            ),
+        ));
+    }
     if !minimum.shape.is_empty() && minimum.shape != operand.shape {
         return Err(SourceError::new(
             super::super::core::SourceErrorClass::TypeError,
@@ -2571,16 +2582,11 @@ pub fn clamp(
     operand: &super::super::core::CoreIrValue,
     max: &super::super::core::CoreIrValue,
 ) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
-    // Python's `clamp_p` promotes min/operand/max (weak literals included) and every operand
-    // ends up in the result dtype, so a bool operand with float bounds becomes float.
-    let (minimum, converted) = crate::_src::numpy::lax_numpy::promote_binary_args(min, operand)?;
-    let (converted, maximum) = crate::_src::numpy::lax_numpy::promote_binary_args(&converted, max)?;
-    let target = crate::_src::numpy::lax_numpy::value_dtype(&converted)?;
-    let minimum = crate::_src::numpy::lax_numpy::astype(&minimum, target)?;
-    let maximum = crate::_src::numpy::lax_numpy::astype(&maximum, target)?;
+    // Source `lax.clamp` binds `clamp_p` directly; the primitive's dtype rule
+    // requires all three arguments to have the same dtype.
     crate::_src::numpy::lax_numpy::apply(
         clamp_p(),
-        &[minimum, converted, maximum],
+        &[min.clone(), operand.clone(), max.clone()],
         super::super::core::JaxprParams::default(),
     )
 }

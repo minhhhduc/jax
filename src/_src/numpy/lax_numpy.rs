@@ -267,34 +267,6 @@ pub(crate) fn ndarray_host(
     )))
 }
 
-pub(crate) fn bound_scalar(dtype: DType, lower: bool) -> Result<CoreIrValue, CoreIrError> {
-    match dtype.kind() {
-        crate::_src::dtypes::DTypeKind::RealFloating
-        | crate::_src::dtypes::DTypeKind::ComplexFloating => {
-            let value = if lower {
-                f64::NEG_INFINITY
-            } else {
-                f64::INFINITY
-            };
-            let scalar: CoreIrValue = std::sync::Arc::new(
-                NdArrayValue::scalar(NdArrayScalar::F64(value))
-                    .map_err(|error| shape_error(error.to_string()))?,
-            ) as CoreIrValue;
-            astype(&scalar, dtype)
-        }
-        _ => {
-            let info = crate::_src::ndarray_host::integer_info(dtype)
-                .map_err(|error| shape_error(error.to_string()))?;
-            let value = if lower { info.min } else { info.max };
-            let scalar: CoreIrValue = std::sync::Arc::new(
-                NdArrayValue::scalar(NdArrayScalar::I64(value as i64))
-                    .map_err(|error| shape_error(error.to_string()))?,
-            ) as CoreIrValue;
-            astype(&scalar, dtype)
-        }
-    }
-}
-
 fn scalar_i32(value: i32) -> Result<CoreIrValue, CoreIrError> {
     full(&[], NdArrayScalar::I64(value as i64))
 }
@@ -517,31 +489,15 @@ pub fn clip(
     min: Option<&CoreIrValue>,
     max: Option<&CoreIrValue>,
 ) -> Result<CoreIrValue, CoreIrError> {
-    if min.is_none() && max.is_none() {
-        return Ok(x.clone());
+    let mut clipped = if let Some(minimum) = min {
+        super::ufuncs::maximum(minimum, x)?
+    } else {
+        x.clone()
+    };
+    if let Some(maximum) = max {
+        clipped = super::ufuncs::minimum(maximum, &clipped)?;
     }
-    let dtype = value_dtype(x)?;
-    let min_owned;
-    let min = match min {
-        Some(min) => min,
-        None => {
-            min_owned = bound_scalar(dtype, true)?;
-            &min_owned
-        }
-    };
-    let max_owned;
-    let max = match max {
-        Some(max) => max,
-        None => {
-            max_owned = bound_scalar(dtype, false)?;
-            &max_owned
-        }
-    };
-    apply(
-        lax::clamp_p(),
-        &[min.clone(), x.clone(), max.clone()],
-        JaxprParams::default(),
-    )
+    Ok(clipped)
 }
 
 pub fn pad(
