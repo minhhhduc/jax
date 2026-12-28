@@ -22,7 +22,7 @@ use std::fmt;
 use num_bigint::BigInt;
 use num_complex::{Complex32, Complex64};
 
-use ndarray::{Array2, ArrayD, ArrayViewD, Axis, IxDyn, Slice, SliceInfoElem, Zip};
+use ndarray::{Array1, Array2, ArrayD, ArrayViewD, Axis, IxDyn, Slice, SliceInfoElem, Zip};
 
 use super::core::CoreIrValue;
 use super::dtypes::DType;
@@ -1518,127 +1518,97 @@ fn binary_floats(
     operation: BinOp,
     dtype: DType,
 ) -> Result<NdArrayStorage, NdArrayValueError> {
-    if dtype == DType::Float64
-        && let (NdArrayStorage::F64(lv), NdArrayStorage::F64(rv)) = (left, right)
-    {
-        let mut out = Vec::with_capacity(lv.len());
-        match operation {
-            BinOp::Add => out.extend(lv.iter().zip(rv.iter()).map(|(&a, &b)| a + b)),
-            BinOp::Subtract => out.extend(lv.iter().zip(rv.iter()).map(|(&a, &b)| a - b)),
-            BinOp::Multiply => out.extend(lv.iter().zip(rv.iter()).map(|(&a, &b)| a * b)),
-            BinOp::TrueDivide => out.extend(lv.iter().zip(rv.iter()).map(|(&a, &b)| a / b)),
-            BinOp::FloorDivide => out.extend(lv.iter().zip(rv.iter()).map(|(&a, &b)| (a / b).floor())),
-            BinOp::Remainder => out.extend(
-                lv.iter()
-                    .zip(rv.iter())
-                    .map(|(&a, &b)| numpy_float_remainder(a, b)),
-            ),
-            BinOp::Power => out.extend(lv.iter().zip(rv.iter()).map(|(&a, &b)| a.powf(b))),
-            BinOp::Maximum => out.extend(lv.iter().zip(rv.iter()).map(|(&a, &b)| {
-                if a.is_nan() || b.is_nan() {
-                    f64::NAN
-                } else {
-                    a.max(b)
-                }
-            })),
-            BinOp::Minimum => out.extend(lv.iter().zip(rv.iter()).map(|(&a, &b)| {
-                if a.is_nan() || b.is_nan() {
-                    f64::NAN
-                } else {
-                    a.min(b)
-                }
-            })),
-            other => {
-                return Err(NdArrayValueError::UnsupportedOperation {
-                    operation: other.name(),
-                    dtype,
-                });
-            }
-        }
-        return Ok(NdArrayStorage::F64(out));
+    if !matches!(
+        operation,
+        BinOp::Add
+            | BinOp::Subtract
+            | BinOp::Multiply
+            | BinOp::TrueDivide
+            | BinOp::FloorDivide
+            | BinOp::Remainder
+            | BinOp::Power
+            | BinOp::Maximum
+            | BinOp::Minimum
+    ) {
+        return Err(NdArrayValueError::UnsupportedOperation {
+            operation: operation.name(),
+            dtype,
+        });
     }
-    if dtype == DType::Float32
-        && let (NdArrayStorage::F32(lv), NdArrayStorage::F32(rv)) = (left, right)
-    {
-        let mut out = Vec::with_capacity(lv.len());
+    let apply_f32 = |a: f32, b: f32| -> f32 {
         match operation {
-            BinOp::Add => out.extend(lv.iter().zip(rv.iter()).map(|(&a, &b)| a + b)),
-            BinOp::Subtract => out.extend(lv.iter().zip(rv.iter()).map(|(&a, &b)| a - b)),
-            BinOp::Multiply => out.extend(lv.iter().zip(rv.iter()).map(|(&a, &b)| a * b)),
-            BinOp::TrueDivide => out.extend(lv.iter().zip(rv.iter()).map(|(&a, &b)| a / b)),
-            BinOp::FloorDivide => out.extend(lv.iter().zip(rv.iter()).map(|(&a, &b)| (a / b).floor())),
-            BinOp::Remainder => out.extend(
-                lv.iter()
-                    .zip(rv.iter())
-                    .map(|(&a, &b)| numpy_float_remainder(f64::from(a), f64::from(b)) as f32),
-            ),
-            BinOp::Power => out.extend(
-                lv.iter()
-                    .zip(rv.iter())
-                    .map(|(&a, &b)| f64::from(a).powf(f64::from(b)) as f32),
-            ),
-            BinOp::Maximum => out.extend(lv.iter().zip(rv.iter()).map(|(&a, &b)| {
-                if a.is_nan() || b.is_nan() {
-                    f32::NAN
-                } else {
-                    a.max(b)
-                }
-            })),
-            BinOp::Minimum => out.extend(lv.iter().zip(rv.iter()).map(|(&a, &b)| {
-                if a.is_nan() || b.is_nan() {
-                    f32::NAN
-                } else {
-                    a.min(b)
-                }
-            })),
-            other => {
-                return Err(NdArrayValueError::UnsupportedOperation {
-                    operation: other.name(),
-                    dtype,
-                });
-            }
-        }
-        return Ok(NdArrayStorage::F32(out));
-    }
-    let left_values = float_values(left);
-    let right_values = float_values(right);
-    let mut out = Vec::with_capacity(left_values.len());
-    for (left, right) in left_values.iter().zip(right_values.iter()) {
-        out.push(match operation {
-            BinOp::Add => left + right,
-            BinOp::Subtract => left - right,
-            BinOp::Multiply => left * right,
-            BinOp::TrueDivide => left / right,
-            BinOp::FloorDivide => (left / right).floor(),
-            BinOp::Remainder => numpy_float_remainder(*left, *right),
-            BinOp::Power => left.powf(*right),
+            BinOp::Add => a + b,
+            BinOp::Subtract => a - b,
+            BinOp::Multiply => a * b,
+            BinOp::TrueDivide => a / b,
+            BinOp::FloorDivide => (a / b).floor(),
+            BinOp::Remainder => numpy_float_remainder(f64::from(a), f64::from(b)) as f32,
+            BinOp::Power => f64::from(a).powf(f64::from(b)) as f32,
             BinOp::Maximum => {
-                if left.is_nan() || right.is_nan() {
-                    f64::NAN
+                if a.is_nan() || b.is_nan() {
+                    f32::NAN
                 } else {
-                    left.max(*right)
+                    a.max(b)
                 }
             }
             BinOp::Minimum => {
-                if left.is_nan() || right.is_nan() {
-                    f64::NAN
+                if a.is_nan() || b.is_nan() {
+                    f32::NAN
                 } else {
-                    left.min(*right)
+                    a.min(b)
                 }
             }
-            other => {
-                return Err(NdArrayValueError::UnsupportedOperation {
-                    operation: other.name(),
-                    dtype,
-                });
+            _ => unreachable!("validated float operation"),
+        }
+    };
+    let apply_f64 = |a: f64, b: f64| -> f64 {
+        match operation {
+            BinOp::Add => a + b,
+            BinOp::Subtract => a - b,
+            BinOp::Multiply => a * b,
+            BinOp::TrueDivide => a / b,
+            BinOp::FloorDivide => (a / b).floor(),
+            BinOp::Remainder => numpy_float_remainder(a, b),
+            BinOp::Power => a.powf(b),
+            BinOp::Maximum => {
+                if a.is_nan() || b.is_nan() {
+                    f64::NAN
+                } else {
+                    a.max(b)
+                }
             }
-        });
+            BinOp::Minimum => {
+                if a.is_nan() || b.is_nan() {
+                    f64::NAN
+                } else {
+                    a.min(b)
+                }
+            }
+            _ => unreachable!("validated float operation"),
+        }
+    };
+    if dtype == DType::Float32
+        && let (NdArrayStorage::F32(lv), NdArrayStorage::F32(rv)) = (left, right)
+    {
+        let lv = Array1::from_vec(lv.clone());
+        let rv = Array1::from_vec(rv.clone());
+        let out = Zip::from(&lv).and(&rv).map_collect(|&a, &b| apply_f32(a, b));
+        return Ok(NdArrayStorage::F32(out.to_vec()));
     }
-    Ok(if dtype == DType::Float32 {
-        NdArrayStorage::F32(out.into_iter().map(|value| value as f32).collect())
-    } else {
-        NdArrayStorage::F64(out)
-    })
+    if dtype == DType::Float64
+        && let (NdArrayStorage::F64(lv), NdArrayStorage::F64(rv)) = (left, right)
+    {
+        let lv = Array1::from_vec(lv.clone());
+        let rv = Array1::from_vec(rv.clone());
+        let out = Zip::from(&lv).and(&rv).map_collect(|&a, &b| apply_f64(a, b));
+        return Ok(NdArrayStorage::F64(out.to_vec()));
+    }
+    let lv = Array1::from_vec(float_values(left));
+    let rv = Array1::from_vec(float_values(right));
+    let out = Zip::from(&lv)
+        .and(&rv)
+        .map_collect(|&a, &b| Num::F(apply_f64(a, b)));
+    Ok(nums_to_storage(&out.to_vec(), dtype))
 }
 
 fn float_values(storage: &NdArrayStorage) -> Vec<f64> {
