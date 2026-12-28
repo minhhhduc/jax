@@ -3,14 +3,14 @@
 use std::sync::Arc;
 
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
-use crate::_src::host_array::{HostArray, HostScalar};
+use crate::_src::ndarray_host::{NdArrayValue, NdArrayScalar};
 use crate::_src::scipy::stats::promote_args_inexact;
 use crate::numpy::lax_numpy as jnp;
 use crate::scipy::special;
 
 fn scalar(value: f32) -> Result<CoreIrValue, CoreIrError> {
     Ok(
-        Arc::new(HostArray::scalar(HostScalar::F32(value)).map_err(|error| {
+        Arc::new(NdArrayValue::scalar(NdArrayScalar::F32(value)).map_err(|error| {
             CoreIrError::Source(SourceError::new(
                 SourceErrorClass::ValueError,
                 error.to_string(),
@@ -59,7 +59,7 @@ fn logpdf_core(
     let b = &promoted[2];
     let loc = &promoted[3];
     let scale = &promoted[4];
-    let dtype = crate::_src::lax::eval::value_as_host_array(x)?.dtype();
+    let dtype = crate::_src::lax::eval::value_as_ndarray_host(x)?.dtype();
     let zero = typed(0.0, dtype)?;
     let one = typed(1.0, dtype)?;
     let shape_term = jnp::negative(&special::betaln(a, b)?)?;
@@ -104,7 +104,7 @@ fn cdf_core(
     let b = &promoted[2];
     let loc = &promoted[3];
     let scale = &promoted[4];
-    let dtype = crate::_src::lax::eval::value_as_host_array(x)?.dtype();
+    let dtype = crate::_src::lax::eval::value_as_ndarray_host(x)?.dtype();
     let y = scaled_unit(x, loc, scale)?;
     let clamped = jnp::clip(&y, Some(&typed(0.0, dtype)?), Some(&typed(1.0, dtype)?))?;
     special::betainc(a, b, &clamped)
@@ -133,7 +133,7 @@ fn sf_core(
     let b = &promoted[2];
     let loc = &promoted[3];
     let scale = &promoted[4];
-    let dtype = crate::_src::lax::eval::value_as_host_array(x)?.dtype();
+    let dtype = crate::_src::lax::eval::value_as_ndarray_host(x)?.dtype();
     let y = scaled_unit(x, loc, scale)?;
     let clamped = jnp::clip(&y, Some(&typed(0.0, dtype)?), Some(&typed(1.0, dtype)?))?;
     let complement = jnp::subtract(&typed(1.0, dtype)?, &clamped)?;

@@ -19,7 +19,7 @@ use super::super::core::{
     ShapedArray, SourceError, SourceErrorClass, TraceRef,
 };
 use super::super::dtypes::DType;
-use super::super::host_array::{BinOp, HostArray, HostArrayError, HostScalar, UnOp};
+use super::super::ndarray_host::{BinOp, NdArrayValue, NdArrayValueError, NdArrayScalar, UnOp};
 use super::super::interpreters::partial_eval::{
     DynamicJaxprTrace, DynamicJaxprTracer, DynamicJaxprValue, DynamicPrimitiveEvalOutput,
     PartialEvalRuntime, PartialEvalValueProvider, dynamic_default_process_primitive,
@@ -34,7 +34,7 @@ fn provider_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, message))
 }
 
-fn host_error(error: HostArrayError) -> CoreIrError {
+fn host_error(error: NdArrayValueError) -> CoreIrError {
     CoreIrError::Source(SourceError::new(
         SourceErrorClass::ValueError,
         error.to_string(),
@@ -58,7 +58,7 @@ fn to_i64(value: &BigInt, parameter: &str) -> Result<i64, CoreIrError> {
         .map_err(|_| invalid_parameter(format!("{parameter} is outside the host integer range")))
 }
 
-fn require_args(args: &[HostArray], count: usize, name: &str) -> Result<(), CoreIrError> {
+fn require_args(args: &[NdArrayValue], count: usize, name: &str) -> Result<(), CoreIrError> {
     if args.len() != count {
         return Err(provider_error(format!(
             "{name} expects {count} operands, got {}",
@@ -68,9 +68,9 @@ fn require_args(args: &[HostArray], count: usize, name: &str) -> Result<(), Core
     Ok(())
 }
 
-fn as_array(value: &CoreIrValue) -> Result<HostArray, CoreIrError> {
+fn as_array(value: &CoreIrValue) -> Result<NdArrayValue, CoreIrError> {
     let any = &**value as &dyn Any;
-    if let Some(host) = any.downcast_ref::<HostArray>() {
+    if let Some(host) = any.downcast_ref::<NdArrayValue>() {
         return Ok(host.clone());
     }
     if let Some(arr) = any.downcast_ref::<Array>() {
@@ -79,27 +79,27 @@ fn as_array(value: &CoreIrValue) -> Result<HostArray, CoreIrError> {
     Err(provider_error("host evaluation received a non-host value"))
 }
 
-fn as_value(array: HostArray) -> CoreIrValue {
+fn as_value(array: NdArrayValue) -> CoreIrValue {
     Arc::new(array) as CoreIrValue
 }
 
-fn single(array: HostArray) -> Result<EvalOutput, CoreIrError> {
+fn single(array: NdArrayValue) -> Result<EvalOutput, CoreIrError> {
     Ok(EvalOutput::Single(as_value(array)))
 }
 
-fn binary(args: &[HostArray], op: BinOp) -> Result<HostArray, CoreIrError> {
+fn binary(args: &[NdArrayValue], op: BinOp) -> Result<NdArrayValue, CoreIrError> {
     args[0].binary(&args[1], op).map_err(host_error)
 }
 
-fn float_unary(args: &[HostArray], op: UnOp) -> Result<HostArray, CoreIrError> {
+fn float_unary(args: &[NdArrayValue], op: UnOp) -> Result<NdArrayValue, CoreIrError> {
     args[0].unary(op).map_err(host_error)
 }
 
 /// Provider executing the translated lax primitives over host arrays.
 #[derive(Default)]
-pub struct HostArrayEvalProvider;
+pub struct NdArrayEvalProvider;
 
-impl JaxprEvalProvider for HostArrayEvalProvider {
+impl JaxprEvalProvider for NdArrayEvalProvider {
     fn current_name_stack(&self) -> NameStack {
         NameStack::new()
     }
@@ -112,7 +112,7 @@ impl JaxprEvalProvider for HostArrayEvalProvider {
         _source_info: &SourceInfo,
     ) -> Result<EvalOutput, CoreIrError> {
         let name = eqn.primitive().name().map_err(CoreIrError::Source)?;
-        let arrays: Vec<HostArray> = args.iter().map(as_array).collect::<Result<_, _>>()?;
+        let arrays: Vec<NdArrayValue> = args.iter().map(as_array).collect::<Result<_, _>>()?;
         eval_lax_primitive(&name, &arrays, &bind_params)
     }
 }
@@ -120,7 +120,7 @@ impl JaxprEvalProvider for HostArrayEvalProvider {
 /// Evaluate one translated lax primitive over host arrays.
 fn eval_lax_primitive(
     name: &str,
-    arrays: &[HostArray],
+    arrays: &[NdArrayValue],
     params: &JaxprParams,
 ) -> Result<EvalOutput, CoreIrError> {
     match name {
@@ -197,13 +197,13 @@ fn eval_lax_primitive(
             single(reference::atan2(&arrays[0], &arrays[1]).map_err(host_error)?)
         }
         "shift_left" | "shift_right_arithmetic" | "shift_right_logical" => {
-            use crate::_src::host_array::{HostStorage, broadcast_shapes};
+            use crate::_src::ndarray_host::{NdArrayStorage, broadcast_shapes};
             require_args(arrays, 2, name)?;
             let shape = broadcast_shapes(arrays[0].shape(), arrays[1].shape()).map_err(host_error)?;
             let lhs_arr = arrays[0].broadcast_to(&shape).map_err(host_error)?;
             let rhs_arr = arrays[1].broadcast_to(&shape).map_err(host_error)?;
             let storage = match (lhs_arr.storage(), rhs_arr.storage()) {
-                (HostStorage::I32(lhs), HostStorage::I32(rhs)) => {
+                (NdArrayStorage::I32(lhs), NdArrayStorage::I32(rhs)) => {
                     let out = lhs
                         .iter()
                         .zip(rhs.iter())
@@ -219,9 +219,9 @@ fn eval_lax_primitive(
                             }
                         })
                         .collect();
-                    HostStorage::I32(out)
+                    NdArrayStorage::I32(out)
                 }
-                (HostStorage::I64(lhs), HostStorage::I64(rhs)) => {
+                (NdArrayStorage::I64(lhs), NdArrayStorage::I64(rhs)) => {
                     let out = lhs
                         .iter()
                         .zip(rhs.iter())
@@ -237,9 +237,9 @@ fn eval_lax_primitive(
                             }
                         })
                         .collect();
-                    HostStorage::I64(out)
+                    NdArrayStorage::I64(out)
                 }
-                (HostStorage::U32(lhs), HostStorage::U32(rhs)) => {
+                (NdArrayStorage::U32(lhs), NdArrayStorage::U32(rhs)) => {
                     let out = lhs
                         .iter()
                         .zip(rhs.iter())
@@ -247,9 +247,9 @@ fn eval_lax_primitive(
                             if s >= 32 { 0 } else if name == "shift_left" { x.wrapping_shl(s) } else { x.wrapping_shr(s) }
                         })
                         .collect();
-                    HostStorage::U32(out)
+                    NdArrayStorage::U32(out)
                 }
-                (HostStorage::U64(lhs), HostStorage::U64(rhs)) => {
+                (NdArrayStorage::U64(lhs), NdArrayStorage::U64(rhs)) => {
                     let out = lhs
                         .iter()
                         .zip(rhs.iter())
@@ -257,7 +257,7 @@ fn eval_lax_primitive(
                             if s >= 64 { 0 } else if name == "shift_left" { x.wrapping_shl(s as u32) } else { x.wrapping_shr(s as u32) }
                         })
                         .collect();
-                    HostStorage::U64(out)
+                    NdArrayStorage::U64(out)
                 }
                 _ => {
                     return Err(provider_error(format!(
@@ -265,29 +265,29 @@ fn eval_lax_primitive(
                     )));
                 }
             };
-            single(HostArray::from_storage(shape, storage).map_err(host_error)?)
+            single(NdArrayValue::from_storage(shape, storage).map_err(host_error)?)
         }
         "abs" => {
             require_args(arrays, 1, name)?;
             single(reference::abs(&arrays[0]).map_err(host_error)?)
         }
         "relu" => {
-            use crate::_src::host_array::HostStorage;
+            use crate::_src::ndarray_host::NdArrayStorage;
             require_args(arrays, 1, name)?;
-            let zero = HostArray::from_storage(
+            let zero = NdArrayValue::from_storage(
                 vec![],
                 match arrays[0].dtype() {
-                    DType::Float64 => HostStorage::F64(vec![0.0]),
-                    DType::Float32 => HostStorage::F32(vec![0.0]),
-                    DType::Int64 => HostStorage::I64(vec![0]),
-                    DType::Int32 => HostStorage::I32(vec![0]),
-                    DType::Int16 => HostStorage::I16(vec![0]),
-                    DType::Int8 => HostStorage::I8(vec![0]),
-                    DType::Uint64 => HostStorage::U64(vec![0]),
-                    DType::Uint32 => HostStorage::U32(vec![0]),
-                    DType::Uint16 => HostStorage::U16(vec![0]),
-                    DType::Uint8 => HostStorage::U8(vec![0]),
-                    _ => HostStorage::F32(vec![0.0]),
+                    DType::Float64 => NdArrayStorage::F64(vec![0.0]),
+                    DType::Float32 => NdArrayStorage::F32(vec![0.0]),
+                    DType::Int64 => NdArrayStorage::I64(vec![0]),
+                    DType::Int32 => NdArrayStorage::I32(vec![0]),
+                    DType::Int16 => NdArrayStorage::I16(vec![0]),
+                    DType::Int8 => NdArrayStorage::I8(vec![0]),
+                    DType::Uint64 => NdArrayStorage::U64(vec![0]),
+                    DType::Uint32 => NdArrayStorage::U32(vec![0]),
+                    DType::Uint16 => NdArrayStorage::U16(vec![0]),
+                    DType::Uint8 => NdArrayStorage::U8(vec![0]),
+                    _ => NdArrayStorage::F32(vec![0.0]),
                 },
             )
             .map_err(host_error)?;
@@ -351,25 +351,25 @@ fn eval_lax_primitive(
         }
         "round" => {
             require_args(arrays, 1, name)?;
-            use super::super::host_array::HostStorage;
+            use super::super::ndarray_host::NdArrayStorage;
             use num_complex::{Complex32, Complex64};
             let arr = &arrays[0];
             let storage = match arr.storage() {
-                HostStorage::F32(v) => HostStorage::F32(v.iter().map(|a: &f32| a.round()).collect()),
-                HostStorage::F64(v) => HostStorage::F64(v.iter().map(|a: &f64| a.round()).collect()),
-                HostStorage::C64(v) => HostStorage::C64(
+                NdArrayStorage::F32(v) => NdArrayStorage::F32(v.iter().map(|a: &f32| a.round()).collect()),
+                NdArrayStorage::F64(v) => NdArrayStorage::F64(v.iter().map(|a: &f64| a.round()).collect()),
+                NdArrayStorage::C64(v) => NdArrayStorage::C64(
                     v.iter()
                         .map(|c| Complex32::new(c.re.round(), c.im.round()))
                         .collect(),
                 ),
-                HostStorage::C128(v) => HostStorage::C128(
+                NdArrayStorage::C128(v) => NdArrayStorage::C128(
                     v.iter()
                         .map(|c| Complex64::new(c.re.round_ties_even(), c.im.round_ties_even()))
                         .collect(),
                 ),
                 other => other.clone(),
             };
-            single(HostArray::from_storage(arr.shape().to_vec(), storage).map_err(host_error)?)
+            single(NdArrayValue::from_storage(arr.shape().to_vec(), storage).map_err(host_error)?)
         }
         "is_finite" => {
             require_args(arrays, 1, name)?;
@@ -636,7 +636,7 @@ fn eval_lax_primitive(
                 .map_err(CoreIrError::Source)?
                 .ok_or_else(|| provider_error("concatenate requires dimension"))?;
             let dimension = to_usize(&dimension, "concatenate dimension")?;
-            single(HostArray::concatenate(arrays, dimension).map_err(host_error)?)
+            single(NdArrayValue::concatenate(arrays, dimension).map_err(host_error)?)
         }
         "squeeze" => {
             require_args(arrays, 1, name)?;
@@ -745,7 +745,7 @@ fn eval_lax_primitive(
                 .cloned()
                 .map(|array| Arc::new(array) as CoreIrValue)
                 .collect();
-            let mut provider = HostArrayEvalProvider;
+            let mut provider = NdArrayEvalProvider;
             let outs =
                 super::super::core::eval_jaxpr(&jaxpr, &consts, &values, false, &mut provider)
                     .map_err(|error| match error {
@@ -771,9 +771,9 @@ fn eval_lax_primitive(
                 .map_err(CoreIrError::Source)?
                 .ok_or_else(|| provider_error("argmin/argmax requires index_dtype"))?;
             let op = if name == "argmax" {
-                super::super::host_array::ArgReduceOp::Max
+                super::super::ndarray_host::ArgReduceOp::Max
             } else {
-                super::super::host_array::ArgReduceOp::Min
+                super::super::ndarray_host::ArgReduceOp::Min
             };
             let reduced = arrays[0].argreduce(op, axis).map_err(host_error)?;
             single(reduced.cast(index_dtype).map_err(host_error)?)
@@ -804,7 +804,7 @@ fn eval_lax_primitive(
                 .map_err(CoreIrError::Source)?
                 .ok_or_else(|| provider_error("empty requires a dtype"))?;
             single(
-                HostArray::zeros(shape, dtype)
+                NdArrayValue::zeros(shape, dtype)
                     .map_err(|error| provider_error(error.to_string()))?,
             )
         }
@@ -924,7 +924,7 @@ fn eval_lax_primitive(
                 .get("fill_value")
                 .and_then(|value| {
                     (&**value as &dyn std::any::Any)
-                        .downcast_ref::<HostArray>()
+                        .downcast_ref::<NdArrayValue>()
                         .cloned()
                 });
             single(host_gather(
@@ -974,10 +974,10 @@ fn eval_lax_primitive(
             }
             let branches = super::lax::read_branches(params).map_err(CoreIrError::Source)?;
             let index = match arrays[0].storage() {
-                super::super::host_array::HostStorage::I32(values) => {
+                super::super::ndarray_host::NdArrayStorage::I32(values) => {
                     values.first().copied().unwrap_or(0) as usize
                 }
-                super::super::host_array::HostStorage::I64(values) => {
+                super::super::ndarray_host::NdArrayStorage::I64(values) => {
                     values.first().copied().unwrap_or(0) as usize
                 }
                 other => {
@@ -1022,13 +1022,13 @@ fn eval_lax_primitive(
             }
             let (cond_consts, rest) = arrays.split_at(cond_nconsts);
             let (body_consts, carry) = rest.split_at(body_nconsts);
-            let mut carry: Vec<HostArray> = carry.to_vec();
+            let mut carry: Vec<NdArrayValue> = carry.to_vec();
             loop {
-                let mut cond_args: Vec<HostArray> = cond_consts.to_vec();
+                let mut cond_args: Vec<NdArrayValue> = cond_consts.to_vec();
                 cond_args.extend(carry.iter().cloned());
                 let cond_outs = eval_host_jaxpr(&cond_jaxpr, &cond_args)?;
                 let pred = match cond_outs.first().map(|array| array.storage()) {
-                    Some(super::super::host_array::HostStorage::Bool(values)) => {
+                    Some(super::super::ndarray_host::NdArrayStorage::Bool(values)) => {
                         values.first().copied().unwrap_or(false)
                     }
                     other => {
@@ -1040,7 +1040,7 @@ fn eval_lax_primitive(
                 if !pred {
                     break;
                 }
-                let mut body_args: Vec<HostArray> = body_consts.to_vec();
+                let mut body_args: Vec<NdArrayValue> = body_consts.to_vec();
                 body_args.extend(carry.iter().cloned());
                 carry = eval_host_jaxpr(&body_jaxpr, &body_args)?;
             }
@@ -1124,115 +1124,6 @@ fn eval_lax_primitive(
                     .collect(),
             ))
         }
-        "triangular_solve" => {
-            require_args(arrays, 2, name)?;
-            let lower = params
-                .read()
-                .ok()
-                .and_then(|g| g.get("lower").and_then(|v| (&**v as &dyn std::any::Any).downcast_ref::<bool>().copied()))
-                .unwrap_or(true);
-            let unit_diagonal = params
-                .read()
-                .ok()
-                .and_then(|g| g.get("unit_diagonal").and_then(|v| (&**v as &dyn std::any::Any).downcast_ref::<bool>().copied()))
-                .unwrap_or(false);
-            let transpose_a = params
-                .read()
-                .ok()
-                .and_then(|g| g.get("transpose_a").and_then(|v| (&**v as &dyn std::any::Any).downcast_ref::<bool>().copied()))
-                .unwrap_or(false);
-            let out = crate::scipy::linalg::solve_triangular_host(
-                &arrays[0],
-                &arrays[1],
-                lower,
-                transpose_a,
-                unit_diagonal,
-            )?;
-            single(out)
-        }
-        "cholesky" => {
-            require_args(arrays, 1, name)?;
-            let input = Arc::new(arrays[0].clone()) as CoreIrValue;
-            let lower = params
-                .read()
-                .ok()
-                .and_then(|g| g.get("lower").and_then(|v| (&**v as &dyn std::any::Any).downcast_ref::<bool>().copied()))
-                .unwrap_or(true);
-            let out = crate::scipy::linalg::cholesky_host(&input, lower)?;
-            let out_host = (&*out as &dyn std::any::Any)
-                .downcast_ref::<HostArray>()
-                .cloned()
-                .ok_or_else(|| provider_error("cholesky host eval did not return a host array"))?;
-            single(out_host)
-        }
-        "lu" => {
-            require_args(arrays, 1, name)?;
-            let outputs = crate::scipy::linalg::lu_host(&arrays[0])?;
-            Ok(EvalOutput::Multiple(outputs.into_iter().map(as_value).collect()))
-        }
-        "geqp3" => {
-            require_args(arrays, 2, name)?;
-            let outputs =
-                crate::scipy::linalg::geqp3_host(&arrays[0], &arrays[1])?;
-            Ok(EvalOutput::Multiple(outputs.into_iter().map(as_value).collect()))
-        }
-        "geqrf" => {
-            require_args(arrays, 1, name)?;
-            let outputs = crate::scipy::linalg::geqrf_host(&arrays[0])?;
-            Ok(EvalOutput::Multiple(outputs.into_iter().map(as_value).collect()))
-        }
-        "householder_product" => {
-            require_args(arrays, 2, name)?;
-            let output =
-                crate::scipy::linalg::householder_product_host(&arrays[0], &arrays[1])?;
-            single(output)
-        }
-        "eigh" => {
-            require_args(arrays, 1, name)?;
-            let lower = params
-                .read()
-                .ok()
-                .and_then(|g| {
-                    g.get("lower")
-                        .and_then(|v| (&**v as &dyn std::any::Any).downcast_ref::<bool>().copied())
-                })
-                .unwrap_or(true);
-            let outputs = crate::scipy::linalg::eigh_host(&arrays[0], lower)?;
-            Ok(EvalOutput::Multiple(outputs.into_iter().map(as_value).collect()))
-        }
-        "schur" => {
-            require_args(arrays, 1, name)?;
-            let compute_vectors = params
-                .read()
-                .ok()
-                .and_then(|g| {
-                    g.get("compute_schur_vectors").and_then(|v| {
-                        (&**v as &dyn std::any::Any).downcast_ref::<bool>().copied()
-                    })
-                })
-                .unwrap_or(true);
-            let outputs = crate::scipy::linalg::schur_host(&arrays[0], compute_vectors)?;
-            Ok(EvalOutput::Multiple(outputs.into_iter().map(as_value).collect()))
-        }
-        "svd" => {
-            require_args(arrays, 1, name)?;
-            let get_bool = |key: &str| -> bool {
-                params
-                    .read()
-                    .ok()
-                    .and_then(|g| {
-                        g.get(key).and_then(|v| {
-                            (&**v as &dyn std::any::Any).downcast_ref::<bool>().copied()
-                        })
-                    })
-                    .unwrap_or(true)
-            };
-            let full_matrices = get_bool("full_matrices");
-            let compute_uv = get_bool("compute_uv");
-            let outputs =
-                crate::scipy::linalg::svd_host(&arrays[0], full_matrices, compute_uv)?;
-            Ok(EvalOutput::Multiple(outputs.into_iter().map(as_value).collect()))
-        }
         "fft" => {
             require_args(arrays, 1, name)?;
             let fft_type = params
@@ -1258,7 +1149,7 @@ fn eval_lax_primitive(
             let input = Arc::new(arrays[0].clone()) as CoreIrValue;
             let out = super::fft::fft_host_eval(&input, fft_type, &fft_lengths)?;
             let out_host = (&*out as &dyn std::any::Any)
-                .downcast_ref::<HostArray>()
+                .downcast_ref::<NdArrayValue>()
                 .cloned()
                 .ok_or_else(|| provider_error("fft host eval did not return a host array"))?;
             single(out_host)
@@ -1470,7 +1361,7 @@ impl JaxprEqnContextProvider for EmptyEqnContextProvider {
     }
 }
 
-/// Value provider for dynamic tracing over [`HostArray`], [`Array`], and
+/// Value provider for dynamic tracing over [`NdArrayValue`], [`Array`], and
 /// [`DynamicJaxprTracer`] values.
 pub(crate) struct HostPartialEvalValueProvider;
 
@@ -1479,7 +1370,7 @@ impl PartialEvalValueProvider for HostPartialEvalValueProvider {
         if let Some(tracer) = val.downcast_ref::<DynamicJaxprTracer>() {
             return Ok(tracer.aval());
         }
-        if let Some(array) = val.downcast_ref::<HostArray>() {
+        if let Some(array) = val.downcast_ref::<NdArrayValue>() {
             return Ok(AbstractValueRef::new(ShapedArray::new(
                 array.shape().iter().map(|&dim| BigInt::from(dim)).collect(),
                 array.dtype(),
@@ -1500,7 +1391,7 @@ impl PartialEvalValueProvider for HostPartialEvalValueProvider {
 
     fn valid_jaxtype(&self, val: &CoreIrValue) -> bool {
         val.downcast_ref::<DynamicJaxprTracer>().is_some()
-            || val.downcast_ref::<HostArray>().is_some()
+            || val.downcast_ref::<NdArrayValue>().is_some()
             || val.downcast_ref::<Array>().is_some()
     }
 
@@ -1569,7 +1460,7 @@ fn find_dynamic_trace(
 /// [`DynamicJaxprTracer`].
 ///
 /// Port-specific seam used by the `jax.numpy` and `jax.lax` layers: eager
-/// concrete operands evaluate directly on [`HostArray`], while traced operands
+/// concrete operands evaluate directly on [`NdArrayValue`], while traced operands
 /// dispatch through [`dynamic_default_process_primitive`].
 pub fn eval_primitive_host(
     primitive: &PrimitiveRef,
@@ -1610,7 +1501,7 @@ pub fn eval_primitive_host(
         });
     }
     let name = primitive.name().map_err(CoreIrError::Source)?;
-    let arrays: Vec<HostArray> = args.iter().map(as_array).collect::<Result<_, _>>()?;
+    let arrays: Vec<NdArrayValue> = args.iter().map(as_array).collect::<Result<_, _>>()?;
     let out = eval_lax_primitive(&name, &arrays, &params)?;
     Ok(match out {
         EvalOutput::Single(value) => vec![value],
@@ -1619,11 +1510,11 @@ pub fn eval_primitive_host(
 }
 
 fn fast_dot_general(
-    lhs: &HostArray,
-    rhs: &HostArray,
+    lhs: &NdArrayValue,
+    rhs: &NdArrayValue,
     dimension_numbers: &reference::DotDimensionNumbers,
-) -> Option<Result<HostArray, CoreIrError>> {
-    use super::super::host_array::HostStorage;
+) -> Option<Result<NdArrayValue, CoreIrError>> {
+    use super::super::ndarray_host::NdArrayStorage;
     let dtype = lhs.dtype();
     if dtype != rhs.dtype() || !matches!(dtype, DType::Float32 | DType::Float64) {
         return None;
@@ -1661,11 +1552,11 @@ fn fast_dot_general(
     let rhs_stride = k * n;
     let out_stride = m * n;
     let storage = match (lhs.storage(), rhs.storage()) {
-        (HostStorage::F64(lv), HostStorage::F64(rv)) => {
+        (NdArrayStorage::F64(lv), NdArrayStorage::F64(rv)) => {
             if batch_count == 0 || m == 0 || n == 0 {
-                HostStorage::F64(Vec::new())
+                NdArrayStorage::F64(Vec::new())
             } else if k == 0 {
-                HostStorage::F64(vec![0.0; batch_count * out_stride])
+                NdArrayStorage::F64(vec![0.0; batch_count * out_stride])
             } else {
                 let mut out = Vec::with_capacity(batch_count * out_stride);
                 for batch in 0..batch_count {
@@ -1673,14 +1564,14 @@ fn fast_dot_general(
                     let b_mat = &rv[batch * rhs_stride..(batch + 1) * rhs_stride];
                     out.extend_from_slice(&crate::_src::linalg_adapter::matmul(a, m, k, b_mat, n));
                 }
-                HostStorage::F64(out)
+                NdArrayStorage::F64(out)
             }
         }
-        (HostStorage::F32(lv), HostStorage::F32(rv)) => {
+        (NdArrayStorage::F32(lv), NdArrayStorage::F32(rv)) => {
             if batch_count == 0 || m == 0 || n == 0 {
-                HostStorage::F32(Vec::new())
+                NdArrayStorage::F32(Vec::new())
             } else if k == 0 {
-                HostStorage::F32(vec![0.0; batch_count * out_stride])
+                NdArrayStorage::F32(vec![0.0; batch_count * out_stride])
             } else {
                 let mut out = Vec::with_capacity(batch_count * out_stride);
                 for batch in 0..batch_count {
@@ -1695,16 +1586,16 @@ fn fast_dot_general(
                         }
                     }
                 }
-                HostStorage::F32(out)
+                NdArrayStorage::F32(out)
             }
         }
         _ => return None,
     };
-    Some(HostArray::from_storage(out_shape, storage).map_err(host_error))
+    Some(NdArrayValue::from_storage(out_shape, storage).map_err(host_error))
 }
 
-fn host_iota(shape: &[BigInt], dtype: DType, dimension: BigInt) -> Result<HostArray, CoreIrError> {
-    use super::super::host_array::HostStorage;
+fn host_iota(shape: &[BigInt], dtype: DType, dimension: BigInt) -> Result<NdArrayValue, CoreIrError> {
+    use super::super::ndarray_host::NdArrayStorage;
     let shape: Vec<usize> = shape
         .iter()
         .map(|dim| to_usize(dim, "iota shape dimension"))
@@ -1717,7 +1608,7 @@ fn host_iota(shape: &[BigInt], dtype: DType, dimension: BigInt) -> Result<HostAr
         )));
     }
     let size: usize = shape.iter().product();
-    let strides = super::super::host_array::row_major_strides(&shape);
+    let strides = super::super::ndarray_host::row_major_strides(&shape);
     let dim_stride = *strides.get(dimension).unwrap_or(&0);
     let dim_len = shape[dimension].max(1);
     let coord_at = |flat: usize| -> usize {
@@ -1728,23 +1619,23 @@ fn host_iota(shape: &[BigInt], dtype: DType, dimension: BigInt) -> Result<HostAr
         }
     };
     let storage = match dtype {
-        DType::Int32 => HostStorage::I32((0..size).map(|flat| coord_at(flat) as i32).collect()),
-        DType::Int64 => HostStorage::I64((0..size).map(|flat| coord_at(flat) as i64).collect()),
-        DType::Uint32 => HostStorage::U32((0..size).map(|flat| coord_at(flat) as u32).collect()),
-        DType::Uint64 => HostStorage::U64((0..size).map(|flat| coord_at(flat) as u64).collect()),
-        DType::Float32 => HostStorage::F32((0..size).map(|flat| coord_at(flat) as f32).collect()),
-        DType::Float64 => HostStorage::F64((0..size).map(|flat| coord_at(flat) as f64).collect()),
+        DType::Int32 => NdArrayStorage::I32((0..size).map(|flat| coord_at(flat) as i32).collect()),
+        DType::Int64 => NdArrayStorage::I64((0..size).map(|flat| coord_at(flat) as i64).collect()),
+        DType::Uint32 => NdArrayStorage::U32((0..size).map(|flat| coord_at(flat) as u32).collect()),
+        DType::Uint64 => NdArrayStorage::U64((0..size).map(|flat| coord_at(flat) as u64).collect()),
+        DType::Float32 => NdArrayStorage::F32((0..size).map(|flat| coord_at(flat) as f32).collect()),
+        DType::Float64 => NdArrayStorage::F64((0..size).map(|flat| coord_at(flat) as f64).collect()),
         _ => {
-            let values: Vec<super::super::host_array::Num> = (0..size)
-                .map(|flat| super::super::host_array::Num::I(coord_at(flat) as i128))
+            let values: Vec<super::super::ndarray_host::Num> = (0..size)
+                .map(|flat| super::super::ndarray_host::Num::I(coord_at(flat) as i128))
                 .collect();
-            super::super::host_array::nums_to_storage(&values, dtype)
+            super::super::ndarray_host::nums_to_storage(&values, dtype)
         }
     };
-    HostArray::from_storage(shape, storage).map_err(host_error)
+    NdArrayValue::from_storage(shape, storage).map_err(host_error)
 }
 
-fn host_select(which: &HostArray, cases: &[HostArray]) -> Result<HostArray, CoreIrError> {
+fn host_select(which: &NdArrayValue, cases: &[NdArrayValue]) -> Result<NdArrayValue, CoreIrError> {
     if cases.is_empty() {
         return Err(provider_error("select requires at least one case"));
     }
@@ -1756,7 +1647,7 @@ fn host_select(which: &HostArray, cases: &[HostArray]) -> Result<HostArray, Core
             ));
         }
         if cases.len() == 2 {
-            return HostArray::where_select(which, &cases[1], &cases[0]).map_err(host_error);
+            return NdArrayValue::where_select(which, &cases[1], &cases[0]).map_err(host_error);
         }
         return Ok(cases[0].clone());
     }
@@ -1771,11 +1662,11 @@ fn host_select(which: &HostArray, cases: &[HostArray]) -> Result<HostArray, Core
         };
         let selected = predicate
             .binary(
-                &HostArray::scalar(HostScalar::I64(index as i64)).map_err(host_error)?,
+                &NdArrayValue::scalar(NdArrayScalar::I64(index as i64)).map_err(host_error)?,
                 cmp,
             )
             .map_err(host_error)?;
-        result = HostArray::where_select(&selected, case, &result).map_err(host_error)?;
+        result = NdArrayValue::where_select(&selected, case, &result).map_err(host_error)?;
     }
     Ok(result)
 }
@@ -1793,17 +1684,17 @@ pub fn host_shape(value: &CoreIrValue) -> Result<Vec<usize>, CoreIrError> {
 }
 
 /// Read back a host array from an evaluated value.
-pub fn value_as_host_array(value: &CoreIrValue) -> Result<HostArray, CoreIrError> {
+pub fn value_as_ndarray_host(value: &CoreIrValue) -> Result<NdArrayValue, CoreIrError> {
     as_array(value)
 }
 
 /// Host implementation of `lax.sort`: lexicographic ordering on the first
 /// `num_keys` operands, applied per lane along `axis`.
 fn host_sort(
-    arrays: &[HostArray],
+    arrays: &[NdArrayValue],
     axis: usize,
     num_keys: usize,
-) -> Result<Vec<HostArray>, CoreIrError> {
+) -> Result<Vec<NdArrayValue>, CoreIrError> {
     let shape = arrays[0].shape().to_vec();
     let rank = shape.len();
     let axis_len = shape[axis];
@@ -1821,7 +1712,7 @@ fn host_sort(
         inverse[dim] = position;
     }
 
-    let fronts: Vec<HostArray> = arrays
+    let fronts: Vec<NdArrayValue> = arrays
         .iter()
         .map(|array| {
             array
@@ -1830,9 +1721,9 @@ fn host_sort(
                 .map_err(host_error)
         })
         .collect::<Result<_, _>>()?;
-    let values: Vec<Vec<crate::_src::host_array::Num>> = fronts
+    let values: Vec<Vec<crate::_src::ndarray_host::Num>> = fronts
         .iter()
-        .map(|front| crate::_src::host_array::storage_to_nums(front.storage()))
+        .map(|front| crate::_src::ndarray_host::storage_to_nums(front.storage()))
         .collect();
 
     let mut lane_indices: Vec<Vec<i64>> = Vec::with_capacity(rest);
@@ -1840,7 +1731,7 @@ fn host_sort(
         let mut indices: Vec<usize> = (0..axis_len).collect();
         indices.sort_by(|&left, &right| {
             for key_values in values.iter().take(num_keys) {
-                let ordering = super::super::host_array::num_compare(
+                let ordering = super::super::ndarray_host::num_compare(
                     key_values[left * rest + lane],
                     key_values[right * rest + lane],
                 );
@@ -1868,7 +1759,7 @@ fn host_sort(
             let column = front.take(&[lane as i64], 1).map_err(host_error)?;
             columns.push(column.take(indices, 0).map_err(host_error)?);
         }
-        let sorted = HostArray::concatenate(&columns, 1).map_err(host_error)?;
+        let sorted = NdArrayValue::concatenate(&columns, 1).map_err(host_error)?;
         let dims: Vec<isize> = restored_shape.iter().map(|&dim| dim as isize).collect();
         restored.push(
             sorted
@@ -1882,13 +1773,13 @@ fn host_sort(
 
 /// Host `lax.gather` (empty operand/start batching dims).
 fn host_gather(
-    operand: &HostArray,
-    indices: &HostArray,
+    operand: &NdArrayValue,
+    indices: &NdArrayValue,
     numbers: &super::lax::GatherDimensionNumbers,
     slice_sizes: &[usize],
     mode: &str,
-    fill_value: Option<&HostArray>,
-) -> Result<HostArray, CoreIrError> {
+    fill_value: Option<&NdArrayValue>,
+) -> Result<NdArrayValue, CoreIrError> {
     if !numbers.operand_batching_dims.is_empty() {
         return Err(provider_error(
             "gather with operand_batching_dims is not implemented by the host provider",
@@ -1939,8 +1830,8 @@ fn host_gather(
     }
     let index_space = &index_shape[..index_vector_dim];
     let index_count: usize = index_space.iter().product();
-    let index_space_strides = super::super::host_array::row_major_strides(index_space);
-    let operand_strides = super::super::host_array::row_major_strides(&operand_shape);
+    let index_space_strides = super::super::ndarray_host::row_major_strides(index_space);
+    let operand_strides = super::super::ndarray_host::row_major_strides(&operand_shape);
 
     // Output shape and the offset mapping, mirroring `_gather_shape_computation`.
     let output_rank = numbers.offset_dims.len() + index_space.len();
@@ -1969,30 +1860,30 @@ fn host_gather(
             next_index_dim += 1;
         }
     }
-    let output_strides = super::super::host_array::row_major_strides(&output_shape);
+    let output_strides = super::super::ndarray_host::row_major_strides(&output_shape);
     let output_size: usize = output_shape.iter().product();
 
-    let operand_values = super::super::host_array::storage_to_nums(operand.storage());
-    let index_values: Vec<i128> = super::super::host_array::storage_to_nums(indices.storage())
+    let operand_values = super::super::ndarray_host::storage_to_nums(operand.storage());
+    let index_values: Vec<i128> = super::super::ndarray_host::storage_to_nums(indices.storage())
         .into_iter()
-        .map(super::super::host_array::num_to_i128)
+        .map(super::super::ndarray_host::num_to_i128)
         .collect();
     let fill_num = fill_value
         .and_then(|array| {
-            super::super::host_array::storage_to_nums(array.storage())
+            super::super::ndarray_host::storage_to_nums(array.storage())
                 .first()
                 .copied()
         })
         .or_else(|| match operand.dtype() {
-            DType::Bool => Some(super::super::host_array::Num::I(0)),
-            DType::Float32 | DType::Float64 => Some(super::super::host_array::Num::F(0.0)),
+            DType::Bool => Some(super::super::ndarray_host::Num::I(0)),
+            DType::Float32 | DType::Float64 => Some(super::super::ndarray_host::Num::F(0.0)),
             DType::Complex64 | DType::Complex128 => {
-                Some(super::super::host_array::Num::C(0.0, 0.0))
+                Some(super::super::ndarray_host::Num::C(0.0, 0.0))
             }
             DType::Uint8 | DType::Uint16 | DType::Uint32 | DType::Uint64 => {
-                Some(super::super::host_array::Num::U(0))
+                Some(super::super::ndarray_host::Num::U(0))
             }
-            _ => Some(super::super::host_array::Num::I(0)),
+            _ => Some(super::super::ndarray_host::Num::I(0)),
         });
 
     // Slice extents in output order.
@@ -2000,7 +1891,7 @@ fn host_gather(
         .iter()
         .map(|&dim| slice_sizes[dim])
         .collect();
-    let slice_strides = super::super::host_array::row_major_strides(&slice_extents);
+    let slice_strides = super::super::ndarray_host::row_major_strides(&slice_extents);
     let slice_size: usize = slice_extents.iter().product();
 
     let mut output = vec![fill_num.expect("fill default"); output_size];
@@ -2072,18 +1963,18 @@ fn host_gather(
         }
     }
 
-    HostArray::from_storage(
+    NdArrayValue::from_storage(
         output_shape,
-        super::super::host_array::nums_to_storage(&output, operand.dtype()),
+        super::super::ndarray_host::nums_to_storage(&output, operand.dtype()),
     )
     .map_err(host_error)
 }
 
 fn num_add(
-    left: super::super::host_array::Num,
-    right: super::super::host_array::Num,
-) -> super::super::host_array::Num {
-    use super::super::host_array::Num;
+    left: super::super::ndarray_host::Num,
+    right: super::super::ndarray_host::Num,
+) -> super::super::ndarray_host::Num {
+    use super::super::ndarray_host::Num;
     match (left, right) {
         (Num::F(a), Num::F(b)) => Num::F(a + b),
         (Num::C(ar, ai), Num::C(br, bi)) => Num::C(ar + br, ai + bi),
@@ -2092,16 +1983,16 @@ fn num_add(
         (Num::I(a), Num::U(b)) => Num::I(a.wrapping_add(b as i128)),
         (Num::I(a), Num::I(b)) => Num::I(a.wrapping_add(b)),
         (a, b) => Num::F(
-            super::super::host_array::num_to_f64(a) + super::super::host_array::num_to_f64(b),
+            super::super::ndarray_host::num_to_f64(a) + super::super::ndarray_host::num_to_f64(b),
         ),
     }
 }
 
 fn num_mul(
-    left: super::super::host_array::Num,
-    right: super::super::host_array::Num,
-) -> super::super::host_array::Num {
-    use super::super::host_array::Num;
+    left: super::super::ndarray_host::Num,
+    right: super::super::ndarray_host::Num,
+) -> super::super::ndarray_host::Num {
+    use super::super::ndarray_host::Num;
     match (left, right) {
         (Num::F(a), Num::F(b)) => Num::F(a * b),
         (Num::C(ar, ai), Num::C(br, bi)) => Num::C(ar * br - ai * bi, ar * bi + ai * br),
@@ -2110,21 +2001,21 @@ fn num_mul(
         (Num::I(a), Num::U(b)) => Num::I(a.wrapping_mul(b as i128)),
         (Num::I(a), Num::I(b)) => Num::I(a.wrapping_mul(b)),
         (a, b) => Num::F(
-            super::super::host_array::num_to_f64(a) * super::super::host_array::num_to_f64(b),
+            super::super::ndarray_host::num_to_f64(a) * super::super::ndarray_host::num_to_f64(b),
         ),
     }
 }
 
 /// Host `lax.scatter*` for update/add/mul with empty batching dims.
 fn host_scatter(
-    operand: &HostArray,
-    indices: &HostArray,
-    updates: &HostArray,
+    operand: &NdArrayValue,
+    indices: &NdArrayValue,
+    updates: &NdArrayValue,
     numbers: &super::lax::ScatterDimensionNumbers,
     combine: &str,
     mode: &str,
-) -> Result<HostArray, CoreIrError> {
-    use super::super::host_array::{num_to_i128, nums_to_storage, storage_to_nums};
+) -> Result<NdArrayValue, CoreIrError> {
+    use super::super::ndarray_host::{num_to_i128, nums_to_storage, storage_to_nums};
     if !numbers.operand_batching_dims.is_empty() {
         return Err(provider_error(
             "scatter with operand_batching_dims is not implemented by the host provider",
@@ -2156,7 +2047,7 @@ fn host_scatter(
     }
     let index_space = &index_shape[..index_vector_dim];
     let index_count: usize = index_space.iter().product();
-    let index_space_strides = super::super::host_array::row_major_strides(index_space);
+    let index_space_strides = super::super::ndarray_host::row_major_strides(index_space);
 
     let window_operand_dims: Vec<usize> = (0..operand_rank)
         .filter(|dim| !numbers.inserted_window_dims.contains(dim))
@@ -2208,9 +2099,9 @@ fn host_scatter(
             next_index += 1;
         }
     }
-    let updates_strides = super::super::host_array::row_major_strides(&updates_shape);
-    let operand_strides = super::super::host_array::row_major_strides(&operand_shape);
-    let window_strides = super::super::host_array::row_major_strides(&window_extents);
+    let updates_strides = super::super::ndarray_host::row_major_strides(&updates_shape);
+    let operand_strides = super::super::ndarray_host::row_major_strides(&operand_shape);
+    let window_strides = super::super::ndarray_host::row_major_strides(&window_extents);
     let window_size: usize = window_extents.iter().product();
     let operand_values = storage_to_nums(operand.storage());
     let index_values: Vec<i128> = storage_to_nums(indices.storage())
@@ -2315,15 +2206,15 @@ fn host_scatter(
         }
     }
 
-    HostArray::from_storage(operand_shape, nums_to_storage(&output, operand.dtype()))
+    NdArrayValue::from_storage(operand_shape, nums_to_storage(&output, operand.dtype()))
         .map_err(host_error)
 }
 
 /// Evaluate a closed jaxpr over host arrays with the host provider.
 fn eval_host_jaxpr(
     jaxpr: &super::super::core::Jaxpr,
-    values: &[HostArray],
-) -> Result<Vec<HostArray>, CoreIrError> {
+    values: &[NdArrayValue],
+) -> Result<Vec<NdArrayValue>, CoreIrError> {
     let consts = jaxpr
         .consts()
         .read()
@@ -2334,7 +2225,7 @@ fn eval_host_jaxpr(
         .cloned()
         .map(|array| Arc::new(array) as CoreIrValue)
         .collect();
-    let mut provider = HostArrayEvalProvider;
+    let mut provider = NdArrayEvalProvider;
     let outs = super::super::core::eval_jaxpr(jaxpr, &consts, &args, false, &mut provider)
         .map_err(|error| match error {
             super::super::core::JaxprError::Core(error) => error,
@@ -2343,7 +2234,7 @@ fn eval_host_jaxpr(
     outs.into_iter()
         .map(|value| {
             (&*value as &dyn std::any::Any)
-                .downcast_ref::<HostArray>()
+                .downcast_ref::<NdArrayValue>()
                 .cloned()
                 .ok_or_else(|| provider_error("control-flow jaxpr returned a non-host array"))
         })
@@ -2352,8 +2243,8 @@ fn eval_host_jaxpr(
 
 /// Monoid identity scalar for `lax.reduce_window_sum/max/min` (`lax._zero`,
 /// `lax._get_max_identity`, `lax._get_min_identity`).
-fn monoid_identity(dtype: DType, op: BinOp) -> Result<HostArray, CoreIrError> {
-    use super::super::host_array::{nums_to_storage, Num};
+fn monoid_identity(dtype: DType, op: BinOp) -> Result<NdArrayValue, CoreIrError> {
+    use super::super::ndarray_host::{nums_to_storage, Num};
     let integer = matches!(
         dtype,
         DType::Int8 | DType::Int16 | DType::Int32 | DType::Int64
@@ -2400,7 +2291,7 @@ fn monoid_identity(dtype: DType, op: BinOp) -> Result<HostArray, CoreIrError> {
             )))
         }
     };
-    HostArray::from_storage(Vec::new(), nums_to_storage(&[value], dtype)).map_err(host_error)
+    NdArrayValue::from_storage(Vec::new(), nums_to_storage(&[value], dtype)).map_err(host_error)
 }
 
 /// Reducer used by the host windowed reduction.
@@ -2414,11 +2305,11 @@ enum WindowReducer<'a> {
 /// Identity scalar for the fixed reduction primitives (`lax._zero`,
 /// `lax._get_max_identity`, `lax._get_min_identity`, `lax._one`).
 fn host_reduce_bitwise(
-    operand: &HostArray,
+    operand: &NdArrayValue,
     computation: reference::ReduceComputation,
     axes: &[isize],
-) -> Result<HostArray, CoreIrError> {
-    use crate::_src::host_array::{HostStorage, row_major_strides};
+) -> Result<NdArrayValue, CoreIrError> {
+    use crate::_src::ndarray_host::{NdArrayStorage, row_major_strides};
     let in_shape = operand.shape();
     let rank = in_shape.len();
     let mut reduced = vec![false; rank];
@@ -2479,15 +2370,15 @@ fn host_reduce_bitwise(
         }};
     }
     let storage = match operand.storage() {
-        HostStorage::Bool(vs) => fold_bits!(vs, matches!(op, reference::ReduceComputation::And), HostStorage::Bool),
-        HostStorage::I8(vs) => fold_bits!(vs, if matches!(op, reference::ReduceComputation::And) { -1 } else { 0 }, HostStorage::I8),
-        HostStorage::I16(vs) => fold_bits!(vs, if matches!(op, reference::ReduceComputation::And) { -1 } else { 0 }, HostStorage::I16),
-        HostStorage::I32(vs) => fold_bits!(vs, if matches!(op, reference::ReduceComputation::And) { -1 } else { 0 }, HostStorage::I32),
-        HostStorage::I64(vs) => fold_bits!(vs, if matches!(op, reference::ReduceComputation::And) { -1 } else { 0 }, HostStorage::I64),
-        HostStorage::U8(vs) => fold_bits!(vs, if matches!(op, reference::ReduceComputation::And) { u8::MAX } else { 0 }, HostStorage::U8),
-        HostStorage::U16(vs) => fold_bits!(vs, if matches!(op, reference::ReduceComputation::And) { u16::MAX } else { 0 }, HostStorage::U16),
-        HostStorage::U32(vs) => fold_bits!(vs, if matches!(op, reference::ReduceComputation::And) { u32::MAX } else { 0 }, HostStorage::U32),
-        HostStorage::U64(vs) => fold_bits!(vs, if matches!(op, reference::ReduceComputation::And) { u64::MAX } else { 0 }, HostStorage::U64),
+        NdArrayStorage::Bool(vs) => fold_bits!(vs, matches!(op, reference::ReduceComputation::And), NdArrayStorage::Bool),
+        NdArrayStorage::I8(vs) => fold_bits!(vs, if matches!(op, reference::ReduceComputation::And) { -1 } else { 0 }, NdArrayStorage::I8),
+        NdArrayStorage::I16(vs) => fold_bits!(vs, if matches!(op, reference::ReduceComputation::And) { -1 } else { 0 }, NdArrayStorage::I16),
+        NdArrayStorage::I32(vs) => fold_bits!(vs, if matches!(op, reference::ReduceComputation::And) { -1 } else { 0 }, NdArrayStorage::I32),
+        NdArrayStorage::I64(vs) => fold_bits!(vs, if matches!(op, reference::ReduceComputation::And) { -1 } else { 0 }, NdArrayStorage::I64),
+        NdArrayStorage::U8(vs) => fold_bits!(vs, if matches!(op, reference::ReduceComputation::And) { u8::MAX } else { 0 }, NdArrayStorage::U8),
+        NdArrayStorage::U16(vs) => fold_bits!(vs, if matches!(op, reference::ReduceComputation::And) { u16::MAX } else { 0 }, NdArrayStorage::U16),
+        NdArrayStorage::U32(vs) => fold_bits!(vs, if matches!(op, reference::ReduceComputation::And) { u32::MAX } else { 0 }, NdArrayStorage::U32),
+        NdArrayStorage::U64(vs) => fold_bits!(vs, if matches!(op, reference::ReduceComputation::And) { u64::MAX } else { 0 }, NdArrayStorage::U64),
         other => {
             return Err(provider_error(format!(
                 "bitwise reduction does not support dtype {:?}",
@@ -2495,13 +2386,13 @@ fn host_reduce_bitwise(
             )));
         }
     };
-    HostArray::from_storage(out_shape, storage).map_err(host_error)
+    NdArrayValue::from_storage(out_shape, storage).map_err(host_error)
 }
 
 fn reduce_identity_scalar(
     dtype: DType,
     computation: reference::ReduceComputation,
-) -> HostScalar {
+) -> NdArrayScalar {
     use reference::ReduceComputation as Op;
     let integer = matches!(
         dtype,
@@ -2515,62 +2406,62 @@ fn reduce_identity_scalar(
     match computation {
         Op::Add => {
             if unsigned {
-                HostScalar::U64(0)
+                NdArrayScalar::U64(0)
             } else if boolean {
-                HostScalar::Bool(false)
+                NdArrayScalar::Bool(false)
             } else if integer {
-                HostScalar::I64(0)
+                NdArrayScalar::I64(0)
             } else {
-                HostScalar::F64(0.0)
+                NdArrayScalar::F64(0.0)
             }
         }
         Op::Mul => {
             if unsigned {
-                HostScalar::U64(1)
+                NdArrayScalar::U64(1)
             } else if boolean {
-                HostScalar::Bool(true)
+                NdArrayScalar::Bool(true)
             } else if integer {
-                HostScalar::I64(1)
+                NdArrayScalar::I64(1)
             } else {
-                HostScalar::F64(1.0)
+                NdArrayScalar::F64(1.0)
             }
         }
         Op::Max => match dtype {
-            DType::Uint8 | DType::Uint16 | DType::Uint32 | DType::Uint64 => HostScalar::U64(0),
-            DType::Int8 => HostScalar::I64(i8::MIN as i64),
-            DType::Int16 => HostScalar::I64(i16::MIN as i64),
-            DType::Int32 => HostScalar::I64(i32::MIN as i64),
-            DType::Int64 => HostScalar::I64(i64::MIN),
-            DType::Bool => HostScalar::Bool(false),
-            _ => HostScalar::F64(f64::NEG_INFINITY),
+            DType::Uint8 | DType::Uint16 | DType::Uint32 | DType::Uint64 => NdArrayScalar::U64(0),
+            DType::Int8 => NdArrayScalar::I64(i8::MIN as i64),
+            DType::Int16 => NdArrayScalar::I64(i16::MIN as i64),
+            DType::Int32 => NdArrayScalar::I64(i32::MIN as i64),
+            DType::Int64 => NdArrayScalar::I64(i64::MIN),
+            DType::Bool => NdArrayScalar::Bool(false),
+            _ => NdArrayScalar::F64(f64::NEG_INFINITY),
         },
         Op::Min => match dtype {
-            DType::Uint8 => HostScalar::U64(u8::MAX as u64),
-            DType::Uint16 => HostScalar::U64(u16::MAX as u64),
-            DType::Uint32 => HostScalar::U64(u32::MAX as u64),
-            DType::Uint64 => HostScalar::U64(u64::MAX),
-            DType::Int8 => HostScalar::I64(i8::MAX as i64),
-            DType::Int16 => HostScalar::I64(i16::MAX as i64),
-            DType::Int32 => HostScalar::I64(i32::MAX as i64),
-            DType::Int64 => HostScalar::I64(i64::MAX),
-            DType::Bool => HostScalar::Bool(true),
-            _ => HostScalar::F64(f64::INFINITY),
+            DType::Uint8 => NdArrayScalar::U64(u8::MAX as u64),
+            DType::Uint16 => NdArrayScalar::U64(u16::MAX as u64),
+            DType::Uint32 => NdArrayScalar::U64(u32::MAX as u64),
+            DType::Uint64 => NdArrayScalar::U64(u64::MAX),
+            DType::Int8 => NdArrayScalar::I64(i8::MAX as i64),
+            DType::Int16 => NdArrayScalar::I64(i16::MAX as i64),
+            DType::Int32 => NdArrayScalar::I64(i32::MAX as i64),
+            DType::Int64 => NdArrayScalar::I64(i64::MAX),
+            DType::Bool => NdArrayScalar::Bool(true),
+            _ => NdArrayScalar::F64(f64::INFINITY),
         },
         Op::And => match dtype {
-            DType::Uint8 => HostScalar::U64(u8::MAX as u64),
-            DType::Uint16 => HostScalar::U64(u16::MAX as u64),
-            DType::Uint32 => HostScalar::U64(u32::MAX as u64),
-            DType::Uint64 => HostScalar::U64(u64::MAX),
-            DType::Int8 | DType::Int16 | DType::Int32 | DType::Int64 => HostScalar::I64(-1),
-            _ => HostScalar::Bool(true),
+            DType::Uint8 => NdArrayScalar::U64(u8::MAX as u64),
+            DType::Uint16 => NdArrayScalar::U64(u16::MAX as u64),
+            DType::Uint32 => NdArrayScalar::U64(u32::MAX as u64),
+            DType::Uint64 => NdArrayScalar::U64(u64::MAX),
+            DType::Int8 | DType::Int16 | DType::Int32 | DType::Int64 => NdArrayScalar::I64(-1),
+            _ => NdArrayScalar::Bool(true),
         },
         Op::Or | Op::Xor => {
             if unsigned {
-                HostScalar::U64(0)
+                NdArrayScalar::U64(0)
             } else if integer {
-                HostScalar::I64(0)
+                NdArrayScalar::I64(0)
             } else {
-                HostScalar::Bool(false)
+                NdArrayScalar::Bool(false)
             }
         }
     }
@@ -2579,16 +2470,16 @@ fn reduce_identity_scalar(
 /// Host `lax.reduce_window`: fold the reducer over each window.
 #[allow(clippy::too_many_arguments)]
 fn host_reduce_window(
-    operands: &[HostArray],
-    inits: &[HostArray],
+    operands: &[NdArrayValue],
+    inits: &[NdArrayValue],
     reducer: WindowReducer<'_>,
     dimensions: &[usize],
     strides: &[usize],
     base_dilation: &[usize],
     window_dilation: &[usize],
     padding: &[(i64, i64, i64)],
-) -> Result<Vec<HostArray>, CoreIrError> {
-    use super::super::host_array::{nums_to_storage, storage_to_nums};
+) -> Result<Vec<NdArrayValue>, CoreIrError> {
+    use super::super::ndarray_host::{nums_to_storage, storage_to_nums};
     let operand_shape = operands[0].shape().to_vec();
     let rank = operand_shape.len();
     if dimensions.len() != rank
@@ -2629,9 +2520,9 @@ fn host_reduce_window(
         padded_sizes.push(dilated_operand.max(0) as usize);
     }
     let output_size: usize = output_shape.iter().product();
-    let output_strides = super::super::host_array::row_major_strides(&output_shape);
-    let operand_strides = super::super::host_array::row_major_strides(&operand_shape);
-    let window_strides_flat = super::super::host_array::row_major_strides(dimensions);
+    let output_strides = super::super::ndarray_host::row_major_strides(&output_shape);
+    let operand_strides = super::super::ndarray_host::row_major_strides(&operand_shape);
+    let window_strides_flat = super::super::ndarray_host::row_major_strides(dimensions);
     let window_size: usize = dimensions.iter().product();
     if inits.len() != operands.len() {
         return Err(provider_error(
@@ -2642,15 +2533,15 @@ fn host_reduce_window(
     let mut window_coords = vec![0usize; rank];
 
     // Fast path for single-operand monoid reductions: avoid boxing every window
-    // element into a HostArray and dispatching HostArray::binary in the inner loop.
+    // element into a NdArrayValue and dispatching NdArrayValue::binary in the inner loop.
     if let WindowReducer::Monoid(op) = &reducer
         && operands.len() == 1
     {
-        use super::super::host_array::HostStorage;
+        use super::super::ndarray_host::NdArrayStorage;
         let storage = match (operands[0].storage(), inits[0].storage(), *op) {
             (
-                HostStorage::F32(src),
-                HostStorage::F32(init_slice),
+                NdArrayStorage::F32(src),
+                NdArrayStorage::F32(init_slice),
                 BinOp::Add | BinOp::Maximum | BinOp::Minimum,
             ) if inits[0].shape().is_empty() && init_slice.len() == 1 => {
                 let init_val = init_slice[0];
@@ -2707,11 +2598,11 @@ fn host_reduce_window(
                     }
                     out.push(acc);
                 }
-                Some(HostStorage::F32(out))
+                Some(NdArrayStorage::F32(out))
             }
             (
-                HostStorage::F64(src),
-                HostStorage::F64(init_slice),
+                NdArrayStorage::F64(src),
+                NdArrayStorage::F64(init_slice),
                 BinOp::Add | BinOp::Maximum | BinOp::Minimum,
             ) if inits[0].shape().is_empty() && init_slice.len() == 1 => {
                 let init_val = init_slice[0];
@@ -2768,22 +2659,22 @@ fn host_reduce_window(
                     }
                     out.push(acc);
                 }
-                Some(HostStorage::F64(out))
+                Some(NdArrayStorage::F64(out))
             }
             _ => None,
         };
         if let Some(storage) = storage {
             return Ok(vec![
-                HostArray::from_storage(output_shape, storage).map_err(host_error)?,
+                NdArrayValue::from_storage(output_shape, storage).map_err(host_error)?,
             ]);
         }
     }
 
-    let operand_values: Vec<Vec<super::super::host_array::Num>> = operands
+    let operand_values: Vec<Vec<super::super::ndarray_host::Num>> = operands
         .iter()
         .map(|operand| storage_to_nums(operand.storage()))
         .collect();
-    let init_values: Vec<super::super::host_array::Num> = inits
+    let init_values: Vec<super::super::ndarray_host::Num> = inits
         .iter()
         .map(|init| {
             storage_to_nums(init.storage())
@@ -2793,7 +2684,7 @@ fn host_reduce_window(
         })
         .collect::<Result<_, _>>()?;
 
-    let mut result: Vec<Vec<super::super::host_array::Num>> = operands
+    let mut result: Vec<Vec<super::super::ndarray_host::Num>> = operands
         .iter()
         .map(|_| Vec::with_capacity(output_size))
         .collect();
@@ -2804,7 +2695,7 @@ fn host_reduce_window(
             output_coords[dim] = remainder.checked_div(stride).unwrap_or(0);
             remainder %= stride.max(1);
         }
-        let mut accumulators: Vec<HostArray> = inits.to_vec();
+        let mut accumulators: Vec<NdArrayValue> = inits.to_vec();
         for window_flat in 0..window_size {
             let mut remainder = window_flat;
             for dim in 0..rank {
@@ -2824,7 +2715,7 @@ fn host_reduce_window(
                 }
                 element_flat += (effective / base) as usize * operand_strides[dim];
             }
-            let mut args: Vec<HostArray> = accumulators.clone();
+            let mut args: Vec<NdArrayValue> = accumulators.clone();
             for (operand_index, operand) in operands.iter().enumerate() {
                 let value = if inside {
                     operand_values[operand_index][element_flat]
@@ -2832,7 +2723,7 @@ fn host_reduce_window(
                     init_values[operand_index]
                 };
                 let scalar =
-                    HostArray::from_storage(Vec::new(), nums_to_storage(&[value], operand.dtype()))
+                    NdArrayValue::from_storage(Vec::new(), nums_to_storage(&[value], operand.dtype()))
                         .map_err(host_error)?;
                 args.push(scalar);
             }
@@ -2859,7 +2750,7 @@ fn host_reduce_window(
         .iter()
         .enumerate()
         .map(|(index, operand)| {
-            HostArray::from_storage(
+            NdArrayValue::from_storage(
                 output_shape.clone(),
                 nums_to_storage(&result[index], operand.dtype()),
             )
@@ -2868,30 +2759,30 @@ fn host_reduce_window(
         .collect()
 }
 
-fn storage_to_f64_vec(storage: &super::super::host_array::HostStorage) -> Vec<f64> {
-    use super::super::host_array::HostStorage;
+fn storage_to_f64_vec(storage: &super::super::ndarray_host::NdArrayStorage) -> Vec<f64> {
+    use super::super::ndarray_host::NdArrayStorage;
     match storage {
-        HostStorage::Bool(v) => v.iter().map(|&x| if x { 1.0 } else { 0.0 }).collect(),
-        HostStorage::I8(v) => v.iter().map(|&x| x as f64).collect(),
-        HostStorage::I16(v) => v.iter().map(|&x| x as f64).collect(),
-        HostStorage::I32(v) => v.iter().map(|&x| x as f64).collect(),
-        HostStorage::I64(v) => v.iter().map(|&x| x as f64).collect(),
-        HostStorage::U8(v) => v.iter().map(|&x| x as f64).collect(),
-        HostStorage::U16(v) => v.iter().map(|&x| x as f64).collect(),
-        HostStorage::U32(v) => v.iter().map(|&x| x as f64).collect(),
-        HostStorage::U64(v) => v.iter().map(|&x| x as f64).collect(),
-        HostStorage::F32(v) => v.iter().map(|&x| x as f64).collect(),
-        HostStorage::F64(v) => v.clone(),
-        HostStorage::C64(v) => v.iter().map(|x| x.re as f64).collect(),
-        HostStorage::C128(v) => v.iter().map(|x| x.re).collect(),
+        NdArrayStorage::Bool(v) => v.iter().map(|&x| if x { 1.0 } else { 0.0 }).collect(),
+        NdArrayStorage::I8(v) => v.iter().map(|&x| x as f64).collect(),
+        NdArrayStorage::I16(v) => v.iter().map(|&x| x as f64).collect(),
+        NdArrayStorage::I32(v) => v.iter().map(|&x| x as f64).collect(),
+        NdArrayStorage::I64(v) => v.iter().map(|&x| x as f64).collect(),
+        NdArrayStorage::U8(v) => v.iter().map(|&x| x as f64).collect(),
+        NdArrayStorage::U16(v) => v.iter().map(|&x| x as f64).collect(),
+        NdArrayStorage::U32(v) => v.iter().map(|&x| x as f64).collect(),
+        NdArrayStorage::U64(v) => v.iter().map(|&x| x as f64).collect(),
+        NdArrayStorage::F32(v) => v.iter().map(|&x| x as f64).collect(),
+        NdArrayStorage::F64(v) => v.clone(),
+        NdArrayStorage::C64(v) => v.iter().map(|x| x.re as f64).collect(),
+        NdArrayStorage::C128(v) => v.iter().map(|x| x.re).collect(),
     }
 }
 
 /// Host `lax.conv_general_dilated` (batch_group_count == 1).
 #[allow(clippy::too_many_arguments)]
 fn host_conv(
-    lhs: &HostArray,
-    rhs: &HostArray,
+    lhs: &NdArrayValue,
+    rhs: &NdArrayValue,
     lhs_spec: &str,
     rhs_spec: &str,
     out_spec: &str,
@@ -2900,7 +2791,7 @@ fn host_conv(
     lhs_dilation: &[usize],
     rhs_dilation: &[usize],
     feature_group_count: usize,
-) -> Result<HostArray, CoreIrError> {
+) -> Result<NdArrayValue, CoreIrError> {
     let lhs_shape = lhs.shape().to_vec();
     let rhs_shape = rhs.shape().to_vec();
     let spatial_rank = out_spec.len().saturating_sub(2);
@@ -2956,9 +2847,9 @@ fn host_conv(
         .map(|value| value.to_string().parse::<usize>().unwrap_or(0))
         .collect();
     let out_size: usize = out_shape.iter().product();
-    let out_strides = super::super::host_array::row_major_strides(&out_shape);
-    let lhs_strides = super::super::host_array::row_major_strides(&lhs_shape);
-    let rhs_strides = super::super::host_array::row_major_strides(&rhs_shape);
+    let out_strides = super::super::ndarray_host::row_major_strides(&out_shape);
+    let lhs_strides = super::super::ndarray_host::row_major_strides(&lhs_shape);
+    let rhs_strides = super::super::ndarray_host::row_major_strides(&rhs_shape);
     let lhs_values = storage_to_f64_vec(lhs.storage());
     let rhs_values = storage_to_f64_vec(rhs.storage());
     let in_channels_total = lhs_shape[lhs_channel_axis];
@@ -2982,10 +2873,10 @@ fn host_conv(
     }
     let kernel_shape: Vec<usize> = rhs_spatial.iter().map(|&axis| rhs_shape[axis]).collect();
     let kernel_size: usize = kernel_shape.iter().product();
-    let kernel_strides = super::super::host_array::row_major_strides(&kernel_shape);
+    let kernel_strides = super::super::ndarray_host::row_major_strides(&kernel_shape);
     let out_spatial_shape: Vec<usize> = out_spatial.iter().map(|&axis| out_shape[axis]).collect();
     let out_spatial_size: usize = out_spatial_shape.iter().product();
-    let out_spatial_strides = super::super::host_array::row_major_strides(&out_spatial_shape);
+    let out_spatial_strides = super::super::ndarray_host::row_major_strides(&out_spatial_shape);
     let batch_size = out_shape[out_batch_axis];
     let k_dim = kernel_size * in_per_group;
     let mut output = vec![0.0f64; out_size];
@@ -3153,12 +3044,12 @@ fn host_conv(
             }
         }
     }
-    HostArray::from_storage(out_shape, nums_to_storage_from_f64(&output, lhs.dtype()))
+    NdArrayValue::from_storage(out_shape, nums_to_storage_from_f64(&output, lhs.dtype()))
         .map_err(host_error)
 }
 
-fn nums_to_storage_from_f64(values: &[f64], dtype: DType) -> super::super::host_array::HostStorage {
-    use super::super::host_array::{Num, nums_to_storage};
+fn nums_to_storage_from_f64(values: &[f64], dtype: DType) -> super::super::ndarray_host::NdArrayStorage {
+    use super::super::ndarray_host::{Num, nums_to_storage};
     let nums: Vec<Num> = match dtype {
         DType::Int8 | DType::Int16 | DType::Int32 | DType::Int64 | DType::Bool => {
             values.iter().map(|&value| Num::I(value as i128)).collect()

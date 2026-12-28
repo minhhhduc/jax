@@ -45,7 +45,7 @@ fn process_and_data_loading_contracts_preserve_local_shape_and_dtype_checks() {
     assert_eq!(docs::process_count(), 2);
     assert_eq!(docs::current_state().unwrap().process_id, 1);
 
-    let host = docs::HostArray::from_vec_f32(vec![0.0, 1.0, 2.0, 3.0])
+    let host = docs::NdArrayValue::from_vec_f32(vec![0.0, 1.0, 2.0, 3.0])
         .reshape(&[2, 2])
         .unwrap();
     let array = docs::Array::from_host(host);

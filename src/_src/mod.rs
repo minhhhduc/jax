@@ -64,7 +64,7 @@ pub mod hardware_utils;
 pub mod hashable_array;
 pub mod hijax;
 pub mod hijax_examples;
-pub mod host_array;
+pub mod ndarray_host;
 pub mod hypothesis_test_util;
 pub mod image;
 pub mod internal_test_util;

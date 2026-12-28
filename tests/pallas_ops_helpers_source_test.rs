@@ -2197,8 +2197,8 @@ fn pallas_mosaic_gpu_ref_transforms() {
     use jax::_src::state::types::{RefTarget, Transform, TransformedRef};
 
     fn plain_ref() -> TransformedRef {
-        let value: CoreIrValue = Arc::new(jax::_src::host_array::HostArray::scalar(
-            jax::_src::host_array::HostScalar::F32(1.0),
+        let value: CoreIrValue = Arc::new(jax::_src::ndarray_host::NdArrayValue::scalar(
+            jax::_src::ndarray_host::NdArrayScalar::F32(1.0),
         )
         .unwrap());
         TransformedRef::new(RefTarget::Single(value), Vec::new()).unwrap()
@@ -3539,7 +3539,7 @@ fn pallas_ops_helper_and_native_boundary_contracts_match_source() {
     use jax::_src::core::{
         AbstractValueRef, CoreIrError, CoreIrValue, ShapedArray, SourceError, SourceErrorClass,
     };
-    use jax::_src::host_array::HostArray;
+    use jax::_src::ndarray_host::NdArrayValue;
     use jax::_src::pallas::helpers::{
         align_down, align_up, empty_like_aval, empty_ref_like, loop_body, loop_with_carry,
         when, when_array,
@@ -3605,7 +3605,7 @@ fn pallas_ops_helper_and_native_boundary_contracts_match_source() {
     assert!(empty_like_aval(&aval).is_ok());
     let error = empty_ref_like(&aval).unwrap_err();
     assert_eq!(source_error(error).class(), SourceErrorClass::NotImplementedError);
-    let value: CoreIrValue = Arc::new(HostArray::from_vec_f32(vec![1.0])) as CoreIrValue;
+    let value: CoreIrValue = Arc::new(NdArrayValue::from_vec_f32(vec![1.0])) as CoreIrValue;
     let error = when_array(&value).unwrap_err();
     assert_eq!(source_error(error).class(), SourceErrorClass::NotImplementedError);
 }

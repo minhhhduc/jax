@@ -1,17 +1,17 @@
 //! Reduction helpers from jax/_src/numpy/reductions.py.
 
 use super::lax_numpy::{
-    astype, canonicalize_axis, host_array, host_shape, is_dynamic_tracer, ravel, reshape,
+    astype, canonicalize_axis, ndarray_host, host_shape, is_dynamic_tracer, ravel, reshape,
     shape_error, value_dtype,
 };
 use crate::_src::abstract_arrays::dtype_config;
 use crate::_src::core::{CoreIrError, CoreIrValue};
 use crate::_src::dtypes::{self, DType};
-use crate::_src::host_array::{HostArray, HostArrayError};
-use crate::_src::host_array::{num_to_f64, row_major_strides, storage_to_nums};
+use crate::_src::ndarray_host::{NdArrayValue, NdArrayValueError};
+use crate::_src::ndarray_host::{num_to_f64, row_major_strides, storage_to_nums};
 use crate::_src::lax::lax;
 
-type HostReduceFn = fn(&HostArray, Option<&[isize]>, bool) -> Result<HostArray, HostArrayError>;
+type HostReduceFn = fn(&NdArrayValue, Option<&[isize]>, bool) -> Result<NdArrayValue, NdArrayValueError>;
 
 fn canonical_dtype(dtype: DType) -> DType {
     dtypes::canonicalize_dtype(&dtype_config(), dtype)
@@ -95,7 +95,7 @@ fn reduce_with(
     keepdims: bool,
     reduce: HostReduceFn,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let input = host_array(x)?;
+    let input = ndarray_host(x)?;
     validate_reduction_axes(input.shape(), axis)?;
     let array = reduce(&input, axis, keepdims).map_err(|error| shape_error(error.to_string()))?;
     let target = if input.dtype().is_x64() {
@@ -121,7 +121,7 @@ pub fn sum(
     if is_dynamic_tracer(x) {
         return trace_reduce(x, axis, keepdims, lax::reduce_sum);
     }
-    reduce_with(x, axis, keepdims, HostArray::sum)
+    reduce_with(x, axis, keepdims, NdArrayValue::sum)
 }
 
 pub fn prod(
@@ -132,7 +132,7 @@ pub fn prod(
     if is_dynamic_tracer(x) {
         return trace_reduce(x, axis, keepdims, lax::reduce_prod);
     }
-    reduce_with(x, axis, keepdims, HostArray::prod)
+    reduce_with(x, axis, keepdims, NdArrayValue::prod)
 }
 
 pub fn max(
@@ -143,7 +143,7 @@ pub fn max(
     if is_dynamic_tracer(x) {
         return trace_reduce(x, axis, keepdims, lax::reduce_max);
     }
-    reduce_with(x, axis, keepdims, HostArray::max)
+    reduce_with(x, axis, keepdims, NdArrayValue::max)
 }
 
 pub fn min(
@@ -154,7 +154,7 @@ pub fn min(
     if is_dynamic_tracer(x) {
         return trace_reduce(x, axis, keepdims, lax::reduce_min);
     }
-    reduce_with(x, axis, keepdims, HostArray::min)
+    reduce_with(x, axis, keepdims, NdArrayValue::min)
 }
 
 pub fn mean(
@@ -169,13 +169,13 @@ pub fn mean(
         let total = trace_reduce(x, axis, keepdims, lax::reduce_sum)?;
         let dt = value_dtype(&total)?;
         let scalar = match dt {
-            DType::Float64 => crate::_src::host_array::HostScalar::F64(1.0 / count as f64),
-            _ => crate::_src::host_array::HostScalar::F32((1.0 / count as f64) as f32),
+            DType::Float64 => crate::_src::ndarray_host::NdArrayScalar::F64(1.0 / count as f64),
+            _ => crate::_src::ndarray_host::NdArrayScalar::F32((1.0 / count as f64) as f32),
         };
         let inv = super::array_creation::full(&[], scalar)?;
         return super::ufuncs::multiply(&total, &inv);
     }
-    reduce_with(x, axis, keepdims, HostArray::mean)
+    reduce_with(x, axis, keepdims, NdArrayValue::mean)
 }
 
 pub fn any(
@@ -186,7 +186,7 @@ pub fn any(
     if is_dynamic_tracer(x) {
         return trace_reduce(x, axis, keepdims, lax::reduce_or);
     }
-    reduce_with(x, axis, keepdims, HostArray::any)
+    reduce_with(x, axis, keepdims, NdArrayValue::any)
 }
 
 pub fn all(
@@ -197,16 +197,16 @@ pub fn all(
     if is_dynamic_tracer(x) {
         return trace_reduce(x, axis, keepdims, lax::reduce_and);
     }
-    reduce_with(x, axis, keepdims, HostArray::all)
+    reduce_with(x, axis, keepdims, NdArrayValue::all)
 }
 
 fn cumulative(
     x: &CoreIrValue,
     axis: Option<isize>,
     dtype: Option<DType>,
-    op: crate::_src::host_array::CumulativeOp,
+    op: crate::_src::ndarray_host::CumulativeOp,
 ) -> Result<CoreIrValue, CoreIrError> {
-    use crate::_src::host_array::{CumulativeOp, HostArray};
+    use crate::_src::ndarray_host::{CumulativeOp, NdArrayValue};
     use crate::_src::lax::lax;
     let source = match axis {
         Some(_) => x.clone(),
@@ -271,7 +271,7 @@ fn cumulative(
     let (cond_jaxpr, _) = crate::_src::api::trace_to_jaxpr(
         move |args| {
             let bound: CoreIrValue = std::sync::Arc::new(
-                HostArray::from_vec_i32(vec![length as i32])
+                NdArrayValue::from_vec_i32(vec![length as i32])
                     .reshape(&[])
                     .map_err(|error| shape_error(error.to_string()))?,
             );
@@ -319,7 +319,7 @@ fn cumulative(
                 lax::GatherScatterMode::PromiseInBounds,
             )?;
             let one: CoreIrValue = std::sync::Arc::new(
-                HostArray::from_vec_i32(vec![1])
+                NdArrayValue::from_vec_i32(vec![1])
                     .reshape(&[])
                     .map_err(|error| shape_error(error.to_string()))?,
             );
@@ -334,7 +334,7 @@ fn cumulative(
         &[aval_i, aval_acc.clone(), aval_out.clone(), aval_flat],
     )?;
     let initial_counter: CoreIrValue = std::sync::Arc::new(
-        HostArray::from_vec_i32(vec![0])
+        NdArrayValue::from_vec_i32(vec![0])
             .reshape(&[])
             .map_err(|error| shape_error(error.to_string()))?,
     );
@@ -370,7 +370,7 @@ pub fn cumsum(
     axis: Option<isize>,
     dtype: Option<DType>,
 ) -> Result<CoreIrValue, CoreIrError> {
-    cumulative(x, axis, dtype, crate::_src::host_array::CumulativeOp::Sum)
+    cumulative(x, axis, dtype, crate::_src::ndarray_host::CumulativeOp::Sum)
 }
 
 pub fn cumprod(
@@ -378,7 +378,7 @@ pub fn cumprod(
     axis: Option<isize>,
     dtype: Option<DType>,
 ) -> Result<CoreIrValue, CoreIrError> {
-    cumulative(x, axis, dtype, crate::_src::host_array::CumulativeOp::Prod)
+    cumulative(x, axis, dtype, crate::_src::ndarray_host::CumulativeOp::Prod)
 }
 
 fn reduced_axes(
@@ -408,7 +408,7 @@ fn reduced_axes(
 type Moments = (Vec<f64>, Vec<f64>, Vec<usize>, Vec<usize>, Vec<bool>);
 
 fn centered_moments(x: &CoreIrValue, axis: Option<&[isize]>) -> Result<Moments, CoreIrError> {
-    let array = host_array(x)?;
+    let array = ndarray_host(x)?;
     let shape = array.shape().to_vec();
     let (reduced, keep_shape) = reduced_axes(&shape, axis)?;
     let input_strides = row_major_strides(&shape);
@@ -422,7 +422,7 @@ fn centered_moments(x: &CoreIrValue, axis: Option<&[isize]>) -> Result<Moments, 
         let mut sums_im = vec![0.0f64; out_size];
         for (flat, &value) in nums.iter().enumerate() {
             let (re, im) = match value {
-                crate::_src::host_array::Num::C(r, i) => (r, i),
+                crate::_src::ndarray_host::Num::C(r, i) => (r, i),
                 other => (num_to_f64(other), 0.0),
             };
             let mut remainder = flat;
@@ -453,7 +453,7 @@ fn centered_moments(x: &CoreIrValue, axis: Option<&[isize]>) -> Result<Moments, 
             .collect();
         for (flat, &value) in nums.iter().enumerate() {
             let (re, im) = match value {
-                crate::_src::host_array::Num::C(r, i) => (r, i),
+                crate::_src::ndarray_host::Num::C(r, i) => (r, i),
                 other => (num_to_f64(other), 0.0),
             };
             let mut remainder = flat;
@@ -528,16 +528,16 @@ pub fn var(
             sum / divisor
         });
     }
-    let array = host_array(x)?;
+    let array = ndarray_host(x)?;
     let dtype = match array.dtype() {
         DType::Float32 | DType::Complex64 => DType::Float32,
         DType::Float64 | DType::Complex128 | DType::Int64 | DType::Uint64 => DType::Float64,
         _ => DType::Float32,
     };
     let output = if dtype == DType::Float32 {
-        HostArray::from_vec_f32(variances.into_iter().map(|value| value as f32).collect())
+        NdArrayValue::from_vec_f32(variances.into_iter().map(|value| value as f32).collect())
     } else {
-        HostArray::from_vec_f64(variances)
+        NdArrayValue::from_vec_f64(variances)
     };
     finish_reduction(output, &shape, &keep_shape, &reduced, keepdims)
 }
@@ -551,16 +551,16 @@ pub fn std(
 ) -> Result<CoreIrValue, CoreIrError> {
     let variance = var(x, axis, ddof, keepdims)?;
     let root = |value: f64| value.sqrt();
-    let array = host_array(&variance)?;
+    let array = ndarray_host(&variance)?;
     let output = match array.storage() {
-        crate::_src::host_array::HostStorage::F32(values) => HostArray::from_vec_f32(
+        crate::_src::ndarray_host::NdArrayStorage::F32(values) => NdArrayValue::from_vec_f32(
             values
                 .iter()
                 .map(|&value| root(value as f64) as f32)
                 .collect(),
         ),
-        crate::_src::host_array::HostStorage::F64(values) => {
-            HostArray::from_vec_f64(values.iter().map(|&value| root(value)).collect())
+        crate::_src::ndarray_host::NdArrayStorage::F64(values) => {
+            NdArrayValue::from_vec_f64(values.iter().map(|&value| root(value)).collect())
         }
         other => return Err(shape_error(format!("std got unexpected storage {other:?}"))),
     };
@@ -572,7 +572,7 @@ pub fn std(
 }
 
 fn finish_reduction(
-    values: HostArray,
+    values: NdArrayValue,
     shape: &[usize],
     keep_shape: &[usize],
     reduced: &[bool],
@@ -606,17 +606,17 @@ pub fn ptp(
 }
 
 fn nan_scalar_for(x: &CoreIrValue, value: f64) -> Result<CoreIrValue, CoreIrError> {
-    let scalar = if matches!(host_array(x)?.dtype(), DType::Float64 | DType::Complex128) {
-        crate::_src::host_array::HostScalar::F64(value)
+    let scalar = if matches!(ndarray_host(x)?.dtype(), DType::Float64 | DType::Complex128) {
+        crate::_src::ndarray_host::NdArrayScalar::F64(value)
     } else {
-        crate::_src::host_array::HostScalar::F32(value as f32)
+        crate::_src::ndarray_host::NdArrayScalar::F32(value as f32)
     };
     super::array_creation::full(&[], scalar)
 }
 
 fn replace_nan(x: &CoreIrValue, replacement: f64) -> Result<CoreIrValue, CoreIrError> {
     if !matches!(
-        host_array(x)?.dtype(),
+        ndarray_host(x)?.dtype(),
         DType::Float32 | DType::Float64 | DType::Complex64 | DType::Complex128
     ) {
         return Ok(x.clone());
@@ -632,7 +632,7 @@ fn nan_minmax(
     keepdims: bool,
     is_max: bool,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let array = host_array(x)?;
+    let array = ndarray_host(x)?;
     if !matches!(array.dtype(), DType::Float32 | DType::Float64) {
         return if is_max {
             max(x, axis, keepdims)
@@ -682,9 +682,9 @@ fn nan_minmax(
         }
     }
     let output = if array.dtype() == DType::Float64 {
-        HostArray::from_vec_f64(acc)
+        NdArrayValue::from_vec_f64(acc)
     } else {
-        HostArray::from_vec_f32(acc.into_iter().map(|v| v as f32).collect())
+        NdArrayValue::from_vec_f32(acc.into_iter().map(|v| v as f32).collect())
     };
     finish_reduction(output, &shape, &keep_shape, &reduced, keepdims)
 }
@@ -749,7 +749,7 @@ pub fn nanvar(
     ddof: f64,
     keepdims: bool,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let array = host_array(x)?;
+    let array = ndarray_host(x)?;
     let shape = array.shape().to_vec();
     let (reduced, keep_shape) = reduced_axes(&shape, axis)?;
     let input_strides = row_major_strides(&shape);
@@ -776,7 +776,7 @@ pub fn nanvar(
         let mut sums_im = vec![0.0f64; out_size];
         for (flat, &value) in nums.iter().enumerate() {
             let (re, im) = match value {
-                crate::_src::host_array::Num::C(r, i) => (r, i),
+                crate::_src::ndarray_host::Num::C(r, i) => (r, i),
                 other => (num_to_f64(other), 0.0),
             };
             if re.is_nan() || im.is_nan() {
@@ -789,7 +789,7 @@ pub fn nanvar(
         }
         for (flat, &value) in nums.iter().enumerate() {
             let (re, im) = match value {
-                crate::_src::host_array::Num::C(r, i) => (r, i),
+                crate::_src::ndarray_host::Num::C(r, i) => (r, i),
                 other => (num_to_f64(other), 0.0),
             };
             if re.is_nan() || im.is_nan() {
@@ -839,9 +839,9 @@ pub fn nanvar(
         _ => DType::Float32,
     };
     let output = if dtype == DType::Float32 {
-        HostArray::from_vec_f32(variances.into_iter().map(|v| v as f32).collect())
+        NdArrayValue::from_vec_f32(variances.into_iter().map(|v| v as f32).collect())
     } else {
-        HostArray::from_vec_f64(variances)
+        NdArrayValue::from_vec_f64(variances)
     };
     finish_reduction(output, &shape, &keep_shape, &reduced, keepdims)
 }
@@ -867,10 +867,10 @@ pub fn nancumprod(x: &CoreIrValue, axis: Option<isize>) -> Result<CoreIrValue, C
 }
 
 fn sorted_values_f64(x: &CoreIrValue, skip_nan: bool) -> Result<Vec<f64>, CoreIrError> {
-    let arr = host_array(x)?;
-    let mut vals: Vec<f64> = crate::_src::host_array::storage_to_nums(arr.storage())
+    let arr = ndarray_host(x)?;
+    let mut vals: Vec<f64> = crate::_src::ndarray_host::storage_to_nums(arr.storage())
         .into_iter()
-        .map(crate::_src::host_array::num_to_f64)
+        .map(crate::_src::ndarray_host::num_to_f64)
         .collect();
     if skip_nan {
         vals.retain(|v| !v.is_nan());
@@ -882,7 +882,7 @@ fn sorted_values_f64(x: &CoreIrValue, skip_nan: bool) -> Result<Vec<f64>, CoreIr
 /// `jnp.quantile`: compute the `q`-th quantile of the flattened data (linear interpolation).
 /// Matches JAX's gather-index clamping for out-of-range `q` and returns NaN for `q = NaN`.
 pub fn quantile(x: &CoreIrValue, q: f64, skip_nan: bool) -> Result<CoreIrValue, CoreIrError> {
-    let in_dtype = host_array(x)?.dtype();
+    let in_dtype = ndarray_host(x)?.dtype();
     if matches!(in_dtype, DType::Complex64 | DType::Complex128) {
         return Err(shape_error(
             "quantile does not support complex input, as the operation is poorly defined.",
@@ -894,11 +894,11 @@ pub fn quantile(x: &CoreIrValue, q: f64, skip_nan: bool) -> Result<CoreIrValue, 
     };
     let make_scalar = |v: f64| -> Result<CoreIrValue, CoreIrError> {
         let storage = if out_dtype == DType::Float64 {
-            crate::_src::host_array::HostStorage::F64(vec![v])
+            crate::_src::ndarray_host::NdArrayStorage::F64(vec![v])
         } else {
-            crate::_src::host_array::HostStorage::F32(vec![v as f32])
+            crate::_src::ndarray_host::NdArrayStorage::F32(vec![v as f32])
         };
-        let arr = HostArray::from_storage(vec![], storage).map_err(|e| shape_error(e.to_string()))?;
+        let arr = NdArrayValue::from_storage(vec![], storage).map_err(|e| shape_error(e.to_string()))?;
         Ok(std::sync::Arc::new(arr) as CoreIrValue)
     };
     if q.is_nan() {
@@ -945,7 +945,7 @@ pub fn count_nonzero(
     axis: Option<&[isize]>,
     keepdims: bool,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let zero = super::array_creation::full(&[], crate::_src::host_array::HostScalar::F32(0.0))?;
+    let zero = super::array_creation::full(&[], crate::_src::ndarray_host::NdArrayScalar::F32(0.0))?;
     let nz = super::ufuncs::not_equal(a, &zero)?;
     sum(&nz, axis, keepdims)
 }
@@ -953,46 +953,46 @@ pub fn count_nonzero(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::_src::host_array::HostStorage;
+    use crate::_src::ndarray_host::NdArrayStorage;
     use num_complex::Complex32;
 
     #[test]
     fn nanminmax_complex_var_and_quantile_semantics() {
-        let nans = std::sync::Arc::new(HostArray::from_vec_f32(vec![f32::NAN, f32::NAN])) as CoreIrValue;
+        let nans = std::sync::Arc::new(NdArrayValue::from_vec_f32(vec![f32::NAN, f32::NAN])) as CoreIrValue;
         let lo_out = nanmin(&nans, None, false).unwrap();
-        let lo_h = host_array(&lo_out).unwrap();
-        let HostStorage::F32(lo) = lo_h.storage() else { panic!() };
+        let lo_h = ndarray_host(&lo_out).unwrap();
+        let NdArrayStorage::F32(lo) = lo_h.storage() else { panic!() };
         let hi_out = nanmax(&nans, None, false).unwrap();
-        let hi_h = host_array(&hi_out).unwrap();
-        let HostStorage::F32(hi) = hi_h.storage() else { panic!() };
+        let hi_h = ndarray_host(&hi_out).unwrap();
+        let NdArrayStorage::F32(hi) = hi_h.storage() else { panic!() };
         assert!(lo[0].is_nan());
         assert!(hi[0].is_nan());
 
         let c = std::sync::Arc::new(
-            HostArray::from_storage(
+            NdArrayValue::from_storage(
                 vec![2],
-                HostStorage::C64(vec![Complex32::new(1.0, 0.0), Complex32::new(1.0, 2.0)]),
+                NdArrayStorage::C64(vec![Complex32::new(1.0, 0.0), Complex32::new(1.0, 2.0)]),
             )
             .unwrap(),
         ) as CoreIrValue;
         let v_out = var(&c, None, 0.0, false).unwrap();
-        let v_h = host_array(&v_out).unwrap();
-        let HostStorage::F32(v) = v_h.storage() else { panic!() };
+        let v_h = ndarray_host(&v_out).unwrap();
+        let NdArrayStorage::F32(v) = v_h.storage() else { panic!() };
         assert!((v[0] - 1.0).abs() < 1e-6);
 
-        let one = std::sync::Arc::new(HostArray::from_vec_f64(vec![1.0])) as CoreIrValue;
+        let one = std::sync::Arc::new(NdArrayValue::from_vec_f64(vec![1.0])) as CoreIrValue;
         let vn_out = var(&one, None, 2.0, false).unwrap();
-        let vn_h = host_array(&vn_out).unwrap();
-        let HostStorage::F64(vn) = vn_h.storage() else { panic!() };
+        let vn_h = ndarray_host(&vn_out).unwrap();
+        let NdArrayStorage::F64(vn) = vn_h.storage() else { panic!() };
         assert!(vn[0].is_nan());
 
         let q_empty = quantile(
-            &(std::sync::Arc::new(HostArray::from_vec_f64(vec![])) as CoreIrValue),
+            &(std::sync::Arc::new(NdArrayValue::from_vec_f64(vec![])) as CoreIrValue),
             0.5,
             false,
         )
         .unwrap();
-        let qh = host_array(&q_empty).unwrap();
+        let qh = ndarray_host(&q_empty).unwrap();
         assert_eq!(qh.shape(), &[] as &[usize]);
         assert_eq!(qh.dtype(), DType::Float64);
     }

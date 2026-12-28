@@ -14,6 +14,8 @@ These branches illustrate responsibility boundaries, not a complete runtime trac
 ## Rules for detailed design
 
 - Each translated behavior has one shared Rust implementation used by the relevant APIs.
+- Match Python JAX 0.12.1 behavior and logic exactly; do not add wrappers, fused paths, or host-only shortcuts not present in the pinned source (R-30).
+- Eager public operations dispatch to the translated primitives and lower through StableHLO/PJRT or native FFI; `ndarray_host` remains limited to the approved reference/test substrate (R-29).
 - Define buffer ownership, handle lifetimes, asynchronous execution, synchronization, and error propagation at the Rust/native boundary.
 - The tracing design for Rust functions/closures must explain how primitives are recorded. Attribute macros must connect to that mechanism and share the core used by function APIs.
 - Preserve shape, dtype, effect, and transformation composition rules across layers.

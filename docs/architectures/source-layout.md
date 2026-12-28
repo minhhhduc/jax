@@ -62,6 +62,21 @@ by Cargo, procedural macros, or the implementation itself. This scoped
 exception does not authorize speculative abstraction, global restructuring, or
 changes to preserved native code.
 
+Current R-26 helper submodules:
+
+* `src/_src/interpreters/mlir.rs` remains the upstream-shaped MLIR lowering
+  facade. `src/_src/interpreters/mlir/lapack.rs` owns the CPU LAPACK custom-call
+  lowering, while `array_ops.rs`, `elementwise.rs`, and `indexing.rs` own the
+  corresponding `emit_eqn` arm groups.
+* `src/_src/lax/mod.rs` and `src/_src/lax/control_flow/mod.rs` mirror the
+  upstream package `__init__.py` re-exports; `src/lax/mod.rs` mirrors
+  `jax/lax/__init__.py` and re-exports the translated `_src::lax` modules.
+* Transcribed algorithms such as LAPACK/Eigen/FFT kernels stay in the
+  preserved native backend/FFI path, not in Rust `ndarray_host` helpers (R-29).
+* The custom `src/_src/ndarray_host.rs` engine is legacy and must not gain new
+  users; approved reference/test host values use `ndarray` (R-21/R-29), and
+  translated JAX modules must not depend on a host-array execution backend.
+
 ## Current layout and proposed Rust tree
 
 ```text

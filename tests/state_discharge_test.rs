@@ -8,7 +8,7 @@ use jax::_src::core::{
     AbstractValueRef, CoreIrValue, JaxprParams, MemorySpace, Primitive, ShapedArray, Var,
 };
 use jax::_src::dtypes::DType;
-use jax::_src::host_array::HostValueProvider;
+use jax::_src::ndarray_host::HostValueProvider;
 use jax::_src::state::discharge::{
     DischargeContext, DischargeSelection, Environment, constrain, discharged_aval,
     get_discharge_rule, is_neutral_memory_space, plan_discharge, register_discharge_rule,
@@ -203,12 +203,12 @@ fn memory_space_constraint_and_broadcast_primitives() {
         MemorySpace::Host
     );
 
-    let input: CoreIrValue = Arc::new(jax::_src::host_array::HostArray::from_vec_f32(vec![
+    let input: CoreIrValue = Arc::new(jax::_src::ndarray_host::NdArrayValue::from_vec_f32(vec![
         1.0, 2.0, 3.0,
     ]));
     let same = with_memory_space_constraint(&input, MemorySpace::Host).unwrap();
     let host = same
-        .downcast_ref::<jax::_src::host_array::HostArray>()
+        .downcast_ref::<jax::_src::ndarray_host::NdArrayValue>()
         .unwrap();
     assert_eq!(host.shape(), &[3]);
 
@@ -218,11 +218,11 @@ fn memory_space_constraint_and_broadcast_primitives() {
     )
     .unwrap();
     let host = broadcast
-        .downcast_ref::<jax::_src::host_array::HostArray>()
+        .downcast_ref::<jax::_src::ndarray_host::NdArrayValue>()
         .unwrap();
     assert_eq!(host.shape(), &[2, 3]);
     match host.storage() {
-        jax::_src::host_array::HostStorage::F32(values) => {
+        jax::_src::ndarray_host::NdArrayStorage::F32(values) => {
             assert_eq!(values, &vec![1.0, 2.0, 3.0, 1.0, 2.0, 3.0])
         }
         other => panic!("expected f32 storage, got {other:?}"),
@@ -254,7 +254,7 @@ fn create_linear_abstract_eval_requires_shaped_types() {
 #[test]
 fn unconstrain_and_constrain_follow_neutrality_rules() {
     let provider = HostValueProvider;
-    let x: CoreIrValue = Arc::new(jax::_src::host_array::HostArray::from_vec_f32(vec![
+    let x: CoreIrValue = Arc::new(jax::_src::ndarray_host::NdArrayValue::from_vec_f32(vec![
         1.0, 2.0,
     ]));
 
@@ -270,16 +270,16 @@ fn unconstrain_and_constrain_follow_neutrality_rules() {
     // preserves the value.
     let constrained = constrain(&x, Some(MemorySpace::Host), false, &[], &provider).unwrap();
     let host = constrained
-        .downcast_ref::<jax::_src::host_array::HostArray>()
+        .downcast_ref::<jax::_src::ndarray_host::NdArrayValue>()
         .unwrap();
     match host.storage() {
-        jax::_src::host_array::HostStorage::F32(values) => assert_eq!(values, &vec![1.0, 2.0]),
+        jax::_src::ndarray_host::NdArrayStorage::F32(values) => assert_eq!(values, &vec![1.0, 2.0]),
         other => panic!("expected f32 storage, got {other:?}"),
     }
     let unconstrained = unconstrain(&x, Some(MemorySpace::Host), false, &[], &provider).unwrap();
     assert_eq!(
         unconstrained
-            .downcast_ref::<jax::_src::host_array::HostArray>()
+            .downcast_ref::<jax::_src::ndarray_host::NdArrayValue>()
             .unwrap()
             .shape(),
         &[2]

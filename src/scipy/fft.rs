@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
-use crate::_src::host_array::HostArray;
+use crate::_src::ndarray_host::NdArrayValue;
 use crate::_src::lax::eval::host_shape;
 use crate::_src::lax::fft::{fft as fft_prim, FftType};
 use crate::_src::lax::lax::{
@@ -49,8 +49,8 @@ fn real_dtype(dtype: DType) -> DType {
 /// A constant array of `value` with `shape` (Python array literals such as `2`).
 fn constant(dtype: DType, value: f64, shape: &[usize]) -> Result<CoreIrValue, CoreIrError> {
     let scalar: CoreIrValue = match real_dtype(dtype) {
-        DType::Float64 => Arc::new(HostArray::from_vec_f64(vec![value])) as CoreIrValue,
-        _ => Arc::new(HostArray::from_vec_f32(vec![value as f32])) as CoreIrValue,
+        DType::Float64 => Arc::new(NdArrayValue::from_vec_f64(vec![value])) as CoreIrValue,
+        _ => Arc::new(NdArrayValue::from_vec_f32(vec![value as f32])) as CoreIrValue,
     };
     broadcast_to(&astype(&scalar, real_dtype(dtype))?, shape)
 }

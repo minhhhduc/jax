@@ -23,7 +23,7 @@ use super::core::{
     python_float_aval, python_int_aval,
 };
 use super::dtypes::{DType, DtypeConfig, canonicalize_dtype};
-use super::host_array::HostArray;
+use super::ndarray_host::NdArrayValue;
 use super::literals::{TypedComplex, TypedFloat, TypedInt, TypedNdArray};
 
 static INSTALLED_CONFIG: LazyLock<RwLock<DtypeConfig>> = LazyLock::new(|| {
@@ -51,7 +51,7 @@ static REGISTERED: LazyLock<()> = LazyLock::new(|| {
     register_pytype_aval_mapping::<TypedInt>("TypedInt", aval_fn_typed_int());
     register_pytype_aval_mapping::<TypedFloat>("TypedFloat", aval_fn_typed_float());
     register_pytype_aval_mapping::<TypedComplex>("TypedComplex", aval_fn_typed_complex());
-    register_pytype_aval_mapping::<HostArray>("ndarray", aval_fn_host_array());
+    register_pytype_aval_mapping::<NdArrayValue>("ndarray", aval_fn_ndarray_host());
     register_pytype_aval_mapping::<TypedNdArray>("TypedNdArray", aval_fn_typed_ndarray());
 
     register_literalable_scalar_type::<bool>();
@@ -64,7 +64,7 @@ static REGISTERED: LazyLock<()> = LazyLock::new(|| {
     register_literalable_scalar_type::<TypedInt>();
     register_literalable_scalar_type::<TypedFloat>();
     register_literalable_scalar_type::<TypedComplex>();
-    register_literalable_type::<HostArray>();
+    register_literalable_type::<NdArrayValue>();
     register_literalable_type::<TypedNdArray>();
 });
 
@@ -206,10 +206,10 @@ fn aval_fn_typed_complex() -> PyTypeAvalFn {
     })
 }
 
-fn aval_fn_host_array() -> PyTypeAvalFn {
+fn aval_fn_ndarray_host() -> PyTypeAvalFn {
     Arc::new(|value: &CoreIrValue| {
         let array = (&**value as &dyn Any)
-            .downcast_ref::<HostArray>()
+            .downcast_ref::<NdArrayValue>()
             .ok_or_else(|| {
                 SourceError::new(
                     SourceErrorClass::TypeError,

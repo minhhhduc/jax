@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use jax::_src::core::{AbstractValueRef, CoreIrError, CoreIrValue, ShapedArray, SourceError};
 use jax::_src::dtypes::DType;
-use jax::_src::host_array::{HostArray, HostStorage};
+use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use jax::_src::pallas::hlo_interpreter::initialize_output_values;
 use jax::_src::pallas::helpers::{
     KernelBodyMode, validate_kernel_arguments,
@@ -35,9 +35,9 @@ fn aval(shape: &[usize], dtype: DType) -> AbstractValueRef {
     ))
 }
 
-fn host(value: &CoreIrValue) -> &HostArray {
+fn host(value: &CoreIrValue) -> &NdArrayValue {
     (&**value as &dyn Any)
-        .downcast_ref::<HostArray>()
+        .downcast_ref::<NdArrayValue>()
         .expect("host array")
 }
 
@@ -105,7 +105,7 @@ fn pallas_vmap_frontend_preserves_grid_and_alias_contracts() {
 
 #[test]
 fn interpreter_output_initialization_reuses_aliases() {
-    let input = Arc::new(HostArray::from_vec_f32(vec![1.0, 2.0])) as CoreIrValue;
+    let input = Arc::new(NdArrayValue::from_vec_f32(vec![1.0, 2.0])) as CoreIrValue;
     let outputs = initialize_output_values(
         std::slice::from_ref(&input),
         &[aval(&[2], DType::Float32), aval(&[3], DType::Int32)],
@@ -114,7 +114,7 @@ fn interpreter_output_initialization_reuses_aliases() {
     .unwrap();
     assert!(Arc::ptr_eq(&outputs[0], &input));
     assert_eq!(host(&outputs[1]).shape(), &[3]);
-    assert!(matches!(host(&outputs[1]).storage(), HostStorage::I32(values) if values == &vec![i32::MIN; 3]));
+    assert!(matches!(host(&outputs[1]).storage(), NdArrayStorage::I32(values) if values == &vec![i32::MIN; 3]));
 }
 
 #[test]

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
-use crate::_src::host_array::{HostArray, HostStorage, num_to_f64, storage_to_nums};
+use crate::_src::ndarray_host::{NdArrayValue, NdArrayStorage, num_to_f64, storage_to_nums};
 
 fn source_error(class: SourceErrorClass, message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(class, message))
@@ -24,10 +24,10 @@ fn unsupported_dtype(dtype: crate::_src::dtypes::DType) -> CoreIrError {
     ))
 }
 
-fn real_values(array: &HostArray) -> Result<Vec<f64>, CoreIrError> {
+fn real_values(array: &NdArrayValue) -> Result<Vec<f64>, CoreIrError> {
     match array.storage() {
-        HostStorage::F32(_) | HostStorage::F64(_) => {}
-        HostStorage::C64(_) | HostStorage::C128(_) => {
+        NdArrayStorage::F32(_) | NdArrayStorage::F64(_) => {}
+        NdArrayStorage::C64(_) | NdArrayStorage::C128(_) => {
             return Err(not_implemented(
                 "Support for complex-valued inputs is not implemented yet.",
             ));
@@ -41,20 +41,20 @@ fn real_values(array: &HostArray) -> Result<Vec<f64>, CoreIrError> {
 }
 
 fn promoted_real_values(
-    array: &HostArray,
+    array: &NdArrayValue,
 ) -> Result<(Vec<f64>, crate::_src::dtypes::DType), CoreIrError> {
     let dtype = match array.storage() {
-        HostStorage::F32(_) => crate::_src::dtypes::DType::Float32,
-        HostStorage::F64(_) => crate::_src::dtypes::DType::Float64,
-        HostStorage::I64(_) | HostStorage::U64(_) => crate::_src::dtypes::DType::Float64,
-        HostStorage::Bool(_)
-        | HostStorage::I8(_)
-        | HostStorage::I16(_)
-        | HostStorage::I32(_)
-        | HostStorage::U8(_)
-        | HostStorage::U16(_)
-        | HostStorage::U32(_) => crate::_src::dtypes::DType::Float32,
-        HostStorage::C64(_) | HostStorage::C128(_) => {
+        NdArrayStorage::F32(_) => crate::_src::dtypes::DType::Float32,
+        NdArrayStorage::F64(_) => crate::_src::dtypes::DType::Float64,
+        NdArrayStorage::I64(_) | NdArrayStorage::U64(_) => crate::_src::dtypes::DType::Float64,
+        NdArrayStorage::Bool(_)
+        | NdArrayStorage::I8(_)
+        | NdArrayStorage::I16(_)
+        | NdArrayStorage::I32(_)
+        | NdArrayStorage::U8(_)
+        | NdArrayStorage::U16(_)
+        | NdArrayStorage::U32(_) => crate::_src::dtypes::DType::Float32,
+        NdArrayStorage::C64(_) | NdArrayStorage::C128(_) => {
             return Err(not_implemented(
                 "Support for complex-valued inputs is not implemented yet.",
             ));
@@ -72,22 +72,22 @@ fn promoted_real_values(
 fn real_output(
     values: Vec<f64>,
     shape: &[usize],
-    dtype: &HostStorage,
+    dtype: &NdArrayStorage,
 ) -> Result<CoreIrValue, CoreIrError> {
     let storage = match dtype {
-        HostStorage::F32(_) => {
-            HostStorage::F32(values.into_iter().map(|value| value as f32).collect())
+        NdArrayStorage::F32(_) => {
+            NdArrayStorage::F32(values.into_iter().map(|value| value as f32).collect())
         }
-        HostStorage::F64(_) => HostStorage::F64(values),
-        HostStorage::C64(_) | HostStorage::C128(_) => {
+        NdArrayStorage::F64(_) => NdArrayStorage::F64(values),
+        NdArrayStorage::C64(_) | NdArrayStorage::C128(_) => {
             return Err(not_implemented(
                 "Support for complex-valued inputs is not implemented yet.",
             ));
         }
-        _ => HostStorage::F64(values),
+        _ => NdArrayStorage::F64(values),
     };
     Ok(Arc::new(
-        HostArray::from_storage(shape.to_vec(), storage)
+        NdArrayValue::from_storage(shape.to_vec(), storage)
             .map_err(|error| value_error(error.to_string()))?,
     ) as CoreIrValue)
 }
@@ -111,7 +111,7 @@ pub fn _sincospisquaredhalf_jvp(x: f64, x_dot: f64) -> ((f64, f64), (f64, f64)) 
 /// Host-array form of `sincospisquaredhalf`.
 pub fn sincospisquaredhalf(x: &CoreIrValue) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
     let array = (&**x as &dyn std::any::Any)
-        .downcast_ref::<HostArray>()
+        .downcast_ref::<NdArrayValue>()
         .ok_or_else(|| value_error("expected a host array"))?;
     let values = real_values(array)?;
     let (sin_values, cos_values): (Vec<_>, Vec<_>) =
@@ -168,7 +168,7 @@ pub fn _fresnel_jvp(x: f64, x_dot: f64) -> ((f64, f64), (f64, f64)) {
 /// Host-array form of `fresnel`, returning `(S, C)` in source order.
 pub fn fresnel(x: &CoreIrValue) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
     let array = (&**x as &dyn std::any::Any)
-        .downcast_ref::<HostArray>()
+        .downcast_ref::<NdArrayValue>()
         .ok_or_else(|| value_error("expected a host array"))?;
     let (values, dtype) = promoted_real_values(array)?;
     let (s_values, c_values): (Vec<_>, Vec<_>) = values.into_iter().map(fresnel_f64).unzip();
@@ -177,16 +177,16 @@ pub fn fresnel(x: &CoreIrValue) -> Result<(CoreIrValue, CoreIrValue), CoreIrErro
             s_values,
             array.shape(),
             &match dtype {
-                crate::_src::dtypes::DType::Float32 => HostStorage::F32(Vec::new()),
-                _ => HostStorage::F64(Vec::new()),
+                crate::_src::dtypes::DType::Float32 => NdArrayStorage::F32(Vec::new()),
+                _ => NdArrayStorage::F64(Vec::new()),
             },
         )?,
         real_output(
             c_values,
             array.shape(),
             &match dtype {
-                crate::_src::dtypes::DType::Float32 => HostStorage::F32(Vec::new()),
-                _ => HostStorage::F64(Vec::new()),
+                crate::_src::dtypes::DType::Float32 => NdArrayStorage::F32(Vec::new()),
+                _ => NdArrayStorage::F64(Vec::new()),
             },
         )?,
     ))

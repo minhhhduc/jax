@@ -36,7 +36,7 @@ use crate::_src::dispatch::{
     device_to_host, execute_compiled_raw, host_to_device, jaxpr_has_primitive_name,
 };
 use crate::_src::dtypes::{DType, DTypeKind};
-use crate::_src::host_array::{HostArray, HostStorage};
+use crate::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use crate::_src::interpreters::ad::{self, AdProvider, UndefinedPrimal};
 use crate::_src::interpreters::batching::{
     self, AxisData, BatchDim, BatchProvider, OutAxisDest,
@@ -119,8 +119,8 @@ pub fn default_cpu_backend() -> Result<Rc<PjrtBackend>, XlaBridgeError> {
     })
 }
 
-/// Transfer a [`HostArray`] onto device 0 of [`default_cpu_backend`].
-pub fn device_put_default(host: &HostArray) -> Result<Array, CoreIrError> {
+/// Transfer a [`NdArrayValue`] onto device 0 of [`default_cpu_backend`].
+pub fn device_put_default(host: &NdArrayValue) -> Result<Array, CoreIrError> {
     let backend = default_cpu_backend().map_err(|err| {
         CoreIrError::Source(SourceError::new(
             SourceErrorClass::RuntimeError,
@@ -966,7 +966,7 @@ impl<F: JaxCallable> JitFn<F> {
                     let c = consts.get(i).ok_or_else(|| {
                         runtime_error(format!("missing const value for index {i}"))
                     })?;
-                    let host = value_to_host_array(c)?;
+                    let host = value_to_ndarray_host(c)?;
                     const_buffers.push(device_put(client, &target_device, &host)?);
                 }
                 let entry = Rc::new(CachedJitEntry {
@@ -1922,17 +1922,17 @@ impl<F: JaxCallable> JaxCallable for RematFn<F> {
 // Device & backend helpers (backward-compatible)
 // ---------------------------------------------------------------------------
 
-/// Transfer a [`HostArray`] onto `device`, returning a device-backed [`Array`].
+/// Transfer a [`NdArrayValue`] onto `device`, returning a device-backed [`Array`].
 pub fn device_put(
     client: &PjrtClient,
     device: &PjrtDevice,
-    host: &HostArray,
+    host: &NdArrayValue,
 ) -> Result<Array, CoreIrError> {
     host_to_device(client, device, host)
 }
 
-/// Copy an [`Array`] back to host storage as a [`HostArray`].
-pub fn device_get(array: &Array) -> Result<HostArray, CoreIrError> {
+/// Copy an [`Array`] back to host storage as a [`NdArrayValue`].
+pub fn device_get(array: &Array) -> Result<NdArrayValue, CoreIrError> {
     device_to_host(array)
 }
 
@@ -2420,7 +2420,7 @@ fn try_stage_host_broadcast(
     if primitive.name().as_deref().ok() != Some("broadcast_in_dim") || args.len() != 1 {
         return Ok(None);
     }
-    if args[0].downcast_ref::<HostArray>().is_none() && args[0].downcast_ref::<Array>().is_none() {
+    if args[0].downcast_ref::<NdArrayValue>().is_none() && args[0].downcast_ref::<Array>().is_none() {
         return Ok(None);
     }
     let Some(trace) = active_backward_dynamic_trace() else {
@@ -2770,7 +2770,7 @@ fn ensure_api_rules() {
             )?;
             Ok(out.pop().expect("add returns 1 output"))
         });
-        ad_util::register_raw_jaxval_adder(TypeId::of::<HostArray>(), Arc::clone(&adder));
+        ad_util::register_raw_jaxval_adder(TypeId::of::<NdArrayValue>(), Arc::clone(&adder));
         ad_util::register_raw_jaxval_adder(TypeId::of::<Array>(), Arc::clone(&adder));
         ad_util::register_raw_jaxval_adder(TypeId::of::<DynamicJaxprTracer>(), adder);
 
@@ -3819,7 +3819,7 @@ fn align_unmapped_host_or_batch(
 ) -> Result<CoreIrValue, CoreIrError> {
     if allow_implicit_host_broadcast
         && !mapped
-        && let Some(host) = val.downcast_ref::<HostArray>()
+        && let Some(host) = val.downcast_ref::<NdArrayValue>()
     {
         if cur_shape.is_empty() || cur_shape.len() == target_shape.len() {
             return Ok(val);
@@ -3937,7 +3937,7 @@ fn register_explicit_broadcast_batcher(
 fn register_standard_batching_rules() {
     register_explicit_broadcast_batcher(ad_util::add_jaxvals_p(), false);
 
-    // Broadcasting binary primitives (keep concrete unmapped HostArrays compact
+    // Broadcasting binary primitives (keep concrete unmapped NdArrayValues compact
     // so StableHLO lowering emits broadcast_in_dim instead of materializing on host)
     for prim in [
         lax::add_p(),
@@ -4542,7 +4542,7 @@ fn shaped_array_of_value(val: &CoreIrValue) -> Result<ShapedArray, CoreIrError> 
     if let Some(tracer) = val.downcast_ref::<DynamicJaxprTracer>() {
         return aval_to_shaped(&tracer.aval());
     }
-    if let Some(host) = val.downcast_ref::<HostArray>() {
+    if let Some(host) = val.downcast_ref::<NdArrayValue>() {
         return Ok(ShapedArray::new(
             host.shape().iter().map(|&d| BigInt::from(d)).collect(),
             host.dtype(),
@@ -4553,7 +4553,7 @@ fn shaped_array_of_value(val: &CoreIrValue) -> Result<ShapedArray, CoreIrError> 
         return Ok(arr.shaped_array());
     }
     Err(type_error(
-        "expected an Array, HostArray, or traced CoreIrValue",
+        "expected an Array, NdArrayValue, or traced CoreIrValue",
     ))
 }
 
@@ -4586,27 +4586,27 @@ fn undefined_or_val_aval(
     }
 }
 
-fn value_to_host_array(val: &CoreIrValue) -> Result<HostArray, CoreIrError> {
-    if let Some(host) = val.downcast_ref::<HostArray>() {
+fn value_to_ndarray_host(val: &CoreIrValue) -> Result<NdArrayValue, CoreIrError> {
+    if let Some(host) = val.downcast_ref::<NdArrayValue>() {
         return Ok(host.clone());
     }
     if let Some(arr) = val.downcast_ref::<Array>() {
         return arr.to_host();
     }
     Err(type_error(
-        "expected concrete HostArray or Array value for PJRT staging",
+        "expected concrete NdArrayValue or Array value for PJRT staging",
     ))
 }
 
 fn core_value_to_array(val: &CoreIrValue) -> Result<Array, CoreIrError> {
-    if let Some(host) = val.downcast_ref::<HostArray>() {
+    if let Some(host) = val.downcast_ref::<NdArrayValue>() {
         return Ok(Array::from_host(host.clone()));
     }
     if let Some(arr) = val.downcast_ref::<Array>() {
         return Ok(arr.clone());
     }
     Err(type_error(
-        "jit expects Array or HostArray concrete operands",
+        "jit expects Array or NdArrayValue concrete operands",
     ))
 }
 
@@ -4642,17 +4642,17 @@ fn read_usize_param_or_zero(params: &JaxprParams, key: &str) -> Result<usize, Co
 
 fn ones_scalar_of_dtype(dtype: DType) -> Result<CoreIrValue, CoreIrError> {
     let storage = match dtype {
-        DType::Float32 => HostStorage::F32(vec![1.0]),
-        DType::Float64 => HostStorage::F64(vec![1.0]),
-        DType::Complex64 => HostStorage::C64(vec![Complex32::new(1.0, 0.0)]),
-        DType::Complex128 => HostStorage::C128(vec![Complex64::new(1.0, 0.0)]),
+        DType::Float32 => NdArrayStorage::F32(vec![1.0]),
+        DType::Float64 => NdArrayStorage::F64(vec![1.0]),
+        DType::Complex64 => NdArrayStorage::C64(vec![Complex32::new(1.0, 0.0)]),
+        DType::Complex128 => NdArrayStorage::C128(vec![Complex64::new(1.0, 0.0)]),
         other => {
             return Err(type_error(format!(
                 "unsupported scalar cotangent dtype: {other}"
             )));
         }
     };
-    let arr = HostArray::from_storage(Vec::new(), storage)
+    let arr = NdArrayValue::from_storage(Vec::new(), storage)
         .map_err(|e| value_error(e.to_string()))?;
     Ok(Arc::new(arr) as CoreIrValue)
 }
@@ -4667,10 +4667,10 @@ fn scalar_like_value(
     let shaped = aval_to_shaped(&aval)?;
     let shape = shaped_usize_dims(&shaped)?;
     let storage = match shaped.dtype() {
-        DType::Float32 => HostStorage::F32(vec![value as f32]),
-        DType::Float64 => HostStorage::F64(vec![value]),
-        DType::Complex64 => HostStorage::C64(vec![Complex32::new(value as f32, 0.0)]),
-        DType::Complex128 => HostStorage::C128(vec![Complex64::new(value, 0.0)]),
+        DType::Float32 => NdArrayStorage::F32(vec![value as f32]),
+        DType::Float64 => NdArrayStorage::F64(vec![value]),
+        DType::Complex64 => NdArrayStorage::C64(vec![Complex32::new(value as f32, 0.0)]),
+        DType::Complex128 => NdArrayStorage::C128(vec![Complex64::new(value, 0.0)]),
         other => {
             return Err(type_error(format!(
                 "cannot construct floating scalar constant for dtype {other}"
@@ -4678,7 +4678,7 @@ fn scalar_like_value(
         }
     };
     let scalar = Arc::new(
-        HostArray::from_storage(Vec::new(), storage).map_err(|e| value_error(e.to_string()))?,
+        NdArrayValue::from_storage(Vec::new(), storage).map_err(|e| value_error(e.to_string()))?,
     ) as CoreIrValue;
     if shape.is_empty() {
         return Ok(scalar);

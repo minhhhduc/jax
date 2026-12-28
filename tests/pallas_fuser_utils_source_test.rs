@@ -49,7 +49,7 @@ mod compare_and_block_specs {
         Var, new_jaxpr_eqn, primitive,
     };
     use jax::_src::dtypes::DType;
-    use jax::_src::host_array::HostArray;
+    use jax::_src::ndarray_host::NdArrayValue;
     use jax::_src::pallas::core::{BlockDim, BlockSpec, GridMapIndex, IndexMapFunc};
     use jax::_src::pallas::fuser::fuser_utils::{
         block_spec_with_prefetch, compare_jaxprs, filter_no_block_specs, get_write_indices,
@@ -77,7 +77,7 @@ mod compare_and_block_specs {
 
     fn lit(value: i32, dtype: DType) -> Atom {
         Atom::Literal(Literal::new(
-            Arc::new(HostArray::from_vec_i32(vec![value])) as CoreIrValue,
+            Arc::new(NdArrayValue::from_vec_i32(vec![value])) as CoreIrValue,
             aval(dtype),
         ))
     }
@@ -244,7 +244,7 @@ mod compare_and_block_specs {
 
     #[test]
     fn block_spec_helpers_filter_and_extend_index_maps() {
-        let value = Arc::new(HostArray::from_vec_f32(vec![1.0])) as CoreIrValue;
+        let value = Arc::new(NdArrayValue::from_vec_f32(vec![1.0])) as CoreIrValue;
         let spec = BlockSpec::new(vec![BlockDim::Blocked(1)], None);
         let (values, specs) = filter_no_block_specs(
             &[value.clone(), value.clone()],

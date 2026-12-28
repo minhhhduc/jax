@@ -1,8 +1,8 @@
 //! Ordering, membership and unique metadata from JAX 0.12.1.
 use jax::_src::{
     core::{CoreIrError, CoreIrValue, SourceErrorClass::*},
-    host_array::{HostArray, HostStorage as S},
-    lax::eval::value_as_host_array,
+    ndarray_host::{NdArrayValue, NdArrayStorage as S},
+    lax::eval::value_as_ndarray_host,
     numpy::{lax_numpy as np, setops as set, sorting as sort, window_functions as w},
 };
 use num_complex::Complex32 as C;
@@ -11,12 +11,12 @@ fn ints(v: &[i32]) -> CoreIrValue {
     np::array_from_i32(v, &[v.len()]).unwrap()
 }
 fn complex(im: &[f32]) -> CoreIrValue {
-    Arc::new(HostArray::from_vec_c64(
+    Arc::new(NdArrayValue::from_vec_c64(
         im.iter().map(|&i| C::new(1., i)).collect(),
     ))
 }
 fn data(x: &CoreIrValue) -> S {
-    value_as_host_array(x).unwrap().storage().clone()
+    value_as_ndarray_host(x).unwrap().storage().clone()
 }
 #[track_caller]
 fn diagnostic(
@@ -139,7 +139,7 @@ fn unique_inverse_restores_input_shape() {
     assert_eq!(data(&out.indices.unwrap()), S::I32(vec![1, 3, 0]));
     assert_eq!(data(&out.counts.unwrap()), S::I32(vec![1, 1, 2]));
     let inv = out.inverse.unwrap();
-    assert_eq!(value_as_host_array(&inv).unwrap().shape(), &[2, 2]);
+    assert_eq!(value_as_ndarray_host(&inv).unwrap().shape(), &[2, 2]);
     assert_eq!(data(&inv), S::I32(vec![2, 0, 2, 1]));
 }
 #[test]

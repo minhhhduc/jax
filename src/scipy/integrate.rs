@@ -75,7 +75,7 @@ fn trapezoid_core(
 
     let factor = match x {
         None => {
-            let scalar = crate::_src::host_array::HostScalar::F64(dx);
+            let scalar = crate::_src::ndarray_host::NdArrayScalar::F64(dx);
             let value = crate::_src::numpy::array_creation::full(&[], scalar)?;
             crate::_src::numpy::lax_numpy::astype(&value, target)?
         }
@@ -110,7 +110,7 @@ fn trapezoid_core(
     // Python divides by two after the spacing product: `sum(d * (y1 + y2) / 2)`.
     let half = crate::_src::numpy::array_creation::full(
         &[],
-        crate::_src::host_array::HostScalar::F64(0.5),
+        crate::_src::ndarray_host::NdArrayScalar::F64(0.5),
     )?;
     let half = crate::_src::numpy::lax_numpy::astype(&half, target)?;
     let halved = crate::_src::numpy::lax_numpy::binary(

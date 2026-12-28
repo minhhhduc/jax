@@ -6,8 +6,8 @@ use std::sync::Arc;
 use crate::_src::abstract_arrays::dtype_config;
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::{self, ArrayDType, DType, DTypeInput, WeakScalar};
-use crate::_src::host_array::{HostArray, HostScalar};
-use crate::_src::lax::eval::value_as_host_array;
+use crate::_src::ndarray_host::{NdArrayValue, NdArrayScalar};
+use crate::_src::lax::eval::value_as_ndarray_host;
 use crate::numpy::lax_numpy as jnp;
 use crate::scipy::special;
 
@@ -21,7 +21,7 @@ fn type_error(message: impl Into<String>) -> CoreIrError {
 
 fn scalar(value: f32) -> Result<CoreIrValue, CoreIrError> {
     Ok(Arc::new(
-        HostArray::scalar(HostScalar::F32(value))
+        NdArrayValue::scalar(NdArrayScalar::F32(value))
             .map_err(|error| source_error(error.to_string()))?,
     ) as CoreIrValue)
 }
@@ -34,7 +34,7 @@ fn promoted_dtype(values: &[&CoreIrValue]) -> Result<DType, CoreIrError> {
                 Ok(DTypeInput::Weak(WeakScalar::Int))
             } else {
                 Ok(DTypeInput::Array(ArrayDType::strong(
-                    value_as_host_array(value)?.dtype(),
+                    value_as_ndarray_host(value)?.dtype(),
                 )))
             }
         })
@@ -57,7 +57,7 @@ fn promote_args_inexact(
         .iter()
         .map(|value| {
             if let Some(integer) = (&***value as &dyn Any).downcast_ref::<i64>() {
-                let array = HostArray::scalar(HostScalar::I64(*integer))
+                let array = NdArrayValue::scalar(NdArrayScalar::I64(*integer))
                     .map_err(|error| source_error(error.to_string()))?
                     .cast(dtype)
                     .map_err(|error| source_error(error.to_string()))?;
@@ -100,7 +100,7 @@ fn logpdf_core(
     scale: &CoreIrValue,
 ) -> Result<CoreIrValue, CoreIrError> {
     let [x, loc, scale] = promote_args_inexact("norm.logpdf", &[x, loc, scale])?;
-    let dtype = value_as_host_array(&x)?.dtype();
+    let dtype = value_as_ndarray_host(&x)?.dtype();
     let two_pi = typed(2.0 * std::f32::consts::PI, dtype)?;
     let scale_sqrd = jnp::multiply(&scale, &scale)?;
     let log_normalizer = jnp::log(&jnp::multiply(&two_pi, &scale_sqrd)?)?;

@@ -2,10 +2,10 @@
 
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError};
 use crate::_src::dtypes::DType;
-use crate::_src::host_array::{HostArray, num_to_i128, storage_to_nums};
+use crate::_src::ndarray_host::{NdArrayValue, num_to_i128, storage_to_nums};
 use crate::_src::lax::lax;
 
-use super::lax_numpy::{canonicalize_axis, host_array, host_shape, ravel, shape_error};
+use super::lax_numpy::{canonicalize_axis, ndarray_host, host_shape, ravel, shape_error};
 
 /// `jnp.sort`.
 ///
@@ -96,7 +96,7 @@ pub fn lexsort(
     }
     if shape.is_empty() {
         return Ok(std::sync::Arc::new(
-            HostArray::from_vec_i32(vec![0])
+            NdArrayValue::from_vec_i32(vec![0])
                 .reshape(&[])
                 .map_err(|error| shape_error(error.to_string()))?,
         ) as CoreIrValue);
@@ -119,7 +119,7 @@ pub fn searchsorted(
     side: &str,
     sorter: Option<&CoreIrValue>,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let array = host_array(a)?;
+    let array = ndarray_host(a)?;
     if array.shape().len() != 1 {
         return Err(CoreIrError::Source(SourceError::new(
             crate::_src::core::SourceErrorClass::ValueError,
@@ -132,7 +132,7 @@ pub fn searchsorted(
             format!("invalid argument side='{side}', expected 'left' or 'right'"),
         )));
     }
-    let sorter_array = sorter.map(host_array).transpose()?;
+    let sorter_array = sorter.map(ndarray_host).transpose()?;
     if let Some(sorter_array) = &sorter_array {
         if sorter_array.shape() != array.shape() {
             return Err(CoreIrError::Source(SourceError::new(
@@ -158,7 +158,7 @@ pub fn searchsorted(
         }
     }
     let order: Vec<usize> = match sorter {
-        Some(sorter) => storage_to_nums(host_array(sorter)?.storage())
+        Some(sorter) => storage_to_nums(ndarray_host(sorter)?.storage())
             .into_iter()
             .map(num_to_i128)
             .map(|value| {
@@ -177,13 +177,13 @@ pub fn searchsorted(
             .collect::<Result<_, _>>()?,
         None => (0..array.shape()[0]).collect(),
     };
-    let ordered: Vec<crate::_src::host_array::Num> = storage_to_nums(array.storage());
-    let queries = storage_to_nums(host_array(v)?.storage());
+    let ordered: Vec<crate::_src::ndarray_host::Num> = storage_to_nums(array.storage());
+    let queries = storage_to_nums(ndarray_host(v)?.storage());
     let mut results = Vec::with_capacity(queries.len());
     for query in queries {
         let mut position = 0usize;
         for &source in &order {
-            let ordering = crate::_src::host_array::num_compare(ordered[source], query);
+            let ordering = crate::_src::ndarray_host::num_compare(ordered[source], query);
             let take = match side {
                 "left" => ordering == std::cmp::Ordering::Less,
                 _ => ordering != std::cmp::Ordering::Greater,
@@ -195,7 +195,7 @@ pub fn searchsorted(
         }
         results.push(position);
     }
-    let output = HostArray::from_vec_i32(results.iter().map(|&value| value as i32).collect());
+    let output = NdArrayValue::from_vec_i32(results.iter().map(|&value| value as i32).collect());
     let out_shape = host_shape(v)?;
     let reshaped = output
         .reshape(
@@ -211,7 +211,7 @@ pub fn searchsorted(
 /// `jnp.partition`: return a partitioned copy of an array along `axis` (reuses `sort`).
 pub fn partition(a: &CoreIrValue, kth: isize, axis: isize) -> Result<CoreIrValue, CoreIrError> {
     if matches!(
-        host_array(a)?.dtype(),
+        ndarray_host(a)?.dtype(),
         DType::Complex64 | DType::Complex128
     ) {
         return Err(CoreIrError::Source(SourceError::new(
@@ -228,7 +228,7 @@ pub fn partition(a: &CoreIrValue, kth: isize, axis: isize) -> Result<CoreIrValue
 /// `jnp.argpartition`: return indices that would partition an array along `axis` (reuses `argsort`).
 pub fn argpartition(a: &CoreIrValue, kth: isize, axis: isize) -> Result<CoreIrValue, CoreIrError> {
     if matches!(
-        host_array(a)?.dtype(),
+        ndarray_host(a)?.dtype(),
         DType::Complex64 | DType::Complex128
     ) {
         return Err(CoreIrError::Source(SourceError::new(

@@ -408,9 +408,9 @@ mod tests {
 
         // Backwards-compatibility for &CoreIrValue and higher-ranked fn pointers
         let spd_core: CoreIrValue = Arc::new(
-            crate::_src::host_array::HostArray::from_storage(
+            crate::_src::ndarray_host::NdArrayValue::from_storage(
                 vec![2, 2],
-                crate::_src::host_array::HostStorage::F32(vec![4.0, 2.0, 2.0, 3.0]),
+                crate::_src::ndarray_host::NdArrayStorage::F32(vec![4.0, 2.0, 2.0, 3.0]),
             )
             .unwrap(),
         );
@@ -443,7 +443,7 @@ mod tests {
         assert_eq!(v.shape(), &[2, 2]);
         let w_host = w.to_host().unwrap();
         let w_c64 = match w_host.storage() {
-            crate::_src::host_array::HostStorage::C64(vals) => vals.clone(),
+            crate::_src::ndarray_host::NdArrayStorage::C64(vals) => vals.clone(),
             other => panic!("expected C64 eigenvalues, got {other:?}"),
         };
         assert!((w_c64[0].re).abs() < 1e-5 && (w_c64[0].im.abs() - 1.0).abs() < 1e-5);
@@ -530,9 +530,9 @@ mod tests {
 
         // Higher-ranked fn-pointer &CoreIrValue backwards compatibility
         let diag_core: CoreIrValue = Arc::new(
-            crate::_src::host_array::HostArray::from_storage(
+            crate::_src::ndarray_host::NdArrayValue::from_storage(
                 vec![2, 2],
-                crate::_src::host_array::HostStorage::F32(vec![4.0, 0.0, 0.0, 1.0]),
+                crate::_src::ndarray_host::NdArrayStorage::F32(vec![4.0, 0.0, 0.0, 1.0]),
             )
             .unwrap(),
         );
@@ -548,9 +548,9 @@ mod tests {
             Option<f64>,
         ) -> Result<(CoreIrValue, CoreIrValue, CoreIrValue, CoreIrValue), CoreIrError> = lstsq;
         let b_core: CoreIrValue = Arc::new(
-            crate::_src::host_array::HostArray::from_storage(
+            crate::_src::ndarray_host::NdArrayValue::from_storage(
                 vec![2],
-                crate::_src::host_array::HostStorage::F32(vec![4.0, 1.0]),
+                crate::_src::ndarray_host::NdArrayStorage::F32(vec![4.0, 1.0]),
             )
             .unwrap(),
         );

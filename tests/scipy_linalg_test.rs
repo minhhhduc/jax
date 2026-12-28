@@ -2,12 +2,12 @@ use std::any::Any;
 use std::sync::Arc;
 
 use jax::_src::core::CoreIrValue;
-use jax::_src::host_array::{HostArray, HostStorage};
+use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use jax::scipy::linalg;
 
 fn f64_arr(shape: &[usize], data: Vec<f64>) -> CoreIrValue {
     let dims: Vec<isize> = shape.iter().map(|dim| *dim as isize).collect();
-    Arc::new(HostArray::from_vec_f64(data).reshape(&dims).unwrap()) as CoreIrValue
+    Arc::new(NdArrayValue::from_vec_f64(data).reshape(&dims).unwrap()) as CoreIrValue
 }
 
 #[test]
@@ -22,7 +22,7 @@ fn scipy_qr_mode_contract_matches_source() {
 
 fn data(value: &CoreIrValue) -> Vec<f64> {
     let any = &**value as &dyn Any;
-    let host = if let Some(host) = any.downcast_ref::<HostArray>() {
+    let host = if let Some(host) = any.downcast_ref::<NdArrayValue>() {
         host.clone()
     } else if let Some(array) = any.downcast_ref::<jax::_src::array::Array>() {
         array.to_host().unwrap()
@@ -30,15 +30,15 @@ fn data(value: &CoreIrValue) -> Vec<f64> {
         panic!("expected host or device array");
     };
     match host.storage() {
-        HostStorage::F64(values) => values.clone(),
-        HostStorage::F32(values) => values.iter().map(|&value| value as f64).collect(),
+        NdArrayStorage::F64(values) => values.clone(),
+        NdArrayStorage::F32(values) => values.iter().map(|&value| value as f64).collect(),
         other => panic!("expected float storage, got {other:?}"),
     }
 }
 
-fn host_value(value: &CoreIrValue) -> HostArray {
+fn host_value(value: &CoreIrValue) -> NdArrayValue {
     let any = &**value as &dyn Any;
-    if let Some(host) = any.downcast_ref::<HostArray>() {
+    if let Some(host) = any.downcast_ref::<NdArrayValue>() {
         host.clone()
     } else if let Some(array) = any.downcast_ref::<jax::_src::array::Array>() {
         array.to_host().unwrap()
@@ -242,11 +242,11 @@ fn svd_expm_and_sqrtm() {
     let root_val = linalg::sqrtm(&positive).unwrap();
     let root_host = host_value(&root_val);
     let root: Vec<f64> = match root_host.storage() {
-        HostStorage::C128(values) => {
+        NdArrayStorage::C128(values) => {
             assert!(values.iter().all(|c| c.im.abs() <= 1e-9));
             values.iter().map(|c| c.re).collect()
         }
-        HostStorage::F64(values) => values.clone(),
+        NdArrayStorage::F64(values) => values.clone(),
         other => panic!("unexpected sqrtm storage: {other:?}"),
     };
     close(&matmul(&root, &root, 2, 2, 2), &data(&positive));

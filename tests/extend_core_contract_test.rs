@@ -4,7 +4,7 @@ use jax::extend::core::{self, primitives};
 fn extend_core_exports_and_source_error_aliases_are_available() {
     assert!(core::has_core_export("Jaxpr"));
     assert!(core::has_core_export("eval_jaxpr_transpose"));
-    assert!(core::array_types.contains(&"HostArray"));
+    assert!(core::array_types.contains(&"NdArrayValue"));
     let _transpose = core::eval_jaxpr_transpose;
     assert_eq!(
         core::JaxprTypeError,

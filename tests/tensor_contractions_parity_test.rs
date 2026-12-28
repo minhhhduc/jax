@@ -1,8 +1,8 @@
 //! JAX 0.12.1 dot products and Einstein summation.
 use jax::_src::{
     core::{CoreIrError, CoreIrValue, SourceErrorClass},
-    host_array::{HostArray, HostStorage as S},
-    lax::eval::value_as_host_array,
+    ndarray_host::{NdArrayValue, NdArrayStorage as S},
+    lax::eval::value_as_ndarray_host,
     numpy::{einsum::einsum, lax_numpy::array_from_f32, linalg, tensor_contractions as t},
 };
 use num_complex::Complex32;
@@ -22,7 +22,7 @@ fn scalar() -> CoreIrValue {
 type Output = Result<CoreIrValue, CoreIrError>;
 #[track_caller]
 fn check(y: Output, shape: &[usize], xs: &[f32]) {
-    let h = value_as_host_array(&y.unwrap()).unwrap();
+    let h = value_as_ndarray_host(&y.unwrap()).unwrap();
     assert_eq!(h.shape(), shape);
     assert_eq!(h.storage(), &S::F32(xs.to_vec()));
 }
@@ -123,8 +123,8 @@ fn linalg_vecdot_pairs_rows() {
 }
 #[test]
 fn linalg_vecdot_conjugates_first_argument() {
-    let x: CoreIrValue = Arc::new(HostArray::from_vec_c64(vec![Complex32::new(1., 2.)]));
-    let h = value_as_host_array(&linalg::vecdot(&x, &x).unwrap()).unwrap();
+    let x: CoreIrValue = Arc::new(NdArrayValue::from_vec_c64(vec![Complex32::new(1., 2.)]));
+    let h = value_as_ndarray_host(&linalg::vecdot(&x, &x).unwrap()).unwrap();
     assert_eq!(h.storage(), &S::C64(vec![Complex32::new(5., 0.)]));
 }
 #[test]
@@ -214,7 +214,7 @@ mod numpy_linalg {
     }
     fn imaginary() -> CoreIrValue {
         Arc::new(
-            HostArray::from_vec_c64(vec![Complex32::new(0., 1.)])
+            NdArrayValue::from_vec_c64(vec![Complex32::new(0., 1.)])
                 .reshape(&[1, 1])
                 .unwrap(),
         )
@@ -281,7 +281,7 @@ mod numpy_linalg {
     fn matrix_power_complex() {
         let x = la::matrix_power(&imaginary(), 2).unwrap();
         assert_eq!(
-            value_as_host_array(&x).unwrap().storage(),
+            value_as_ndarray_host(&x).unwrap().storage(),
             &S::C64(vec![Complex32::new(-1., 0.)])
         );
     }
@@ -310,7 +310,7 @@ mod numpy_linalg {
     }
     #[test]
     fn norm_promotes_integer_input() {
-        let x: CoreIrValue = Arc::new(HostArray::from_vec_i32(vec![3, 4]));
+        let x: CoreIrValue = Arc::new(NdArrayValue::from_vec_i32(vec![3, 4]));
         check(la::norm(&x, None, None, false), &[], &[5.]);
     }
     #[test]
@@ -356,7 +356,7 @@ mod numpy_linalg {
     #[test]
     fn eigvalsh_default_symmetrizes() {
         let x = la::eigvalsh(&a(&[2, 2], &[2., 2., 0., 2.])).unwrap();
-        let y = value_as_host_array(&x).unwrap();
+        let y = value_as_ndarray_host(&x).unwrap();
         let S::F32(v) = y.storage() else {
             panic!("expected float32")
         };
@@ -388,7 +388,7 @@ mod numpy_linalg {
     fn slogdet_complex_phase() {
         let (sign, log) = la::slogdet(&imaginary()).unwrap();
         assert_eq!(
-            value_as_host_array(&sign).unwrap().storage(),
+            value_as_ndarray_host(&sign).unwrap().storage(),
             &S::C64(vec![Complex32::new(0., 1.)])
         );
         check(Ok(log), &[], &[0.]);
@@ -398,7 +398,7 @@ mod numpy_linalg {
         let (sign, log) =
             la::slogdet(&a(&[3, 3], &[1e20, 0., 0., 0., 1e20, 0., 0., 0., 1e20])).unwrap();
         check(Ok(sign), &[], &[1.]);
-        let y = value_as_host_array(&log).unwrap();
+        let y = value_as_ndarray_host(&log).unwrap();
         let S::F32(v) = y.storage() else {
             panic!("expected float32")
         };
@@ -426,14 +426,14 @@ mod numpy_linalg {
     #[test]
     fn qr_full_alias_means_reduced() {
         let (q, r) = la::qr(&rect(), "full").unwrap();
-        assert_eq!(value_as_host_array(&q.unwrap()).unwrap().shape(), &[3, 2]);
-        assert_eq!(value_as_host_array(&r).unwrap().shape(), &[2, 2]);
+        assert_eq!(value_as_ndarray_host(&q.unwrap()).unwrap().shape(), &[3, 2]);
+        assert_eq!(value_as_ndarray_host(&r).unwrap().shape(), &[2, 2]);
     }
     #[test]
     fn qr_raw_returns_transposed_factors_and_tau() {
         let (h, tau) = la::qr(&rect(), "raw").unwrap();
-        assert_eq!(value_as_host_array(&h.unwrap()).unwrap().shape(), &[2, 3]);
-        assert_eq!(value_as_host_array(&tau).unwrap().shape(), &[2]);
+        assert_eq!(value_as_ndarray_host(&h.unwrap()).unwrap().shape(), &[2, 3]);
+        assert_eq!(value_as_ndarray_host(&tau).unwrap().shape(), &[2]);
     }
     #[test]
     fn qr_invalid_mode() {

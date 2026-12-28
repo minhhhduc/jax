@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
-use crate::_src::host_array::{HostArray, HostStorage};
+use crate::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 
 use super::threefry2x32 as fry;
 
@@ -18,9 +18,9 @@ fn type_error(message: impl Into<String>) -> CoreIrError {
 }
 
 
-fn host(array: &CoreIrValue) -> Result<&HostArray, CoreIrError> {
+fn host(array: &CoreIrValue) -> Result<&NdArrayValue, CoreIrError> {
     (&**array as &dyn std::any::Any)
-        .downcast_ref::<HostArray>()
+        .downcast_ref::<NdArrayValue>()
         .ok_or_else(|| type_error("random arguments must be host arrays"))
 }
 
@@ -34,7 +34,7 @@ fn single_key(key: &CoreIrValue) -> Result<[u32; 2], CoreIrError> {
     Ok([values[0], values[1]])
 }
 
-fn reshape(array: HostArray, shape: &[usize]) -> Result<CoreIrValue, CoreIrError> {
+fn reshape(array: NdArrayValue, shape: &[usize]) -> Result<CoreIrValue, CoreIrError> {
     let target: Vec<isize> = shape.iter().map(|&dim| dim as isize).collect();
     let array = array
         .reshape(&target)
@@ -63,13 +63,13 @@ pub fn uniform(
     let shift = nbits - nmant;
     let mut floats = Vec::with_capacity(size);
     match (dtype, bits.storage()) {
-        (DType::Float32, HostStorage::U32(values)) => {
+        (DType::Float32, NdArrayStorage::U32(values)) => {
             for &value in values {
                 let float_bits = (value >> shift) as u64 | one_bits;
                 floats.push((f32::from_bits(float_bits as u32) - 1.0) as f64);
             }
         }
-        (DType::Float64, HostStorage::U64(values)) => {
+        (DType::Float64, NdArrayStorage::U64(values)) => {
             for &value in values {
                 let float_bits = (value >> shift) | one_bits;
                 floats.push(f64::from_bits(float_bits) - 1.0);
@@ -86,9 +86,9 @@ pub fn uniform(
         .map(|value| f64::max(minval, value * (maxval - minval) + minval))
         .collect();
     let array = if dtype == DType::Float32 {
-        HostArray::from_vec_f32(scaled.into_iter().map(|value| value as f32).collect())
+        NdArrayValue::from_vec_f32(scaled.into_iter().map(|value| value as f32).collect())
     } else {
-        HostArray::from_vec_f64(scaled)
+        NdArrayValue::from_vec_f64(scaled)
     };
     reshape(array, shape)
 }
@@ -152,22 +152,22 @@ pub fn randint(
     let keys = super::split(key, &[2])?;
     let keys = host(&keys)?;
     let split_keys: Vec<u32> = match keys.storage() {
-        HostStorage::U32(values) => values.clone(),
+        NdArrayStorage::U32(values) => values.clone(),
         other => panic!("split returned non-u32 storage {other:?}"),
     };
-    let key1 = Arc::new(HostArray::from_vec_u32(vec![split_keys[0], split_keys[1]])) as CoreIrValue;
-    let key2 = Arc::new(HostArray::from_vec_u32(vec![split_keys[2], split_keys[3]])) as CoreIrValue;
+    let key1 = Arc::new(NdArrayValue::from_vec_u32(vec![split_keys[0], split_keys[1]])) as CoreIrValue;
+    let key2 = Arc::new(NdArrayValue::from_vec_u32(vec![split_keys[2], split_keys[3]])) as CoreIrValue;
 
     let higher = fry::random_bits(&key1, nbits, shape)?;
     let lower = fry::random_bits(&key2, nbits, shape)?;
     let higher = host(&higher)?;
     let lower = host(&lower)?;
-    let values = |array: &HostArray| -> Vec<u64> {
+    let values = |array: &NdArrayValue| -> Vec<u64> {
         match array.storage() {
-            HostStorage::U8(values) => values.iter().map(|&value| value as u64).collect(),
-            HostStorage::U16(values) => values.iter().map(|&value| value as u64).collect(),
-            HostStorage::U32(values) => values.iter().map(|&value| value as u64).collect(),
-            HostStorage::U64(values) => values.clone(),
+            NdArrayStorage::U8(values) => values.iter().map(|&value| value as u64).collect(),
+            NdArrayStorage::U16(values) => values.iter().map(|&value| value as u64).collect(),
+            NdArrayStorage::U32(values) => values.iter().map(|&value| value as u64).collect(),
+            NdArrayStorage::U64(values) => values.clone(),
             other => panic!("random_bits returned unexpected storage {other:?}"),
         }
     };
@@ -200,14 +200,14 @@ pub fn randint(
     }
 
     let array = match dtype {
-        DType::Int8 => HostArray::from_vec_i8(offsets.iter().map(|&v| v as i8).collect()),
-        DType::Int16 => HostArray::from_vec_i16(offsets.iter().map(|&v| v as i16).collect()),
-        DType::Int32 => HostArray::from_vec_i32(offsets.iter().map(|&v| v as i32).collect()),
-        DType::Int64 => HostArray::from_vec_i64(offsets.iter().map(|&v| v as i64).collect()),
-        DType::Uint8 => HostArray::from_vec_u8(offsets.iter().map(|&v| v as u8).collect()),
-        DType::Uint16 => HostArray::from_vec_u16(offsets.iter().map(|&v| v as u16).collect()),
-        DType::Uint32 => HostArray::from_vec_u32(offsets.iter().map(|&v| v as u32).collect()),
-        _ => HostArray::from_vec_u64(offsets),
+        DType::Int8 => NdArrayValue::from_vec_i8(offsets.iter().map(|&v| v as i8).collect()),
+        DType::Int16 => NdArrayValue::from_vec_i16(offsets.iter().map(|&v| v as i16).collect()),
+        DType::Int32 => NdArrayValue::from_vec_i32(offsets.iter().map(|&v| v as i32).collect()),
+        DType::Int64 => NdArrayValue::from_vec_i64(offsets.iter().map(|&v| v as i64).collect()),
+        DType::Uint8 => NdArrayValue::from_vec_u8(offsets.iter().map(|&v| v as u8).collect()),
+        DType::Uint16 => NdArrayValue::from_vec_u16(offsets.iter().map(|&v| v as u16).collect()),
+        DType::Uint32 => NdArrayValue::from_vec_u32(offsets.iter().map(|&v| v as u32).collect()),
+        _ => NdArrayValue::from_vec_u64(offsets),
     };
     reshape(array, shape)
 }
@@ -222,8 +222,8 @@ fn uniform_values(
     let samples = uniform(key, minval, maxval, shape, dtype)?;
     let host = host(&samples)?;
     Ok(match host.storage() {
-        HostStorage::F32(values) => values.iter().map(|&value| value as f64).collect(),
-        HostStorage::F64(values) => values.clone(),
+        NdArrayStorage::F32(values) => values.iter().map(|&value| value as f64).collect(),
+        NdArrayStorage::F64(values) => values.clone(),
         other => {
             return Err(type_error(format!(
                 "uniform returned unexpected storage {other:?}"
@@ -232,11 +232,11 @@ fn uniform_values(
     })
 }
 
-fn float_array(values: Vec<f64>, dtype: DType) -> HostArray {
+fn float_array(values: Vec<f64>, dtype: DType) -> NdArrayValue {
     if dtype == DType::Float32 {
-        HostArray::from_vec_f32(values.into_iter().map(|value| value as f32).collect())
+        NdArrayValue::from_vec_f32(values.into_iter().map(|value| value as f32).collect())
     } else {
-        HostArray::from_vec_f64(values)
+        NdArrayValue::from_vec_f64(values)
     }
 }
 
@@ -373,8 +373,8 @@ pub fn pareto(
     let exponential = exponential(key, shape, dtype)?;
     let host = host(&exponential)?;
     let values: Vec<f64> = match host.storage() {
-        HostStorage::F32(values) => values.iter().map(|&value| value as f64).collect(),
-        HostStorage::F64(values) => values.clone(),
+        NdArrayStorage::F32(values) => values.iter().map(|&value| value as f64).collect(),
+        NdArrayStorage::F64(values) => values.clone(),
         other => panic!("exponential returned unexpected storage {other:?}"),
     };
     let values = values.into_iter().map(|value| (value / b).exp()).collect();
@@ -399,7 +399,7 @@ pub fn bernoulli(
         .into_iter()
         .map(|value| value < p)
         .collect();
-    let array = HostArray::from_vec_bool(values);
+    let array = NdArrayValue::from_vec_bool(values);
     reshape(array, shape)
 }
 
@@ -412,7 +412,7 @@ pub fn rademacher(
     let samples = bernoulli(key, 0.5, shape, DType::Float64)?;
     let host = host(&samples)?;
     let values: Vec<bool> = match host.storage() {
-        HostStorage::Bool(values) => values.clone(),
+        NdArrayStorage::Bool(values) => values.clone(),
         other => panic!("bernoulli returned unexpected storage {other:?}"),
     };
     let ints: Vec<i64> = values
@@ -420,10 +420,10 @@ pub fn rademacher(
         .map(|value| if value { 1 } else { -1 })
         .collect();
     let array = match dtype {
-        DType::Int8 => HostArray::from_vec_i8(ints.iter().map(|&v| v as i8).collect()),
-        DType::Int16 => HostArray::from_vec_i16(ints.iter().map(|&v| v as i16).collect()),
-        DType::Int32 => HostArray::from_vec_i32(ints.iter().map(|&v| v as i32).collect()),
-        DType::Int64 => HostArray::from_vec_i64(ints),
+        DType::Int8 => NdArrayValue::from_vec_i8(ints.iter().map(|&v| v as i8).collect()),
+        DType::Int16 => NdArrayValue::from_vec_i16(ints.iter().map(|&v| v as i16).collect()),
+        DType::Int32 => NdArrayValue::from_vec_i32(ints.iter().map(|&v| v as i32).collect()),
+        DType::Int64 => NdArrayValue::from_vec_i64(ints),
         other => {
             return Err(CoreIrError::Source(SourceError::new(
                 SourceErrorClass::ValueError,
@@ -451,18 +451,18 @@ pub fn normal(
         let keys = super::split(key, &[2])?;
         let keys = host(&keys)?;
         let kv: Vec<u32> = match keys.storage() {
-            HostStorage::U32(values) => values.clone(),
+            NdArrayStorage::U32(values) => values.clone(),
             other => panic!("split returned non-u32 storage {other:?}"),
         };
-        let key_re = Arc::new(HostArray::from_vec_u32(vec![kv[0], kv[1]])) as CoreIrValue;
-        let key_im = Arc::new(HostArray::from_vec_u32(vec![kv[2], kv[3]])) as CoreIrValue;
+        let key_re = Arc::new(NdArrayValue::from_vec_u32(vec![kv[0], kv[1]])) as CoreIrValue;
+        let key_im = Arc::new(NdArrayValue::from_vec_u32(vec![kv[2], kv[3]])) as CoreIrValue;
         let re = normal(&key_re, shape, real_dtype)?;
         let im = normal(&key_im, shape, real_dtype)?;
         let re_vals = f64_values_of(&re);
         let im_vals = f64_values_of(&im);
         let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
         let storage = if dtype == DType::Complex64 {
-            HostStorage::C64(
+            NdArrayStorage::C64(
                 re_vals
                     .into_iter()
                     .zip(im_vals)
@@ -472,7 +472,7 @@ pub fn normal(
                     .collect(),
             )
         } else {
-            HostStorage::C128(
+            NdArrayStorage::C128(
                 re_vals
                     .into_iter()
                     .zip(im_vals)
@@ -480,7 +480,7 @@ pub fn normal(
                     .collect(),
             )
         };
-        let array = HostArray::from_storage(shape.to_vec(), storage)
+        let array = NdArrayValue::from_storage(shape.to_vec(), storage)
             .map_err(|error| value_error(error.to_string()))?;
         return Ok(Arc::new(array) as CoreIrValue);
     }
@@ -499,11 +499,11 @@ pub fn normal(
     let inverse = crate::scipy::special::erfinv(&uniforms)?;
     let host = host(&inverse)?;
     let normals = match host.storage() {
-        HostStorage::F32(values) => values
+        NdArrayStorage::F32(values) => values
             .iter()
             .map(|&value| std::f64::consts::SQRT_2 * value as f64)
             .collect(),
-        HostStorage::F64(values) => values
+        NdArrayStorage::F64(values) => values
             .iter()
             .map(|&value| std::f64::consts::SQRT_2 * value)
             .collect(),
@@ -524,8 +524,8 @@ pub fn maxwell(
     let normals = normal(key, &grouped, dtype)?;
     let host = host(&normals)?;
     let values: Vec<f64> = match host.storage() {
-        HostStorage::F32(values) => values.iter().map(|&value| value as f64).collect(),
-        HostStorage::F64(values) => values.clone(),
+        NdArrayStorage::F32(values) => values.iter().map(|&value| value as f64).collect(),
+        NdArrayStorage::F64(values) => values.clone(),
         other => panic!("normal returned unexpected storage {other:?}"),
     };
     let maxwell: Vec<f64> = values
@@ -596,7 +596,7 @@ pub fn truncated_normal(
         };
         let mut x_erfs = Vec::with_capacity(bits_h.size());
         match bits_h.storage() {
-            HostStorage::U32(ws) => {
+            NdArrayStorage::U32(ws) => {
                 let scale = 2.0f32.powi(-32);
                 for &w in ws {
                     let sign_bit = w & 0x8000_0000;
@@ -625,7 +625,7 @@ pub fn truncated_normal(
                     x_erfs.push(x_erf);
                 }
             }
-            HostStorage::U64(ws) => {
+            NdArrayStorage::U64(ws) => {
                 let scale = 2.0f64.powi(-64);
                 for &w in ws {
                     let sign_bit = w & 0x8000_0000_0000_0000;
@@ -663,8 +663,8 @@ pub fn truncated_normal(
         let inverse = crate::scipy::special::erfinv(&inputs)?;
         let host_inverse = host(&inverse)?;
         let mut values: Vec<f64> = match host_inverse.storage() {
-            HostStorage::F32(values) => values.iter().map(|&v| sqrt2 * v as f64).collect(),
-            HostStorage::F64(values) => values.iter().map(|&v| sqrt2 * v).collect(),
+            NdArrayStorage::F32(values) => values.iter().map(|&v| sqrt2 * v as f64).collect(),
+            NdArrayStorage::F64(values) => values.iter().map(|&v| sqrt2 * v).collect(),
             other => panic!("erfinv returned unexpected storage {other:?}"),
         };
         for v in &mut values {
@@ -681,8 +681,8 @@ pub fn truncated_normal(
     let b = crate::scipy::special::erf(&upper_std)?;
     let scalar_value = |array: &CoreIrValue| -> f64 {
         match host(array).map(|host| host.storage().clone()) {
-            Ok(HostStorage::F32(values)) => values[0] as f64,
-            Ok(HostStorage::F64(values)) => values[0],
+            Ok(NdArrayStorage::F32(values)) => values[0] as f64,
+            Ok(NdArrayStorage::F64(values)) => values[0],
             Ok(other) => panic!("erf returned unexpected storage {other:?}"),
             Err(error) => panic!("erf failed: {error:?}"),
         }
@@ -693,8 +693,8 @@ pub fn truncated_normal(
     let inverse = crate::scipy::special::erfinv(&inputs)?;
     let host_inverse = host(&inverse)?;
     let mut values: Vec<f64> = match host_inverse.storage() {
-        HostStorage::F32(values) => values.iter().map(|&value| sqrt2 * value as f64).collect(),
-        HostStorage::F64(values) => values.iter().map(|&value| sqrt2 * value).collect(),
+        NdArrayStorage::F32(values) => values.iter().map(|&value| sqrt2 * value as f64).collect(),
+        NdArrayStorage::F64(values) => values.iter().map(|&value| sqrt2 * value).collect(),
         other => panic!("erfinv returned unexpected storage {other:?}"),
     };
     for value in &mut values {
@@ -715,7 +715,7 @@ fn unsigned_width(dtype: DType) -> Option<u32> {
 
 fn words_of(array: &CoreIrValue) -> Vec<u32> {
     match host(array).map(|host| host.storage().clone()) {
-        Ok(HostStorage::U32(values)) => values,
+        Ok(NdArrayStorage::U32(values)) => values,
         Ok(other) => panic!("raw bits returned unexpected storage {other:?}"),
         Err(error) => panic!("raw bits failed: {error:?}"),
     }
@@ -758,7 +758,7 @@ pub fn bits(
         let subkeys = super::split(key, &[n_keys])?;
         let subkey_values = fry::check_key(&subkeys)?;
         for index in 0..n_keys {
-            let subkey = std::sync::Arc::new(HostArray::from_vec_u32(vec![
+            let subkey = std::sync::Arc::new(NdArrayValue::from_vec_u32(vec![
                 subkey_values[2 * index],
                 subkey_values[2 * index + 1],
             ])) as CoreIrValue;
@@ -779,16 +779,16 @@ pub fn bits(
                     .zip(words[base + size..base + 2 * size].iter())
                     .map(|(&hi, &lo)| ((hi as u64) << 32) | lo as u64)
                     .collect();
-                out.push(reshape(HostArray::from_vec_u64(values), shape)?);
+                out.push(reshape(NdArrayValue::from_vec_u64(values), shape)?);
             }
         }
         width => {
             for stream in 0..streams {
                 let values = &words[stream * size..stream * size + size];
                 let array = match width {
-                    8 => HostArray::from_vec_u8(values.iter().map(|&v| v as u8).collect()),
-                    16 => HostArray::from_vec_u16(values.iter().map(|&v| v as u16).collect()),
-                    _ => HostArray::from_vec_u32(values.to_vec()),
+                    8 => NdArrayValue::from_vec_u8(values.iter().map(|&v| v as u8).collect()),
+                    16 => NdArrayValue::from_vec_u16(values.iter().map(|&v| v as u16).collect()),
+                    _ => NdArrayValue::from_vec_u32(values.to_vec()),
                 };
                 out.push(reshape(array, shape)?);
             }
@@ -810,14 +810,14 @@ pub fn wrap_key_data(data: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
 }
 
 fn split_pair(key: [u32; 2]) -> ([u32; 2], [u32; 2]) {
-    let array = std::sync::Arc::new(HostArray::from_vec_u32(vec![key[0], key[1]])) as CoreIrValue;
+    let array = std::sync::Arc::new(NdArrayValue::from_vec_u32(vec![key[0], key[1]])) as CoreIrValue;
     let split = super::split(&array, &[2]).expect("split of a valid key");
     let values = fry::check_key(&split).expect("split returns keys");
     ([values[0], values[1]], [values[2], values[3]])
 }
 
 fn split_triple(key: [u32; 2]) -> ([u32; 2], [u32; 2], [u32; 2]) {
-    let array = std::sync::Arc::new(HostArray::from_vec_u32(vec![key[0], key[1]])) as CoreIrValue;
+    let array = std::sync::Arc::new(NdArrayValue::from_vec_u32(vec![key[0], key[1]])) as CoreIrValue;
     let split = super::split(&array, &[3]).expect("split of a valid key");
     let values = fry::check_key(&split).expect("split returns keys");
     (
@@ -828,7 +828,7 @@ fn split_triple(key: [u32; 2]) -> ([u32; 2], [u32; 2], [u32; 2]) {
 }
 
 fn key_value(key: [u32; 2]) -> CoreIrValue {
-    std::sync::Arc::new(HostArray::from_vec_u32(vec![key[0], key[1]])) as CoreIrValue
+    std::sync::Arc::new(NdArrayValue::from_vec_u32(vec![key[0], key[1]])) as CoreIrValue
 }
 
 fn uniform_scalar(key: [u32; 2], dtype: DType) -> f64 {
@@ -845,8 +845,8 @@ fn normal_scalar(key: [u32; 2], dtype: DType) -> f64 {
     let uniforms = std::sync::Arc::new(float_array(vec![u], dtype)) as CoreIrValue;
     let inverse = crate::scipy::special::erfinv(&uniforms).expect("erfinv");
     let value = match host(&inverse).map(|host| host.storage().clone()) {
-        Ok(HostStorage::F32(values)) => values[0] as f64,
-        Ok(HostStorage::F64(values)) => values[0],
+        Ok(NdArrayStorage::F32(values)) => values[0] as f64,
+        Ok(NdArrayStorage::F64(values)) => values[0],
         other => panic!("erfinv returned unexpected storage {other:?}"),
     };
     sqrt2 * value
@@ -908,8 +908,8 @@ fn gamma_one(key: [u32; 2], alpha: f64, log_space: bool, dtype: DType) -> f64 {
 fn alpha_values(alpha: &CoreIrValue) -> Result<Vec<f64>, CoreIrError> {
     let host = host(alpha)?;
     Ok(match host.storage() {
-        HostStorage::F32(values) => values.iter().map(|&value| value as f64).collect(),
-        HostStorage::F64(values) => values.clone(),
+        NdArrayStorage::F32(values) => values.iter().map(|&value| value as f64).collect(),
+        NdArrayStorage::F64(values) => values.clone(),
         other => {
             return Err(type_error(format!(
                 "gamma parameters must be floating dtypes, got {other:?}"
@@ -975,8 +975,8 @@ pub fn chisquare(
     let half = std::sync::Arc::new(float_array(vec![df / 2.0], dtype)) as CoreIrValue;
     let samples = gamma(key, &half, shape, dtype)?;
     let values = match host(&samples).map(|host| host.storage().clone()) {
-        Ok(HostStorage::F32(values)) => values.iter().map(|&value| 2.0 * value as f64).collect(),
-        Ok(HostStorage::F64(values)) => values.iter().map(|&value| 2.0 * value).collect(),
+        Ok(NdArrayStorage::F32(values)) => values.iter().map(|&value| 2.0 * value as f64).collect(),
+        Ok(NdArrayStorage::F64(values)) => values.iter().map(|&value| 2.0 * value).collect(),
         other => panic!("gamma returned unexpected storage {other:?}"),
     };
     reshape(float_array(values, dtype), shape)
@@ -996,17 +996,17 @@ pub fn t(
     let half = std::sync::Arc::new(float_array(vec![df / 2.0], dtype)) as CoreIrValue;
     let gammas = gamma(&key_value(key_g), &half, shape, dtype)?;
     let normals = match host(&normals).map(|host| host.storage().clone()) {
-        Ok(HostStorage::F32(values)) => {
+        Ok(NdArrayStorage::F32(values)) => {
             values.iter().map(|&value| value as f64).collect::<Vec<_>>()
         }
-        Ok(HostStorage::F64(values)) => values.clone(),
+        Ok(NdArrayStorage::F64(values)) => values.clone(),
         other => panic!("normal returned unexpected storage {other:?}"),
     };
     let gammas = match host(&gammas).map(|host| host.storage().clone()) {
-        Ok(HostStorage::F32(values)) => {
+        Ok(NdArrayStorage::F32(values)) => {
             values.iter().map(|&value| value as f64).collect::<Vec<_>>()
         }
-        Ok(HostStorage::F64(values)) => values.clone(),
+        Ok(NdArrayStorage::F64(values)) => values.clone(),
         other => panic!("gamma returned unexpected storage {other:?}"),
     };
     let half_df = df / 2.0;
@@ -1034,17 +1034,17 @@ pub fn beta(
     let log_a = loggamma(&key_value(key_a), &a_array, shape, dtype)?;
     let log_b = loggamma(&key_value(key_b), &b_array, shape, dtype)?;
     let log_a = match host(&log_a).map(|host| host.storage().clone()) {
-        Ok(HostStorage::F32(values)) => {
+        Ok(NdArrayStorage::F32(values)) => {
             values.iter().map(|&value| value as f64).collect::<Vec<_>>()
         }
-        Ok(HostStorage::F64(values)) => values.clone(),
+        Ok(NdArrayStorage::F64(values)) => values.clone(),
         other => panic!("loggamma returned unexpected storage {other:?}"),
     };
     let log_b = match host(&log_b).map(|host| host.storage().clone()) {
-        Ok(HostStorage::F32(values)) => {
+        Ok(NdArrayStorage::F32(values)) => {
             values.iter().map(|&value| value as f64).collect::<Vec<_>>()
         }
-        Ok(HostStorage::F64(values)) => values.clone(),
+        Ok(NdArrayStorage::F64(values)) => values.clone(),
         other => panic!("loggamma returned unexpected storage {other:?}"),
     };
     let samples = log_a
@@ -1080,10 +1080,10 @@ pub fn dirichlet(
     out_shape.push(last);
     let samples = loggamma(key, alpha, &out_shape, dtype)?;
     let values = match host(&samples).map(|host| host.storage().clone()) {
-        Ok(HostStorage::F32(values)) => {
+        Ok(NdArrayStorage::F32(values)) => {
             values.iter().map(|&value| value as f64).collect::<Vec<_>>()
         }
-        Ok(HostStorage::F64(values)) => values.clone(),
+        Ok(NdArrayStorage::F64(values)) => values.clone(),
         other => panic!("loggamma returned unexpected storage {other:?}"),
     };
     // Softmax along the last axis.
@@ -1098,10 +1098,10 @@ pub fn dirichlet(
 }
 
 fn lgamma_f32(value: f32) -> f64 {
-    let array = HostArray::from_vec_f32(vec![value]);
+    let array = NdArrayValue::from_vec_f32(vec![value]);
     let result = crate::_src::lax_reference::lgamma(&array).expect("lgamma");
     match result.storage() {
-        HostStorage::F32(values) => values[0] as f64,
+        NdArrayStorage::F32(values) => values[0] as f64,
         other => panic!("lgamma returned unexpected storage {other:?}"),
     }
 }
@@ -1206,10 +1206,10 @@ pub fn poisson(
         samples.push(value);
     }
     let array = match dtype {
-        DType::Int8 => HostArray::from_vec_i8(samples.iter().map(|&v| v as i8).collect()),
-        DType::Int16 => HostArray::from_vec_i16(samples.iter().map(|&v| v as i16).collect()),
-        DType::Int32 => HostArray::from_vec_i32(samples.iter().map(|&v| v as i32).collect()),
-        _ => HostArray::from_vec_i64(samples),
+        DType::Int8 => NdArrayValue::from_vec_i8(samples.iter().map(|&v| v as i8).collect()),
+        DType::Int16 => NdArrayValue::from_vec_i16(samples.iter().map(|&v| v as i16).collect()),
+        DType::Int32 => NdArrayValue::from_vec_i32(samples.iter().map(|&v| v as i32).collect()),
+        _ => NdArrayValue::from_vec_i64(samples),
     };
     reshape(array, shape)
 }
@@ -1253,7 +1253,7 @@ pub fn shuffle(
         key = next_key;
         let bits = fry::random_bits(&key_value(subkey), 32, &[axis_len, rest])?;
         let sort_keys = match host(&bits).map(|host| host.storage().clone()) {
-            Ok(HostStorage::U32(values)) => values,
+            Ok(NdArrayStorage::U32(values)) => values,
             other => panic!("random_bits returned unexpected storage {other:?}"),
         };
         let mut columns = Vec::with_capacity(rest);
@@ -1271,7 +1271,7 @@ pub fn shuffle(
             );
         }
         front =
-            HostArray::concatenate(&columns, 1).map_err(|error| value_error(error.to_string()))?;
+            NdArrayValue::concatenate(&columns, 1).map_err(|error| value_error(error.to_string()))?;
     }
 
     let mut restored_shape = vec![axis_len];
@@ -1314,12 +1314,12 @@ pub fn permutation(
         return shuffle(key, x, axis);
     }
     let length = array.shape()[axis];
-    let arange: CoreIrValue = Arc::new(HostArray::from_vec_i32(
+    let arange: CoreIrValue = Arc::new(NdArrayValue::from_vec_i32(
         (0..length).map(|index| index as i32).collect(),
     ));
     let shuffled = shuffle(key, &arange, 0)?;
     let indices: Vec<i64> = match host(&shuffled).map(|host| host.storage().clone()) {
-        Ok(HostStorage::I32(values)) => values.iter().map(|&value| value as i64).collect(),
+        Ok(NdArrayStorage::I32(values)) => values.iter().map(|&value| value as i64).collect(),
         other => panic!("arange shuffle returned unexpected storage {other:?}"),
     };
     let result = array
@@ -1328,10 +1328,10 @@ pub fn permutation(
     Ok(Arc::new(result) as CoreIrValue)
 }
 
-fn i32_data(array: &HostArray) -> Vec<i64> {
+fn i32_data(array: &NdArrayValue) -> Vec<i64> {
     match array.storage() {
-        HostStorage::I32(values) => values.iter().map(|&value| value as i64).collect(),
-        HostStorage::I64(values) => values.clone(),
+        NdArrayStorage::I32(values) => values.iter().map(|&value| value as i64).collect(),
+        NdArrayStorage::I64(values) => values.clone(),
         other => panic!("expected integer storage, got {other:?}"),
     }
 }
@@ -1360,12 +1360,12 @@ pub fn choice(
             if !pop_h.shape().is_empty() {
                 out_shape.extend_from_slice(&pop_h.shape()[1..]);
             }
-            let empty_storage = crate::_src::host_array::nums_to_storage(&[], pop_h.dtype());
-            let arr = HostArray::from_storage(out_shape, empty_storage)
+            let empty_storage = crate::_src::ndarray_host::nums_to_storage(&[], pop_h.dtype());
+            let arr = NdArrayValue::from_storage(out_shape, empty_storage)
                 .map_err(|error| value_error(error.to_string()))?;
             return Ok(Arc::new(arr) as CoreIrValue);
         }
-        return reshape(HostArray::from_vec_i32(Vec::new()), shape);
+        return reshape(NdArrayValue::from_vec_i32(Vec::new()), shape);
     }
     if n_inputs == 0 {
         return Err(CoreIrError::Source(SourceError::new(
@@ -1389,7 +1389,7 @@ pub fn choice(
                 let drawn = randint(key, 0, n_inputs as i64, shape, dtype)?;
                 i32_data(host(&drawn)?)
             } else {
-                let arange: CoreIrValue = Arc::new(HostArray::from_vec_i32(
+                let arange: CoreIrValue = Arc::new(NdArrayValue::from_vec_i32(
                     (0..n_inputs).map(|index| index as i32).collect(),
                 ));
                 let permuted = permutation(key, &arange, 0, false)?;
@@ -1448,7 +1448,7 @@ pub fn choice(
 
     match population {
         None => reshape(
-            HostArray::from_vec_i32(indices.iter().map(|&index| index as i32).collect()),
+            NdArrayValue::from_vec_i32(indices.iter().map(|&index| index as i32).collect()),
             shape,
         ),
         Some(population) => {
@@ -1469,8 +1469,8 @@ fn jax_numpy_int() -> DType {
 
 fn f64_values_of(value: &CoreIrValue) -> Vec<f64> {
     match host(value).map(|host| host.storage().clone()) {
-        Ok(HostStorage::F32(values)) => values.iter().map(|&value| value as f64).collect(),
-        Ok(HostStorage::F64(values)) => values,
+        Ok(NdArrayStorage::F32(values)) => values.iter().map(|&value| value as f64).collect(),
+        Ok(NdArrayStorage::F64(values)) => values,
         other => panic!("expected float storage, got {other:?}"),
     }
 }
@@ -1570,14 +1570,14 @@ pub fn multivariate_normal(
     let cov_batch: Vec<usize> = cov_shape[..cov_shape.len() - 2].to_vec();
     let batch_shape = match shape {
         Some(shape) => shape.to_vec(),
-        None => crate::_src::host_array::broadcast_shapes(&mean_batch, &cov_batch)
+        None => crate::_src::ndarray_host::broadcast_shapes(&mean_batch, &cov_batch)
             .map_err(|error| value_error(error.to_string()))?,
     };
     // `_check_shape` requires the requested shape to broadcast with the
     // parameter batch shapes, not to equal them.
-    let parameter_batch = crate::_src::host_array::broadcast_shapes(&mean_batch, &cov_batch)
+    let parameter_batch = crate::_src::ndarray_host::broadcast_shapes(&mean_batch, &cov_batch)
         .map_err(|error| value_error(error.to_string()))?;
-    let combined = crate::_src::host_array::broadcast_shapes(&batch_shape, &parameter_batch)
+    let combined = crate::_src::ndarray_host::broadcast_shapes(&batch_shape, &parameter_batch)
         .map_err(|error| value_error(error.to_string()))?;
     if combined != batch_shape {
         return Err(CoreIrError::Source(SourceError::new(
@@ -1651,14 +1651,14 @@ pub fn multivariate_normal(
     reshape(float_array(samples, dtype), &out_shape)
 }
 
-fn int_or_float_array(values: Vec<f64>, dtype: DType, name: &str) -> Result<HostArray, CoreIrError> {
+fn int_or_float_array(values: Vec<f64>, dtype: DType, name: &str) -> Result<NdArrayValue, CoreIrError> {
     Ok(match dtype {
-        DType::Float32 => HostArray::from_vec_f32(values.into_iter().map(|v| v as f32).collect()),
-        DType::Float64 => HostArray::from_vec_f64(values),
-        DType::Int8 => HostArray::from_vec_i8(values.into_iter().map(|v| v as i8).collect()),
-        DType::Int16 => HostArray::from_vec_i16(values.into_iter().map(|v| v as i16).collect()),
-        DType::Int32 => HostArray::from_vec_i32(values.into_iter().map(|v| v as i32).collect()),
-        DType::Int64 => HostArray::from_vec_i64(values.into_iter().map(|v| v as i64).collect()),
+        DType::Float32 => NdArrayValue::from_vec_f32(values.into_iter().map(|v| v as f32).collect()),
+        DType::Float64 => NdArrayValue::from_vec_f64(values),
+        DType::Int8 => NdArrayValue::from_vec_i8(values.into_iter().map(|v| v as i8).collect()),
+        DType::Int16 => NdArrayValue::from_vec_i16(values.into_iter().map(|v| v as i16).collect()),
+        DType::Int32 => NdArrayValue::from_vec_i32(values.into_iter().map(|v| v as i32).collect()),
+        DType::Int64 => NdArrayValue::from_vec_i64(values.into_iter().map(|v| v as i64).collect()),
         other => {
             return Err(value_error(format!(
                 "dtype argument to `{name}` must be a float or signed int dtype, got {other}"
@@ -1702,7 +1702,7 @@ pub fn categorical(
     let out_shape = match shape {
         None => batch_shape.clone(),
         Some(requested) => {
-            let combined = crate::_src::host_array::broadcast_shapes(requested, &batch_shape)
+            let combined = crate::_src::ndarray_host::broadcast_shapes(requested, &batch_shape)
                 .map_err(|e| value_error(e.to_string()))?;
             if combined != requested {
                 return Err(value_error(format!(
@@ -1717,9 +1717,9 @@ pub fn categorical(
     let moved = logits_host
         .transpose(Some(&perm))
         .map_err(|e| value_error(e.to_string()))?;
-    let logits_vals: Vec<f64> = crate::_src::host_array::storage_to_nums(moved.storage())
+    let logits_vals: Vec<f64> = crate::_src::ndarray_host::storage_to_nums(moved.storage())
         .into_iter()
-        .map(crate::_src::host_array::num_to_f64)
+        .map(crate::_src::ndarray_host::num_to_f64)
         .collect();
     let mut gumbel_shape = out_shape.clone();
     gumbel_shape.push(num_categories);
@@ -1749,7 +1749,7 @@ pub fn categorical(
         }
         indices.push(best_idx as i32);
     }
-    reshape(HostArray::from_vec_i32(indices), &out_shape)
+    reshape(NdArrayValue::from_vec_i32(indices), &out_shape)
 }
 
 /// `random.weibull_min`: `scale * (-ln(1 - U))^(1 / concentration)`.
@@ -1834,10 +1834,10 @@ pub fn geometric(
             .collect()
     };
     let array = match dtype {
-        DType::Int8 => HostArray::from_vec_i8(samples.iter().map(|&v| v as i8).collect()),
-        DType::Int16 => HostArray::from_vec_i16(samples.iter().map(|&v| v as i16).collect()),
-        DType::Int32 => HostArray::from_vec_i32(samples.iter().map(|&v| v as i32).collect()),
-        _ => HostArray::from_vec_i64(samples),
+        DType::Int8 => NdArrayValue::from_vec_i8(samples.iter().map(|&v| v as i8).collect()),
+        DType::Int16 => NdArrayValue::from_vec_i16(samples.iter().map(|&v| v as i16).collect()),
+        DType::Int32 => NdArrayValue::from_vec_i32(samples.iter().map(|&v| v as i32).collect()),
+        _ => NdArrayValue::from_vec_i64(samples),
     };
     reshape(array, shape)
 }
@@ -1958,7 +1958,7 @@ pub fn multinomial(
     let batch_shape = match shape {
         None => p_batch.to_vec(),
         Some(requested) => {
-            let combined = crate::_src::host_array::broadcast_shapes(requested, p_batch)
+            let combined = crate::_src::ndarray_host::broadcast_shapes(requested, p_batch)
                 .map_err(|e| value_error(e.to_string()))?;
             if combined != requested {
                 return Err(value_error(format!(
@@ -1968,9 +1968,9 @@ pub fn multinomial(
             requested.to_vec()
         }
     };
-    let p_vals: Vec<f64> = crate::_src::host_array::storage_to_nums(p_host.storage())
+    let p_vals: Vec<f64> = crate::_src::ndarray_host::storage_to_nums(p_host.storage())
         .into_iter()
-        .map(crate::_src::host_array::num_to_f64)
+        .map(crate::_src::ndarray_host::num_to_f64)
         .collect();
     let batch: usize = batch_shape.iter().product();
     let mut out_shape = batch_shape.clone();

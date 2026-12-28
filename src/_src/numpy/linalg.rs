@@ -6,14 +6,9 @@
 
 use std::sync::Arc;
 
-use num_complex::{Complex32, Complex64};
-
 use crate::_src::abstract_arrays::dtype_config;
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
-use crate::_src::host_array::{
-    HostArray, HostStorage, Num, num_to_f64, nums_to_storage, row_major_strides, storage_to_nums,
-};
 use crate::scipy::linalg as scipy_linalg;
 
 
@@ -37,9 +32,8 @@ fn is_complex_dtype(dtype: DType) -> bool {
 }
 
 pub(crate) fn promote_inexact(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    // Dtype-driven so it works for host arrays, native buffers and tracers (the previous
-    // version required a HostArray, which is why `jnp.linalg.cholesky` could not run on a
-    // device). Promotion follows Python's `to_inexact_dtype` + `canonicalize_dtype`.
+    // Dtype-driven so it works for host values, native buffers and tracers; promotion follows
+    // Python's `to_inexact_dtype` + `canonicalize_dtype`.
     let dtype = crate::_src::numpy::lax_numpy::value_dtype(a)?;
     let target = if crate::_src::dtypes::is_inexact(dtype) {
         dtype
@@ -56,33 +50,33 @@ pub(crate) fn promote_inexact(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrErro
 }
 
 fn scalar_const(value: f64, dtype: DType) -> CoreIrValue {
-    let count = 1usize;
-    filled_const(value, &[], dtype).unwrap_or_else(|_| {
-        let _ = count;
-        panic!("scalar_const unsupported dtype {dtype:?}")
-    })
+    use crate::_src::numpy::lax_numpy::{astype, scalar_f32, scalar_f64, scalar_i32_val};
+    match dtype {
+        DType::Float32 => scalar_f32(value as f32),
+        DType::Float64 => scalar_f64(value),
+        DType::Int32 => scalar_i32_val(value as i32),
+        DType::Complex64 | DType::Complex128 => {
+            let real = scalar_f64(value);
+            astype(&real, dtype).expect("complex scalar conversion")
+        }
+        other => panic!("scalar_const unsupported dtype {other:?}"),
+    }
 }
 
 fn filled_const(value: f64, shape: &[usize], dtype: DType) -> Result<CoreIrValue, CoreIrError> {
-    let count: usize = shape.iter().product();
-    let storage = match dtype {
-        DType::Int32 => HostStorage::I32(vec![value as i32; count]),
-        DType::Float32 => HostStorage::F32(vec![value as f32; count]),
-        DType::Float64 => HostStorage::F64(vec![value; count]),
-        DType::Complex64 => {
-            HostStorage::C64(vec![Complex32::new(value as f32, 0.0); count])
-        }
-        DType::Complex128 => HostStorage::C128(vec![Complex64::new(value, 0.0); count]),
-        other => {
-            return Err(value_error(format!(
-                "filled_const unsupported dtype {other:?}"
-            )))
-        }
-    };
-    Ok(Arc::new(
-        HostArray::from_storage(shape.to_vec(), storage)
-            .map_err(|error| value_error(error.to_string()))?,
-    ) as CoreIrValue)
+    if !matches!(
+        dtype,
+        DType::Int32 | DType::Float32 | DType::Float64 | DType::Complex64 | DType::Complex128
+    ) {
+        return Err(value_error(format!(
+            "filled_const unsupported dtype {dtype:?}"
+        )));
+    }
+    let scalar = scalar_const(value, dtype);
+    if shape.is_empty() {
+        return Ok(scalar);
+    }
+    crate::_src::lax::lax::broadcast_in_dim(&scalar, shape, &[])
 }
 
 fn real_norm_dtype(dtype: DType) -> DType {
@@ -90,37 +84,6 @@ fn real_norm_dtype(dtype: DType) -> DType {
         DType::Float64 | DType::Complex128 | DType::Int64 | DType::Uint64 => DType::Float64,
         _ => DType::Float32,
     }
-}
-
-fn complex_values(array: &HostArray) -> Vec<Complex64> {
-    storage_to_nums(array.storage())
-        .into_iter()
-        .map(|v| match v {
-            Num::C(re, im) => Complex64::new(re, im),
-            other => Complex64::new(num_to_f64(other), 0.0),
-        })
-        .collect()
-}
-
-fn build_complex(values: &[Complex64], shape: &[usize], dtype: DType) -> CoreIrValue {
-    let storage = if dtype == DType::Complex128 {
-        HostStorage::C128(values.to_vec())
-    } else {
-        HostStorage::C64(
-            values
-                .iter()
-                .map(|c| Complex32::new(c.re as f32, c.im as f32))
-                .collect(),
-        )
-    };
-    Arc::new(HostArray::from_storage(shape.to_vec(), storage).expect("complex shape matches"))
-        as CoreIrValue
-}
-
-fn host(array: &CoreIrValue) -> Result<&HostArray, CoreIrError> {
-    (&**array as &dyn std::any::Any)
-        .downcast_ref::<HostArray>()
-        .ok_or_else(|| value_error("expected a host array"))
 }
 
 /// Canonicalize the axis tuple accepted by `jnp.linalg.norm`.
@@ -162,368 +125,181 @@ pub fn validate_square_matrix_shape(shape: &[usize], operation: &str) -> Result<
     Ok(())
 }
 
-fn float_values(array: &HostArray) -> Vec<f64> {
-    storage_to_nums(array.storage())
-        .into_iter()
-        .map(num_to_f64)
-        .collect()
-}
-
-fn build(values: &[f64], shape: &[usize], dtype: crate::_src::dtypes::DType) -> CoreIrValue {
-    let nums: Vec<Num> = values.iter().map(|&value| Num::F(value)).collect();
-    Arc::new(
-        HostArray::from_storage(shape.to_vec(), nums_to_storage(&nums, dtype))
-            .expect("linalg result shape matches the buffer"),
-    ) as CoreIrValue
-}
-
 /// Reduce values grouped by the given axes.
-fn reduce_axes(
-    values: &[f64],
-    shape: &[usize],
-    axes: &[usize],
-    keepdims: bool,
-    init: f64,
-    combine: impl Fn(f64, f64) -> f64,
-) -> (Vec<f64>, Vec<usize>) {
-    let strides = row_major_strides(shape);
-    let keep_shape: Vec<usize> = shape
-        .iter()
-        .enumerate()
-        .map(|(dim, &size)| if axes.contains(&dim) { 1 } else { size })
-        .collect();
-    let out_size: usize = keep_shape.iter().product();
-    let out_strides = row_major_strides(&keep_shape);
-    let mut output = vec![init; out_size];
-    let mut seen = vec![false; out_size];
-    for (flat, &value) in values.iter().enumerate() {
-        let mut remainder = flat;
-        let mut out_flat = 0usize;
-        for dim in 0..shape.len() {
-            let coordinate = remainder.checked_div(strides[dim]).unwrap_or(0);
-            remainder %= strides[dim].max(1);
-            if !axes.contains(&dim) {
-                out_flat += coordinate * out_strides[dim];
-            }
-        }
-        if seen[out_flat] {
-            output[out_flat] = combine(output[out_flat], value);
-        } else {
-            output[out_flat] = value;
-            seen[out_flat] = true;
-        }
-    }
-    let result_shape = if keepdims {
-        keep_shape
-    } else {
-        shape
-            .iter()
-            .enumerate()
-            .filter(|(dim, _)| !axes.contains(dim))
-            .map(|(_, &size)| size)
-            .collect()
-    };
-    (output, result_shape)
-}
-
-/// `jnp.linalg.norm`.
+/// `jnp.linalg.norm` composed of primitives (`jax/_src/numpy/linalg.py`).
 pub fn norm(
     x: &CoreIrValue,
     ord: Option<&str>,
     axis: Option<&[isize]>,
     keepdims: bool,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let array = host(x)?;
-    let shape = array.shape().to_vec();
+    let promoted = promote_inexact(x)?;
+    let shape = crate::_src::numpy::lax_numpy::host_shape(&promoted)?;
     let rank = shape.len();
-    let out_dtype = real_norm_dtype(array.dtype());
-    let is_complex = is_complex_dtype(array.dtype());
-    let values = float_values(array);
-    let abs_values: Vec<f64> = if is_complex {
-        complex_values(array).iter().map(|c| c.norm()).collect()
-    } else {
-        values.iter().map(|v| v.abs()).collect()
-    };
+    let out_dtype = real_norm_dtype(crate::_src::numpy::lax_numpy::value_dtype(&promoted)?);
     let axis_was_omitted = axis.is_none();
     let axes = canonicalize_linalg_axes(axis, rank)?;
+    let sqrt_val = |val: &CoreIrValue| -> Result<CoreIrValue, CoreIrError> {
+        crate::_src::numpy::lax_numpy::unary(crate::_src::lax::lax::sqrt_p(), val)
+    };
+    let conj_square = |value: &CoreIrValue| -> Result<CoreIrValue, CoreIrError> {
+        let conj = crate::_src::numpy::ufuncs::conj(value)?;
+        let product = crate::_src::numpy::ufuncs::multiply(value, &conj)?;
+        crate::_src::numpy::ufuncs::real(&product)
+    };
     if axis_was_omitted && ord.is_none() {
-        let squares: Vec<f64> = abs_values.iter().map(|value| value * value).collect();
-        let (sums, out_shape) = reduce_axes(&squares, &shape, &axes, keepdims, 0.0, |a, b| a + b);
-        return Ok(build(
-            &sums.iter().map(|value| value.sqrt()).collect::<Vec<_>>(),
-            &out_shape,
-            out_dtype,
-        ));
+        let sq = conj_square(&promoted)?;
+        let summed = crate::_src::numpy::reductions::sum(&sq, None, keepdims)?;
+        return sqrt_val(&summed);
     }
-    let is_matrix = axes.len() == 2;
-    if is_matrix {
-        match ord {
-            None | Some("fro") | Some("f") => {
-                let squares: Vec<f64> = abs_values.iter().map(|value| value * value).collect();
-                let (sums, out_shape) =
-                    reduce_axes(&squares, &shape, &axes, keepdims, 0.0, |a, b| a + b);
-                return Ok(build(
-                    &sums.iter().map(|value| value.sqrt()).collect::<Vec<_>>(),
-                    &out_shape,
-                    out_dtype,
-                ));
+    let axes_isize: Vec<isize> = axes.iter().map(|&a| a as isize).collect();
+    if axes.len() == 2 {
+        let row_axis = axes[0];
+        let col_axis = axes[1];
+        let mode = ord.unwrap_or("fro");
+        match mode {
+            "fro" | "f" => {
+                let sq = conj_square(&promoted)?;
+                let summed = crate::_src::numpy::reductions::sum(
+                    &sq,
+                    Some(&axes_isize),
+                    keepdims,
+                )?;
+                return sqrt_val(&summed);
             }
-            Some("1") => {
-                let (vals, out_shape) =
-                    matrix_extreme_sum(&abs_values, &shape, axes[0], axes[1], keepdims, false, true);
-                return Ok(build(&vals, &out_shape, out_dtype));
+            "1" | "-1" => {
+                let abs = crate::_src::numpy::ufuncs::absolute(&promoted)?;
+                let summed = crate::_src::numpy::reductions::sum(
+                    &abs,
+                    Some(&[row_axis as isize]),
+                    keepdims,
+                )?;
+                let col = if !keepdims && col_axis > row_axis {
+                    col_axis - 1
+                } else {
+                    col_axis
+                };
+                return if mode == "1" {
+                    crate::_src::numpy::reductions::max(&summed, Some(&[col as isize]), keepdims)
+                } else {
+                    crate::_src::numpy::reductions::min(&summed, Some(&[col as isize]), keepdims)
+                };
             }
-            Some("-1") => {
-                let (vals, out_shape) =
-                    matrix_extreme_sum(&abs_values, &shape, axes[0], axes[1], keepdims, false, false);
-                return Ok(build(&vals, &out_shape, out_dtype));
+            "inf" | "-inf" => {
+                let abs = crate::_src::numpy::ufuncs::absolute(&promoted)?;
+                let summed = crate::_src::numpy::reductions::sum(
+                    &abs,
+                    Some(&[col_axis as isize]),
+                    keepdims,
+                )?;
+                let row = if !keepdims && row_axis > col_axis {
+                    row_axis - 1
+                } else {
+                    row_axis
+                };
+                return if mode == "inf" {
+                    crate::_src::numpy::reductions::max(&summed, Some(&[row as isize]), keepdims)
+                } else {
+                    crate::_src::numpy::reductions::min(&summed, Some(&[row as isize]), keepdims)
+                };
             }
-            Some("inf") => {
-                let (vals, out_shape) =
-                    matrix_extreme_sum(&abs_values, &shape, axes[0], axes[1], keepdims, true, true);
-                return Ok(build(&vals, &out_shape, out_dtype));
+            "2" | "-2" | "nuc" => {
+                let mut perm: Vec<usize> = (0..rank)
+                    .filter(|&dim| dim != row_axis && dim != col_axis)
+                    .collect();
+                perm.push(row_axis);
+                perm.push(col_axis);
+                let perm_isize: Vec<isize> = perm.iter().map(|&d| d as isize).collect();
+                let moved =
+                    crate::_src::numpy::lax_numpy::transpose(&promoted, Some(&perm_isize))?;
+                let (_, singular, _) =
+                    crate::_src::lax::linalg::svd(&moved, false, false)?;
+                let y = match mode {
+                    "2" => crate::_src::numpy::reductions::max(&singular, Some(&[-1]), false)?,
+                    "-2" => crate::_src::numpy::reductions::min(&singular, Some(&[-1]), false)?,
+                    _ => crate::_src::numpy::reductions::sum(&singular, Some(&[-1]), false)?,
+                };
+                if keepdims {
+                    let mut full = vec![1usize; rank];
+                    for dim in 0..rank {
+                        if dim != row_axis && dim != col_axis {
+                            full[dim] = shape[dim];
+                        }
+                    }
+                    let target: Vec<isize> = full.iter().map(|&d| d as isize).collect();
+                    return crate::_src::numpy::lax_numpy::reshape(&y, &target);
+                }
+                return Ok(y);
             }
-            Some("-inf") => {
-                let (vals, out_shape) =
-                    matrix_extreme_sum(&abs_values, &shape, axes[0], axes[1], keepdims, true, false);
-                return Ok(build(&vals, &out_shape, out_dtype));
-            }
-            Some(mode @ ("2" | "-2" | "nuc")) => {
-                let (vals, out_shape) =
-                    matrix_svd_norm(array, &shape, axes[0], axes[1], keepdims, mode);
-                return Ok(build(&vals, &out_shape, out_dtype));
-            }
-            Some(other) => {
+            other => {
                 return Err(value_error(format!(
                     "Invalid order '{other}' for matrix norm."
                 )));
             }
         }
     }
-    let (result, out_shape) = vector_norm_from_abs(&abs_values, &shape, &axes, ord, keepdims)?;
-    Ok(build(&result, &out_shape, out_dtype))
-}
-
-fn vector_norm_from_abs(
-    abs_values: &[f64],
-    shape: &[usize],
-    axes: &[usize],
-    ord: Option<&str>,
-    keepdims: bool,
-) -> Result<(Vec<f64>, Vec<usize>), CoreIrError> {
-    let result = match ord {
-        None | Some("2") => {
-            let squares: Vec<f64> = abs_values.iter().map(|value| value * value).collect();
-            let (sums, out_shape) =
-                reduce_axes(&squares, shape, axes, keepdims, 0.0, |a, b| a + b);
-            (sums.iter().map(|value| value.sqrt()).collect(), out_shape)
+    if axes.len() != 1 {
+        return Err(value_error(format!(
+            "Improper number of axes for norm: axis={axis:?}. Pass one axis to compute a vector-norm, or two axes to compute a matrix-norm."
+        )));
+    }
+    let abs = crate::_src::numpy::ufuncs::absolute(&promoted)?;
+    let ord_v = ord.unwrap_or("2");
+    match ord_v {
+        "2" => {
+            let sq = conj_square(&promoted)?;
+            let summed = crate::_src::numpy::reductions::sum(
+                &sq,
+                Some(&axes_isize),
+                keepdims,
+            )?;
+            sqrt_val(&summed)
         }
-        Some("1") => reduce_axes(abs_values, shape, axes, keepdims, 0.0, |a, b| a + b),
-        Some("inf") => reduce_axes(
-            abs_values,
-            shape,
-            axes,
-            keepdims,
-            f64::NEG_INFINITY,
-            f64::max,
-        ),
-        Some("-inf") => reduce_axes(abs_values, shape, axes, keepdims, f64::INFINITY, f64::min),
-        Some("0") => {
-            let nonzeros: Vec<f64> = abs_values
-                .iter()
-                .map(|&value| f64::from(u8::from(value != 0.0)))
-                .collect();
-            reduce_axes(&nonzeros, shape, axes, keepdims, 0.0, |a, b| a + b)
+        "1" => crate::_src::numpy::reductions::sum(&abs, Some(&axes_isize), keepdims),
+        "inf" => crate::_src::numpy::reductions::max(&abs, Some(&axes_isize), keepdims),
+        "-inf" => crate::_src::numpy::reductions::min(&abs, Some(&axes_isize), keepdims),
+        "0" => {
+            let zero = scalar_const(0.0, out_dtype);
+            let nonzeros = crate::_src::numpy::ufuncs::not_equal(&abs, &zero)?;
+            let as_float = crate::_src::numpy::lax_numpy::astype(&nonzeros, out_dtype)?;
+            crate::_src::numpy::reductions::sum(&as_float, Some(&axes_isize), keepdims)
         }
-        Some(order) => {
-            let p: f64 = order
-                .parse()
-                .map_err(|_| value_error(format!("Invalid norm order {order:?}")))?;
+        order => {
+            let p: f64 = order.parse().map_err(|_| {
+                value_error(format!("Invalid order '{order}' for vector norm."))
+            })?;
             if p == 0.0 {
-                let nonzeros: Vec<f64> = abs_values
-                    .iter()
-                    .map(|&value| f64::from(u8::from(value != 0.0)))
-                    .collect();
-                reduce_axes(&nonzeros, shape, axes, keepdims, 0.0, |a, b| a + b)
-            } else if p.is_infinite() {
-                if p.is_sign_positive() {
-                    reduce_axes(
-                        abs_values,
-                        shape,
-                        axes,
-                        keepdims,
-                        f64::NEG_INFINITY,
-                        f64::max,
-                    )
-                } else {
-                    reduce_axes(abs_values, shape, axes, keepdims, f64::INFINITY, f64::min)
-                }
-            } else {
-                let powered: Vec<f64> = abs_values.iter().map(|value| value.powf(p)).collect();
-                let (sums, out_shape) =
-                    reduce_axes(&powered, shape, axes, keepdims, 0.0, |a, b| a + b);
-                (
-                    sums.iter().map(|value| value.powf(1.0 / p)).collect(),
-                    out_shape,
-                )
+                let zero = scalar_const(0.0, out_dtype);
+                let nonzeros = crate::_src::numpy::ufuncs::not_equal(&abs, &zero)?;
+                let as_float = crate::_src::numpy::lax_numpy::astype(&nonzeros, out_dtype)?;
+                return crate::_src::numpy::reductions::sum(&as_float, Some(&axes_isize), keepdims);
             }
+            if p.is_infinite() {
+                return if p.is_sign_positive() {
+                    crate::_src::numpy::reductions::max(&abs, Some(&axes_isize), keepdims)
+                } else {
+                    crate::_src::numpy::reductions::min(&abs, Some(&axes_isize), keepdims)
+                };
+            }
+            let power_const = scalar_const(p, out_dtype);
+            let powered = crate::_src::numpy::lax_numpy::binary(
+                crate::_src::lax::lax::pow_p(),
+                &abs,
+                &power_const,
+            )?;
+            let summed = crate::_src::numpy::reductions::sum(
+                &powered,
+                Some(&axes_isize),
+                keepdims,
+            )?;
+            let inv_const = scalar_const(1.0 / p, out_dtype);
+            crate::_src::numpy::lax_numpy::binary(
+                crate::_src::lax::lax::pow_p(),
+                &summed,
+                &inv_const,
+            )
         }
-    };
-    Ok(result)
-}
-
-fn matrix_svd_norm(
-    array: &HostArray,
-    shape: &[usize],
-    row_axis: usize,
-    column_axis: usize,
-    keepdims: bool,
-    mode: &str,
-) -> (Vec<f64>, Vec<usize>) {
-    let strides = row_major_strides(shape);
-    let kept: Vec<usize> = (0..shape.len())
-        .filter(|dim| *dim != row_axis && *dim != column_axis)
-        .collect();
-    let kept_shape: Vec<usize> = kept.iter().map(|&dim| shape[dim]).collect();
-    let kept_strides = row_major_strides(&kept_shape);
-    let out_size: usize = kept_shape.iter().product();
-    let m = shape[row_axis];
-    let n = shape[column_axis];
-    let is_complex = is_complex_dtype(array.dtype());
-    let real_vals = if is_complex {
-        Vec::new()
-    } else {
-        float_values(array)
-    };
-    let cplx_vals = if is_complex {
-        complex_values(array)
-    } else {
-        Vec::new()
-    };
-    let mut coordinates = vec![0usize; shape.len()];
-    let mut out = vec![0.0_f64; out_size];
-    for (out_flat, slot) in out.iter_mut().enumerate() {
-        let mut remainder = out_flat;
-        for (position, &dim) in kept.iter().enumerate() {
-            coordinates[dim] = remainder.checked_div(kept_strides[position]).unwrap_or(0);
-            remainder %= kept_strides[position].max(1);
-        }
-        let s: Vec<f64> = if is_complex {
-            let mat = faer::Mat::<Complex64>::from_fn(m, n, |r, c| {
-                let mut coords = coordinates.clone();
-                coords[row_axis] = r;
-                coords[column_axis] = c;
-                let flat: usize = coords.iter().zip(strides.iter()).map(|(a, b)| a * b).sum();
-                cplx_vals[flat]
-            });
-            let svd = mat.thin_svd().expect("faer thin_svd converges");
-            let s_diag = svd.S().column_vector();
-            (0..s_diag.nrows()).map(|i| s_diag[i].re).collect()
-        } else {
-            let mat = faer::Mat::<f64>::from_fn(m, n, |r, c| {
-                let mut coords = coordinates.clone();
-                coords[row_axis] = r;
-                coords[column_axis] = c;
-                let flat: usize = coords.iter().zip(strides.iter()).map(|(a, b)| a * b).sum();
-                real_vals[flat]
-            });
-            let svd = mat.thin_svd().expect("faer thin_svd converges");
-            let s_diag = svd.S().column_vector();
-            (0..s_diag.nrows()).map(|i| s_diag[i]).collect()
-        };
-        *slot = match mode {
-            "2" => s.into_iter().fold(0.0_f64, f64::max),
-            "-2" => s.into_iter().fold(f64::INFINITY, f64::min),
-            "nuc" => s.into_iter().sum(),
-            _ => unreachable!(),
-        };
     }
-    let result_shape = if keepdims {
-        shape
-            .iter()
-            .enumerate()
-            .map(|(dim, &size)| {
-                if dim == row_axis || dim == column_axis {
-                    1
-                } else {
-                    size
-                }
-            })
-            .collect()
-    } else {
-        kept_shape
-    };
-    (out, result_shape)
-}
-
-/// Max/min column sum (`ord=1/-1`) or row sum (`ord=inf/-inf`) over the matrix axes.
-fn matrix_extreme_sum(
-    values: &[f64],
-    shape: &[usize],
-    row_axis: usize,
-    column_axis: usize,
-    keepdims: bool,
-    rows: bool,
-    take_max: bool,
-) -> (Vec<f64>, Vec<usize>) {
-    let strides = row_major_strides(shape);
-    let kept: Vec<usize> = (0..shape.len())
-        .filter(|dim| *dim != row_axis && *dim != column_axis)
-        .collect();
-    let kept_shape: Vec<usize> = kept.iter().map(|&dim| shape[dim]).collect();
-    let kept_strides = row_major_strides(&kept_shape);
-    let out_size: usize = kept_shape.iter().product();
-    let (outer_axis, inner_axis, outer_count, inner_count) = if rows {
-        (row_axis, column_axis, shape[row_axis], shape[column_axis])
-    } else {
-        (column_axis, row_axis, shape[column_axis], shape[row_axis])
-    };
-    let mut coordinates = vec![0usize; shape.len()];
-    let mut results = vec![0.0_f64; out_size];
-    for (out_flat, slot) in results.iter_mut().enumerate() {
-        let mut remainder = out_flat;
-        for (position, &dim) in kept.iter().enumerate() {
-            coordinates[dim] = remainder.checked_div(kept_strides[position]).unwrap_or(0);
-            remainder %= kept_strides[position].max(1);
-        }
-        let mut best = if take_max {
-            f64::NEG_INFINITY
-        } else {
-            f64::INFINITY
-        };
-        for outer in 0..outer_count {
-            coordinates[outer_axis] = outer;
-            let mut sum = 0.0;
-            for inner in 0..inner_count {
-                coordinates[inner_axis] = inner;
-                let mut flat = 0usize;
-                for dim in 0..shape.len() {
-                    flat += coordinates[dim] * strides[dim];
-                }
-                sum += values[flat].abs();
-            }
-            if if take_max { sum > best } else { sum < best } {
-                best = sum;
-            }
-        }
-        *slot = best;
-    }
-    let result_shape = if keepdims {
-        shape
-            .iter()
-            .enumerate()
-            .map(|(dim, &size)| {
-                if dim == row_axis || dim == column_axis {
-                    1
-                } else {
-                    size
-                }
-            })
-            .collect()
-    } else {
-        kept_shape
-    };
-    (results, result_shape)
 }
 
 /// `jnp.linalg.det`.
@@ -683,13 +459,22 @@ pub fn matrix_power(a: &CoreIrValue, n: i64) -> Result<CoreIrValue, CoreIrError>
             &[batch_shape.len(), batch_shape.len() + 1],
         );
     }
-    let promoted = promote_inexact(a)?;
     let mut exponent = n.unsigned_abs();
     let mut base = if n < 0 {
-        inv(&promoted)?
+        inv(a)?
     } else {
-        promoted
+        Arc::clone(a)
     };
+    if exponent == 1 {
+        return Ok(base);
+    }
+    if exponent == 2 {
+        return crate::_src::numpy::tensor_contractions::matmul(&base, &base);
+    }
+    if exponent == 3 {
+        let squared = crate::_src::numpy::tensor_contractions::matmul(&base, &base)?;
+        return crate::_src::numpy::tensor_contractions::matmul(&squared, &base);
+    }
     let mut result: Option<CoreIrValue> = None;
     while exponent > 0 {
         if exponent & 1 == 1 {
@@ -856,8 +641,7 @@ pub fn slogdet(a: &CoreIrValue) -> Result<(CoreIrValue, CoreIrValue), CoreIrErro
 }
 
 pub fn trace(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let array = host(a)?;
-    let shape = array.shape();
+    let shape = crate::_src::numpy::lax_numpy::host_shape(a)?;
     if shape.len() < 2 {
         return Err(value_error(format!(
             "trace requires at least 2 dimensions; got ndim={}",
@@ -895,7 +679,7 @@ pub fn diagonal(a: &CoreIrValue, offset: isize) -> Result<CoreIrValue, CoreIrErr
         &[batch as isize, rows as isize, cols as isize],
     )?;
     let int_constant = |value: usize| -> CoreIrValue {
-        Arc::new(HostArray::from_vec_i32(vec![value as i32])) as CoreIrValue
+        crate::_src::numpy::lax_numpy::scalar_i32_val(value as i32)
     };
     let steps = crate::_src::lax::lax::iota(DType::Int32, &[length], 0)?;
     let rows_index = crate::_src::numpy::lax_numpy::binary(
@@ -952,7 +736,7 @@ pub fn diagonal(a: &CoreIrValue, offset: isize) -> Result<CoreIrValue, CoreIrErr
 
 /// `jnp.linalg.matrix_transpose`: transpose the last two axes.
 pub fn matrix_transpose(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let rank = host(a)?.shape().len();
+    let rank = crate::_src::numpy::lax_numpy::host_shape(a)?.len();
     if rank < 2 {
         return Err(value_error(format!(
             "matrix_transpose requires at least 2 dimensions; got ndim={rank}"
@@ -968,8 +752,8 @@ pub fn cross(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrErro
 
 /// `jnp.linalg.outer`: outer product of two 1-D vectors.
 pub fn outer(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let r1 = host(a)?.shape().len();
-    let r2 = host(b)?.shape().len();
+    let r1 = crate::_src::numpy::lax_numpy::host_shape(a)?.len();
+    let r2 = crate::_src::numpy::lax_numpy::host_shape(b)?.len();
     if r1 != 1 || r2 != 1 {
         return Err(value_error(format!(
             "Input arrays must be one-dimensional, but they are x1.ndim={r1} x2.ndim={r2}"
@@ -988,22 +772,6 @@ pub fn matmul_(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrEr
     super::tensor_contractions::matmul(a, b)
 }
 
-fn complex_result_dtype(dtype: DType) -> DType {
-    match dtype {
-        DType::Float64 | DType::Complex128 | DType::Int64 | DType::Uint64 => DType::Complex128,
-        _ => DType::Complex64,
-    }
-}
-
-fn float_or_complex_dtype(dtype: DType) -> DType {
-    match dtype {
-        DType::Complex128 => DType::Complex128,
-        DType::Complex64 => DType::Complex64,
-        DType::Float64 | DType::Int64 | DType::Uint64 => DType::Float64,
-        _ => DType::Float32,
-    }
-}
-
 fn dtype_eps(dtype: DType) -> f64 {
     match dtype {
         DType::Float64 | DType::Complex128 => f64::EPSILON,
@@ -1011,390 +779,190 @@ fn dtype_eps(dtype: DType) -> f64 {
     }
 }
 
-/// `jnp.linalg.eig`: eigenvalues and right eigenvectors of general square matrices via `faer`.
+/// `jnp.linalg.eig` requires the native LAPACK eig primitive; no host fallback.
 pub fn eig(a: &CoreIrValue) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
-    let raw = host(a)?;
-    let shape = raw.shape().to_vec();
-    if shape.len() < 2 || shape[shape.len() - 2] != shape[shape.len() - 1] {
-        return Err(value_error(format!(
-            "Argument to eig must have shape [..., n, n], got {}.",
-            py_shape(&shape)
-        )));
-    }
-    let promoted = promote_inexact(a)?;
-    let array = host(&promoted)?;
-    let shape = array.shape();
-    let n = shape[shape.len() - 1];
-    let batch_shape = &shape[..shape.len() - 2];
-    let batch: usize = batch_shape.iter().product();
-    let out_dtype = complex_result_dtype(array.dtype());
-    let mut w_shape = batch_shape.to_vec();
-    w_shape.push(n);
-    if n == 0 || batch == 0 {
-        return Ok((
-            build_complex(&[], &w_shape, out_dtype),
-            build_complex(&[], shape, out_dtype),
-        ));
-    }
-    let mut w_out = Vec::with_capacity(batch * n);
-    let mut v_out = Vec::with_capacity(batch * n * n);
-    if is_complex_dtype(array.dtype()) {
-        let data = complex_values(array);
-        for b in 0..batch {
-            let base = b * n * n;
-            let mat = faer::Mat::<Complex64>::from_fn(n, n, |r, c| data[base + r * n + c]);
-            let decomp = mat
-                .eigen()
-                .map_err(|_| value_error("eig decomposition did not converge"))?;
-            let s = decomp.S().column_vector();
-            let u = decomp.U();
-            for i in 0..n {
-                w_out.push(s[i]);
-            }
-            for r in 0..n {
-                for c in 0..n {
-                    v_out.push(u[(r, c)]);
-                }
-            }
-        }
-    } else {
-        let data = float_values(array);
-        for b in 0..batch {
-            let base = b * n * n;
-            let mat = faer::Mat::<f64>::from_fn(n, n, |r, c| data[base + r * n + c]);
-            let decomp = mat
-                .eigen()
-                .map_err(|_| value_error("eig decomposition did not converge"))?;
-            let s = decomp.S().column_vector();
-            let u = decomp.U();
-            for i in 0..n {
-                w_out.push(s[i]);
-            }
-            for r in 0..n {
-                for c in 0..n {
-                    v_out.push(u[(r, c)]);
-                }
-            }
-        }
-    }
-    Ok((
-        build_complex(&w_out, &w_shape, out_dtype),
-        build_complex(&v_out, shape, out_dtype),
-    ))
+    let _ = a;
+    Err(CoreIrError::Source(SourceError::new(
+        SourceErrorClass::NotImplementedError,
+        "jnp.linalg.eig requires the native lax.linalg.eig CPU lowering; host fallback is removed",
+    )))
 }
 
-/// `jnp.linalg.eigvals`: eigenvalues of general square matrices via `faer`.
+/// `jnp.linalg.eigvals` requires the native LAPACK eig primitive; no host fallback.
 pub fn eigvals(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let raw = host(a)?;
-    let shape = raw.shape().to_vec();
-    if shape.len() < 2 || shape[shape.len() - 2] != shape[shape.len() - 1] {
-        return Err(value_error(format!(
-            "Argument to eigvals must have shape [..., n, n], got {}.",
-            py_shape(&shape)
-        )));
-    }
-    let promoted = promote_inexact(a)?;
-    let array = host(&promoted)?;
-    let shape = array.shape();
-    let n = shape[shape.len() - 1];
-    let batch_shape = &shape[..shape.len() - 2];
-    let batch: usize = batch_shape.iter().product();
-    let out_dtype = complex_result_dtype(array.dtype());
-    let mut w_shape = batch_shape.to_vec();
-    w_shape.push(n);
-    if n == 0 || batch == 0 {
-        return Ok(build_complex(&[], &w_shape, out_dtype));
-    }
-    let mut w_out = Vec::with_capacity(batch * n);
-    if is_complex_dtype(array.dtype()) {
-        let data = complex_values(array);
-        for b in 0..batch {
-            let base = b * n * n;
-            let mat = faer::Mat::<Complex64>::from_fn(n, n, |r, c| data[base + r * n + c]);
-            let vals = mat
-                .eigenvalues()
-                .map_err(|_| value_error("eigvals did not converge"))?;
-            w_out.extend(vals);
-        }
-    } else {
-        let data = float_values(array);
-        for b in 0..batch {
-            let base = b * n * n;
-            let mat = faer::Mat::<f64>::from_fn(n, n, |r, c| data[base + r * n + c]);
-            let vals = mat
-                .eigenvalues()
-                .map_err(|_| value_error("eigvals did not converge"))?;
-            w_out.extend(vals);
-        }
-    }
-    Ok(build_complex(&w_out, &w_shape, out_dtype))
+    let _ = a;
+    Err(CoreIrError::Source(SourceError::new(
+        SourceErrorClass::NotImplementedError,
+        "jnp.linalg.eigvals requires the native lax.linalg.eig CPU lowering; host fallback is removed",
+    )))
 }
 
 /// `jnp.linalg.pinv`: Moore-Penrose pseudoinverse via `faer` thin SVD.
 pub fn pinv(a: &CoreIrValue, rcond: Option<f64>) -> Result<CoreIrValue, CoreIrError> {
-    let array = host(a)?;
-    let shape = array.shape();
+    let promoted = promote_inexact(a)?;
+    let shape = crate::_src::numpy::lax_numpy::host_shape(&promoted)?;
     if shape.len() < 2 {
         return Err(value_error(format!(
             "Argument to pinv must be at least 2-dimensional, got {}.",
-            py_shape(shape)
+            py_shape(&shape)
         )));
     }
     let m = shape[shape.len() - 2];
     let n = shape[shape.len() - 1];
     let k = m.min(n);
     let batch_shape = &shape[..shape.len() - 2];
-    let batch: usize = batch_shape.iter().product();
-    let out_dtype = float_or_complex_dtype(array.dtype());
+    let dtype = crate::_src::numpy::lax_numpy::value_dtype(&promoted)?;
     let mut out_shape = batch_shape.to_vec();
     out_shape.push(n);
     out_shape.push(m);
-    if batch == 0 || m == 0 || n == 0 {
-        return if is_complex_dtype(out_dtype) {
-            Ok(build_complex(&[], &out_shape, out_dtype))
-        } else {
-            Ok(build(&[], &out_shape, out_dtype))
-        };
+    if m == 0 || n == 0 || batch_shape.iter().any(|&d| d == 0) {
+        return crate::_src::numpy::array_creation::zeros(&out_shape, dtype);
     }
-    let rcond_val = rcond.unwrap_or(10.0 * m.max(n) as f64 * dtype_eps(out_dtype));
-    if is_complex_dtype(out_dtype) {
-        let data = complex_values(array);
-        let mut out = Vec::with_capacity(batch * n * m);
-        for b in 0..batch {
-            let base = b * m * n;
-            let mat = faer::Mat::<Complex64>::from_fn(m, n, |r, c| data[base + r * n + c]);
-            let svd = mat
-                .thin_svd()
-                .map_err(|_| value_error("pinv SVD did not converge"))?;
-            let u = svd.U();
-            let v = svd.V();
-            let s_col = svd.S().column_vector();
-            let s_vals: Vec<f64> = (0..k).map(|i| s_col[i].re).collect();
-            let s_max = s_vals.iter().copied().fold(0.0_f64, f64::max);
-            let cutoff = rcond_val * s_max;
-            let s_inv: Vec<f64> = s_vals
-                .iter()
-                .map(|&sv| if sv > cutoff { 1.0 / sv } else { 0.0 })
-                .collect();
-            let v_scaled =
-                faer::Mat::<Complex64>::from_fn(n, k, |r, c| v[(r, c)] * Complex64::new(s_inv[c], 0.0));
-            let res = &v_scaled * u.adjoint();
-            for r in 0..n {
-                for c in 0..m {
-                    out.push(res[(r, c)]);
-                }
-            }
-        }
-        Ok(build_complex(&out, &out_shape, out_dtype))
-    } else {
-        let data = float_values(array);
-        let mut out = Vec::with_capacity(batch * n * m);
-        for b in 0..batch {
-            let base = b * m * n;
-            let mat = faer::Mat::<f64>::from_fn(m, n, |r, c| data[base + r * n + c]);
-            let svd = mat
-                .thin_svd()
-                .map_err(|_| value_error("pinv SVD did not converge"))?;
-            let u = svd.U();
-            let v = svd.V();
-            let s_col = svd.S().column_vector();
-            let s_vals: Vec<f64> = (0..k).map(|i| s_col[i]).collect();
-            let s_max = s_vals.iter().copied().fold(0.0_f64, f64::max);
-            let cutoff = rcond_val * s_max;
-            let s_inv: Vec<f64> = s_vals
-                .iter()
-                .map(|&sv| if sv > cutoff { 1.0 / sv } else { 0.0 })
-                .collect();
-            let v_scaled = faer::Mat::<f64>::from_fn(n, k, |r, c| v[(r, c)] * s_inv[c]);
-            let res = &v_scaled * u.transpose();
-            for r in 0..n {
-                for c in 0..m {
-                    out.push(res[(r, c)]);
-                }
-            }
-        }
-        Ok(build(&out, &out_shape, out_dtype))
-    }
+    let arr = crate::_src::numpy::ufuncs::conj(&promoted)?;
+    let rcond_val = rcond.unwrap_or(10.0 * m.max(n) as f64 * dtype_eps(dtype));
+    let real_dt = real_norm_dtype(dtype);
+    let (u_opt, s, vt_opt) = crate::_src::lax::linalg::svd(&arr, false, true)?;
+    let u = u_opt.ok_or_else(|| value_error("pinv svd did not return u"))?;
+    let vt = vt_opt.ok_or_else(|| value_error("pinv svd did not return vh"))?;
+    let s_shape = crate::_src::numpy::lax_numpy::host_shape(&s)?;
+    let mut starts = vec![0usize; s_shape.len()];
+    let mut limits = s_shape.clone();
+    limits[s_shape.len() - 1] = 1;
+    let _ = k;
+    let s_first = crate::_src::lax::lax::slice(&s, &starts, &limits, None)?;
+    starts.clear();
+    let rtol_scalar = scalar_const(rcond_val, real_dt);
+    let cutoff = crate::_src::numpy::ufuncs::multiply(&s_first, &rtol_scalar)?;
+    let s_as_u = crate::_src::numpy::lax_numpy::astype(&s, dtype)?;
+    let inf_matrix = filled_const(f64::INFINITY, &s_shape, dtype)?;
+    let keep = crate::_src::numpy::ufuncs::greater(&s, &cutoff)?;
+    let s_safe = crate::_src::numpy::lax_numpy::where_(&keep, &s_as_u, &inf_matrix)?;
+    let u_mt = crate::_src::numpy::lax_numpy::matrix_transpose(&u)?;
+    let u_mt_shape = crate::_src::numpy::lax_numpy::host_shape(&u_mt)?;
+    let s_dims: Vec<usize> = (0..s_shape.len()).collect();
+    let s_b = crate::_src::lax::lax::broadcast_in_dim(&s_safe, &u_mt_shape, &s_dims)?;
+    let scaled = crate::_src::numpy::lax_numpy::binary(
+        crate::_src::lax::lax::div_p(),
+        &u_mt,
+        &s_b,
+    )?;
+    let vt_mt = crate::_src::numpy::lax_numpy::matrix_transpose(&vt)?;
+    let result = crate::_src::numpy::tensor_contractions::matmul(&vt_mt, &scaled)?;
+    crate::_src::numpy::lax_numpy::astype(&result, dtype)
 }
 
 /// `jnp.linalg.lstsq`: linear least-squares solution via `faer` thin SVD.
+/// Returns `(solution, residuals, rank, singular_values)`.
+/// `jnp.linalg.lstsq` over `jax/_src/numpy/linalg.py::_lstsq` primitives.
 /// Returns `(solution, residuals, rank, singular_values)`.
 pub fn lstsq(
     a: &CoreIrValue,
     b: &CoreIrValue,
     rcond: Option<f64>,
 ) -> Result<(CoreIrValue, CoreIrValue, CoreIrValue, CoreIrValue), CoreIrError> {
-    let a_arr = host(a)?;
-    let b_arr = host(b)?;
-    let a_shape = a_arr.shape();
-    let b_shape = b_arr.shape();
+    use crate::_src::lax::lax;
+    let pa = promote_inexact(a)?;
+    let pb = promote_inexact(b)?;
+    let (pa, pb) = crate::_src::numpy::lax_numpy::promote_binary_args(&pa, &pb)?;
+    let a_shape = crate::_src::numpy::lax_numpy::host_shape(&pa)?;
+    let b_shape_in = crate::_src::numpy::lax_numpy::host_shape(&pb)?;
+    if a_shape.is_empty() || b_shape_in.is_empty() {
+        return Err(value_error("Leading dimensions of input arrays must match"));
+    }
+    if a_shape[0] != b_shape_in[0] {
+        return Err(value_error("Leading dimensions of input arrays must match"));
+    }
+    let b_orig_ndim = b_shape_in.len();
+    let b = if b_orig_ndim == 1 {
+        crate::_src::numpy::lax_numpy::reshape(&pb, &[b_shape_in[0] as isize, 1])?
+    } else {
+        pb
+    };
     if a_shape.len() != 2 {
-        return Err(value_error(format!(
-            "lstsq requires a 2-dimensional coefficient matrix, got a.shape={}",
-            py_shape(a_shape)
+        return Err(type_error(format!(
+            "{}-dimensional array given. Array must be two-dimensional",
+            a_shape.len()
         )));
     }
-    if !matches!(b_shape.len(), 1 | 2) {
-        return Err(value_error(format!(
-            "lstsq requires a 1D or 2D right-hand side, got b.shape={}",
-            py_shape(b_shape)
+    let b_shape = crate::_src::numpy::lax_numpy::host_shape(&b)?;
+    if b_shape.len() != 2 {
+        return Err(type_error(format!(
+            "{}-dimensional array given. Array must be one or two-dimensional",
+            b_shape.len()
         )));
     }
-    let (m, n) = (a_shape[0], a_shape[1]);
-    if b_shape[0] != m {
-        return Err(value_error(format!(
-            "Incompatible dimensions for lstsq: a.shape={} and b.shape={}",
-            py_shape(a_shape),
-            py_shape(b_shape)
-        )));
-    }
-    let b_is_1d = b_shape.len() == 1;
-    let nrhs = if b_is_1d { 1 } else { b_shape[1] };
-    let k = m.min(n);
-    let is_complex = is_complex_dtype(a_arr.dtype()) || is_complex_dtype(b_arr.dtype());
-    let is_wide = matches!(
-        a_arr.dtype(),
-        DType::Float64 | DType::Complex128 | DType::Int64 | DType::Uint64
-    ) || matches!(
-        b_arr.dtype(),
-        DType::Float64 | DType::Complex128 | DType::Int64 | DType::Uint64
-    );
-    let out_dtype = if is_complex {
-        if is_wide {
-            DType::Complex128
-        } else {
-            DType::Complex64
-        }
-    } else if is_wide {
-        DType::Float64
+    let m = a_shape[0];
+    let n = a_shape[1];
+    let dtype = crate::_src::numpy::lax_numpy::value_dtype(&pa)?;
+    let rank_dtype = if dtype_config().enable_x64 {
+        DType::Int64
     } else {
-        DType::Float32
+        DType::Int32
     };
-    let real_dt = real_norm_dtype(out_dtype);
-    let eps = dtype_eps(out_dtype);
-    let rcond_eff = match rcond {
-        None => m.max(n) as f64 * eps,
-        Some(r) if r < 0.0 => eps,
-        Some(r) => r,
-    };
-    let sol_shape = if b_is_1d { vec![n] } else { vec![n, nrhs] };
-
-    if m == 0 || n == 0 || nrhs == 0 {
-        let sol = if is_complex {
-            build_complex(&vec![Complex64::new(0.0, 0.0); n * nrhs], &sol_shape, out_dtype)
+    let (x, rank, s) = if m == 0 || n == 0 || b_shape[1] == 0 {
+        let s = crate::_src::numpy::array_creation::zeros(&[0], dtype)?;
+        let rank = if rank_dtype == DType::Int64 {
+            crate::_src::numpy::lax_numpy::scalar_i64(0)
         } else {
-            build(&vec![0.0; n * nrhs], &sol_shape, out_dtype)
+            crate::_src::numpy::lax_numpy::scalar_i32_val(0)
         };
-        let res = build(&[], &[0], real_dt);
-        let rank_arr = Arc::new(
-            HostArray::from_storage(vec![], HostStorage::I32(vec![0])).expect("scalar rank"),
-        ) as CoreIrValue;
-        let s_arr = build(&[], &[k], real_dt);
-        return Ok((sol, res, rank_arr, s_arr));
-    }
-
-    let (sol_val, residuals_vec, rank_val, s_vals) = if is_complex {
-        let a_data = complex_values(a_arr);
-        let b_data = complex_values(b_arr);
-        let a_mat = faer::Mat::<Complex64>::from_fn(m, n, |r, c| a_data[r * n + c]);
-        let b_mat = faer::Mat::<Complex64>::from_fn(m, nrhs, |r, c| b_data[r * nrhs + c]);
-        let svd = a_mat
-            .thin_svd()
-            .map_err(|_| value_error("lstsq SVD did not converge"))?;
-        let u = svd.U();
-        let v = svd.V();
-        let s_col = svd.S().column_vector();
-        let s_vals: Vec<f64> = (0..k).map(|i| s_col[i].re).collect();
-        let s_max = s_vals.iter().copied().fold(0.0_f64, f64::max);
-        let cutoff = rcond_eff * s_max;
-        let rank = s_vals.iter().filter(|&&sv| sv > cutoff).count();
-        let s_inv: Vec<f64> = s_vals
-            .iter()
-            .map(|&sv| if sv > cutoff { 1.0 / sv } else { 0.0 })
-            .collect();
-        let ut_b = u.adjoint() * &b_mat;
-        let scaled = faer::Mat::<Complex64>::from_fn(k, nrhs, |r, c| {
-            ut_b[(r, c)] * Complex64::new(s_inv[r], 0.0)
-        });
-        let x_mat = v * &scaled;
-        let mut x_out = Vec::with_capacity(n * nrhs);
-        for r in 0..n {
-            for c in 0..nrhs {
-                x_out.push(x_mat[(r, c)]);
-            }
+        let mut x_shape = vec![n, b_shape[1]];
+        if b_shape.is_empty() {
+            x_shape = vec![n];
         }
-        let residuals_vec = if m > n && rank == n {
-            let diff = &b_mat - &a_mat * &x_mat;
-            (0..nrhs)
-                .map(|c| (0..m).map(|r| diff[(r, c)].norm_sqr()).sum::<f64>())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        (
-            build_complex(&x_out, &sol_shape, out_dtype),
-            residuals_vec,
-            rank,
-            s_vals,
-        )
+        let x = crate::_src::numpy::array_creation::zeros(&x_shape, dtype)?;
+        (x, rank, s)
     } else {
-        let a_data = float_values(a_arr);
-        let b_data = float_values(b_arr);
-        let a_mat = faer::Mat::<f64>::from_fn(m, n, |r, c| a_data[r * n + c]);
-        let b_mat = faer::Mat::<f64>::from_fn(m, nrhs, |r, c| b_data[r * nrhs + c]);
-        let svd = a_mat
-            .thin_svd()
-            .map_err(|_| value_error("lstsq SVD did not converge"))?;
-        let u = svd.U();
-        let v = svd.V();
-        let s_col = svd.S().column_vector();
-        let s_vals: Vec<f64> = (0..k).map(|i| s_col[i]).collect();
-        let s_max = s_vals.iter().copied().fold(0.0_f64, f64::max);
-        let cutoff = rcond_eff * s_max;
-        let rank = s_vals.iter().filter(|&&sv| sv > cutoff).count();
-        let s_inv: Vec<f64> = s_vals
-            .iter()
-            .map(|&sv| if sv > cutoff { 1.0 / sv } else { 0.0 })
-            .collect();
-        let ut_b = u.transpose() * &b_mat;
-        let scaled = faer::Mat::<f64>::from_fn(k, nrhs, |r, c| ut_b[(r, c)] * s_inv[r]);
-        let x_mat = v * &scaled;
-        let mut x_out = Vec::with_capacity(n * nrhs);
-        for r in 0..n {
-            for c in 0..nrhs {
-                x_out.push(x_mat[(r, c)]);
-            }
-        }
-        let residuals_vec = if m > n && rank == n {
-            let diff = &b_mat - &a_mat * &x_mat;
-            (0..nrhs)
-                .map(|c| {
-                    (0..m)
-                        .map(|r| {
-                            let d = diff[(r, c)];
-                            d * d
-                        })
-                        .sum::<f64>()
-                })
-                .collect()
-        } else {
-            Vec::new()
+        let rcond_val = match rcond {
+            None => dtype_eps(dtype) * n.max(m) as f64,
+            Some(r) if r < 0.0 => dtype_eps(dtype),
+            Some(r) => r,
         };
-        (build(&x_out, &sol_shape, out_dtype), residuals_vec, rank, s_vals)
+        let (u_opt, s, vt_opt) = svd(&pa, false, true)?;
+        let u = u_opt.ok_or_else(|| value_error("lstsq svd did not return u"))?;
+        let vt = vt_opt.ok_or_else(|| value_error("lstsq svd did not return vh"))?;
+        let s_shape = crate::_src::numpy::lax_numpy::host_shape(&s)?;
+        let s_dtype = crate::_src::numpy::lax_numpy::value_dtype(&s)?;
+        let s_rank = s_shape.len();
+        let mut first_limits = s_shape.clone();
+        first_limits[s_rank - 1] = 1;
+        let first_starts = vec![0usize; s_rank];
+        let s0_slice = lax::slice(&s, &first_starts, &first_limits, None)?;
+        let s0 = crate::_src::numpy::lax_numpy::reshape(&s0_slice, &[])?;
+        let rcond_s = scalar_const(rcond_val, s_dtype);
+        let cutoff = crate::_src::numpy::ufuncs::multiply(&rcond_s, &s0)?;
+        let s_positive = crate::_src::numpy::ufuncs::greater(&s, &scalar_const(0.0, s_dtype))?;
+        let s_above =
+            crate::_src::numpy::ufuncs::greater_equal(&s, &cutoff)?;
+        let mask = crate::_src::numpy::ufuncs::logical_and(&s_positive, &s_above)?;
+        let rank = crate::_src::numpy::reductions::sum(&mask, None, false)?;
+        let one_s = scalar_const(1.0, s_dtype);
+        let safe_s = crate::_src::numpy::lax_numpy::where_(&mask, &s, &one_s)?;
+        let safe_s = crate::_src::numpy::lax_numpy::astype(&safe_s, dtype)?;
+        let one_d = scalar_const(1.0, dtype);
+        let zero_d = scalar_const(0.0, dtype);
+        let inv_s = crate::_src::numpy::lax_numpy::binary(lax::div_p(), &one_d, &safe_s)?;
+        let s_inv_1d = crate::_src::numpy::lax_numpy::where_(&mask, &inv_s, &zero_d)?;
+        let s_inv = crate::_src::numpy::lax_numpy::expand_dims(&s_inv_1d, 1)?;
+        let u_conj = crate::_src::numpy::ufuncs::conj(&u)?;
+        let u_h = crate::_src::numpy::lax_numpy::matrix_transpose(&u_conj)?;
+        let u_tb = crate::_src::numpy::tensor_contractions::matmul(&u_h, &b)?;
+        let scaled = crate::_src::numpy::lax_numpy::binary(lax::mul_p(), &s_inv, &u_tb)?;
+        let vt_conj = crate::_src::numpy::ufuncs::conj(&vt)?;
+        let vt_h = crate::_src::numpy::lax_numpy::matrix_transpose(&vt_conj)?;
+        let x = crate::_src::numpy::tensor_contractions::matmul(&vt_h, &scaled)?;
+        (x, rank, s)
     };
-
-    let res_shape = if residuals_vec.is_empty() {
-        vec![0]
+    let b_estimate = crate::_src::numpy::tensor_contractions::matmul(&pa, &x)?;
+    let diff = crate::_src::numpy::ufuncs::subtract(&b, &b_estimate)?;
+    let n0 = norm(&diff, None, Some(&[0]), false)?;
+    let residual = crate::_src::numpy::ufuncs::multiply(&n0, &n0)?;
+    let x = if b_orig_ndim == 1 {
+        crate::_src::numpy::lax_numpy::reshape(&x, &[-1])?
     } else {
-        vec![nrhs]
+        x
     };
-    let res_val = build(&residuals_vec, &res_shape, real_dt);
-    let rank_arr = Arc::new(
-        HostArray::from_storage(vec![], HostStorage::I32(vec![rank_val as i32]))
-            .expect("scalar rank"),
-    ) as CoreIrValue;
-    let s_val = build(&s_vals, &[k], real_dt);
-    Ok((sol_val, res_val, rank_arr, s_val))
+    Ok((x, residual, rank, s))
 }
 
 /// `jnp.linalg.matrix_norm`: matrix norm over the last two axes.
@@ -1403,7 +971,7 @@ pub fn matrix_norm(
     ord: Option<&str>,
     keepdims: bool,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let rank = host(x)?.shape().len();
+    let rank = crate::_src::numpy::lax_numpy::host_shape(x)?.len();
     if rank < 2 {
         return Err(value_error(format!(
             "matrix_norm requires at least 2 dimensions; got ndim={rank}"
@@ -1419,196 +987,198 @@ pub fn vector_norm(
     axis: Option<&[isize]>,
     keepdims: bool,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let array = host(x)?;
-    let shape = array.shape().to_vec();
-    let out_dtype = real_norm_dtype(array.dtype());
-    let abs_values: Vec<f64> = if is_complex_dtype(array.dtype()) {
-        complex_values(array).iter().map(|c| c.norm()).collect()
-    } else {
-        float_values(array).iter().map(|v| v.abs()).collect()
-    };
+    let promoted = promote_inexact(x)?;
+    let shape = crate::_src::numpy::lax_numpy::host_shape(&promoted)?;
+    let out_dtype = real_norm_dtype(crate::_src::numpy::lax_numpy::value_dtype(&promoted)?);
     let axes = canonicalize_linalg_axes(axis, shape.len())?;
-    let (result, out_shape) = vector_norm_from_abs(&abs_values, &shape, &axes, ord, keepdims)?;
-    Ok(build(&result, &out_shape, out_dtype))
-}
-
-/// Compute singular values for each matrix in the trailing two axes of `array`.
-fn batch_singular_values(array: &HostArray) -> Result<Vec<Vec<f64>>, CoreIrError> {
-    let shape = array.shape();
-    let m = shape[shape.len() - 2];
-    let n = shape[shape.len() - 1];
-    let k = m.min(n);
-    let batch: usize = shape[..shape.len() - 2].iter().product();
-    let mut all = Vec::with_capacity(batch);
-    if k == 0 {
-        for _ in 0..batch {
-            all.push(Vec::new());
+    let axes_isize: Vec<isize> = axes.iter().map(|&a| a as isize).collect();
+    let axes_opt = if axes_isize.is_empty() {
+        None
+    } else {
+        Some(axes_isize.as_slice())
+    };
+    let abs = crate::_src::numpy::ufuncs::absolute(&promoted)?;
+    match ord.unwrap_or("2") {
+        "2" => {
+            let conj = crate::_src::numpy::ufuncs::conj(&promoted)?;
+            let product = crate::_src::numpy::ufuncs::multiply(&promoted, &conj)?;
+            let real_part = crate::_src::numpy::ufuncs::real(&product)?;
+            let summed = crate::_src::numpy::reductions::sum(&real_part, axes_opt, keepdims)?;
+            crate::_src::numpy::lax_numpy::unary(crate::_src::lax::lax::sqrt_p(), &summed)
         }
-        return Ok(all);
-    }
-    match array.storage() {
-        HostStorage::F32(data) => {
-            for b in 0..batch {
-                let base = b * m * n;
-                let mat = faer::Mat::<f32>::from_fn(m, n, |r, c| data[base + r * n + c]);
-                let svd = mat
-                    .thin_svd()
-                    .map_err(|_| value_error("SVD did not converge"))?;
-                let s_col = svd.S().column_vector();
-                all.push((0..k).map(|i| f64::from(s_col[i])).collect());
-            }
+        "1" => crate::_src::numpy::reductions::sum(&abs, axes_opt, keepdims),
+        "inf" => crate::_src::numpy::reductions::max(&abs, axes_opt, keepdims),
+        "-inf" => crate::_src::numpy::reductions::min(&abs, axes_opt, keepdims),
+        "0" => {
+            let zero = scalar_const(0.0, out_dtype);
+            let nonzeros = crate::_src::numpy::ufuncs::not_equal(&abs, &zero)?;
+            let as_float = crate::_src::numpy::lax_numpy::astype(&nonzeros, out_dtype)?;
+            crate::_src::numpy::reductions::sum(&as_float, axes_opt, keepdims)
         }
-        HostStorage::C64(data) => {
-            for b in 0..batch {
-                let base = b * m * n;
-                let mat = faer::Mat::<Complex32>::from_fn(m, n, |r, c| data[base + r * n + c]);
-                let svd = mat
-                    .thin_svd()
-                    .map_err(|_| value_error("SVD did not converge"))?;
-                let s_col = svd.S().column_vector();
-                all.push((0..k).map(|i| f64::from(s_col[i].re)).collect());
+        order => {
+            let p: f64 = order.parse().map_err(|_| {
+                value_error(format!("Invalid order '{order}' for vector norm."))
+            })?;
+            if p == 0.0 {
+                let zero = scalar_const(0.0, out_dtype);
+                let nonzeros = crate::_src::numpy::ufuncs::not_equal(&abs, &zero)?;
+                let as_float = crate::_src::numpy::lax_numpy::astype(&nonzeros, out_dtype)?;
+                return crate::_src::numpy::reductions::sum(&as_float, axes_opt, keepdims);
             }
-        }
-        HostStorage::C128(data) => {
-            for b in 0..batch {
-                let base = b * m * n;
-                let mat = faer::Mat::<Complex64>::from_fn(m, n, |r, c| data[base + r * n + c]);
-                let svd = mat
-                    .thin_svd()
-                    .map_err(|_| value_error("SVD did not converge"))?;
-                let s_col = svd.S().column_vector();
-                all.push((0..k).map(|i| s_col[i].re).collect());
+            if p.is_infinite() {
+                return if p.is_sign_positive() {
+                    crate::_src::numpy::reductions::max(&abs, axes_opt, keepdims)
+                } else {
+                    crate::_src::numpy::reductions::min(&abs, axes_opt, keepdims)
+                };
             }
-        }
-        _ => {
-            let data = float_values(array);
-            for b in 0..batch {
-                let base = b * m * n;
-                let mat = faer::Mat::<f64>::from_fn(m, n, |r, c| data[base + r * n + c]);
-                let svd = mat
-                    .thin_svd()
-                    .map_err(|_| value_error("SVD did not converge"))?;
-                let s_col = svd.S().column_vector();
-                all.push((0..k).map(|i| s_col[i]).collect());
-            }
+            let power_const = scalar_const(p, out_dtype);
+            let powered = crate::_src::numpy::lax_numpy::binary(
+                crate::_src::lax::lax::pow_p(),
+                &abs,
+                &power_const,
+            )?;
+            let summed = crate::_src::numpy::reductions::sum(&powered, axes_opt, keepdims)?;
+            let inv_const = scalar_const(1.0 / p, out_dtype);
+            crate::_src::numpy::lax_numpy::binary(
+                crate::_src::lax::lax::pow_p(),
+                &summed,
+                &inv_const,
+            )
         }
     }
-    Ok(all)
 }
 
 /// `jnp.linalg.matrix_rank`: matrix rank estimated via SVD singular values > tol.
 pub fn matrix_rank(m: &CoreIrValue, rtol: Option<f64>) -> Result<CoreIrValue, CoreIrError> {
-    let array = host(m)?;
-    let shape = array.shape();
-    let x64 = dtype_config().enable_x64;
+    let promoted = promote_inexact(m)?;
+    let shape = crate::_src::numpy::lax_numpy::host_shape(&promoted)?;
+    let dtype = crate::_src::numpy::lax_numpy::value_dtype(&promoted)?;
+    let real_dt = real_norm_dtype(dtype);
     if shape.len() < 2 {
-        let any_nz = if is_complex_dtype(array.dtype()) {
-            complex_values(array).iter().any(|c| c.norm() != 0.0)
-        } else {
-            float_values(array).iter().any(|&v| v != 0.0)
-        };
-        let storage = if x64 {
-            HostStorage::I64(vec![i64::from(any_nz)])
-        } else {
-            HostStorage::I32(vec![i32::from(any_nz)])
-        };
-        return Ok(Arc::new(
-            HostArray::from_storage(vec![], storage).expect("scalar matrix_rank"),
-        ) as CoreIrValue);
+        let abs = crate::_src::numpy::ufuncs::absolute(&promoted)?;
+        let zero = scalar_const(0.0, real_dt);
+        let nz = crate::_src::numpy::ufuncs::not_equal(&abs, &zero)?;
+        let any = crate::_src::numpy::reductions::any(&nz, None, false)?;
+        return crate::_src::numpy::lax_numpy::astype(&any, DType::Int32);
     }
     let rows = shape[shape.len() - 2];
     let cols = shape[shape.len() - 1];
     let batch_shape = &shape[..shape.len() - 2];
-    let eps = dtype_eps(float_or_complex_dtype(array.dtype()));
-    let rtol_val = rtol.unwrap_or(rows.max(cols) as f64 * eps);
-    let promoted = promote_inexact(m)?;
-    let svs = batch_singular_values(host(&promoted)?)?;
-    let storage = if x64 {
-        let ranks: Vec<i64> = svs
-            .into_iter()
-            .map(|s| {
-                let s_max = s.iter().copied().fold(0.0_f64, f64::max);
-                let cutoff = s_max * rtol_val;
-                s.into_iter().filter(|&sv| sv > cutoff).count() as i64
-            })
-            .collect();
-        HostStorage::I64(ranks)
-    } else {
-        let ranks: Vec<i32> = svs
-            .into_iter()
-            .map(|s| {
-                let s_max = s.iter().copied().fold(0.0_f64, f64::max);
-                let cutoff = s_max * rtol_val;
-                s.into_iter().filter(|&sv| sv > cutoff).count() as i32
-            })
-            .collect();
-        HostStorage::I32(ranks)
+    let real_dt = real_norm_dtype(dtype);
+    let eps = dtype_eps(real_dt);
+    let (_, singular, _) = crate::_src::lax::linalg::svd(&promoted, false, false)?;
+    let s_shape = crate::_src::numpy::lax_numpy::host_shape(&singular)?;
+    let cutoff = match rtol {
+        Some(value) => {
+            let scalar = scalar_const(value, real_dt);
+            crate::_src::lax::lax::broadcast_in_dim(&scalar, &s_shape, &[])?
+        }
+        None => {
+            let s_max = crate::_src::numpy::reductions::max(&singular, Some(&[-1]), false)?;
+            let scale = scalar_const(rows.max(cols) as f64 * eps, real_dt);
+            let per_batch = crate::_src::numpy::ufuncs::multiply(&s_max, &scale)?;
+            let dims: Vec<usize> = (0..batch_shape.len()).collect();
+            crate::_src::lax::lax::broadcast_in_dim(&per_batch, &s_shape, &dims)?
+        }
     };
-    Ok(Arc::new(
-        HostArray::from_storage(batch_shape.to_vec(), storage).expect("matrix_rank shape matches"),
-    ) as CoreIrValue)
+    let above = crate::_src::numpy::ufuncs::greater(&singular, &cutoff)?;
+    let out_dt = if dtype_config().enable_x64 {
+        DType::Int64
+    } else {
+        DType::Int32
+    };
+    let as_int = crate::_src::numpy::lax_numpy::astype(&above, out_dt)?;
+    crate::_src::numpy::reductions::sum(&as_int, Some(&[-1]), false)
 }
 
-/// `jnp.linalg.cond`: condition number of a matrix (or batch of matrices).
+/// `jnp.linalg.cond` composed of primitives (`jax/_src/numpy/linalg.py:cond`).
 pub fn cond(x: &CoreIrValue, p: Option<&str>) -> Result<CoreIrValue, CoreIrError> {
-    let raw = host(x)?;
-    let shape = raw.shape().to_vec();
+    let shape = crate::_src::numpy::lax_numpy::host_shape(x)?;
     if shape.len() < 2 {
         return Err(value_error(format!(
-            "cond requires at least 2 dimensions; got {}",
+            "jnp.linalg.cond: input array must be at least 2D; got arr.shape={}",
             py_shape(&shape)
         )));
     }
-    let promoted = promote_inexact(x)?;
-    let array = host(&promoted)?;
-    let shape = array.shape();
-    let batch_shape = &shape[..shape.len() - 2];
-    let out_dtype = real_norm_dtype(array.dtype());
-    match p {
-        None | Some("2") | Some("-2") => {
-            let svs = batch_singular_values(array)?;
-            let reciprocal = p == Some("-2");
-            let vals: Vec<f64> = svs
-                .into_iter()
-                .map(|s| {
-                    if s.is_empty() {
-                        return 0.0;
-                    }
-                    let s_max = s.iter().copied().fold(0.0_f64, f64::max);
-                    let s_min = s.iter().copied().fold(f64::INFINITY, f64::min);
-                    if reciprocal {
-                        if s_max == 0.0 { f64::INFINITY } else { s_min / s_max }
-                    } else if s_min == 0.0 {
-                        f64::INFINITY
-                    } else {
-                        s_max / s_min
-                    }
-                })
-                .collect();
-            Ok(build(&vals, batch_shape, out_dtype))
-        }
-        Some(ord @ ("1" | "-1" | "inf" | "-inf" | "fro" | "f")) => {
-            validate_square_matrix_shape(shape, "cond")?;
-            let n_x = norm(&promoted, Some(ord), Some(&[-2, -1]), false)?;
-            let x_inv = inv(&promoted)?;
-            let n_inv = norm(&x_inv, Some(ord), Some(&[-2, -1]), false)?;
-            let v_x = float_values(host(&n_x)?);
-            let v_inv = float_values(host(&n_inv)?);
-            let vals: Vec<f64> = v_x
-                .into_iter()
-                .zip(v_inv)
-                .map(|(a, b)| {
-                    if !b.is_finite() {
-                        f64::INFINITY
-                    } else {
-                        a * b
-                    }
-                })
-                .collect();
-            Ok(build(&vals, batch_shape, out_dtype))
-        }
-        Some(other) => Err(value_error(format!("Invalid order '{other}' for cond."))),
+    if shape[shape.len() - 1] == 0 || shape[shape.len() - 2] == 0 {
+        return Err(value_error(format!(
+            "jnp.linalg.cond: input array must not be empty; got arr.shape={}",
+            py_shape(&shape)
+        )));
     }
+    let dtype = crate::_src::numpy::lax_numpy::value_dtype(x)?;
+    let batch_shape = &shape[..shape.len() - 2];
+    let r = match p {
+        None | Some("2") | Some("-2") => {
+            let (_, singular, _) = svd(x, false, false)?;
+            let s_shape = crate::_src::numpy::lax_numpy::host_shape(&singular)?;
+            let rlen = s_shape.len();
+            let mut first_limits = s_shape.clone();
+            first_limits[rlen - 1] = 1;
+            let first_slice =
+                crate::_src::lax::lax::slice(&singular, &vec![0usize; rlen], &first_limits, None)?;
+            let batch_isize: Vec<isize> = batch_shape.iter().map(|&d| d as isize).collect();
+            let s_first = crate::_src::numpy::lax_numpy::reshape(&first_slice, &batch_isize)?;
+            let mut last_starts = vec![0usize; rlen];
+            last_starts[rlen - 1] = s_shape[rlen - 1] - 1;
+            let last_slice = crate::_src::lax::lax::slice(
+                &singular,
+                &last_starts,
+                &s_shape,
+                None,
+            )?;
+            let s_last = crate::_src::numpy::lax_numpy::reshape(&last_slice, &batch_isize)?;
+            if p == Some("-2") {
+                crate::_src::numpy::lax_numpy::binary(
+                    crate::_src::lax::lax::div_p(),
+                    &s_last,
+                    &s_first,
+                )?
+            } else {
+                crate::_src::numpy::lax_numpy::binary(
+                    crate::_src::lax::lax::div_p(),
+                    &s_first,
+                    &s_last,
+                )?
+            }
+        }
+        order => {
+            let ord = order.unwrap_or("fro");
+            if shape[shape.len() - 2] != shape[shape.len() - 1] {
+                return Err(value_error(format!(
+                    "jnp.linalg.cond: for p={ord}, array must be square; got arr.shape={}",
+                    py_shape(&shape)
+                )));
+            }
+            let n_x = norm(x, Some(ord), Some(&[-2, -1]), false)?;
+            let x_inv = inv(x)?;
+            let n_inv = norm(&x_inv, Some(ord), Some(&[-2, -1]), false)?;
+            crate::_src::numpy::ufuncs::multiply(&n_x, &n_inv)?
+        }
+    };
+    // Convert NaNs to infs where the original array has no NaNs.
+    let r_is_nan = crate::_src::numpy::ufuncs::isnan(&r)?;
+    let x_nan = if is_complex_dtype(dtype) {
+        let re = crate::_src::numpy::ufuncs::real(x)?;
+        let im = crate::_src::numpy::ufuncs::imag(x)?;
+        crate::_src::numpy::ufuncs::logical_or(
+            &crate::_src::numpy::ufuncs::isnan(&re)?,
+            &crate::_src::numpy::ufuncs::isnan(&im)?,
+        )?
+    } else {
+        crate::_src::numpy::ufuncs::isnan(x)?
+    };
+    let x_has_nan = crate::_src::numpy::reductions::any(&x_nan, Some(&[-2, -1]), false)?;
+    let convert = crate::_src::numpy::ufuncs::logical_and(
+        &r_is_nan,
+        &crate::_src::numpy::ufuncs::logical_not(&x_has_nan)?,
+    )?;
+    let r_shape = crate::_src::numpy::lax_numpy::host_shape(&r)?;
+    let r_dtype = crate::_src::numpy::lax_numpy::value_dtype(&r)?;
+    let inf_scalar = scalar_const(f64::INFINITY, r_dtype);
+    let inf_value = crate::_src::lax::lax::broadcast_in_dim(&inf_scalar, &r_shape, &[])?;
+    crate::_src::numpy::lax_numpy::where_(&convert, &inf_value, &r)
 }
 
 /// `jnp.linalg.multi_dot`: chained matrix product using optimal parenthesization DP.
@@ -1616,15 +1186,15 @@ pub fn multi_dot(arrays: &[CoreIrValue]) -> Result<CoreIrValue, CoreIrError> {
     if arrays.len() < 2 {
         return Err(value_error("multi_dot expects at least two arrays"));
     }
-    let first_ndim = host(&arrays[0])?.shape().len();
-    let last_ndim = host(&arrays[arrays.len() - 1])?.shape().len();
+    let first_ndim = crate::_src::numpy::lax_numpy::host_shape(&arrays[0])?.len();
+    let last_ndim = crate::_src::numpy::lax_numpy::host_shape(&arrays[arrays.len() - 1])?.len();
     if first_ndim == 0 || first_ndim > 2 || last_ndim == 0 || last_ndim > 2 {
         return Err(value_error(
             "multi_dot first and last arrays must be 1D or 2D",
         ));
     }
     for (idx, arr) in arrays.iter().enumerate().skip(1).take(arrays.len() - 2) {
-        if host(arr)?.shape().len() != 2 {
+        if crate::_src::numpy::lax_numpy::host_shape(arr)?.len() != 2 {
             return Err(value_error(format!(
                 "multi_dot intermediate array at index {idx} must be 2D"
             )));
@@ -1632,28 +1202,24 @@ pub fn multi_dot(arrays: &[CoreIrValue]) -> Result<CoreIrValue, CoreIrError> {
     }
     let mut mats: Vec<CoreIrValue> = Vec::with_capacity(arrays.len());
     for (idx, arr) in arrays.iter().enumerate() {
-        let h = host(arr)?;
+        let shape = crate::_src::numpy::lax_numpy::host_shape(arr)?;
         if idx == 0 && first_ndim == 1 {
-            let n = h.shape()[0];
-            let reshaped = h
-                .reshape(&[1, n as isize])
-                .map_err(|e| value_error(e.to_string()))?;
-            mats.push(Arc::new(reshaped) as CoreIrValue);
+            let n = shape[0];
+            let reshaped = crate::_src::numpy::lax_numpy::reshape(arr, &[1, n as isize])?;
+            mats.push(reshaped);
         } else if idx + 1 == arrays.len() && last_ndim == 1 {
-            let n = h.shape()[0];
-            let reshaped = h
-                .reshape(&[n as isize, 1])
-                .map_err(|e| value_error(e.to_string()))?;
-            mats.push(Arc::new(reshaped) as CoreIrValue);
+            let n = shape[0];
+            let reshaped = crate::_src::numpy::lax_numpy::reshape(arr, &[n as isize, 1])?;
+            mats.push(reshaped);
         } else {
             mats.push(Arc::clone(arr));
         }
     }
     let count = mats.len();
     let mut dims = Vec::with_capacity(count + 1);
-    dims.push(host(&mats[0])?.shape()[0]);
+    dims.push(crate::_src::numpy::lax_numpy::host_shape(&mats[0])?[0]);
     for (i, m) in mats.iter().enumerate() {
-        let s = host(m)?.shape();
+        let s = crate::_src::numpy::lax_numpy::host_shape(m)?;
         if s[0] != dims[i] {
             return Err(value_error(format!(
                 "Incompatible shapes in multi_dot at index {i}: expected leading dim {}, got {}",
@@ -1697,8 +1263,7 @@ pub fn multi_dot(arrays: &[CoreIrValue]) -> Result<CoreIrValue, CoreIrError> {
         matmul_(&left, &right)
     }
     let product = eval_chain(&mats, &split, 0, count - 1)?;
-    let prod_host = host(&product)?;
-    let prod_shape = prod_host.shape();
+    let prod_shape = crate::_src::numpy::lax_numpy::host_shape(&product)?;
     let final_shape: Option<Vec<isize>> = match (first_ndim == 1, last_ndim == 1) {
         (true, true) => Some(vec![]),
         (true, false) => Some(vec![prod_shape[1] as isize]),
@@ -1706,10 +1271,7 @@ pub fn multi_dot(arrays: &[CoreIrValue]) -> Result<CoreIrValue, CoreIrError> {
         (false, false) => None,
     };
     if let Some(target) = final_shape {
-        let squeezed = prod_host
-            .reshape(&target)
-            .map_err(|e| value_error(e.to_string()))?;
-        Ok(Arc::new(squeezed) as CoreIrValue)
+        crate::_src::numpy::lax_numpy::reshape(&product, &target)
     } else {
         Ok(product)
     }
@@ -1717,8 +1279,7 @@ pub fn multi_dot(arrays: &[CoreIrValue]) -> Result<CoreIrValue, CoreIrError> {
 
 /// `jnp.linalg.tensorinv`: invert an N-dimensional tensor by reshaping to 2D square matrix.
 pub fn tensorinv(a: &CoreIrValue, ind: usize) -> Result<CoreIrValue, CoreIrError> {
-    let array = host(a)?;
-    let shape = array.shape();
+    let shape = crate::_src::numpy::lax_numpy::host_shape(a)?;
     if ind == 0 || ind > shape.len() {
         return Err(value_error(format!(
             "Invalid ind argument {ind} for array of dimension {}",
@@ -1734,18 +1295,11 @@ pub fn tensorinv(a: &CoreIrValue, ind: usize) -> Result<CoreIrValue, CoreIrError
             "Inconsistent shapes for tensorinv: product of first {ind} axes ({prod}) != product of remaining axes ({prod_right})"
         )));
     }
-    let mat2d = Arc::new(
-        array
-            .reshape(&[prod as isize, prod as isize])
-            .map_err(|e| value_error(e.to_string()))?,
-    ) as CoreIrValue;
+    let mat2d = crate::_src::numpy::lax_numpy::reshape(a, &[prod as isize, prod as isize])?;
     let inv2d = inv(&mat2d)?;
     let mut out_shape: Vec<isize> = right.iter().map(|&d| d as isize).collect();
     out_shape.extend(left.iter().map(|&d| d as isize));
-    let out = host(&inv2d)?
-        .reshape(&out_shape)
-        .map_err(|e| value_error(e.to_string()))?;
-    Ok(Arc::new(out) as CoreIrValue)
+    crate::_src::numpy::lax_numpy::reshape(&inv2d, &out_shape)
 }
 
 /// `jnp.linalg.tensorsolve`: solve the tensor equation `a x = b` for `x`.
@@ -1754,22 +1308,20 @@ pub fn tensorsolve(
     b: &CoreIrValue,
     axes: Option<&[isize]>,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let a_orig = host(a)?;
-    let b_arr = host(b)?;
-    let a_moved: HostArray = if let Some(ax) = axes {
-        let moved = canonicalize_linalg_axes(Some(ax), a_orig.shape().len())?;
-        let mut perm: Vec<usize> = (0..a_orig.shape().len())
+    let a_shape_orig = crate::_src::numpy::lax_numpy::host_shape(a)?;
+    let b_shape = crate::_src::numpy::lax_numpy::host_shape(b)?;
+    let a_moved: CoreIrValue = if let Some(ax) = axes {
+        let moved = canonicalize_linalg_axes(Some(ax), a_shape_orig.len())?;
+        let mut perm: Vec<usize> = (0..a_shape_orig.len())
             .filter(|dim| !moved.contains(dim))
             .collect();
         perm.extend(moved);
-        a_orig
-            .transpose(Some(&perm))
-            .map_err(|e| value_error(e.to_string()))?
+        let perm_isize: Vec<isize> = perm.iter().map(|&d| d as isize).collect();
+        crate::_src::numpy::lax_numpy::transpose(a, Some(&perm_isize))?
     } else {
-        a_orig.clone()
+        a.clone()
     };
-    let a_shape = a_moved.shape();
-    let b_shape = b_arr.shape();
+    let a_shape = crate::_src::numpy::lax_numpy::host_shape(&a_moved)?;
     if a_shape.len() < b_shape.len() {
         return Err(value_error(format!(
             "tensorsolve requires a.ndim ({}) >= b.ndim ({})",
@@ -1784,24 +1336,14 @@ pub fn tensorsolve(
     if prod != leading_prod || prod != b_prod {
         return Err(value_error(format!(
             "Input arrays must be square for tensorsolve: a.shape={}, b.shape={}",
-            py_shape(a_shape),
-            py_shape(b_shape)
+            py_shape(&a_shape),
+            py_shape(&b_shape)
         )));
     }
-    let a2d = Arc::new(
-        a_moved
-            .reshape(&[prod as isize, prod as isize])
-            .map_err(|e| value_error(e.to_string()))?,
-    ) as CoreIrValue;
-    let b1d = Arc::new(
-        b_arr
-            .reshape(&[prod as isize])
-            .map_err(|e| value_error(e.to_string()))?,
-    ) as CoreIrValue;
+    let a2d = crate::_src::numpy::lax_numpy::reshape(&a_moved, &[prod as isize, prod as isize])?;
+    let b1d = crate::_src::numpy::lax_numpy::reshape(b, &[prod as isize])?;
     let sol1d = solve(&a2d, &b1d)?;
     let target: Vec<isize> = out_shape.iter().map(|&d| d as isize).collect();
-    let out = host(&sol1d)?
-        .reshape(&target)
-        .map_err(|e| value_error(e.to_string()))?;
-    Ok(Arc::new(out) as CoreIrValue)
+    crate::_src::numpy::lax_numpy::reshape(&sol1d, &target)
 }
+

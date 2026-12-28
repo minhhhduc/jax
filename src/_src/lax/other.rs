@@ -10,12 +10,12 @@ use std::sync::Arc;
 
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::{DType, DTypeKind, isdtype};
-use crate::_src::host_array::{HostArray, HostArrayError, Num, nums_to_storage};
+use crate::_src::ndarray_host::{NdArrayValue, NdArrayValueError, Num, nums_to_storage};
 
 use super::convolution::{
     ConvDimensionNumbersSpec, PaddingSpec, conv_dimension_numbers, conv_general_dilated,
 };
-use super::eval::value_as_host_array;
+use super::eval::value_as_ndarray_host;
 use super::lax::{self, PrecisionLike};
 
 
@@ -23,16 +23,16 @@ fn assertion_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::AssertionError, message))
 }
 
-fn host_error(error: HostArrayError) -> CoreIrError {
+fn host_error(error: NdArrayValueError) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, error.to_string()))
 }
 
 fn dtype_of(value: &CoreIrValue) -> Result<DType, CoreIrError> {
-    value_as_host_array(value).map(|array| array.dtype())
+    value_as_ndarray_host(value).map(|array| array.dtype())
 }
 
 fn shape_of(value: &CoreIrValue) -> Result<Vec<usize>, CoreIrError> {
-    value_as_host_array(value).map(|array| array.shape().to_vec())
+    value_as_ndarray_host(value).map(|array| array.shape().to_vec())
 }
 
 fn canonicalize_axis(axis: isize, rank: usize) -> Result<usize, CoreIrError> {
@@ -50,7 +50,7 @@ fn canonicalize_axis(axis: isize, rank: usize) -> Result<usize, CoreIrError> {
 fn const_scalar(example: &CoreIrValue, value: f64) -> Result<CoreIrValue, CoreIrError> {
     let dtype = dtype_of(example)?;
     let storage = nums_to_storage(&[Num::F(value)], dtype);
-    let array = HostArray::from_storage(Vec::new(), storage).map_err(host_error)?;
+    let array = NdArrayValue::from_storage(Vec::new(), storage).map_err(host_error)?;
     Ok(Arc::new(array) as CoreIrValue)
 }
 

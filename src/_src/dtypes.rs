@@ -518,7 +518,7 @@ pub enum WeakScalar {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum HostScalarType {
+pub enum NdArrayScalarType {
     Bool,
     Int,
     Float,
@@ -829,16 +829,16 @@ pub fn to_complex_dtype(dtype: DType) -> DType {
 
 pub fn scalar_type_to_dtype(
     config: &DtypeConfig,
-    scalar: HostScalarType,
+    scalar: NdArrayScalarType,
     value: Option<&BigInt>,
 ) -> Result<DType, DtypeError> {
     let dtype = match scalar {
-        HostScalarType::Bool => DType::Bool,
-        HostScalarType::Int => default_int_dtype(config),
-        HostScalarType::Float => default_float_dtype(config),
-        HostScalarType::Complex => default_complex_dtype(config),
+        NdArrayScalarType::Bool => DType::Bool,
+        NdArrayScalarType::Int => default_int_dtype(config),
+        NdArrayScalarType::Float => default_float_dtype(config),
+        NdArrayScalarType::Complex => default_complex_dtype(config),
     };
-    if let (HostScalarType::Int, Some(value)) = (scalar, value) {
+    if let (NdArrayScalarType::Int, Some(value)) = (scalar, value) {
         let bits = dtype.bits().unwrap_or(0);
         let min = -(BigInt::from(1_u8) << (bits - 1));
         let max = (BigInt::from(1_u8) << (bits - 1)) - 1_u8;
@@ -852,12 +852,12 @@ pub fn scalar_type_to_dtype(
     Ok(dtype)
 }
 
-pub fn scalar_type_of(dtype: DType) -> Result<HostScalarType, DtypeError> {
+pub fn scalar_type_of(dtype: DType) -> Result<NdArrayScalarType, DtypeError> {
     Ok(match dtype.kind() {
-        DTypeKind::Bool => HostScalarType::Bool,
-        DTypeKind::SignedInteger | DTypeKind::UnsignedInteger => HostScalarType::Int,
-        DTypeKind::RealFloating => HostScalarType::Float,
-        DTypeKind::ComplexFloating => HostScalarType::Complex,
+        DTypeKind::Bool => NdArrayScalarType::Bool,
+        DTypeKind::SignedInteger | DTypeKind::UnsignedInteger => NdArrayScalarType::Int,
+        DTypeKind::RealFloating => NdArrayScalarType::Float,
+        DTypeKind::ComplexFloating => NdArrayScalarType::Complex,
         _ => return Err(DtypeError::InvalidDtype(dtype.to_string())),
     })
 }

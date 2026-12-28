@@ -10,7 +10,7 @@ Status: Rust calls native code directly without using Python. Under Q-04 (2026-1
 | [Execution flows](execution-flows.md) | Cross-checked JIT, AD, and batching branches, plus core design rules. |
 | [APIs and macros](api-macros.md) | Public Rust API facade, operator overloading, attribute/bang macros, and Python compatibility. |
 | [Native code and FFI](native-ffi.md) | Rust bindings to C/C++, `RustTree` layer, adapters, and CPython integration blockers. |
-| [Host arrays](host-arrays.md) | Approved dtype-erased host-array substrate for reference, numerical, and test layers. |
+| [Ndarray host values](ndarray-host.md) | Approved reference/test values use `ndarray`; no custom host-array execution engine or native kernel reimplementation. |
 | [Host device grids](host-device-grids.md) | Approved DeviceGrid/provider boundary for NumPy-dependent host mesh metadata. |
 | [Source layout](source-layout.md) | Upstream-to-Rust path mappings and the proposed directory tree. |
 | [Migration and validation](migration-validation.md) | Using upstream graphs for translation and a separate GitNexus index to inspect Rust. |

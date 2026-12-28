@@ -8,7 +8,7 @@ use jax::_src::core::{
     SourceError, primitive,
 };
 use jax::_src::dtypes::DType;
-use jax::_src::host_array::{HostArray, HostStorage};
+use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use jax::_src::pallas::hlo_interpreter::{
     HopRecurse, LogicalDType, dynamic_slice, dynamic_update_slice, eval_jaxpr_recursive,
     get_hop_rule, get_next_indices, kernel_to_hlo_jaxpr, logical_aval_to_interpret_mode_aval,
@@ -26,26 +26,26 @@ fn source_error(error: CoreIrError) -> SourceError {
 
 fn f32_arr(shape: &[usize], data: Vec<f32>) -> CoreIrValue {
     let dims: Vec<isize> = shape.iter().map(|&dim| dim as isize).collect();
-    Arc::new(HostArray::from_vec_f32(data).reshape(&dims).unwrap()) as CoreIrValue
+    Arc::new(NdArrayValue::from_vec_f32(data).reshape(&dims).unwrap()) as CoreIrValue
 }
 
 fn i32_scalar(value: i32) -> CoreIrValue {
-    Arc::new(HostArray::from_vec_i32(vec![value])) as CoreIrValue
+    Arc::new(NdArrayValue::from_vec_i32(vec![value])) as CoreIrValue
 }
 
 fn f32_data(value: &CoreIrValue) -> Vec<f32> {
     let host = (&**value as &dyn Any)
-        .downcast_ref::<HostArray>()
+        .downcast_ref::<NdArrayValue>()
         .expect("host array");
     match host.storage() {
-        HostStorage::F32(values) => values.clone(),
+        NdArrayStorage::F32(values) => values.clone(),
         other => panic!("expected f32 storage, got {other:?}"),
     }
 }
 
 fn shape_of(value: &CoreIrValue) -> Vec<usize> {
     (&**value as &dyn Any)
-        .downcast_ref::<HostArray>()
+        .downcast_ref::<NdArrayValue>()
         .expect("host array")
         .shape()
         .to_vec()

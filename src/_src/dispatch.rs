@@ -1,7 +1,7 @@
 //! Device transfer and compiled-executable dispatch bridge
 //! (upstream `jax/_src/dispatch.py`).
 //!
-//! Connects [`Array`], [`HostArray`], and `jaxlib`'s PJRT buffer/executable
+//! Connects [`Array`], [`NdArrayValue`], and `jaxlib`'s PJRT buffer/executable
 //! bindings. No fallback backend is fabricated: device operations require a
 //! real [`PjrtClient`]/[`PjrtDevice`]/[`PjrtLoadedExecutable`].
 
@@ -24,7 +24,7 @@ use crate::_src::core::{value_error,
     subjaxprs, CoreIrError, Jaxpr, PrimitiveRef, SourceError, SourceErrorClass,
 };
 use crate::_src::dtypes::DType;
-use crate::_src::host_array::{HostArray, HostStorage};
+use crate::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 
 
 fn runtime_error(message: impl Into<String>) -> CoreIrError {
@@ -79,28 +79,28 @@ pub fn jaxpr_has_primitive_name(jaxpr: &Jaxpr, name_fragment: &str) -> bool {
     })
 }
 
-/// Encode a [`HostArray`] into little-endian contiguous raw bytes.
-pub fn host_to_bytes(host: &HostArray) -> Vec<u8> {
+/// Encode a [`NdArrayValue`] into little-endian contiguous raw bytes.
+pub fn host_to_bytes(host: &NdArrayValue) -> Vec<u8> {
     let mut out = Vec::new();
     match host.storage() {
-        HostStorage::Bool(v) => out.extend(v.iter().map(|&b| u8::from(b))),
-        HostStorage::I8(v) => out.extend(v.iter().flat_map(|x| x.to_le_bytes())),
-        HostStorage::I16(v) => out.extend(v.iter().flat_map(|x| x.to_le_bytes())),
-        HostStorage::I32(v) => out.extend(v.iter().flat_map(|x| x.to_le_bytes())),
-        HostStorage::I64(v) => out.extend(v.iter().flat_map(|x| x.to_le_bytes())),
-        HostStorage::U8(v) => out.extend_from_slice(v),
-        HostStorage::U16(v) => out.extend(v.iter().flat_map(|x| x.to_le_bytes())),
-        HostStorage::U32(v) => out.extend(v.iter().flat_map(|x| x.to_le_bytes())),
-        HostStorage::U64(v) => out.extend(v.iter().flat_map(|x| x.to_le_bytes())),
-        HostStorage::F32(v) => out.extend(v.iter().flat_map(|x| x.to_le_bytes())),
-        HostStorage::F64(v) => out.extend(v.iter().flat_map(|x| x.to_le_bytes())),
-        HostStorage::C64(v) => {
+        NdArrayStorage::Bool(v) => out.extend(v.iter().map(|&b| u8::from(b))),
+        NdArrayStorage::I8(v) => out.extend(v.iter().flat_map(|x| x.to_le_bytes())),
+        NdArrayStorage::I16(v) => out.extend(v.iter().flat_map(|x| x.to_le_bytes())),
+        NdArrayStorage::I32(v) => out.extend(v.iter().flat_map(|x| x.to_le_bytes())),
+        NdArrayStorage::I64(v) => out.extend(v.iter().flat_map(|x| x.to_le_bytes())),
+        NdArrayStorage::U8(v) => out.extend_from_slice(v),
+        NdArrayStorage::U16(v) => out.extend(v.iter().flat_map(|x| x.to_le_bytes())),
+        NdArrayStorage::U32(v) => out.extend(v.iter().flat_map(|x| x.to_le_bytes())),
+        NdArrayStorage::U64(v) => out.extend(v.iter().flat_map(|x| x.to_le_bytes())),
+        NdArrayStorage::F32(v) => out.extend(v.iter().flat_map(|x| x.to_le_bytes())),
+        NdArrayStorage::F64(v) => out.extend(v.iter().flat_map(|x| x.to_le_bytes())),
+        NdArrayStorage::C64(v) => {
             for c in v {
                 out.extend_from_slice(&c.re.to_le_bytes());
                 out.extend_from_slice(&c.im.to_le_bytes());
             }
         }
-        HostStorage::C128(v) => {
+        NdArrayStorage::C128(v) => {
             for c in v {
                 out.extend_from_slice(&c.re.to_le_bytes());
                 out.extend_from_slice(&c.im.to_le_bytes());
@@ -110,12 +110,12 @@ pub fn host_to_bytes(host: &HostArray) -> Vec<u8> {
     out
 }
 
-/// Decode little-endian contiguous raw bytes into a [`HostArray`].
+/// Decode little-endian contiguous raw bytes into a [`NdArrayValue`].
 pub fn bytes_to_host(
     bytes: &[u8],
     shape: Vec<usize>,
     dtype: DType,
-) -> Result<HostArray, CoreIrError> {
+) -> Result<NdArrayValue, CoreIrError> {
     let count = shape.iter().try_fold(1usize, |count, &dimension| {
         count
             .checked_mul(dimension)
@@ -126,73 +126,73 @@ pub fn bytes_to_host(
             if bytes.len() != count {
                 return Err(value_error("byte length mismatch for bool array"));
             }
-            HostStorage::Bool(bytes.iter().map(|&b| b != 0).collect())
+            NdArrayStorage::Bool(bytes.iter().map(|&b| b != 0).collect())
         }
         DType::Int8 => {
             if bytes.len() != count {
                 return Err(value_error("byte length mismatch for int8 array"));
             }
-            HostStorage::I8(bytes.iter().map(|&b| b as i8).collect())
+            NdArrayStorage::I8(bytes.iter().map(|&b| b as i8).collect())
         }
         DType::Int16 => decode_chunks(bytes, count, 2, "int16", |c| {
             i16::from_le_bytes([c[0], c[1]])
         })
-        .map(HostStorage::I16)?,
+        .map(NdArrayStorage::I16)?,
         DType::Int32 => decode_chunks(bytes, count, 4, "int32", |c| {
             i32::from_le_bytes([c[0], c[1], c[2], c[3]])
         })
-        .map(HostStorage::I32)?,
+        .map(NdArrayStorage::I32)?,
         DType::Int64 => decode_chunks(bytes, count, 8, "int64", |c| {
             i64::from_le_bytes(c.try_into().unwrap())
         })
-        .map(HostStorage::I64)?,
+        .map(NdArrayStorage::I64)?,
         DType::Uint8 => {
             if bytes.len() != count {
                 return Err(value_error("byte length mismatch for uint8 array"));
             }
-            HostStorage::U8(bytes.to_vec())
+            NdArrayStorage::U8(bytes.to_vec())
         }
         DType::Uint16 => decode_chunks(bytes, count, 2, "uint16", |c| {
             u16::from_le_bytes([c[0], c[1]])
         })
-        .map(HostStorage::U16)?,
+        .map(NdArrayStorage::U16)?,
         DType::Uint32 => decode_chunks(bytes, count, 4, "uint32", |c| {
             u32::from_le_bytes([c[0], c[1], c[2], c[3]])
         })
-        .map(HostStorage::U32)?,
+        .map(NdArrayStorage::U32)?,
         DType::Uint64 => decode_chunks(bytes, count, 8, "uint64", |c| {
             u64::from_le_bytes(c.try_into().unwrap())
         })
-        .map(HostStorage::U64)?,
+        .map(NdArrayStorage::U64)?,
         DType::Float32 => decode_chunks(bytes, count, 4, "float32", |c| {
             f32::from_le_bytes([c[0], c[1], c[2], c[3]])
         })
-        .map(HostStorage::F32)?,
+        .map(NdArrayStorage::F32)?,
         DType::Float64 => decode_chunks(bytes, count, 8, "float64", |c| {
             f64::from_le_bytes(c.try_into().unwrap())
         })
-        .map(HostStorage::F64)?,
+        .map(NdArrayStorage::F64)?,
         DType::Complex64 => decode_chunks(bytes, count, 8, "complex64", |c| {
             Complex32::new(
                 f32::from_le_bytes([c[0], c[1], c[2], c[3]]),
                 f32::from_le_bytes([c[4], c[5], c[6], c[7]]),
             )
         })
-        .map(HostStorage::C64)?,
+        .map(NdArrayStorage::C64)?,
         DType::Complex128 => decode_chunks(bytes, count, 16, "complex128", |c| {
             Complex64::new(
                 f64::from_le_bytes(c[0..8].try_into().unwrap()),
                 f64::from_le_bytes(c[8..16].try_into().unwrap()),
             )
         })
-        .map(HostStorage::C128)?,
+        .map(NdArrayStorage::C128)?,
         other => {
             return Err(value_error(format!(
                 "unsupported dtype for byte decoding: {other:?}"
             )));
         }
     };
-    HostArray::from_storage(shape, storage).map_err(|e| value_error(e.to_string()))
+    NdArrayValue::from_storage(shape, storage).map_err(|e| value_error(e.to_string()))
 }
 
 fn decode_chunks<T>(
@@ -214,11 +214,11 @@ fn decode_chunks<T>(
     Ok(bytes.chunks_exact(width).map(convert).collect())
 }
 
-/// Transfer a [`HostArray`] onto `device`, returning a device-backed [`Array`].
+/// Transfer a [`NdArrayValue`] onto `device`, returning a device-backed [`Array`].
 pub fn host_to_device(
     client: &PjrtClient,
     device: &PjrtDevice,
-    host: &HostArray,
+    host: &NdArrayValue,
 ) -> Result<Array, CoreIrError> {
     let element_type = dtype_to_pjrt_type(host.dtype()).ok_or_else(|| {
         value_error(format!(
@@ -234,39 +234,39 @@ pub fn host_to_device(
     let bytes_owned;
     let bytes: &[u8] = if cfg!(target_endian = "little") {
         match host.storage() {
-            HostStorage::U8(v) => v.as_slice(),
-            HostStorage::I8(v) => unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), v.len()) },
-            HostStorage::I16(v) => unsafe {
+            NdArrayStorage::U8(v) => v.as_slice(),
+            NdArrayStorage::I8(v) => unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), v.len()) },
+            NdArrayStorage::I16(v) => unsafe {
                 std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v.as_slice()))
             },
-            HostStorage::U16(v) => unsafe {
+            NdArrayStorage::U16(v) => unsafe {
                 std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v.as_slice()))
             },
-            HostStorage::I32(v) => unsafe {
+            NdArrayStorage::I32(v) => unsafe {
                 std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v.as_slice()))
             },
-            HostStorage::U32(v) => unsafe {
+            NdArrayStorage::U32(v) => unsafe {
                 std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v.as_slice()))
             },
-            HostStorage::I64(v) => unsafe {
+            NdArrayStorage::I64(v) => unsafe {
                 std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v.as_slice()))
             },
-            HostStorage::U64(v) => unsafe {
+            NdArrayStorage::U64(v) => unsafe {
                 std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v.as_slice()))
             },
-            HostStorage::F32(v) => unsafe {
+            NdArrayStorage::F32(v) => unsafe {
                 std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v.as_slice()))
             },
-            HostStorage::F64(v) => unsafe {
+            NdArrayStorage::F64(v) => unsafe {
                 std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v.as_slice()))
             },
-            HostStorage::C64(v) => unsafe {
+            NdArrayStorage::C64(v) => unsafe {
                 std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v.as_slice()))
             },
-            HostStorage::C128(v) => unsafe {
+            NdArrayStorage::C128(v) => unsafe {
                 std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v.as_slice()))
             },
-            HostStorage::Bool(_) => {
+            NdArrayStorage::Bool(_) => {
                 bytes_owned = host_to_bytes(host);
                 &bytes_owned
             }
@@ -410,8 +410,8 @@ fn logical_byte_size(shape: &[usize], dtype: DType) -> Result<usize, CoreIrError
         .ok_or_else(|| value_error("array byte size overflow"))
 }
 
-/// Copy an [`Array`] back to host storage as a [`HostArray`].
-pub fn device_to_host(array: &Array) -> Result<HostArray, CoreIrError> {
+/// Copy an [`Array`] back to host storage as a [`NdArrayValue`].
+pub fn device_to_host(array: &Array) -> Result<NdArrayValue, CoreIrError> {
     if let Some(host) = array.as_host() {
         return Ok(host.clone());
     }
@@ -427,45 +427,45 @@ pub fn device_to_host(array: &Array) -> Result<HostArray, CoreIrError> {
     if cfg!(target_endian = "little") {
         let storage = match dtype {
             DType::Uint8 => {
-                copy_device_to_typed_vec::<u8>(buffer, shape, size)?.map(HostStorage::U8)
+                copy_device_to_typed_vec::<u8>(buffer, shape, size)?.map(NdArrayStorage::U8)
             }
             DType::Int8 => {
-                copy_device_to_typed_vec::<i8>(buffer, shape, size)?.map(HostStorage::I8)
+                copy_device_to_typed_vec::<i8>(buffer, shape, size)?.map(NdArrayStorage::I8)
             }
             DType::Int16 => {
-                copy_device_to_typed_vec::<i16>(buffer, shape, size)?.map(HostStorage::I16)
+                copy_device_to_typed_vec::<i16>(buffer, shape, size)?.map(NdArrayStorage::I16)
             }
             DType::Uint16 => {
-                copy_device_to_typed_vec::<u16>(buffer, shape, size)?.map(HostStorage::U16)
+                copy_device_to_typed_vec::<u16>(buffer, shape, size)?.map(NdArrayStorage::U16)
             }
             DType::Int32 => {
-                copy_device_to_typed_vec::<i32>(buffer, shape, size)?.map(HostStorage::I32)
+                copy_device_to_typed_vec::<i32>(buffer, shape, size)?.map(NdArrayStorage::I32)
             }
             DType::Uint32 => {
-                copy_device_to_typed_vec::<u32>(buffer, shape, size)?.map(HostStorage::U32)
+                copy_device_to_typed_vec::<u32>(buffer, shape, size)?.map(NdArrayStorage::U32)
             }
             DType::Int64 => {
-                copy_device_to_typed_vec::<i64>(buffer, shape, size)?.map(HostStorage::I64)
+                copy_device_to_typed_vec::<i64>(buffer, shape, size)?.map(NdArrayStorage::I64)
             }
             DType::Uint64 => {
-                copy_device_to_typed_vec::<u64>(buffer, shape, size)?.map(HostStorage::U64)
+                copy_device_to_typed_vec::<u64>(buffer, shape, size)?.map(NdArrayStorage::U64)
             }
             DType::Float32 => {
-                copy_device_to_typed_vec::<f32>(buffer, shape, size)?.map(HostStorage::F32)
+                copy_device_to_typed_vec::<f32>(buffer, shape, size)?.map(NdArrayStorage::F32)
             }
             DType::Float64 => {
-                copy_device_to_typed_vec::<f64>(buffer, shape, size)?.map(HostStorage::F64)
+                copy_device_to_typed_vec::<f64>(buffer, shape, size)?.map(NdArrayStorage::F64)
             }
             DType::Complex64 => {
-                copy_device_to_typed_vec::<Complex32>(buffer, shape, size)?.map(HostStorage::C64)
+                copy_device_to_typed_vec::<Complex32>(buffer, shape, size)?.map(NdArrayStorage::C64)
             }
             DType::Complex128 => {
-                copy_device_to_typed_vec::<Complex64>(buffer, shape, size)?.map(HostStorage::C128)
+                copy_device_to_typed_vec::<Complex64>(buffer, shape, size)?.map(NdArrayStorage::C128)
             }
             _ => None,
         };
         if let Some(storage) = storage {
-            return HostArray::from_storage(shape.to_vec(), storage)
+            return NdArrayValue::from_storage(shape.to_vec(), storage)
                 .map_err(|e| value_error(e.to_string()));
         }
     }

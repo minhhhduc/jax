@@ -4,19 +4,19 @@ use std::any::Any;
 use std::sync::Arc;
 
 use jax::_src::core::CoreIrValue;
-use jax::_src::host_array::{HostArray, HostStorage};
+use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use jax::_src::numpy::reductions::{max, mean, min, prod, sum};
 
 fn f64_arr(data: Vec<f64>) -> CoreIrValue {
     let dims = vec![data.len() as isize];
-    Arc::new(HostArray::from_vec_f64(data).reshape(&dims).unwrap()) as CoreIrValue
+    Arc::new(NdArrayValue::from_vec_f64(data).reshape(&dims).unwrap()) as CoreIrValue
 }
 
 fn scalar(value: &CoreIrValue) -> f64 {
-    let host = (&**value as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    let host = (&**value as &dyn Any).downcast_ref::<NdArrayValue>().unwrap();
     match host.storage() {
-        HostStorage::F64(v) => v[0],
-        HostStorage::F32(v) => v[0] as f64,
+        NdArrayStorage::F64(v) => v[0],
+        NdArrayStorage::F32(v) => v[0] as f64,
         other => panic!("expected float storage, got {other:?}"),
     }
 }

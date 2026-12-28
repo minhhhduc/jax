@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue};
 use crate::_src::dtypes::DType;
-use crate::_src::host_array::{HostArray, HostStorage, Num, nums_to_storage, storage_to_nums};
+use crate::_src::ndarray_host::{NdArrayValue, NdArrayStorage, Num, nums_to_storage, storage_to_nums};
 use crate::_src::lax::lax;
 
 use super::lax_numpy::{canonicalize_axis, shape_error};
@@ -25,13 +25,13 @@ fn nums_equal(left: Num, right: Num, equal_nan: bool) -> bool {
             let im_equal = (aim == bim) || (equal_nan && aim.is_nan() && bim.is_nan());
             re_equal && im_equal
         }
-        (a, b) => crate::_src::host_array::num_to_f64(a) == crate::_src::host_array::num_to_f64(b),
+        (a, b) => crate::_src::ndarray_host::num_to_f64(a) == crate::_src::ndarray_host::num_to_f64(b),
     }
 }
 
 struct UniqueSorted {
     /// Sorted slices, shape `[size, rest]`.
-    aux: HostArray,
+    aux: NdArrayValue,
     /// `true` where a slice differs from its predecessor (first entry is true).
     mask: Vec<bool>,
     /// Permutation that sorts `aux` back to the input order.
@@ -39,7 +39,7 @@ struct UniqueSorted {
 }
 
 fn unique_sorted(
-    ar: &HostArray,
+    ar: &NdArrayValue,
     axis: usize,
     equal_nan: bool,
 ) -> Result<UniqueSorted, CoreIrError> {
@@ -83,18 +83,18 @@ fn unique_sorted(
         sorted_columns.push(
             value
                 .as_ref()
-                .downcast_ref::<HostArray>()
+                .downcast_ref::<NdArrayValue>()
                 .ok_or_else(|| value_error("sort returned a non-host array"))?
                 .clone(),
         );
     }
     let iota_sorted = sorted[rest]
         .as_ref()
-        .downcast_ref::<HostArray>()
+        .downcast_ref::<NdArrayValue>()
         .ok_or_else(|| value_error("sort returned a non-host array"))?
         .clone();
     let perm: Vec<usize> = match iota_sorted.storage() {
-        HostStorage::I32(values) => values.iter().map(|&value| value as usize).collect(),
+        NdArrayStorage::I32(values) => values.iter().map(|&value| value as usize).collect(),
         other => panic!("sort iota returned unexpected storage {other:?}"),
     };
 
@@ -108,9 +108,9 @@ fn unique_sorted(
         );
     }
     let aux = if rest == 0 {
-        HostArray::zeros(vec![size, 0], ar.dtype()).map_err(|error| shape_error(error.to_string()))?
+        NdArrayValue::zeros(vec![size, 0], ar.dtype()).map_err(|error| shape_error(error.to_string()))?
     } else {
-        HostArray::concatenate(&columns, 1).map_err(|error| shape_error(error.to_string()))?
+        NdArrayValue::concatenate(&columns, 1).map_err(|error| shape_error(error.to_string()))?
     };
 
     let values: Vec<Num> = storage_to_nums(aux.storage());
@@ -136,11 +136,11 @@ fn unique_sorted(
 }
 
 fn i32_array(values: Vec<i32>) -> CoreIrValue {
-    Arc::new(HostArray::from_vec_i32(values)) as CoreIrValue
+    Arc::new(NdArrayValue::from_vec_i32(values)) as CoreIrValue
 }
 
 fn restore_axis(
-    values: HostArray,
+    values: NdArrayValue,
     axis: usize,
     rank: usize,
     front_shape: &[usize],
@@ -199,7 +199,7 @@ pub fn unique(
     fill_value: Option<&CoreIrValue>,
 ) -> Result<UniqueResult, CoreIrError> {
     let input = (&**ar as &dyn std::any::Any)
-        .downcast_ref::<HostArray>()
+        .downcast_ref::<NdArrayValue>()
         .ok_or_else(|| value_error("unique expects a host array"))?
         .clone();
     let original_shape = input.shape().to_vec();
@@ -241,7 +241,7 @@ pub fn unique(
         _ => unique_positions[..limit].to_vec(),
     };
 
-    let take_rows = |rows: &[i64]| -> Result<HostArray, CoreIrError> {
+    let take_rows = |rows: &[i64]| -> Result<NdArrayValue, CoreIrError> {
         aux.take(rows, 0)
             .map_err(|error| shape_error(error.to_string()))
     };
@@ -249,7 +249,7 @@ pub fn unique(
     let mut values = if aux.size() == 0 {
         aux.clone()
     } else if rows.is_empty() {
-        HostArray::zeros(vec![0, aux.shape()[1]], aux.dtype())
+        NdArrayValue::zeros(vec![0, aux.shape()[1]], aux.dtype())
             .map_err(|error| shape_error(error.to_string()))?
     } else {
         take_rows(&rows)?
@@ -259,7 +259,7 @@ pub fn unique(
     if let (Some(size), Some(fill)) = (size, fill_value) {
         let rest = aux.shape()[1];
         let fill = (&**fill as &dyn std::any::Any)
-            .downcast_ref::<HostArray>()
+            .downcast_ref::<NdArrayValue>()
             .ok_or_else(|| value_error("unique fill_value must be a host array"))?
             .cast(aux.dtype())
             .map_err(|error| shape_error(error.to_string()))?;
@@ -271,7 +271,7 @@ pub fn unique(
             values = if present == 0 {
                 padding
             } else {
-                HostArray::concatenate(&[values, padding], 0)
+                NdArrayValue::concatenate(&[values, padding], 0)
                     .map_err(|error| shape_error(error.to_string()))?
             };
         }
@@ -301,7 +301,7 @@ pub fn unique(
         for (position, &source) in perm.iter().enumerate() {
             inverse[source] = imask[position];
         }
-        let inverse_array = HostArray::from_vec_i32(inverse);
+        let inverse_array = NdArrayValue::from_vec_i32(inverse);
         let reshaped = match axis {
             None => inverse_array
                 .reshape(
@@ -363,17 +363,17 @@ pub fn unique(
     })
 }
 
-fn host_array_from_value(v: &CoreIrValue) -> Result<&HostArray, CoreIrError> {
+fn ndarray_host_from_value(v: &CoreIrValue) -> Result<&NdArrayValue, CoreIrError> {
     v.as_ref()
-        .downcast_ref::<HostArray>()
+        .downcast_ref::<NdArrayValue>()
         .ok_or_else(|| value_error("expected a host array"))
 }
 
 fn sorted_unique_f64(v: &CoreIrValue) -> Result<Vec<f64>, CoreIrError> {
-    let arr = host_array_from_value(v)?;
+    let arr = ndarray_host_from_value(v)?;
     let mut vals: Vec<f64> = storage_to_nums(arr.storage())
         .into_iter()
-        .map(crate::_src::host_array::num_to_f64)
+        .map(crate::_src::ndarray_host::num_to_f64)
         .collect();
     vals.sort_by(|a, b| a.total_cmp(b));
     vals.dedup_by(|a, b| a.to_bits() == b.to_bits() || (*a == *b));
@@ -381,12 +381,12 @@ fn sorted_unique_f64(v: &CoreIrValue) -> Result<Vec<f64>, CoreIrError> {
 }
 
 fn sorted_unique_c64(v: &CoreIrValue) -> Result<Vec<(f64, f64)>, CoreIrError> {
-    let arr = host_array_from_value(v)?;
+    let arr = ndarray_host_from_value(v)?;
     let mut vals: Vec<(f64, f64)> = storage_to_nums(arr.storage())
         .into_iter()
         .map(|n| match n {
             Num::C(re, im) => (re, im),
-            other => (crate::_src::host_array::num_to_f64(other), 0.0),
+            other => (crate::_src::ndarray_host::num_to_f64(other), 0.0),
         })
         .collect();
     vals.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
@@ -398,8 +398,8 @@ fn sorted_unique_c64(v: &CoreIrValue) -> Result<Vec<(f64, f64)>, CoreIrError> {
 }
 
 fn setop_dtype(ar1: &CoreIrValue, ar2: &CoreIrValue) -> Result<DType, CoreIrError> {
-    let left = host_array_from_value(ar1)?.dtype();
-    let right = host_array_from_value(ar2)?.dtype();
+    let left = ndarray_host_from_value(ar1)?.dtype();
+    let right = ndarray_host_from_value(ar2)?.dtype();
     if left == right {
         Ok(left)
     } else if matches!(left, DType::Complex128) || matches!(right, DType::Complex128) {
@@ -420,7 +420,7 @@ fn setop_dtype(ar1: &CoreIrValue, ar2: &CoreIrValue) -> Result<DType, CoreIrErro
 fn numeric_array(values: Vec<f64>, dtype: DType) -> Result<CoreIrValue, CoreIrError> {
     let len = values.len();
     let nums: Vec<Num> = values.into_iter().map(Num::F).collect();
-    let array = HostArray::from_storage(vec![len], nums_to_storage(&nums, dtype))
+    let array = NdArrayValue::from_storage(vec![len], nums_to_storage(&nums, dtype))
         .map_err(|error| shape_error(error.to_string()))?;
     Ok(Arc::new(array) as CoreIrValue)
 }
@@ -428,7 +428,7 @@ fn numeric_array(values: Vec<f64>, dtype: DType) -> Result<CoreIrValue, CoreIrEr
 fn complex_array(values: Vec<(f64, f64)>, dtype: DType) -> Result<CoreIrValue, CoreIrError> {
     let len = values.len();
     let nums: Vec<Num> = values.into_iter().map(|(r, i)| Num::C(r, i)).collect();
-    let array = HostArray::from_storage(vec![len], nums_to_storage(&nums, dtype))
+    let array = NdArrayValue::from_storage(vec![len], nums_to_storage(&nums, dtype))
         .map_err(|error| shape_error(error.to_string()))?;
     Ok(Arc::new(array) as CoreIrValue)
 }
@@ -476,10 +476,10 @@ pub fn intersect1d(ar1: &CoreIrValue, ar2: &CoreIrValue) -> Result<CoreIrValue, 
 
 /// `jnp.setdiff1d`: return the unique values in `ar1` that are not in `ar2`.
 pub fn setdiff1d(ar1: &CoreIrValue, ar2: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let dtype = host_array_from_value(ar1)?.dtype();
+    let dtype = ndarray_host_from_value(ar1)?.dtype();
     if matches!(dtype, DType::Complex64 | DType::Complex128)
         || matches!(
-            host_array_from_value(ar2)?.dtype(),
+            ndarray_host_from_value(ar2)?.dtype(),
             DType::Complex64 | DType::Complex128
         )
     {
@@ -543,11 +543,11 @@ pub fn isin(
     test_elements: &CoreIrValue,
     invert: bool,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let el = host_array_from_value(element)?;
+    let el = ndarray_host_from_value(element)?;
     let shape = el.shape().to_vec();
     let is_complex = matches!(el.dtype(), DType::Complex64 | DType::Complex128)
         || matches!(
-            host_array_from_value(test_elements)?.dtype(),
+            ndarray_host_from_value(test_elements)?.dtype(),
             DType::Complex64 | DType::Complex128
         );
     let flags: Vec<bool> = if is_complex {
@@ -555,7 +555,7 @@ pub fn isin(
             .into_iter()
             .map(|n| match n {
                 Num::C(re, im) => (re, im),
-                other => (crate::_src::host_array::num_to_f64(other), 0.0),
+                other => (crate::_src::ndarray_host::num_to_f64(other), 0.0),
             })
             .collect();
         let test_vals = sorted_unique_c64(test_elements)?;
@@ -569,7 +569,7 @@ pub fn isin(
     } else {
         let el_vals: Vec<f64> = storage_to_nums(el.storage())
             .into_iter()
-            .map(crate::_src::host_array::num_to_f64)
+            .map(crate::_src::ndarray_host::num_to_f64)
             .collect();
         let test_vals = sorted_unique_f64(test_elements)?;
         el_vals
@@ -580,7 +580,7 @@ pub fn isin(
             })
             .collect()
     };
-    let out = HostArray::from_storage(shape, HostStorage::Bool(flags))
+    let out = NdArrayValue::from_storage(shape, NdArrayStorage::Bool(flags))
         .map_err(|e| shape_error(e.to_string()))?;
     Ok(Arc::new(out) as CoreIrValue)
 }

@@ -224,7 +224,7 @@ pub fn max_contiguous(
     operand: &crate::_src::core::CoreIrValue,
     values: &[usize],
 ) -> Result<crate::_src::core::CoreIrValue, CoreIrError> {
-    let rank = crate::_src::lax::eval::value_as_host_array(operand)
+    let rank = crate::_src::lax::eval::value_as_ndarray_host(operand)
         .map_err(|error| error)?
         .shape()
         .len();

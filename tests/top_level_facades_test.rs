@@ -18,7 +18,7 @@ fn top_level_facades_compile_and_reexport() {
 fn lax_facade_reexports_translated_module_api() {
     use std::sync::Arc;
 
-    use jax::_src::host_array::HostArray;
+    use jax::_src::ndarray_host::NdArrayValue;
     use jax::_src::lax::convolution::PaddingSpec;
     use jax::lax::{AxisName, AxisSizes, PaddingType};
 
@@ -39,17 +39,17 @@ fn lax_facade_reexports_translated_module_api() {
     );
 
     // `jax.lax.psum` through the facade.
-    let x = Arc::new(HostArray::from_vec_f32(vec![1.0, 2.0])) as jax::_src::core::CoreIrValue;
+    let x = Arc::new(NdArrayValue::from_vec_f32(vec![1.0, 2.0])) as jax::_src::core::CoreIrValue;
     let sizes = AxisSizes::new().with("i", 3);
     let out = jax::lax::psum(&x, &[AxisName::named("i")], None, &sizes).unwrap();
     let host = (&*out as &dyn std::any::Any)
-        .downcast_ref::<HostArray>()
+        .downcast_ref::<NdArrayValue>()
         .expect("host array");
     assert_eq!(host.shape(), &[2]);
 
     // `jax.lax.conv_general_dilated_patches` and `jax.lax.scaled_dot` resolve.
     let lhs = Arc::new(
-        HostArray::from_vec_f32(vec![1.0, 2.0])
+        NdArrayValue::from_vec_f32(vec![1.0, 2.0])
             .reshape(&[1, 1, 2])
             .unwrap(),
     ) as jax::_src::core::CoreIrValue;
@@ -67,14 +67,14 @@ fn lax_facade_reexports_translated_module_api() {
     .unwrap();
     assert_eq!(
         (&*patches as &dyn std::any::Any)
-            .downcast_ref::<HostArray>()
+            .downcast_ref::<NdArrayValue>()
             .expect("host array")
             .shape(),
         &[1, 1, 2]
     );
     // Numeric execution stops at the documented bfloat16 host-storage boundary.
     let matrix = Arc::new(
-        HostArray::from_vec_f32(vec![1.0, 2.0, 3.0, 4.0])
+        NdArrayValue::from_vec_f32(vec![1.0, 2.0, 3.0, 4.0])
             .reshape(&[2, 2])
             .unwrap(),
     ) as jax::_src::core::CoreIrValue;

@@ -4,34 +4,34 @@ use std::any::Any;
 use std::sync::Arc;
 
 use jax::_src::core::CoreIrValue;
-use jax::_src::host_array::{HostArray, HostStorage};
+use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use jax::_src::scipy::gamma;
 use jax::scipy::special;
 
 fn arr(values: Vec<f32>) -> CoreIrValue {
-    Arc::new(HostArray::from_vec_f32(values)) as CoreIrValue
+    Arc::new(NdArrayValue::from_vec_f32(values)) as CoreIrValue
 }
 
 fn scalar(value: f32) -> CoreIrValue {
     arr(vec![value])
 }
 
-fn host(value: &CoreIrValue) -> &HostArray {
+fn host(value: &CoreIrValue) -> &NdArrayValue {
     (&**value as &dyn Any)
-        .downcast_ref::<HostArray>()
-        .expect("expected HostArray")
+        .downcast_ref::<NdArrayValue>()
+        .expect("expected NdArrayValue")
 }
 
 fn f32_data(value: &CoreIrValue) -> Vec<f32> {
     match host(value).storage() {
-        HostStorage::F32(values) => values.clone(),
+        NdArrayStorage::F32(values) => values.clone(),
         other => panic!("expected f32 storage, got {other:?}"),
     }
 }
 
 fn f64_data(value: &CoreIrValue) -> Vec<f64> {
     match host(value).storage() {
-        HostStorage::F64(values) => values.clone(),
+        NdArrayStorage::F64(values) => values.clone(),
         other => panic!("expected f64 storage, got {other:?}"),
     }
 }
@@ -79,7 +79,7 @@ fn gamma_family_matches_known_values() {
 
 #[test]
 fn gamma_real_preserves_reflection_sign_and_inexact_promotion() {
-    let input = Arc::new(HostArray::from_vec_f64(vec![0.5, -0.5, -1.0])) as CoreIrValue;
+    let input = Arc::new(NdArrayValue::from_vec_f64(vec![0.5, -0.5, -1.0])) as CoreIrValue;
     let output = gamma::gamma_real(&input).unwrap();
     let values = f64_data(&output);
     assert!((values[0] - std::f64::consts::PI.sqrt()).abs() < 1e-12);
@@ -89,7 +89,7 @@ fn gamma_real_preserves_reflection_sign_and_inexact_promotion() {
 
 #[test]
 fn betaln_contract_promotes_and_broadcasts_real_inputs() {
-    let lhs = Arc::new(HostArray::from_vec_f32(vec![1.0, 2.0])) as CoreIrValue;
+    let lhs = Arc::new(NdArrayValue::from_vec_f32(vec![1.0, 2.0])) as CoreIrValue;
     let rhs = scalar(1.0);
     let output = special::betaln(&lhs, &rhs).unwrap();
     let values = f32_data(&output);

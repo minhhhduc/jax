@@ -2,7 +2,7 @@
 
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
-use crate::_src::host_array::{HostArray, HostStorage};
+use crate::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 
 /// The threefry rotation schedule from `_threefry2x32_lowering`.
 const ROTATIONS: [[u32; 4]; 2] = [[13, 15, 26, 6], [17, 29, 16, 24]];
@@ -51,22 +51,22 @@ pub fn hash_pair(key1: u32, key2: u32, x0: &[u32], x1: &[u32]) -> (Vec<u32>, Vec
     (out0, out1)
 }
 
-fn u32_values(array: &HostArray) -> Result<Vec<u32>, CoreIrError> {
+fn u32_values(array: &NdArrayValue) -> Result<Vec<u32>, CoreIrError> {
     match array.storage() {
-        HostStorage::U32(values) => Ok(values.clone()),
+        NdArrayStorage::U32(values) => Ok(values.clone()),
         other => Err(type_error(format!(
             "threefry2x32 requires uint32 arguments, got {other:?}"
         ))),
     }
 }
 
-fn host(array: &CoreIrValue) -> Result<&HostArray, CoreIrError> {
+fn host(array: &CoreIrValue) -> Result<&NdArrayValue, CoreIrError> {
     (&**array as &dyn std::any::Any)
-        .downcast_ref::<HostArray>()
+        .downcast_ref::<NdArrayValue>()
         .ok_or_else(|| type_error("threefry2x32 arguments must be host arrays"))
 }
 
-fn reshaped(array: HostArray, shape: &[usize]) -> Result<CoreIrValue, CoreIrError> {
+fn reshaped(array: NdArrayValue, shape: &[usize]) -> Result<CoreIrValue, CoreIrError> {
     let mut array = array;
     if array.shape() != shape {
         let shape: Vec<isize> = shape.iter().map(|&dim| dim as isize).collect();
@@ -163,7 +163,7 @@ pub fn split(key: &CoreIrValue, shape: &[usize]) -> Result<CoreIrValue, CoreIrEr
     }
     let mut key_shape = shape.to_vec();
     key_shape.push(2);
-    reshaped(HostArray::from_vec_u32(out), &key_shape)
+    reshaped(NdArrayValue::from_vec_u32(out), &key_shape)
 }
 
 /// Partitionable `threefry_random_bits` (`jax_threefry_partitionable=True`):
@@ -189,22 +189,22 @@ pub fn random_bits(
     let (counts1, counts2) = iota_2x32(size);
     let (b1, b2) = hash_pair(key_values[0], key_values[1], &counts1, &counts2);
     let array = match bit_width {
-        32 => HostArray::from_vec_u32(
+        32 => NdArrayValue::from_vec_u32(
             b1.into_iter().zip(b2).map(|(x, y)| x ^ y).collect(),
         ),
-        64 => HostArray::from_vec_u64(
+        64 => NdArrayValue::from_vec_u64(
             b1.into_iter()
                 .zip(b2)
                 .map(|(hi, lo)| ((hi as u64) << 32) | lo as u64)
                 .collect(),
         ),
-        8 => HostArray::from_vec_u8(
+        8 => NdArrayValue::from_vec_u8(
             b1.into_iter()
                 .zip(b2)
                 .map(|(x, y)| (x ^ y) as u8)
                 .collect(),
         ),
-        _ => HostArray::from_vec_u16(
+        _ => NdArrayValue::from_vec_u16(
             b1.into_iter()
                 .zip(b2)
                 .map(|(x, y)| (x ^ y) as u16)
@@ -229,8 +229,8 @@ pub fn raw_bits(
     let (counts1, counts2) = iota_2x32(size);
     let (b1, b2) = hash_pair(key_values[0], key_values[1], &counts1, &counts2);
     Ok((
-        reshaped(HostArray::from_vec_u32(b1), shape)?,
-        reshaped(HostArray::from_vec_u32(b2), shape)?,
+        reshaped(NdArrayValue::from_vec_u32(b1), shape)?,
+        reshaped(NdArrayValue::from_vec_u32(b2), shape)?,
     ))
 }
 
@@ -246,7 +246,7 @@ pub fn fold_in(key: &CoreIrValue, data: u32) -> Result<CoreIrValue, CoreIrError>
     }
     let count = threefry_seed(data as u64);
     let folded = threefry_2x32([key_values[0], key_values[1]], &count);
-    reshaped(HostArray::from_vec_u32(folded), &[2])
+    reshaped(NdArrayValue::from_vec_u32(folded), &[2])
 }
 
 #[cfg(test)]
@@ -255,7 +255,7 @@ mod tests {
 
     #[test]
     fn random_bits_scalar_shape_returns_rank_0() {
-        let key = std::sync::Arc::new(HostArray::from_vec_u32(vec![0, 0])) as CoreIrValue;
+        let key = std::sync::Arc::new(NdArrayValue::from_vec_u32(vec![0, 0])) as CoreIrValue;
         let out = random_bits(&key, 32, &[]).unwrap();
         assert_eq!(host(&out).unwrap().shape(), &[] as &[usize]);
     }

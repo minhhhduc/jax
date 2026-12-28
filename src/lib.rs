@@ -88,13 +88,13 @@ pub use array::Array;
 pub fn device_put(
     client: &jaxlib::pjrt_client::PjrtClient,
     device: &jaxlib::pjrt_client::PjrtDevice,
-    host: &_src::host_array::HostArray,
+    host: &_src::ndarray_host::NdArrayValue,
 ) -> Result<Array, _src::core::CoreIrError> {
     _src::api::device_put(client, device, host).map(Array::from_native)
 }
 
 pub fn device_put_default(
-    host: &_src::host_array::HostArray,
+    host: &_src::ndarray_host::NdArrayValue,
 ) -> Result<Array, _src::core::CoreIrError> {
     if let Some(device) = api::current_default_device() {
         return device_put(&device.client(), &device, host);

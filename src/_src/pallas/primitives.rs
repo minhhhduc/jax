@@ -25,7 +25,7 @@ use crate::_src::core::{value_error,
 };
 use crate::_src::dtypes::{self, DType, DTypeKind, DtypeConfig};
 use crate::_src::effects::{self, Effect, EffectValue, IntoEffectValue};
-use crate::_src::host_array::{HostArray, Num, nums_to_storage};
+use crate::_src::ndarray_host::{NdArrayValue, Num, nums_to_storage};
 use crate::_src::state::types::{ReadEffect, Transform, WriteEffect};
 
 use super::core::{GridMappingDim, current_grid_env};
@@ -155,7 +155,7 @@ fn full(shape: &[usize], value: Num, dtype: DType) -> Result<CoreIrValue, CoreIr
         .try_fold(1usize, |size, &dim| size.checked_mul(dim))
         .ok_or_else(|| overflow_error("uninitialized value shape exceeds usize"))?;
     let storage = nums_to_storage(&vec![value; size], dtype);
-    let array = HostArray::from_storage(shape.to_vec(), storage).map_err(|error| {
+    let array = NdArrayValue::from_storage(shape.to_vec(), storage).map_err(|error| {
         CoreIrError::Source(SourceError::new(
             SourceErrorClass::ValueError,
             error.to_string(),
@@ -193,7 +193,7 @@ pub fn uninitialized_value(shape: &[usize], dtype: DType) -> Result<CoreIrValue,
 }
 
 fn host_dtype(value: &CoreIrValue) -> Result<DType, CoreIrError> {
-    crate::_src::lax::eval::value_as_host_array(value).map(|array| array.dtype())
+    crate::_src::lax::eval::value_as_ndarray_host(value).map(|array| array.dtype())
 }
 
 /// Source `_pad_values_to_avoid_dynamic_slice_oob_shift`.
@@ -450,12 +450,12 @@ pub fn dot(
     precision: Option<&crate::_src::lax::lax::PrecisionLike>,
 ) -> Result<CoreIrValue, CoreIrError> {
     let a_dtype = host_dtype(a)?;
-    let a_shape = crate::_src::lax::eval::value_as_host_array(a)
+    let a_shape = crate::_src::lax::eval::value_as_ndarray_host(a)
         .map_err(|error| error)?
         .shape()
         .to_vec();
     let b_dtype = host_dtype(b)?;
-    let b_shape = crate::_src::lax::eval::value_as_host_array(b)
+    let b_shape = crate::_src::lax::eval::value_as_ndarray_host(b)
         .map_err(|error| error)?
         .shape()
         .to_vec();

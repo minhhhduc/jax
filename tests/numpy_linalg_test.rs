@@ -2,17 +2,17 @@ use std::any::Any;
 use std::sync::Arc;
 
 use jax::_src::core::CoreIrValue;
-use jax::_src::host_array::{HostArray, HostStorage};
+use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use jax::numpy::linalg;
 
 fn arr(shape: &[usize], data: Vec<f64>) -> CoreIrValue {
     let dims: Vec<isize> = shape.iter().map(|dim| *dim as isize).collect();
-    Arc::new(HostArray::from_vec_f64(data).reshape(&dims).unwrap()) as CoreIrValue
+    Arc::new(NdArrayValue::from_vec_f64(data).reshape(&dims).unwrap()) as CoreIrValue
 }
 
-fn host_of(value: &CoreIrValue) -> HostArray {
+fn host_of(value: &CoreIrValue) -> NdArrayValue {
     let any = &**value as &dyn Any;
-    if let Some(host) = any.downcast_ref::<HostArray>() {
+    if let Some(host) = any.downcast_ref::<NdArrayValue>() {
         host.clone()
     } else if let Some(array) = any.downcast_ref::<jax::_src::array::Array>() {
         array.to_host().unwrap()
@@ -24,8 +24,8 @@ fn host_of(value: &CoreIrValue) -> HostArray {
 fn data(value: &CoreIrValue) -> Vec<f64> {
     let host = host_of(value);
     match host.storage() {
-        HostStorage::F64(values) => values.clone(),
-        HostStorage::F32(values) => values.iter().map(|&v| v as f64).collect(),
+        NdArrayStorage::F64(values) => values.clone(),
+        NdArrayStorage::F32(values) => values.iter().map(|&v| v as f64).collect(),
         other => panic!("expected float storage, got {other:?}"),
     }
 }

@@ -10,7 +10,7 @@ use jax::_src::core::{
     primitive_ref,
 };
 use jax::_src::effects::Effects;
-use jax::_src::host_array::HostArray;
+use jax::_src::ndarray_host::NdArrayValue;
 use jax::_src::jaxpr_util::{
     collect_eqns, eqns_using_var, jaxpr_to_html, primitives, primitives_by_shape,
     var_defs_and_refs,
@@ -68,7 +68,7 @@ fn jaxpr_fixture() -> (Jaxpr, Var) {
 
 #[test]
 fn basearray_exposes_array_contract_without_copying_storage() {
-    let array = Array::from_host(HostArray::from_vec_f32(vec![1.0, 2.0, 3.0, 4.0]));
+    let array = Array::from_host(NdArrayValue::from_vec_f32(vec![1.0, 2.0, 3.0, 4.0]));
     assert_eq!(<Array as BaseArray>::dtype(&array), AvalDType::new(DType::Float32));
     assert_eq!(<Array as BaseArray>::shape(&array), &[4]);
     assert_eq!(<Array as BaseArray>::ndim(&array), 1);

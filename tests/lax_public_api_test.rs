@@ -5,31 +5,31 @@ use std::sync::Arc;
 
 use jax::_src::core::{AbstractValueRef, CoreIrValue, ShapedArray};
 use jax::_src::dtypes::DType;
-use jax::_src::host_array::{HostArray, HostStorage};
+use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use jax::_src::lax::lax;
 use num_bigint::BigInt;
 
 fn arr(shape: &[usize], data: Vec<f32>) -> CoreIrValue {
     let dims: Vec<isize> = shape.iter().map(|dim| *dim as isize).collect();
-    Arc::new(HostArray::from_vec_f32(data).reshape(&dims).unwrap()) as CoreIrValue
+    Arc::new(NdArrayValue::from_vec_f32(data).reshape(&dims).unwrap()) as CoreIrValue
 }
 
-fn host(value: &CoreIrValue) -> &HostArray {
+fn host(value: &CoreIrValue) -> &NdArrayValue {
     (&**value as &dyn Any)
-        .downcast_ref::<HostArray>()
-        .expect("expected HostArray")
+        .downcast_ref::<NdArrayValue>()
+        .expect("expected NdArrayValue")
 }
 
 fn f32_data(value: &CoreIrValue) -> Vec<f32> {
     match host(value).storage() {
-        HostStorage::F32(values) => values.clone(),
+        NdArrayStorage::F32(values) => values.clone(),
         other => panic!("expected f32 storage, got {other:?}"),
     }
 }
 
 fn bool_data(value: &CoreIrValue) -> Vec<bool> {
     match host(value).storage() {
-        HostStorage::Bool(values) => values.clone(),
+        NdArrayStorage::Bool(values) => values.clone(),
         other => panic!("expected bool storage, got {other:?}"),
     }
 }
@@ -51,7 +51,7 @@ fn elementwise_bindings_expose_the_primitive_rules() {
     let as_f64 = lax::convert_element_type(&x, DType::Float64).unwrap();
     assert_eq!(host(&as_f64).dtype(), DType::Float64);
     match host(&as_f64).storage() {
-        HostStorage::F64(values) => assert_eq!(values, &vec![1.0, -4.0]),
+        NdArrayStorage::F64(values) => assert_eq!(values, &vec![1.0, -4.0]),
         other => panic!("expected f64 storage, got {other:?}"),
     }
 }
@@ -185,7 +185,7 @@ fn pad_and_iota_bind_their_parameters() {
     let iota = lax::iota(DType::Int32, &[3], 0).unwrap();
     assert_eq!(host(&iota).shape(), &[3]);
     match host(&iota).storage() {
-        HostStorage::I32(values) => assert_eq!(values, &vec![0, 1, 2]),
+        NdArrayStorage::I32(values) => assert_eq!(values, &vec![0, 1, 2]),
         other => panic!("expected i32 storage, got {other:?}"),
     }
 }
@@ -210,11 +210,11 @@ fn sort_orders_operands_and_applies_the_permutation() {
 
     // sort_key_val carries values along with the key permutation.
     let keys = arr(&[3], vec![2.0, 1.0, 3.0]);
-    let values: CoreIrValue = Arc::new(HostArray::from_vec_i32(vec![20, 10, 30]));
+    let values: CoreIrValue = Arc::new(NdArrayValue::from_vec_i32(vec![20, 10, 30]));
     let (sorted_keys, sorted_values) = lax::sort_key_val(&keys, &values, -1, true).unwrap();
     assert_eq!(f32_data(&sorted_keys), vec![1.0, 2.0, 3.0]);
     match host(&sorted_values).storage() {
-        HostStorage::I32(items) => assert_eq!(items, &vec![10, 20, 30]),
+        NdArrayStorage::I32(items) => assert_eq!(items, &vec![10, 20, 30]),
         other => panic!("expected i32 storage, got {other:?}"),
     }
 
@@ -225,25 +225,25 @@ fn sort_orders_operands_and_applies_the_permutation() {
     assert_eq!(host(&sorted[0]).shape(), &[3, 2]);
 
     // Multi-key lexicographic ordering.
-    let primary: CoreIrValue = Arc::new(HostArray::from_vec_i32(vec![1, 0, 1, 0]));
-    let secondary: CoreIrValue = Arc::new(HostArray::from_vec_i32(vec![9, 5, 1, 5]));
-    let payload: CoreIrValue = Arc::new(HostArray::from_vec_i32(vec![0, 1, 2, 3]));
+    let primary: CoreIrValue = Arc::new(NdArrayValue::from_vec_i32(vec![1, 0, 1, 0]));
+    let secondary: CoreIrValue = Arc::new(NdArrayValue::from_vec_i32(vec![9, 5, 1, 5]));
+    let payload: CoreIrValue = Arc::new(NdArrayValue::from_vec_i32(vec![0, 1, 2, 3]));
     let sorted = lax::sort(&[primary, secondary, payload], -1, true, 2).unwrap();
     match host(&sorted[0]).storage() {
-        HostStorage::I32(items) => assert_eq!(items, &vec![0, 0, 1, 1]),
+        NdArrayStorage::I32(items) => assert_eq!(items, &vec![0, 0, 1, 1]),
         other => panic!("expected i32 storage, got {other:?}"),
     }
     match host(&sorted[1]).storage() {
-        HostStorage::I32(items) => assert_eq!(items, &vec![5, 5, 1, 9]),
+        NdArrayStorage::I32(items) => assert_eq!(items, &vec![5, 5, 1, 9]),
         other => panic!("expected i32 storage, got {other:?}"),
     }
     match host(&sorted[2]).storage() {
-        HostStorage::I32(items) => assert_eq!(items, &vec![1, 3, 2, 0]),
+        NdArrayStorage::I32(items) => assert_eq!(items, &vec![1, 3, 2, 0]),
         other => panic!("expected i32 storage, got {other:?}"),
     }
 
     // Shape and num_keys validation.
-    let mismatched: CoreIrValue = Arc::new(HostArray::from_vec_i32(vec![1, 2]));
+    let mismatched: CoreIrValue = Arc::new(NdArrayValue::from_vec_i32(vec![1, 2]));
     assert!(lax::sort(&[Arc::clone(&keys), mismatched], -1, true, 1).is_err());
     assert!(lax::sort(&[Arc::clone(&keys)], -1, true, 2).is_err());
     assert!(lax::sort(&[Arc::clone(&keys)], 5, true, 1).is_err());

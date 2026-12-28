@@ -5,8 +5,8 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
 
 use jax::_src::core::{CoreIrError, CoreIrValue};
-use jax::_src::host_array::{HostArray, HostStorage};
-use jax::_src::lax::eval::value_as_host_array;
+use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
+use jax::_src::lax::eval::value_as_ndarray_host;
 use jax::_src::numpy::{einsum, tensor_contractions as tc, ufuncs, window_functions as win};
 use jax::_src::random::threefry2x32::threefry_2x32;
 use jax::numpy::lax_numpy as jnp;
@@ -78,7 +78,7 @@ fn dec_f64(v: &Value) -> f64 {
     }
 }
 
-fn decode_host(v: &Value) -> HostArray {
+fn decode_host(v: &Value) -> NdArrayValue {
     let shape: Vec<usize> = v["shape"]
         .as_array()
         .unwrap()
@@ -87,36 +87,36 @@ fn decode_host(v: &Value) -> HostArray {
         .collect();
     let data = v["data"].as_array().unwrap();
     let storage = match v["dtype"].as_str().unwrap() {
-        "bool" => HostStorage::Bool(data.iter().map(|x| x.as_bool().unwrap()).collect()),
-        "i32" => HostStorage::I32(data.iter().map(|x| x.as_i64().unwrap() as i32).collect()),
-        "u32" => HostStorage::U32(data.iter().map(|x| x.as_u64().unwrap() as u32).collect()),
-        "f32" => HostStorage::F32(data.iter().map(|x| dec_f64(x) as f32).collect()),
-        "f64" => HostStorage::F64(data.iter().map(dec_f64).collect()),
+        "bool" => NdArrayStorage::Bool(data.iter().map(|x| x.as_bool().unwrap()).collect()),
+        "i32" => NdArrayStorage::I32(data.iter().map(|x| x.as_i64().unwrap() as i32).collect()),
+        "u32" => NdArrayStorage::U32(data.iter().map(|x| x.as_u64().unwrap() as u32).collect()),
+        "f32" => NdArrayStorage::F32(data.iter().map(|x| dec_f64(x) as f32).collect()),
+        "f64" => NdArrayStorage::F64(data.iter().map(dec_f64).collect()),
         other => panic!("unexpected dtype: {other}"),
     };
-    HostArray::from_storage(shape, storage).unwrap()
+    NdArrayValue::from_storage(shape, storage).unwrap()
 }
 
 fn val(v: &Value) -> CoreIrValue {
     Arc::new(decode_host(v)) as CoreIrValue
 }
 
-fn as_f64_vec(h: &HostArray) -> Vec<f64> {
+fn as_f64_vec(h: &NdArrayValue) -> Vec<f64> {
     match h.storage() {
-        HostStorage::F64(v) => v.clone(),
-        HostStorage::F32(v) => v.iter().map(|&x| x as f64).collect(),
+        NdArrayStorage::F64(v) => v.clone(),
+        NdArrayStorage::F32(v) => v.iter().map(|&x| x as f64).collect(),
         other => panic!("expected float array, got {other:?}"),
     }
 }
 
-fn as_u32_vec(h: &HostArray) -> Vec<u32> {
+fn as_u32_vec(h: &NdArrayValue) -> Vec<u32> {
     match h.storage() {
-        HostStorage::U32(v) => v.clone(),
+        NdArrayStorage::U32(v) => v.clone(),
         other => panic!("expected u32 array, got {other:?}"),
     }
 }
 
-fn eval_op(op: &str, inputs: &[Value], params: Option<&Value>) -> Result<HostArray, CoreIrError> {
+fn eval_op(op: &str, inputs: &[Value], params: Option<&Value>) -> Result<NdArrayValue, CoreIrError> {
     let v = |i: usize| val(&inputs[i]);
     let res: CoreIrValue = match op {
         // Ufuncs
@@ -181,7 +181,7 @@ fn eval_op(op: &str, inputs: &[Value], params: Option<&Value>) -> Result<HostArr
                 "ein_outer" => "i,j->ij",
                 _ => unreachable!(),
             };
-            let decoded: Vec<HostArray> = inputs.iter().map(decode_host).collect();
+            let decoded: Vec<NdArrayValue> = inputs.iter().map(decode_host).collect();
             let bufs: Vec<Vec<f64>> = decoded.iter().map(as_f64_vec).collect();
             let ops: Vec<(&[usize], &[f64])> = decoded
                 .iter()
@@ -189,7 +189,7 @@ fn eval_op(op: &str, inputs: &[Value], params: Option<&Value>) -> Result<HostArr
                 .map(|(h, b)| (h.shape(), b.as_slice()))
                 .collect();
             let (out_shape, out_data) = einsum::einsum(sub, &ops)?;
-            return Ok(HostArray::from_storage(out_shape, HostStorage::F64(out_data)).unwrap());
+            return Ok(NdArrayValue::from_storage(out_shape, NdArrayStorage::F64(out_data)).unwrap());
         }
 
         // scipy.stats continuous
@@ -296,12 +296,12 @@ fn eval_op(op: &str, inputs: &[Value], params: Option<&Value>) -> Result<HostArr
             let k = as_u32_vec(&decode_host(&inputs[0]));
             let c = as_u32_vec(&decode_host(&inputs[1]));
             let out = threefry_2x32([k[0], k[1]], [c[0], c[1]]);
-            return Ok(HostArray::from_storage(vec![2], HostStorage::U32(out.to_vec())).unwrap());
+            return Ok(NdArrayValue::from_storage(vec![2], NdArrayStorage::U32(out.to_vec())).unwrap());
         }
 
         other => panic!("unhandled op in part2 test: {other}"),
     };
-    value_as_host_array(&res)
+    value_as_ndarray_host(&res)
 }
 
 fn check_group(group: &[&str], tol_f64: f64) {
@@ -335,19 +335,19 @@ fn check_group(group: &[&str], tol_f64: f64) {
         }
         let mut ok = true;
         match (actual.storage(), expected.storage()) {
-            (HostStorage::Bool(a), HostStorage::Bool(e)) => {
+            (NdArrayStorage::Bool(a), NdArrayStorage::Bool(e)) => {
                 if a != e {
                     failures.push(format!("#{idx} {op}: bool mismatch {a:?} vs {e:?}"));
                     ok = false;
                 }
             }
-            (HostStorage::I32(a), HostStorage::I32(e)) => {
+            (NdArrayStorage::I32(a), NdArrayStorage::I32(e)) => {
                 if a != e {
                     failures.push(format!("#{idx} {op}: i32 mismatch {a:?} vs {e:?}"));
                     ok = false;
                 }
             }
-            (HostStorage::U32(a), HostStorage::U32(e)) => {
+            (NdArrayStorage::U32(a), NdArrayStorage::U32(e)) => {
                 if a != e {
                     failures.push(format!("#{idx} {op}: u32 mismatch {a:?} vs {e:?}"));
                     ok = false;

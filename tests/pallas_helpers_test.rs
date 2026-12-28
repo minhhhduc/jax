@@ -7,7 +7,7 @@ use jax::_src::core::{
     AbstractValueRef, CoreIrError, CoreIrValue, ShapedArray, SourceError,
 };
 use jax::_src::dtypes::DType;
-use jax::_src::host_array::{HostArray, HostStorage};
+use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use jax::_src::pallas::helpers::{
     align_down, align_up, empty, empty_like, empty_like_aval, empty_ref_like, kernel, loop_body,
     loop_with_carry, prod_usize, select_ref, when, when_array, with_scoped,
@@ -32,9 +32,9 @@ fn aval(shape: &[usize], dtype: DType) -> AbstractValueRef {
     ))
 }
 
-fn host(value: &CoreIrValue) -> &HostArray {
+fn host(value: &CoreIrValue) -> &NdArrayValue {
     (&**value as &dyn Any)
-        .downcast_ref::<HostArray>()
+        .downcast_ref::<NdArrayValue>()
         .expect("host array")
 }
 
@@ -66,7 +66,7 @@ fn when_runs_the_body_only_for_true() {
     when(false, || calls += 1);
     assert_eq!(calls, 1);
 
-    let condition = Arc::new(HostArray::from_vec_bool(vec![true])) as CoreIrValue;
+    let condition = Arc::new(NdArrayValue::from_vec_bool(vec![true])) as CoreIrValue;
     let error = when_array(&condition).unwrap_err();
     assert!(source_error(error)
         .message()
@@ -130,17 +130,17 @@ fn pallas_contract_boundaries_preserve_source_errors() {
 
 #[test]
 fn select_ref_builds_a_multiref_transform() {
-    let idx = Arc::new(HostArray::from_vec_i32(vec![1])) as CoreIrValue;
+    let idx = Arc::new(NdArrayValue::from_vec_i32(vec![1])) as CoreIrValue;
     let refs = vec![
-        Arc::new(HostArray::from_vec_f32(vec![1.0])) as CoreIrValue,
-        Arc::new(HostArray::from_vec_f32(vec![2.0])) as CoreIrValue,
+        Arc::new(NdArrayValue::from_vec_f32(vec![1.0])) as CoreIrValue,
+        Arc::new(NdArrayValue::from_vec_f32(vec![2.0])) as CoreIrValue,
     ];
     let selected = select_ref(&idx, refs).unwrap();
     assert!(selected.multiref());
     assert_eq!(selected.transforms().len(), 1);
     assert!(selected.transforms()[0].as_multi_ref().is_some());
 
-    let error = select_ref(&idx, vec![Arc::new(HostArray::from_vec_f32(vec![1.0])) as CoreIrValue])
+    let error = select_ref(&idx, vec![Arc::new(NdArrayValue::from_vec_f32(vec![1.0])) as CoreIrValue])
         .unwrap_err();
     assert!(source_error(error)
         .message()
@@ -161,5 +161,5 @@ fn scoped_allocation_and_kernel_report_their_boundaries() {
     assert_eq!(prod_usize(&[2, 3, 4]), 24);
     let bools = empty_like(&[2], DType::Bool).unwrap();
     let storage = host(&bools).storage();
-    assert!(matches!(storage, HostStorage::Bool(values) if values == &[false, false]));
+    assert!(matches!(storage, NdArrayStorage::Bool(values) if values == &[false, false]));
 }

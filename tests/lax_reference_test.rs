@@ -1,34 +1,34 @@
 //! Tests for `src/_src/lax_reference.rs` (upstream `jax/_src/lax_reference.py`).
 
 use jax::_src::dtypes::DType;
-use jax::_src::host_array::{HostArray, HostArrayError, HostScalar, HostStorage};
+use jax::_src::ndarray_host::{NdArrayValue, NdArrayScalar, NdArrayStorage};
 use jax::_src::lax_reference as refs;
 
-fn f32s(values: &[f32]) -> HostArray {
-    HostArray::from_vec_f32(values.to_vec())
+fn f32s(values: &[f32]) -> NdArrayValue {
+    NdArrayValue::from_vec_f32(values.to_vec())
 }
 
-fn f64s(values: &[f64]) -> HostArray {
-    HostArray::from_vec_f64(values.to_vec())
+fn f64s(values: &[f64]) -> NdArrayValue {
+    NdArrayValue::from_vec_f64(values.to_vec())
 }
 
-fn i32s(values: &[i32]) -> HostArray {
-    HostArray::from_vec_i32(values.to_vec())
+fn i32s(values: &[i32]) -> NdArrayValue {
+    NdArrayValue::from_vec_i32(values.to_vec())
 }
 
-fn f64_values(array: &HostArray) -> Vec<f64> {
+fn f64_values(array: &NdArrayValue) -> Vec<f64> {
     match array.storage() {
-        HostStorage::F64(values) => values.clone(),
-        HostStorage::F32(values) => values.iter().map(|value| f64::from(*value)).collect(),
+        NdArrayStorage::F64(values) => values.clone(),
+        NdArrayStorage::F32(values) => values.iter().map(|value| f64::from(*value)).collect(),
         other => panic!("expected float storage, found {:?}", other.dtype()),
     }
 }
 
-fn i64_values(array: &HostArray) -> Vec<i64> {
+fn i64_values(array: &NdArrayValue) -> Vec<i64> {
     match array.storage() {
-        HostStorage::I64(values) => values.clone(),
-        HostStorage::I32(values) => values.iter().map(|value| i64::from(*value)).collect(),
-        HostStorage::U8(values) => values.iter().map(|value| i64::from(*value)).collect(),
+        NdArrayStorage::I64(values) => values.clone(),
+        NdArrayStorage::I32(values) => values.iter().map(|value| i64::from(*value)).collect(),
+        NdArrayStorage::U8(values) => values.iter().map(|value| i64::from(*value)).collect(),
         other => panic!("expected integer storage, found {:?}", other.dtype()),
     }
 }
@@ -70,7 +70,7 @@ fn elemental_math_matches_the_reference() {
     assert_eq!(f64_values(&next), vec![1.0 + f64::EPSILON]);
     let finite = refs::is_finite(&f64s(&[1.0, f64::INFINITY, f64::NAN])).unwrap();
     match finite.storage() {
-        HostStorage::Bool(values) => assert_eq!(values, &vec![true, false, false]),
+        NdArrayStorage::Bool(values) => assert_eq!(values, &vec![true, false, false]),
         other => panic!("unexpected storage {:?}", other.dtype()),
     }
 }
@@ -191,12 +191,12 @@ fn integer_math_follows_source_semantics() {
 
     let fma = refs::fma(&f32s(&[1.0]), &f32s(&[2.0]), &f32s(&[3.0])).unwrap();
     match fma.storage() {
-        HostStorage::F32(values) => assert_eq!(values, &vec![5.0]),
+        NdArrayStorage::F32(values) => assert_eq!(values, &vec![5.0]),
         other => panic!("unexpected storage {:?}", other.dtype()),
     }
     let nan = refs::fma(&f32s(&[f32::NAN]), &f32s(&[1.0]), &f32s(&[1.0])).unwrap();
     match nan.storage() {
-        HostStorage::F32(values) => assert!(values[0].is_nan()),
+        NdArrayStorage::F32(values) => assert!(values[0].is_nan()),
         other => panic!("unexpected storage {:?}", other.dtype()),
     }
 }
@@ -208,7 +208,7 @@ fn bitcast_and_conversion_preserve_bits() {
     let back = refs::bitcast_convert_type(&i32s(&[1_065_353_216]), DType::Float32).unwrap();
     assert_eq!(f64_values(&back), vec![1.0]);
     let wide =
-        refs::bitcast_convert_type(&HostArray::from_vec_u8(vec![0, 0, 128, 63]), DType::Float32)
+        refs::bitcast_convert_type(&NdArrayValue::from_vec_u8(vec![0, 0, 128, 63]), DType::Float32)
             .unwrap();
     assert_eq!(f64_values(&wide), vec![1.0]);
 
@@ -225,78 +225,78 @@ fn shape_and_slicing_references_match_numpy() {
     let in_dim = refs::broadcast_in_dim(&i32s(&[1, 2]), &[3, 2], &[1]).unwrap();
     assert_eq!(in_dim.shape(), &[3, 2]);
 
-    let matrix = HostArray::from_vec_i32(vec![1, 2, 3, 4, 5, 6])
+    let matrix = NdArrayValue::from_vec_i32(vec![1, 2, 3, 4, 5, 6])
         .reshape(&[2, 3])
         .unwrap();
     let reshaped = refs::reshape(&matrix, &[6], Some(&[1, 0])).unwrap();
     match reshaped.storage() {
-        HostStorage::I32(values) => assert_eq!(values, &vec![1, 4, 2, 5, 3, 6]),
+        NdArrayStorage::I32(values) => assert_eq!(values, &vec![1, 4, 2, 5, 3, 6]),
         other => panic!("unexpected storage {:?}", other.dtype()),
     }
 
-    let padded = refs::pad(&matrix, HostScalar::F64(0.0), &[(1, 1, 0), (0, 2, 0)]).unwrap();
+    let padded = refs::pad(&matrix, NdArrayScalar::F64(0.0), &[(1, 1, 0), (0, 2, 0)]).unwrap();
     assert_eq!(padded.shape(), &[4, 5]);
-    let row = HostArray::from_vec_i32(vec![1, 2]);
-    let dilated = refs::pad(&row, HostScalar::F64(0.0), &[(0, 0, 1)]).unwrap();
+    let row = NdArrayValue::from_vec_i32(vec![1, 2]);
+    let dilated = refs::pad(&row, NdArrayScalar::F64(0.0), &[(0, 0, 1)]).unwrap();
     match dilated.storage() {
-        HostStorage::I32(values) => assert_eq!(values, &vec![1, 0, 2]),
+        NdArrayStorage::I32(values) => assert_eq!(values, &vec![1, 0, 2]),
         other => panic!("unexpected storage {:?}", other.dtype()),
     }
     let trimmed = refs::pad(
-        &HostArray::from_vec_i32(vec![1, 2, 3, 4]),
-        HostScalar::F64(0.0),
+        &NdArrayValue::from_vec_i32(vec![1, 2, 3, 4]),
+        NdArrayScalar::F64(0.0),
         &[(-1, -1, 0)],
     )
     .unwrap();
     match trimmed.storage() {
-        HostStorage::I32(values) => assert_eq!(values, &vec![2, 3]),
+        NdArrayStorage::I32(values) => assert_eq!(values, &vec![2, 3]),
         other => panic!("unexpected storage {:?}", other.dtype()),
     }
 
-    let reversed = refs::rev(&HostArray::from_vec_i32(vec![1, 2, 3]), &[0]).unwrap();
+    let reversed = refs::rev(&NdArrayValue::from_vec_i32(vec![1, 2, 3]), &[0]).unwrap();
     match reversed.storage() {
-        HostStorage::I32(values) => assert_eq!(values, &vec![3, 2, 1]),
+        NdArrayStorage::I32(values) => assert_eq!(values, &vec![3, 2, 1]),
         other => panic!("unexpected storage {:?}", other.dtype()),
     }
 
     let strided = refs::slice(
-        &HostArray::from_vec_i32((0..6).collect()),
+        &NdArrayValue::from_vec_i32((0..6).collect()),
         &[0],
         &[6],
         Some(&[2]),
     )
     .unwrap();
     match strided.storage() {
-        HostStorage::I32(values) => assert_eq!(values, &vec![0, 2, 4]),
+        NdArrayStorage::I32(values) => assert_eq!(values, &vec![0, 2, 4]),
         other => panic!("unexpected storage {:?}", other.dtype()),
     }
 
     let section =
-        refs::dynamic_slice(&HostArray::from_vec_i32((1..7).collect()), &[1], &[3]).unwrap();
+        refs::dynamic_slice(&NdArrayValue::from_vec_i32((1..7).collect()), &[1], &[3]).unwrap();
     match section.storage() {
-        HostStorage::I32(values) => assert_eq!(values, &vec![2, 3, 4]),
+        NdArrayStorage::I32(values) => assert_eq!(values, &vec![2, 3, 4]),
         other => panic!("unexpected storage {:?}", other.dtype()),
     }
     let truncated =
-        refs::dynamic_slice(&HostArray::from_vec_i32((1..7).collect()), &[4], &[3]).unwrap();
+        refs::dynamic_slice(&NdArrayValue::from_vec_i32((1..7).collect()), &[4], &[3]).unwrap();
     match truncated.storage() {
-        HostStorage::I32(values) => assert_eq!(values, &vec![5, 6, 0]),
+        NdArrayStorage::I32(values) => assert_eq!(values, &vec![5, 6, 0]),
         other => panic!("unexpected storage {:?}", other.dtype()),
     }
 
     let updated = refs::dynamic_update_slice(
-        &HostArray::from_vec_i32(vec![1, 2, 3, 4, 5]),
-        &HostArray::from_vec_i32(vec![9, 9]),
+        &NdArrayValue::from_vec_i32(vec![1, 2, 3, 4, 5]),
+        &NdArrayValue::from_vec_i32(vec![9, 9]),
         &[1],
     )
     .unwrap();
     match updated.storage() {
-        HostStorage::I32(values) => assert_eq!(values, &vec![1, 9, 9, 4, 5]),
+        NdArrayStorage::I32(values) => assert_eq!(values, &vec![1, 9, 9, 4, 5]),
         other => panic!("unexpected storage {:?}", other.dtype()),
     }
 
     let selected = refs::select(
-        &HostArray::from_vec_bool(vec![true, false]),
+        &NdArrayValue::from_vec_bool(vec![true, false]),
         &i32s(&[1, 2]),
         &i32s(&[3, 4]),
     )
@@ -308,7 +308,7 @@ fn shape_and_slicing_references_match_numpy() {
 fn reductions_sorting_and_contraction_match_numpy() {
     let reduced = refs::reduce(
         &i32s(&[1, 2, 3]),
-        HostScalar::I64(10),
+        NdArrayScalar::I64(10),
         refs::ReduceComputation::Add,
         &[0],
     )
@@ -316,7 +316,7 @@ fn reductions_sorting_and_contraction_match_numpy() {
     assert_eq!(i64_values(&reduced), vec![16]);
     let maximum = refs::reduce(
         &i32s(&[1, 5, 3]),
-        HostScalar::I64(0),
+        NdArrayScalar::I64(0),
         refs::ReduceComputation::Max,
         &[0],
     )
@@ -329,20 +329,20 @@ fn reductions_sorting_and_contraction_match_numpy() {
     assert_eq!(i64_values(&keys), vec![1, 2, 3]);
     assert_eq!(i64_values(&values), vec![10, 20, 30]);
 
-    let lhs = HostArray::from_vec_f64(vec![1.0, 2.0, 3.0, 4.0])
+    let lhs = NdArrayValue::from_vec_f64(vec![1.0, 2.0, 3.0, 4.0])
         .reshape(&[2, 2])
         .unwrap();
-    let rhs = HostArray::from_vec_f64(vec![5.0, 6.0, 7.0, 8.0])
+    let rhs = NdArrayValue::from_vec_f64(vec![5.0, 6.0, 7.0, 8.0])
         .reshape(&[2, 2])
         .unwrap();
     let product = refs::dot_general(&lhs, &rhs, &((vec![1], vec![0]), (vec![], vec![]))).unwrap();
     assert_eq!(product.shape(), &[2, 2]);
     assert_eq!(f64_values(&product), vec![19.0, 22.0, 43.0, 50.0]);
 
-    let batched_lhs = HostArray::from_vec_f64(vec![1.0, 2.0, 3.0, 4.0])
+    let batched_lhs = NdArrayValue::from_vec_f64(vec![1.0, 2.0, 3.0, 4.0])
         .reshape(&[2, 1, 2])
         .unwrap();
-    let batched_rhs = HostArray::from_vec_f64(vec![5.0, 6.0, 7.0, 8.0])
+    let batched_rhs = NdArrayValue::from_vec_f64(vec![5.0, 6.0, 7.0, 8.0])
         .reshape(&[2, 2, 1])
         .unwrap();
     let batched = refs::dot_general(
@@ -354,23 +354,24 @@ fn reductions_sorting_and_contraction_match_numpy() {
     assert_eq!(batched.shape(), &[2, 1, 1]);
     assert_eq!(f64_values(&batched), vec![17.0, 53.0]);
 
-    let complex_lhs = HostArray::from_vec_c64(vec![num_complex::Complex32::new(1.0, 0.0)]);
-    match refs::dot_general(
+    let complex_lhs = NdArrayValue::from_vec_c64(vec![num_complex::Complex32::new(1.0, 0.0)]);
+    let complex_result = refs::dot_general(
         &complex_lhs,
         &complex_lhs,
         &((vec![], vec![]), (vec![], vec![])),
-    ) {
-        Err(HostArrayError::UnsupportedOperation { operation, .. }) => {
-            assert_eq!(operation, "dot_general:complex")
-        }
-        other => panic!("unexpected result {other:?}"),
-    }
+    )
+    .expect("complex dot_general is supported");
+    assert_eq!(complex_result.dtype(), DType::Complex64);
+    assert_eq!(
+        complex_result.storage(),
+        &NdArrayStorage::C64(vec![num_complex::Complex32::new(1.0, 0.0)])
+    );
 }
 
 #[test]
 fn convolution_and_window_reductions_match_the_reference() {
-    let ones = HostArray::full(vec![1, 1, 3, 3], HostScalar::F64(1.0)).unwrap();
-    let kernel = HostArray::from_vec_f64(vec![1.0, 2.0, 3.0, 4.0])
+    let ones = NdArrayValue::full(vec![1, 1, 3, 3], NdArrayScalar::F64(1.0)).unwrap();
+    let kernel = NdArrayValue::from_vec_f64(vec![1.0, 2.0, 3.0, 4.0])
         .reshape(&[1, 1, 2, 2])
         .unwrap();
     let valid = refs::conv(&ones, &kernel, &[1, 1], &[(0, 0), (0, 0)]).unwrap();
@@ -394,10 +395,10 @@ fn convolution_and_window_reductions_match_the_reference() {
     .unwrap();
     assert_eq!(general.shape(), &[1, 1, 3, 3]);
 
-    let vector = HostArray::from_vec_f64(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    let vector = NdArrayValue::from_vec_f64(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
     let summed = refs::reduce_window(
         &vector,
-        HostScalar::F64(0.0),
+        NdArrayScalar::F64(0.0),
         refs::ReduceComputation::Add,
         &[2],
         &[1],
@@ -408,7 +409,7 @@ fn convolution_and_window_reductions_match_the_reference() {
     assert_eq!(f64_values(&summed), vec![3.0, 5.0, 7.0, 9.0, 11.0]);
     let maximum = refs::reduce_window(
         &vector,
-        HostScalar::F64(f64::NEG_INFINITY),
+        NdArrayScalar::F64(f64::NEG_INFINITY),
         refs::ReduceComputation::Max,
         &[2],
         &[1],
@@ -429,16 +430,16 @@ fn top_k_returns_descending_values_and_indices() {
 #[test]
 fn ragged_dot_groups_row_ranges() {
     // lhs rows 0..2 use rhs[0]; rows 2..3 use rhs[1].
-    let lhs = HostArray::from_vec_f64(vec![1.0, 0.0, 0.0, 1.0, 1.0, 1.0])
+    let lhs = NdArrayValue::from_vec_f64(vec![1.0, 0.0, 0.0, 1.0, 1.0, 1.0])
         .reshape(&[3, 2])
         .unwrap();
-    let rhs = HostArray::from_vec_f64(vec![
+    let rhs = NdArrayValue::from_vec_f64(vec![
         10.0, 20.0, 30.0, 40.0, // group 0: [[10, 20], [30, 40]]
         1.0, 1.0, 2.0, 2.0, // group 1: [[1, 1], [2, 2]]
     ])
     .reshape(&[2, 2, 2])
     .unwrap();
-    let group_sizes = HostArray::from_vec_i64(vec![2, 1]);
+    let group_sizes = NdArrayValue::from_vec_i64(vec![2, 1]);
     let out = refs::ragged_dot(&lhs, &rhs, &group_sizes).unwrap();
     assert_eq!(out.shape(), &[3, 2]);
     let values = f64_values(&out);
@@ -450,6 +451,6 @@ fn ragged_dot_groups_row_ranges() {
     assert_eq!(values[4], 3.0);
     assert_eq!(values[5], 3.0);
 
-    let mismatch = refs::ragged_dot(&lhs, &rhs, &HostArray::from_vec_i64(vec![3, 1]));
+    let mismatch = refs::ragged_dot(&lhs, &rhs, &NdArrayValue::from_vec_i64(vec![3, 1]));
     assert!(mismatch.is_err());
 }

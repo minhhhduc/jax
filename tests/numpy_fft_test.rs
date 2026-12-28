@@ -2,29 +2,29 @@ use std::any::Any;
 use std::sync::Arc;
 
 use jax::_src::core::CoreIrValue;
-use jax::_src::host_array::{HostArray, HostStorage};
+use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use jax::numpy::fft;
 
 fn arr_f32(data: Vec<f32>) -> CoreIrValue {
-    Arc::new(HostArray::from_vec_f32(data)) as CoreIrValue
+    Arc::new(NdArrayValue::from_vec_f32(data)) as CoreIrValue
 }
 
 fn data_f32(value: &CoreIrValue) -> Vec<f32> {
     let host = (&**value as &dyn Any)
-        .downcast_ref::<HostArray>()
-        .expect("expected HostArray");
+        .downcast_ref::<NdArrayValue>()
+        .expect("expected NdArrayValue");
     match host.storage() {
-        HostStorage::F32(values) => values.clone(),
+        NdArrayStorage::F32(values) => values.clone(),
         other => panic!("expected f32 storage, got {other:?}"),
     }
 }
 
 fn data_c64(value: &CoreIrValue) -> Vec<num_complex::Complex32> {
     let host = (&**value as &dyn Any)
-        .downcast_ref::<HostArray>()
-        .expect("expected HostArray");
+        .downcast_ref::<NdArrayValue>()
+        .expect("expected NdArrayValue");
     match host.storage() {
-        HostStorage::C64(values) => values.clone(),
+        NdArrayStorage::C64(values) => values.clone(),
         other => panic!("expected c64 storage, got {other:?}"),
     }
 }
@@ -59,7 +59,7 @@ fn fft_ifft_and_rfft_irfft_round_trip() {
 #[test]
 fn fft_shift_contract_returns_scalar_unchanged() {
     let scalar = Arc::new(
-        HostArray::from_vec_f32(vec![1.0])
+        NdArrayValue::from_vec_f32(vec![1.0])
             .reshape(&[])
             .unwrap(),
     ) as CoreIrValue;

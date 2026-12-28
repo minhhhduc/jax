@@ -2,29 +2,29 @@ use std::any::Any;
 use std::sync::Arc;
 
 use jax::_src::core::{CoreIrError, CoreIrValue, SourceErrorClass};
-use jax::_src::host_array::{HostArray, HostStorage};
+use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use jax::random::threefry2x32 as fry;
 
 fn u32_data(value: &CoreIrValue) -> Vec<u32> {
     let host = (&**value as &dyn Any)
-        .downcast_ref::<HostArray>()
-        .expect("expected HostArray");
+        .downcast_ref::<NdArrayValue>()
+        .expect("expected NdArrayValue");
     match host.storage() {
-        HostStorage::U32(values) => values.clone(),
+        NdArrayStorage::U32(values) => values.clone(),
         other => panic!("expected u32 storage, got {other:?}"),
     }
 }
 
 fn shape_of(value: &CoreIrValue) -> Vec<usize> {
     let host = (&**value as &dyn Any)
-        .downcast_ref::<HostArray>()
-        .expect("expected HostArray");
+        .downcast_ref::<NdArrayValue>()
+        .expect("expected NdArrayValue");
     host.shape().to_vec()
 }
 
 fn key(seed: i32) -> CoreIrValue {
     jax::random::random_seed(
-        &(Arc::new(HostArray::from_vec_i32(vec![seed]).reshape(&[]).unwrap()) as CoreIrValue),
+        &(Arc::new(NdArrayValue::from_vec_i32(vec![seed]).reshape(&[]).unwrap()) as CoreIrValue),
     )
     .unwrap()
 }
@@ -50,7 +50,7 @@ fn threefry_kernel_matches_random123_known_answers() {
 #[test]
 fn random_seed_lays_out_keys_as_seed_plus_trailing_pair() {
     let seeded =
-        jax::random::random_seed(&(Arc::new(HostArray::from_vec_i32(vec![0, 5])) as CoreIrValue))
+        jax::random::random_seed(&(Arc::new(NdArrayValue::from_vec_i32(vec![0, 5])) as CoreIrValue))
             .unwrap();
     assert_eq!(shape_of(&seeded), vec![2, 2]);
     assert_eq!(u32_data(&seeded), vec![0, 0, 0, 5]);
@@ -59,14 +59,14 @@ fn random_seed_lays_out_keys_as_seed_plus_trailing_pair() {
 
     // Large seeds are split into high/low halves.
     let large = jax::random::random_seed(
-        &(Arc::new(HostArray::from_vec_i64(vec![0x1_0000_0002])) as CoreIrValue),
+        &(Arc::new(NdArrayValue::from_vec_i64(vec![0x1_0000_0002])) as CoreIrValue),
     )
     .unwrap();
     assert_eq!(u32_data(&large), vec![1, 2]);
 
     // Non-integer seeds are rejected.
     let error =
-        jax::random::random_seed(&(Arc::new(HostArray::from_vec_f32(vec![1.5])) as CoreIrValue))
+        jax::random::random_seed(&(Arc::new(NdArrayValue::from_vec_f32(vec![1.5])) as CoreIrValue))
             .unwrap_err();
     match error {
         CoreIrError::Source(error) => {
@@ -113,9 +113,9 @@ fn random_bits_shapes_and_widths() {
 
     let bits64 = jax::random::random_bits(&k, 64, &[2, 2]).unwrap();
     assert_eq!(shape_of(&bits64), vec![2, 2]);
-    let host = (&*bits64 as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    let host = (&*bits64 as &dyn Any).downcast_ref::<NdArrayValue>().unwrap();
     match host.storage() {
-        HostStorage::U64(values) => assert_eq!(values.len(), 4),
+        NdArrayStorage::U64(values) => assert_eq!(values.len(), 4),
         other => panic!("expected u64 storage, got {other:?}"),
     }
 
@@ -139,10 +139,10 @@ fn random_bits_shapes_and_widths() {
 
 #[test]
 fn invalid_keys_are_rejected() {
-    let bad_shape = Arc::new(HostArray::from_vec_u32(vec![1, 2, 3, 4])) as CoreIrValue;
+    let bad_shape = Arc::new(NdArrayValue::from_vec_u32(vec![1, 2, 3, 4])) as CoreIrValue;
     assert!(jax::random::split(&bad_shape, &[2]).is_err());
 
-    let bad_dtype = Arc::new(HostArray::from_vec_i32(vec![1, 2])) as CoreIrValue;
+    let bad_dtype = Arc::new(NdArrayValue::from_vec_i32(vec![1, 2])) as CoreIrValue;
     let error = jax::random::split(&bad_dtype, &[2]).unwrap_err();
     match error {
         CoreIrError::Source(error) => assert_eq!(error.class(), SourceErrorClass::TypeError),
@@ -162,9 +162,9 @@ fn randint_matches_recorded_reference_values() {
     // random.randint(key(0), (3, 3), 0, 8, dtype='int32').
     let values =
         jax::random::randint(&key(0), 0, 8, &[3, 3], jax::_src::dtypes::DType::Int32).unwrap();
-    let host = (&*values as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    let host = (&*values as &dyn Any).downcast_ref::<NdArrayValue>().unwrap();
     match host.storage() {
-        HostStorage::I32(values) => assert_eq!(values.as_slice(), &[5_i32, 0, 0, 5, 3, 3, 0, 7, 5]),
+        NdArrayStorage::I32(values) => assert_eq!(values.as_slice(), &[5_i32, 0, 0, 5, 3, 3, 0, 7, 5]),
         other => panic!("expected i32 storage, got {other:?}"),
     }
 
@@ -172,17 +172,17 @@ fn randint_matches_recorded_reference_values() {
     let constant =
         jax::random::randint(&key(0), 3, 3, &[4], jax::_src::dtypes::DType::Int32).unwrap();
     let host = (&*constant as &dyn Any)
-        .downcast_ref::<HostArray>()
+        .downcast_ref::<NdArrayValue>()
         .unwrap();
     match host.storage() {
-        HostStorage::I32(values) => assert_eq!(values.as_slice(), &[3_i32, 3, 3, 3]),
+        NdArrayStorage::I32(values) => assert_eq!(values.as_slice(), &[3_i32, 3, 3, 3]),
         other => panic!("expected i32 storage, got {other:?}"),
     }
     let bounded =
         jax::random::randint(&key(0), 0, 10, &[16], jax::_src::dtypes::DType::Int32).unwrap();
-    let host = (&*bounded as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    let host = (&*bounded as &dyn Any).downcast_ref::<NdArrayValue>().unwrap();
     match host.storage() {
-        HostStorage::I32(values) => assert!(values.iter().all(|&v| (0..10).contains(&v))),
+        NdArrayStorage::I32(values) => assert!(values.iter().all(|&v| (0..10).contains(&v))),
         other => panic!("expected i32 storage, got {other:?}"),
     }
 
@@ -200,9 +200,9 @@ fn uniform_uses_legacy_mantissa_scaling() {
     let shape = [5usize];
     let samples =
         jax::random::uniform(&key(0), 0.0, 1.0, &shape, jax::_src::dtypes::DType::Float32).unwrap();
-    let host = (&*samples as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    let host = (&*samples as &dyn Any).downcast_ref::<NdArrayValue>().unwrap();
     let f32_values = match host.storage() {
-        HostStorage::F32(values) => values.clone(),
+        NdArrayStorage::F32(values) => values.clone(),
         other => panic!("expected f32 storage, got {other:?}"),
     };
 
@@ -218,9 +218,9 @@ fn uniform_uses_legacy_mantissa_scaling() {
     // Bounds are applied after scaling.
     let bounded =
         jax::random::uniform(&key(3), 5.0, 6.0, &[4], jax::_src::dtypes::DType::Float32).unwrap();
-    let host = (&*bounded as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    let host = (&*bounded as &dyn Any).downcast_ref::<NdArrayValue>().unwrap();
     match host.storage() {
-        HostStorage::F32(values) => assert!(values.iter().all(|&v| (5.0..6.0).contains(&v))),
+        NdArrayStorage::F32(values) => assert!(values.iter().all(|&v| (5.0..6.0).contains(&v))),
         other => panic!("expected f32 storage, got {other:?}"),
     }
 
@@ -242,23 +242,23 @@ fn uniform_scalar_preserves_empty_shape_contract() {
         jax::_src::dtypes::DType::Float32,
     )
     .unwrap();
-    let host = (&*value as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    let host = (&*value as &dyn Any).downcast_ref::<NdArrayValue>().unwrap();
     assert_eq!(host.shape(), &[] as &[usize]);
     assert_eq!(host.size(), 1);
 }
 
 fn f32_values(value: &CoreIrValue) -> Vec<f32> {
-    let host = (&**value as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    let host = (&**value as &dyn Any).downcast_ref::<NdArrayValue>().unwrap();
     match host.storage() {
-        HostStorage::F32(values) => values.clone(),
+        NdArrayStorage::F32(values) => values.clone(),
         other => panic!("expected f32 storage, got {other:?}"),
     }
 }
 
 fn f64_values(value: &CoreIrValue) -> Vec<f64> {
-    let host = (&**value as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    let host = (&**value as &dyn Any).downcast_ref::<NdArrayValue>().unwrap();
     match host.storage() {
-        HostStorage::F64(values) => values.clone(),
+        NdArrayStorage::F64(values) => values.clone(),
         other => panic!("expected f64 storage, got {other:?}"),
     }
 }
@@ -367,10 +367,10 @@ fn distributional_samplers_match_their_moments() {
         jax::random::rademacher(&key(2), &shape, jax::_src::dtypes::DType::Int32).unwrap();
     let values = {
         let host = (&*rademacher as &dyn Any)
-            .downcast_ref::<HostArray>()
+            .downcast_ref::<NdArrayValue>()
             .unwrap();
         match host.storage() {
-            HostStorage::I32(values) => values.clone(),
+            NdArrayStorage::I32(values) => values.clone(),
             other => panic!("expected i32 storage, got {other:?}"),
         }
     };
@@ -382,10 +382,10 @@ fn distributional_samplers_match_their_moments() {
     let bernoulli =
         jax::random::bernoulli(&key(2), 0.3, &[n], jax::_src::dtypes::DType::Float32).unwrap();
     let host = (&*bernoulli as &dyn Any)
-        .downcast_ref::<HostArray>()
+        .downcast_ref::<NdArrayValue>()
         .unwrap();
     match host.storage() {
-        HostStorage::Bool(values) => {
+        NdArrayStorage::Bool(values) => {
             let hits = values.iter().filter(|&&value| value).count() as f64;
             assert!((hits / values.len() as f64 - 0.3).abs() < 0.03);
         }
@@ -407,10 +407,10 @@ fn truncated_normal_stays_inside_its_bounds() {
     // Identity with the source construction: sqrt(2) * erfinv(uniform(erf(a/sqrt2), erf(b/sqrt2))).
     let sqrt2 = std::f64::consts::SQRT_2;
     let ((a, b), uniforms) = {
-        let lower = std::sync::Arc::new(jax::_src::host_array::HostArray::from_vec_f64(vec![
+        let lower = std::sync::Arc::new(jax::_src::ndarray_host::NdArrayValue::from_vec_f64(vec![
             0.0 / sqrt2,
         ])) as CoreIrValue;
-        let upper = std::sync::Arc::new(jax::_src::host_array::HostArray::from_vec_f64(vec![
+        let upper = std::sync::Arc::new(jax::_src::ndarray_host::NdArrayValue::from_vec_f64(vec![
             2.0 / sqrt2,
         ])) as CoreIrValue;
         let erf_a = f64_values(&jax::scipy::special::erf(&lower).unwrap())[0];
@@ -421,7 +421,7 @@ fn truncated_normal_stays_inside_its_bounds() {
     };
     let _ = (a, b);
     let inverse_input: CoreIrValue = std::sync::Arc::new(
-        jax::_src::host_array::HostArray::from_vec_f64(uniforms.clone()),
+        jax::_src::ndarray_host::NdArrayValue::from_vec_f64(uniforms.clone()),
     );
     let expected = f64_values(&jax::scipy::special::erfinv(&inverse_input).unwrap());
     for (value, inverse) in values.iter().zip(expected.iter()) {
@@ -475,9 +475,9 @@ fn bits_streams_and_key_data_round_trip() {
 
     // uint64 combines the two raw words.
     let wide = jax::random::bits(&key(0), &shape, jax::_src::dtypes::DType::Uint64, None).unwrap();
-    let host = (&*wide[0] as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    let host = (&*wide[0] as &dyn Any).downcast_ref::<NdArrayValue>().unwrap();
     match host.storage() {
-        HostStorage::U64(values) => assert_eq!(values.len(), 3),
+        NdArrayStorage::U64(values) => assert_eq!(values.len(), 3),
         other => panic!("expected u64 storage, got {other:?}"),
     }
 
@@ -491,7 +491,7 @@ fn bits_streams_and_key_data_round_trip() {
         u32_data(&jax::random::wrap_key_data(&data).unwrap()),
         vec![0, 7]
     );
-    let malformed = Arc::new(HostArray::from_vec_u32(vec![1, 2, 3])) as CoreIrValue;
+    let malformed = Arc::new(NdArrayValue::from_vec_u32(vec![1, 2, 3])) as CoreIrValue;
     assert!(jax::random::wrap_key_data(&malformed).is_err());
 }
 
@@ -500,7 +500,7 @@ fn gamma_family_samplers_match_their_moments() {
     let dtype = jax::_src::dtypes::DType::Float64;
     let n = 20_000usize;
     let shape = [n];
-    let alpha = |value: f64| -> CoreIrValue { Arc::new(HostArray::from_vec_f64(vec![value])) };
+    let alpha = |value: f64| -> CoreIrValue { Arc::new(NdArrayValue::from_vec_f64(vec![value])) };
 
     // Gamma(3): mean = variance = 3.
     let gammas = f64_values(&jax::random::gamma(&key(0), &alpha(3.0), &shape, dtype).unwrap());
@@ -559,11 +559,11 @@ fn gamma_family_samplers_match_their_moments() {
     );
 
     // Dirichlet rows live on the simplex and average to alpha / sum(alpha).
-    let dirichlet_alpha = Arc::new(HostArray::from_vec_f64(vec![2.0, 2.0, 2.0])) as CoreIrValue;
+    let dirichlet_alpha = Arc::new(NdArrayValue::from_vec_f64(vec![2.0, 2.0, 2.0])) as CoreIrValue;
     let draws = jax::random::dirichlet(&key(6), &dirichlet_alpha, &[3_000], dtype).unwrap();
-    let host = (&*draws as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    let host = (&*draws as &dyn Any).downcast_ref::<NdArrayValue>().unwrap();
     let values = match host.storage() {
-        HostStorage::F64(values) => values.clone(),
+        NdArrayStorage::F64(values) => values.clone(),
         other => panic!("expected f64 storage, got {other:?}"),
     };
     assert_eq!(values.len(), 9_000);
@@ -592,7 +592,7 @@ fn gamma_family_samplers_match_their_moments() {
 }
 
 fn scalar_f64(value: f64) -> CoreIrValue {
-    Arc::new(HostArray::scalar(jax::_src::host_array::HostScalar::F64(value)).unwrap())
+    Arc::new(NdArrayValue::scalar(jax::_src::ndarray_host::NdArrayScalar::F64(value)).unwrap())
 }
 
 #[test]
@@ -601,9 +601,9 @@ fn poisson_sampler_matches_its_moments() {
     let n = 20_000usize;
     let values = |lam: f64, seed: i32| -> Vec<f64> {
         let drawn = jax::random::poisson(&key(seed), lam, &[n], dtype).unwrap();
-        let host = (&*drawn as &dyn Any).downcast_ref::<HostArray>().unwrap();
+        let host = (&*drawn as &dyn Any).downcast_ref::<NdArrayValue>().unwrap();
         match host.storage() {
-            HostStorage::I32(values) => values.iter().map(|&value| value as f64).collect(),
+            NdArrayStorage::I32(values) => values.iter().map(|&value| value as f64).collect(),
             other => panic!("expected i32 storage, got {other:?}"),
         }
     };
@@ -644,15 +644,15 @@ fn poisson_sampler_matches_its_moments() {
 
 #[test]
 fn permutation_and_shuffle_preserve_multisets() {
-    let values: CoreIrValue = Arc::new(HostArray::from_vec_i32((0..10).collect()));
+    let values: CoreIrValue = Arc::new(NdArrayValue::from_vec_i32((0..10).collect()));
     let mut seen = std::collections::BTreeSet::new();
     for seed in 0..8 {
         let permuted = jax::random::permutation(&key(seed), &values, 0, false).unwrap();
         let host = (&*permuted as &dyn Any)
-            .downcast_ref::<HostArray>()
+            .downcast_ref::<NdArrayValue>()
             .unwrap();
         let order = match host.storage() {
-            HostStorage::I32(values) => values.clone(),
+            NdArrayStorage::I32(values) => values.clone(),
             other => panic!("expected i32 storage, got {other:?}"),
         };
         let mut sorted = order.clone();
@@ -665,17 +665,17 @@ fn permutation_and_shuffle_preserve_multisets() {
 
     // Non-independent 2-D permutation moves whole rows, keeping columns paired.
     let grid: CoreIrValue = Arc::new(
-        HostArray::from_vec_i32(vec![0, 1, 2, 3, 4, 5])
+        NdArrayValue::from_vec_i32(vec![0, 1, 2, 3, 4, 5])
             .reshape(&[3, 2])
             .unwrap(),
     );
     let permuted = jax::random::permutation(&key(0), &grid, 0, false).unwrap();
     let host = (&*permuted as &dyn Any)
-        .downcast_ref::<HostArray>()
+        .downcast_ref::<NdArrayValue>()
         .unwrap();
     assert_eq!(host.shape(), &[3, 2]);
     let flat = match host.storage() {
-        HostStorage::I32(values) => values.clone(),
+        NdArrayStorage::I32(values) => values.clone(),
         other => panic!("expected i32 storage, got {other:?}"),
     };
     let rows: Vec<(i32, i32)> = flat.chunks(2).map(|row| (row[0], row[1])).collect();
@@ -688,10 +688,10 @@ fn permutation_and_shuffle_preserve_multisets() {
     // independent=true shuffles columns separately, breaking row pairing.
     let shuffled = jax::random::permutation(&key(3), &grid, 0, true).unwrap();
     let host = (&*shuffled as &dyn Any)
-        .downcast_ref::<HostArray>()
+        .downcast_ref::<NdArrayValue>()
         .unwrap();
     let flat = match host.storage() {
-        HostStorage::I32(values) => values.clone(),
+        NdArrayStorage::I32(values) => values.clone(),
         other => panic!("expected i32 storage, got {other:?}"),
     };
     let mut per_column: Vec<Vec<i32>> = vec![Vec::new(), Vec::new()];
@@ -708,10 +708,10 @@ fn permutation_and_shuffle_preserve_multisets() {
     // shuffle over a multidimensional array preserves the element multiset.
     let shuffled_flat = jax::random::shuffle(&key(4), &values, 0).unwrap();
     let host = (&*shuffled_flat as &dyn Any)
-        .downcast_ref::<HostArray>()
+        .downcast_ref::<NdArrayValue>()
         .unwrap();
     let order = match host.storage() {
-        HostStorage::I32(values) => values.clone(),
+        NdArrayStorage::I32(values) => values.clone(),
         other => panic!("expected i32 storage, got {other:?}"),
     };
     let mut sorted = order;
@@ -725,9 +725,9 @@ fn permutation_and_shuffle_preserve_multisets() {
 #[test]
 fn choice_samples_populations_and_probabilities() {
     let draws = |result: CoreIrValue| -> Vec<i32> {
-        let host = (&*result as &dyn Any).downcast_ref::<HostArray>().unwrap();
+        let host = (&*result as &dyn Any).downcast_ref::<NdArrayValue>().unwrap();
         match host.storage() {
-            HostStorage::I32(values) => values.clone(),
+            NdArrayStorage::I32(values) => values.clone(),
             other => panic!("expected i32 storage, got {other:?}"),
         }
     };
@@ -752,12 +752,12 @@ fn choice_samples_populations_and_probabilities() {
     assert_eq!(sorted, (0..6).collect::<Vec<i32>>());
 
     // Population array: values come from the population and keep its dtype.
-    let population: CoreIrValue = Arc::new(HostArray::from_vec_f64(vec![10.0, 20.0, 30.0]));
+    let population: CoreIrValue = Arc::new(NdArrayValue::from_vec_f64(vec![10.0, 20.0, 30.0]));
     let picked =
         jax::random::choice(&key(3), Some(&population), 3, &[8], true, None, "low").unwrap();
-    let host = (&*picked as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    let host = (&*picked as &dyn Any).downcast_ref::<NdArrayValue>().unwrap();
     match host.storage() {
-        HostStorage::F64(values) => {
+        NdArrayStorage::F64(values) => {
             assert!(
                 values
                     .iter()
@@ -808,9 +808,9 @@ fn choice_samples_populations_and_probabilities() {
 fn multivariate_normal_matches_covariance() {
     let dtype = jax::_src::dtypes::DType::Float64;
     let n = 20_000usize;
-    let mean_vector: CoreIrValue = Arc::new(HostArray::from_vec_f64(vec![0.5, -1.0]));
+    let mean_vector: CoreIrValue = Arc::new(NdArrayValue::from_vec_f64(vec![0.5, -1.0]));
     let cov: CoreIrValue = Arc::new(
-        HostArray::from_vec_f64(vec![2.0, 0.5, 0.5, 1.0])
+        NdArrayValue::from_vec_f64(vec![2.0, 0.5, 0.5, 1.0])
             .reshape(&[2, 2])
             .unwrap(),
     );
@@ -823,10 +823,10 @@ fn multivariate_normal_matches_covariance() {
         "cholesky",
     )
     .unwrap();
-    let host = (&*samples as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    let host = (&*samples as &dyn Any).downcast_ref::<NdArrayValue>().unwrap();
     assert_eq!(host.shape(), &[n, 2]);
     let values = match host.storage() {
-        HostStorage::F64(values) => values.clone(),
+        NdArrayStorage::F64(values) => values.clone(),
         other => panic!("expected f64 storage, got {other:?}"),
     };
     let first: Vec<f64> = values.iter().step_by(2).copied().collect();
@@ -859,7 +859,7 @@ fn multivariate_normal_matches_covariance() {
     // Default shape is the broadcast batch shape (here scalar), and a batched
     // covariance broadcasts a scalar-shaped mean over its batch axis.
     let batched_cov: CoreIrValue = Arc::new(
-        HostArray::from_vec_f64(vec![
+        NdArrayValue::from_vec_f64(vec![
             1.0, 0.0, 0.0, 1.0, //
             4.0, 0.0, 0.0, 4.0,
         ])
@@ -875,7 +875,7 @@ fn multivariate_normal_matches_covariance() {
         "cholesky",
     )
     .unwrap();
-    let host = (&*batched as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    let host = (&*batched as &dyn Any).downcast_ref::<NdArrayValue>().unwrap();
     assert_eq!(host.shape(), &[2, 2]);
 
     // Validation and unsupported methods.
@@ -884,7 +884,7 @@ fn multivariate_normal_matches_covariance() {
             .is_err()
     );
     let bad_cov: CoreIrValue = Arc::new(
-        HostArray::from_vec_f64(vec![1.0, 0.0, 0.0])
+        NdArrayValue::from_vec_f64(vec![1.0, 0.0, 0.0])
             .reshape(&[3])
             .unwrap(),
     );
@@ -990,15 +990,15 @@ fn philox_keys_split_and_bits() {
         "philox2x32 mean {average}"
     );
     let wide = philox4x32::random_bits(&seeded4, 64, &[8]).unwrap();
-    let host = (&*wide as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    let host = (&*wide as &dyn Any).downcast_ref::<NdArrayValue>().unwrap();
     match host.storage() {
-        HostStorage::U64(values) => assert_eq!(values.len(), 8),
+        NdArrayStorage::U64(values) => assert_eq!(values.len(), 8),
         other => panic!("expected u64 storage, got {other:?}"),
     }
 
     // Invalid keys are rejected by shape.
-    let bad = Arc::new(HostArray::from_vec_u32(vec![1, 2])) as CoreIrValue;
+    let bad = Arc::new(NdArrayValue::from_vec_u32(vec![1, 2])) as CoreIrValue;
     assert!(philox2x32::split(&bad, &[2]).is_err());
-    let ok_for_4 = Arc::new(HostArray::from_vec_u32(vec![1, 2])) as CoreIrValue;
+    let ok_for_4 = Arc::new(NdArrayValue::from_vec_u32(vec![1, 2])) as CoreIrValue;
     assert!(philox4x32::split(&ok_for_4, &[2]).is_ok());
 }

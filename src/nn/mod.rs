@@ -277,7 +277,7 @@ pub fn get_scaled_dot_general_config(
 
 fn host_shape(value: &CoreIrValue) -> Result<Vec<usize>, CoreIrError> {
     (&**value as &dyn std::any::Any)
-        .downcast_ref::<crate::_src::host_array::HostArray>()
+        .downcast_ref::<crate::_src::ndarray_host::NdArrayValue>()
         .map(|array| array.shape().to_vec())
         .ok_or_else(|| CoreIrError::Source(source_error("expected a host array")))
 }
@@ -400,11 +400,11 @@ fn scaled_matmul_core(
     let block = k / k_blk;
     let as_f64 = |v: &CoreIrValue| -> Result<Vec<f64>, CoreIrError> {
         let h = (&**v as &dyn std::any::Any)
-            .downcast_ref::<crate::_src::host_array::HostArray>()
+            .downcast_ref::<crate::_src::ndarray_host::NdArrayValue>()
             .ok_or_else(|| CoreIrError::Source(source_error("expected a host array")))?;
-        Ok(crate::_src::host_array::storage_to_nums(h.storage())
+        Ok(crate::_src::ndarray_host::storage_to_nums(h.storage())
             .into_iter()
-            .map(crate::_src::host_array::num_to_f64)
+            .map(crate::_src::ndarray_host::num_to_f64)
             .collect())
     };
     let av = as_f64(lhs)?;
@@ -426,9 +426,9 @@ fn scaled_matmul_core(
             }
         }
     }
-    let arr = crate::_src::host_array::HostArray::from_storage(
+    let arr = crate::_src::ndarray_host::NdArrayValue::from_storage(
         vec![batch, m, n],
-        crate::_src::host_array::HostStorage::F32(out),
+        crate::_src::ndarray_host::NdArrayStorage::F32(out),
     )
     .map_err(|e| CoreIrError::Source(source_error(e.to_string())))?;
     Ok(Arc::new(arr) as CoreIrValue)
@@ -459,7 +459,7 @@ pub fn scaled_matmul<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::_src::host_array::{HostArray, HostStorage};
+    use crate::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 
     #[test]
     fn attention_and_scaled_ops_work_for_array_and_core_value() {
@@ -473,10 +473,10 @@ mod tests {
         assert!(vals[3] > vals[2]);
 
         let q_core: CoreIrValue = Arc::new(
-            HostArray::from_storage(vec![2, 2], HostStorage::F32(vec![1.0, 0.0, 0.0, 1.0])).unwrap(),
+            NdArrayValue::from_storage(vec![2, 2], NdArrayStorage::F32(vec![1.0, 0.0, 0.0, 1.0])).unwrap(),
         );
         let v_core: CoreIrValue = Arc::new(
-            HostArray::from_storage(vec![2, 2], HostStorage::F32(vec![10.0, 0.0, 0.0, 20.0])).unwrap(),
+            NdArrayValue::from_storage(vec![2, 2], NdArrayStorage::F32(vec![10.0, 0.0, 0.0, 20.0])).unwrap(),
         );
         let attn_core: Result<CoreIrValue, SourceError> =
             dot_product_attention(&q_core, &q_core, &v_core, true, Some(1.0));
@@ -494,16 +494,16 @@ mod tests {
 
         // scaled_matmul with Array and CoreIrValue
         let a = crate::Array::from_host(
-            HostArray::from_storage(vec![1, 2, 2], HostStorage::F32(vec![1.0, 2.0, 3.0, 4.0])).unwrap(),
+            NdArrayValue::from_storage(vec![1, 2, 2], NdArrayStorage::F32(vec![1.0, 2.0, 3.0, 4.0])).unwrap(),
         );
         let b = crate::Array::from_host(
-            HostArray::from_storage(vec![1, 2, 2], HostStorage::F32(vec![1.0, 0.0, 0.0, 1.0])).unwrap(),
+            NdArrayValue::from_storage(vec![1, 2, 2], NdArrayStorage::F32(vec![1.0, 0.0, 0.0, 1.0])).unwrap(),
         );
         let sa = crate::Array::from_host(
-            HostArray::from_storage(vec![1, 2, 1], HostStorage::F32(vec![2.0, 2.0])).unwrap(),
+            NdArrayValue::from_storage(vec![1, 2, 1], NdArrayStorage::F32(vec![2.0, 2.0])).unwrap(),
         );
         let sb = crate::Array::from_host(
-            HostArray::from_storage(vec![1, 2, 1], HostStorage::F32(vec![1.0, 1.0])).unwrap(),
+            NdArrayValue::from_storage(vec![1, 2, 1], NdArrayStorage::F32(vec![1.0, 1.0])).unwrap(),
         );
         let sm = scaled_matmul(&a, &b, &sa, &sb, None);
         assert_eq!(sm.shape(), &[1, 2, 2]);

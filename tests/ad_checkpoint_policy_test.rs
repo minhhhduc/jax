@@ -18,7 +18,7 @@ use jax::_src::core::{
     AbstractValueRef, CoreIrValue, JaxprParams, PrimitiveRef, ShapedArray, primitive,
 };
 use jax::_src::dtypes::DType;
-use jax::_src::host_array::{HostArray, HostStorage};
+use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use jax::_src::interpreters::partial_eval::{RematCases, RematPolicyResult};
 use jax::_src::tree_util::RustTreeTuple;
 
@@ -92,16 +92,16 @@ fn checkpoint_policy_aliases_and_name3_match_source_surface() {
         dots_with_no_batch_dims_saveable()(&add_call)
     );
 
-    let value: CoreIrValue = Arc::new(HostArray::from_vec_i32(vec![7]));
+    let value: CoreIrValue = Arc::new(NdArrayValue::from_vec_i32(vec![7]));
     let named = checkpoint_name3("alias", &value).unwrap();
     let forwarded = checkpoint_name_fwd(&value, "alias").unwrap();
     assert_eq!(
         (&*named as &dyn Any)
-            .downcast_ref::<HostArray>()
+            .downcast_ref::<NdArrayValue>()
             .unwrap()
             .storage(),
         (&*forwarded as &dyn Any)
-            .downcast_ref::<HostArray>()
+            .downcast_ref::<NdArrayValue>()
             .unwrap()
             .storage()
     );
@@ -248,21 +248,21 @@ fn save_and_offload_policy_and_combination_errors() {
 #[test]
 fn checkpoint_name_is_identity_and_names_follow_policies() {
     let array: CoreIrValue = Arc::new(
-        HostArray::from_vec_f32(vec![1.0, 2.0, 3.0])
+        NdArrayValue::from_vec_f32(vec![1.0, 2.0, 3.0])
             .reshape(&[3])
             .unwrap(),
     );
     let named = checkpoint_name(&array, "my_intermediate").unwrap();
-    let host = named.downcast_ref::<HostArray>().unwrap();
+    let host = named.downcast_ref::<NdArrayValue>().unwrap();
     assert_eq!(host.shape(), &[3]);
     match host.storage() {
-        HostStorage::F32(values) => assert_eq!(values, &vec![1.0, 2.0, 3.0]),
+        NdArrayStorage::F32(values) => assert_eq!(values, &vec![1.0, 2.0, 3.0]),
         other => panic!("expected f32 storage, got {other:?}"),
     }
     let forwarded = checkpoint_name_fwd(&array, "my_intermediate").unwrap();
     assert_eq!(
         (&*forwarded as &dyn std::any::Any)
-            .downcast_ref::<HostArray>()
+            .downcast_ref::<NdArrayValue>()
             .unwrap()
             .shape(),
         &[3]
@@ -376,7 +376,7 @@ fn remat_primitive_exposes_jaxpr_avals_and_runs_the_jaxpr() {
     assert!(effects.is_empty());
 
     // Host execution evaluates the stored jaxpr.
-    let input: CoreIrValue = Arc::new(jax::_src::host_array::HostArray::from_vec_f32(vec![3.0]));
+    let input: CoreIrValue = Arc::new(jax::_src::ndarray_host::NdArrayValue::from_vec_f32(vec![3.0]));
     let outs = eval_primitive_host(
         remat_p(),
         std::slice::from_ref(&input),
@@ -385,10 +385,10 @@ fn remat_primitive_exposes_jaxpr_avals_and_runs_the_jaxpr() {
     .unwrap();
     assert_eq!(outs.len(), 1);
     let host = outs[0]
-        .downcast_ref::<jax::_src::host_array::HostArray>()
+        .downcast_ref::<jax::_src::ndarray_host::NdArrayValue>()
         .unwrap();
     match host.storage() {
-        jax::_src::host_array::HostStorage::F32(values) => assert_eq!(values, &vec![9.0]),
+        jax::_src::ndarray_host::NdArrayStorage::F32(values) => assert_eq!(values, &vec![9.0]),
         other => panic!("expected f32 storage, got {other:?}"),
     }
 }

@@ -12,7 +12,7 @@ use jax::_src::core::{
     ShapedArray, SourceError, Var,
 };
 use jax::_src::dtypes::DType;
-use jax::_src::host_array::{HostArray, HostScalar};
+use jax::_src::ndarray_host::{NdArrayValue, NdArrayScalar};
 use jax::_src::pallas::core::{
     self, BlockDim, BlockMapping, Buffered, BufferCount, GridMapping, GridMappingDim, OpSlice,
     PadTransform, UnpadRefTransform, pad_ref, undo_transforms,
@@ -68,7 +68,7 @@ fn outvar_jaxpr(outvars: Vec<Atom>, invars: Vec<Var>) -> Jaxpr {
 
 fn int32_literal(value: i32) -> Atom {
     Atom::Literal(Literal::new(
-        Arc::new(HostArray::scalar(HostScalar::I64(i64::from(value))).unwrap()) as CoreIrValue,
+        Arc::new(NdArrayValue::scalar(NdArrayScalar::I64(i64::from(value))).unwrap()) as CoreIrValue,
         shaped(&[], DType::Int32),
     ))
 }
@@ -118,7 +118,7 @@ fn pad_transforms_validate_and_reverse() {
     assert!(undo_transforms(&aval, &[]).unwrap().is_empty());
 
     // pad_ref appends the transform to a ref view.
-    let target = Arc::new(HostArray::from_vec_f32(vec![0.0])) as CoreIrValue;
+    let target = Arc::new(NdArrayValue::from_vec_f32(vec![0.0])) as CoreIrValue;
     let reference = TransformedRef::new(RefTarget::Single(target), Vec::new()).unwrap();
     let padded_ref = pad_ref(&reference, &[2]).unwrap();
     assert_eq!(padded_ref.transforms().len(), 1);
@@ -214,7 +214,7 @@ fn block_mappings_check_their_invariants() {
         Effects::new(),
         None,
         false,
-        Some(vec![Arc::new(HostArray::from_vec_f32(vec![1.0])) as CoreIrValue]),
+        Some(vec![Arc::new(NdArrayValue::from_vec_f32(vec![1.0])) as CoreIrValue]),
     )
     .unwrap();
     let error = BlockMapping::new(

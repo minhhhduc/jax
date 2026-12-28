@@ -17,9 +17,9 @@ use jax::{
 use jax::_src::api::make_jaxpr;
 use jax::_src::core::{CoreIrError, CoreIrValue, ShapedArray};
 use jax::_src::dtypes::DType;
-use jax::_src::host_array::{HostArray, HostStorage};
+use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use jax::_src::interpreters::mlir::lower_jaxpr_to_stablehlo;
-use jax::_src::lax::eval::value_as_host_array;
+use jax::_src::lax::eval::value_as_ndarray_host;
 use jax::numpy::{add, multiply};
 use num_bigint::BigInt;
 
@@ -32,14 +32,14 @@ fn shaped(dims: &[usize], dtype: DType) -> ShapedArray {
 }
 
 fn host_f32(dims: &[usize], data: Vec<f32>) -> CoreIrValue {
-    let arr = HostArray::from_storage(dims.to_vec(), HostStorage::F32(data)).unwrap();
+    let arr = NdArrayValue::from_storage(dims.to_vec(), NdArrayStorage::F32(data)).unwrap();
     Arc::new(arr) as CoreIrValue
 }
 
 fn f32_values(val: &CoreIrValue) -> Vec<f32> {
-    let arr = value_as_host_array(val).unwrap();
+    let arr = value_as_ndarray_host(val).unwrap();
     match arr.storage() {
-        HostStorage::F32(v) => v.clone(),
+        NdArrayStorage::F32(v) => v.clone(),
         other => panic!("expected F32 storage, got {other:?}"),
     }
 }

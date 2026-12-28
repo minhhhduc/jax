@@ -377,26 +377,26 @@ pub fn vecdot(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrErr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::_src::host_array::{HostArray, HostStorage};
+    use crate::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
     use num_complex::Complex32;
 
     #[test]
     fn vdot_and_vecdot_conjugate_lhs_and_broadcast_batch() {
         let c = Arc::new(
-            HostArray::from_storage(vec![1], HostStorage::C64(vec![Complex32::new(1.0, 2.0)]))
+            NdArrayValue::from_storage(vec![1], NdArrayStorage::C64(vec![Complex32::new(1.0, 2.0)]))
                 .unwrap(),
         ) as CoreIrValue;
         let out = vdot(&c, &c).unwrap();
-        let h = super::super::lax_numpy::host_array(&out).unwrap();
-        let HostStorage::C64(v) = h.storage() else {
+        let h = super::super::lax_numpy::ndarray_host(&out).unwrap();
+        let NdArrayStorage::C64(v) = h.storage() else {
             panic!("expected c64");
         };
         assert_eq!(v, &[Complex32::new(5.0, 0.0)]);
 
         let a = Arc::new(
-            HostArray::from_storage(
+            NdArrayValue::from_storage(
                 vec![2, 2],
-                HostStorage::C64(vec![
+                NdArrayStorage::C64(vec![
                     Complex32::new(1.0, 1.0),
                     Complex32::new(0.0, 2.0),
                     Complex32::new(1.0, 2.0),
@@ -406,16 +406,16 @@ mod tests {
             .unwrap(),
         ) as CoreIrValue;
         let b = Arc::new(
-            HostArray::from_storage(
+            NdArrayValue::from_storage(
                 vec![2],
-                HostStorage::C64(vec![Complex32::new(1.0, 1.0), Complex32::new(0.0, 2.0)]),
+                NdArrayStorage::C64(vec![Complex32::new(1.0, 1.0), Complex32::new(0.0, 2.0)]),
             )
             .unwrap(),
         ) as CoreIrValue;
         let vo = vecdot(&a, &b).unwrap();
-        let vh = super::super::lax_numpy::host_array(&vo).unwrap();
+        let vh = super::super::lax_numpy::ndarray_host(&vo).unwrap();
         assert_eq!(vh.shape(), &[2]);
-        let HostStorage::C64(vv) = vh.storage() else {
+        let NdArrayStorage::C64(vv) = vh.storage() else {
             panic!("expected c64");
         };
         assert_eq!(vv, &[Complex32::new(6.0, 0.0), Complex32::new(3.0, 5.0)]);

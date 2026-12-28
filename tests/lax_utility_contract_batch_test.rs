@@ -4,21 +4,21 @@ use std::sync::Arc;
 use num_bigint::BigInt;
 
 use jax::_src::core::{AbstractValueRef, CoreIrValue, ShapedArray, abstract_token};
-use jax::_src::host_array::{HostArray, HostStorage};
+use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use jax::_src::lax::{other, scaled_dot, utils};
 use jax::_src::partition_spec::{PartitionInput, PartitionSpec};
 
 fn f32_scalar(value: f32) -> CoreIrValue {
-    Arc::new(HostArray::from_vec_f32(vec![value])) as CoreIrValue
+    Arc::new(NdArrayValue::from_vec_f32(vec![value])) as CoreIrValue
 }
 
 #[test]
 fn lax_utility_contract_batch_preserves_stable_math_and_validation() {
     let result = other::logaddexp(&f32_scalar(1.0), &f32_scalar(2.0)).unwrap();
     let result = result
-        .downcast_ref::<HostArray>()
+        .downcast_ref::<NdArrayValue>()
         .expect("logaddexp should keep the host-array boundary");
-    let HostStorage::F32(values) = result.storage() else {
+    let NdArrayStorage::F32(values) = result.storage() else {
         panic!("logaddexp should return f32 storage")
     };
     assert!((values[0] - 2.3132617).abs() < 1e-5);

@@ -5,11 +5,11 @@ use std::sync::Arc;
 
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
-use crate::_src::host_array::{HostArray, Num, nums_to_storage, storage_to_nums};
+use crate::_src::ndarray_host::{NdArrayValue, Num, nums_to_storage, storage_to_nums};
 
-fn host(array: &CoreIrValue) -> Result<&HostArray, CoreIrError> {
+fn host(array: &CoreIrValue) -> Result<&NdArrayValue, CoreIrError> {
     (&**array as &dyn std::any::Any)
-        .downcast_ref::<HostArray>()
+        .downcast_ref::<NdArrayValue>()
         .ok_or_else(|| value_error("expected a host array"))
 }
 
@@ -119,7 +119,7 @@ fn shift_all_axes(a: &CoreIrValue, inverse: bool) -> Result<CoreIrValue, CoreIrE
     if shape.is_empty() || total == 0 {
         return Ok(Arc::new(h.clone()) as CoreIrValue);
     }
-    let strides = crate::_src::host_array::row_major_strides(shape);
+    let strides = crate::_src::ndarray_host::row_major_strides(shape);
     let shifts: Vec<usize> = shape
         .iter()
         .map(|&dim| if inverse { (dim + 1) / 2 } else { dim / 2 })
@@ -137,7 +137,7 @@ fn shift_all_axes(a: &CoreIrValue, inverse: bool) -> Result<CoreIrValue, CoreIrE
         out[dst] = val;
     }
     Ok(Arc::new(
-        HostArray::from_storage(shape.to_vec(), nums_to_storage(&out, h.dtype()))
+        NdArrayValue::from_storage(shape.to_vec(), nums_to_storage(&out, h.dtype()))
             .expect("shift result shape matches buffer"),
     ) as CoreIrValue)
 }

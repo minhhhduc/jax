@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use crate::_src::core::{value_error, CoreIrError, SourceError, SourceErrorClass};
-use crate::_src::host_array::HostArray;
+use crate::_src::ndarray_host::NdArrayValue;
 
 
 fn zero_division_error(message: impl Into<String>) -> CoreIrError {
@@ -314,10 +314,10 @@ pub fn select_n_lowering_helper(
             return Ok(cases[0].clone());
         }
         let mid = cases.len() / 2;
-        let dtype = crate::_src::lax::eval::value_as_host_array(which)
+        let dtype = crate::_src::lax::eval::value_as_ndarray_host(which)
             .map_err(|error| error)?
             .dtype();
-        let bound = HostArray::from_vec_i32(vec![(offset + mid) as i32])
+        let bound = NdArrayValue::from_vec_i32(vec![(offset + mid) as i32])
             .cast(dtype)
             .map_err(|error| {
                 CoreIrError::Source(SourceError::new(
@@ -350,14 +350,14 @@ fn literal_is_one(atom: &crate::_src::core::Atom) -> bool {
         return false;
     };
     let value = literal.val();
-    crate::_src::lax::eval::value_as_host_array(&value)
+    crate::_src::lax::eval::value_as_ndarray_host(&value)
         .ok()
         .and_then(|array| array.scalar_value().ok())
         .is_some_and(|scalar| match scalar {
-            crate::_src::host_array::HostScalar::I64(value) => value == 1,
-            crate::_src::host_array::HostScalar::U64(value) => value == 1,
-            crate::_src::host_array::HostScalar::F32(value) => value == 1.0,
-            crate::_src::host_array::HostScalar::F64(value) => value == 1.0,
+            crate::_src::ndarray_host::NdArrayScalar::I64(value) => value == 1,
+            crate::_src::ndarray_host::NdArrayScalar::U64(value) => value == 1,
+            crate::_src::ndarray_host::NdArrayScalar::F32(value) => value == 1.0,
+            crate::_src::ndarray_host::NdArrayScalar::F64(value) => value == 1.0,
             _ => false,
         })
 }
@@ -629,7 +629,7 @@ pub fn sign_lowering_helper(
     use crate::_src::dtypes::{DTypeKind, isdtype};
     use crate::_src::lax::lax;
 
-    let dtype = crate::_src::lax::eval::value_as_host_array(x)
+    let dtype = crate::_src::lax::eval::value_as_ndarray_host(x)
         .map_err(|error| error)?
         .dtype();
     if isdtype(dtype, DTypeKind::UnsignedInteger) {
@@ -665,10 +665,10 @@ pub fn sign_lowering_helper(
 fn zero_like(
     x: &crate::_src::core::CoreIrValue,
 ) -> Result<crate::_src::core::CoreIrValue, CoreIrError> {
-    let dtype = crate::_src::lax::eval::value_as_host_array(x)
+    let dtype = crate::_src::lax::eval::value_as_ndarray_host(x)
         .map_err(|error| error)?
         .dtype();
-    let zeros = HostArray::zeros(Vec::new(), dtype).map_err(|error| {
+    let zeros = NdArrayValue::zeros(Vec::new(), dtype).map_err(|error| {
         CoreIrError::Source(SourceError::new(
             SourceErrorClass::ValueError,
             error.to_string(),

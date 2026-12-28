@@ -79,7 +79,7 @@ fn earray_frontend_contract_exposes_aval_and_storage_metadata() {
 #[test]
 fn basearray_contract_exposes_common_array_metadata() {
     let array = Array::from_host(
-        jax::_src::host_array::HostArray::from_vec_f32(vec![1.0, 2.0, 3.0, 4.0])
+        jax::_src::ndarray_host::NdArrayValue::from_vec_f32(vec![1.0, 2.0, 3.0, 4.0])
             .reshape(&[2, 2])
             .unwrap(),
     );

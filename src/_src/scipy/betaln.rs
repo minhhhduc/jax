@@ -8,10 +8,10 @@ use std::sync::Arc;
 
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
-use crate::_src::host_array::HostArrayError;
-use crate::_src::lax::eval::value_as_host_array;
+use crate::_src::ndarray_host::NdArrayValueError;
+use crate::_src::lax::eval::value_as_ndarray_host;
 
-fn host_error(error: HostArrayError) -> CoreIrError {
+fn host_error(error: NdArrayValueError) -> CoreIrError {
     CoreIrError::Source(SourceError::new(
         SourceErrorClass::ValueError,
         error.to_string(),
@@ -37,8 +37,8 @@ pub(crate) fn scalar_betaln(a: f64, b: f64) -> f64 {
 
 /// Source `_betaln` for real host arrays.
 pub fn betaln(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let lhs = value_as_host_array(a)?;
-    let rhs = value_as_host_array(b)?;
+    let lhs = value_as_ndarray_host(a)?;
+    let rhs = value_as_ndarray_host(b)?;
     if matches!(lhs.dtype(), DType::Complex32 | DType::Complex64 | DType::Complex128)
         || matches!(rhs.dtype(), DType::Complex32 | DType::Complex64 | DType::Complex128)
     {

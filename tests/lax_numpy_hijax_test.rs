@@ -4,15 +4,15 @@ use std::sync::Arc;
 
 use jax::_src::core::CoreIrValue;
 use jax::_src::dtypes::DType;
-use jax::_src::host_array::{HostArray, HostStorage};
+use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use jax::_src::numpy::array_methods::{register_jax_array_methods, ARRAY_METHOD_REGISTRATION};
 use jax::_src::numpy::hijax::{
     EinsumContract, EinsumOptimize, NonzeroContract, SearchSortedContract,
 };
 use jax::_src::hijax::HiPrimitiveSpec;
 
-fn host(shape: &[usize], storage: HostStorage) -> CoreIrValue {
-    Arc::new(HostArray::from_storage(shape.to_vec(), storage).unwrap()) as CoreIrValue
+fn host(shape: &[usize], storage: NdArrayStorage) -> CoreIrValue {
+    Arc::new(NdArrayValue::from_storage(shape.to_vec(), storage).unwrap()) as CoreIrValue
 }
 
 #[test]
@@ -32,8 +32,8 @@ fn array_method_registration_matches_source_groups() {
 
 #[test]
 fn hijax_numpy_contracts_validate_and_normalize_parameters() {
-    let sorted = host(&[3], HostStorage::F32(vec![1.0, 3.0, 5.0]));
-    let query = host(&[2], HostStorage::F32(vec![2.0, 4.0]));
+    let sorted = host(&[3], NdArrayStorage::F32(vec![1.0, 3.0, 5.0]));
+    let query = host(&[2], NdArrayStorage::F32(vec![2.0, 4.0]));
     let search = SearchSortedContract::new(
         &sorted,
         &query,
@@ -56,8 +56,8 @@ fn hijax_numpy_contracts_validate_and_normalize_parameters() {
     )
     .is_err());
 
-    let values = host(&[2, 3], HostStorage::F32(vec![0.0, 1.0, 0.0, 2.0, 0.0, 0.0]));
-    let fill = host(&[], HostStorage::I32(vec![-1]));
+    let values = host(&[2, 3], NdArrayStorage::F32(vec![0.0, 1.0, 0.0, 2.0, 0.0, 0.0]));
+    let fill = host(&[], NdArrayStorage::I32(vec![-1]));
     let nonzero = NonzeroContract::new(
         &values,
         4,

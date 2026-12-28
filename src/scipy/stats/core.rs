@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::_src::host_array::HostArray;
+use crate::_src::ndarray_host::NdArrayValue;
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
 
@@ -179,7 +179,7 @@ fn rankdata_lanes(
     let differs = jnp::binary(lax::ne_p(), &head, &tail)?;
     let truth = jnp::broadcast_to(
         &(std::sync::Arc::new(
-            HostArray::from_vec_bool(vec![true])
+            NdArrayValue::from_vec_bool(vec![true])
                 .reshape(&[1, 1])
                 .map_err(|error| shape_error(error.to_string()))?,
         ) as CoreIrValue),
@@ -263,14 +263,14 @@ fn rankdata_lanes(
 
 /// Rank-0 constant of `dtype` used by the ranking formulas.
 fn lane_scalar(value: f64, dtype: crate::_src::dtypes::DType) -> Result<CoreIrValue, CoreIrError> {
-    use crate::_src::host_array::HostStorage;
+    use crate::_src::ndarray_host::NdArrayStorage;
     let storage = match dtype {
-        crate::_src::dtypes::DType::Float64 => HostStorage::F64(vec![value]),
-        crate::_src::dtypes::DType::Int64 => HostStorage::I64(vec![value as i64]),
-        crate::_src::dtypes::DType::Int32 => HostStorage::I32(vec![value as i32]),
-        _ => HostStorage::F32(vec![value as f32]),
+        crate::_src::dtypes::DType::Float64 => NdArrayStorage::F64(vec![value]),
+        crate::_src::dtypes::DType::Int64 => NdArrayStorage::I64(vec![value as i64]),
+        crate::_src::dtypes::DType::Int32 => NdArrayStorage::I32(vec![value as i32]),
+        _ => NdArrayStorage::F32(vec![value as f32]),
     };
-    let array = HostArray::from_storage(Vec::new(), storage)
+    let array = NdArrayValue::from_storage(Vec::new(), storage)
         .map_err(|error| shape_error(error.to_string()))?;
     Ok(std::sync::Arc::new(array) as CoreIrValue)
 }
@@ -451,7 +451,7 @@ fn mode_lanes(
     let differs = crate::_src::numpy::ufuncs::logical_not(&same)?;
     let truth = jnp::broadcast_to(
         &(std::sync::Arc::new(
-            HostArray::from_vec_bool(vec![true])
+            NdArrayValue::from_vec_bool(vec![true])
                 .reshape(&[1, 1])
                 .map_err(|error| shape_error(error.to_string()))?,
         ) as CoreIrValue),
@@ -558,9 +558,9 @@ fn sem_core(
 fn stat_constant(dtype: DType, value: f64) -> Result<CoreIrValue, CoreIrError> {
     // Rank-0 so the division keeps Python's scalar result for `axis=None`.
     let scalar = if matches!(dtype, DType::Float64) {
-        HostArray::from_vec_f64(vec![value])
+        NdArrayValue::from_vec_f64(vec![value])
     } else {
-        HostArray::from_vec_f32(vec![value as f32])
+        NdArrayValue::from_vec_f32(vec![value as f32])
     }
     .reshape(&[])
     .map_err(|error| shape_error(error.to_string()))?;

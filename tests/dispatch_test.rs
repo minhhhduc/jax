@@ -10,14 +10,14 @@ use jax::_src::dispatch::{
 };
 use jax::_src::dtypes::DType;
 use jax::_src::effects::Effects;
-use jax::_src::host_array::{HostArray, HostStorage};
+use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use jax::_src::source_info_util::new_source_info;
 use jax::_src::xla_bridge::{PJRT_PLUGIN_PATH_ENV, PjrtBackend, default_backend_plugin_path};
 use num_bigint::BigInt;
 
 #[test]
 fn host_bytes_round_trip_f32_and_i32_and_bool() {
-    let f = HostArray::from_vec_f32(vec![1.5, -2.25, 3.0, 0.0])
+    let f = NdArrayValue::from_vec_f32(vec![1.5, -2.25, 3.0, 0.0])
         .reshape(&[2, 2])
         .unwrap();
     let f_bytes = host_to_bytes(&f);
@@ -26,11 +26,11 @@ fn host_bytes_round_trip_f32_and_i32_and_bool() {
     assert_eq!(f_back.storage(), f.storage());
     assert_eq!(f_back.shape(), &[2, 2]);
 
-    let i = HostArray::from_storage(vec![3], HostStorage::I32(vec![-10, 0, 42])).unwrap();
+    let i = NdArrayValue::from_storage(vec![3], NdArrayStorage::I32(vec![-10, 0, 42])).unwrap();
     let i_back = bytes_to_host(&host_to_bytes(&i), vec![3], DType::Int32).unwrap();
     assert_eq!(i_back.storage(), i.storage());
 
-    let b = HostArray::from_storage(vec![2], HostStorage::Bool(vec![true, false])).unwrap();
+    let b = NdArrayValue::from_storage(vec![2], NdArrayStorage::Bool(vec![true, false])).unwrap();
     let b_back = bytes_to_host(&host_to_bytes(&b), vec![2], DType::Bool).unwrap();
     assert_eq!(b_back.storage(), b.storage());
 
@@ -88,8 +88,8 @@ fn optional_live_plugin_executes_add_end_to_end() {
     .unwrap();
 
     let loaded = compile_jaxpr(&backend.client, "add_e2e", &jaxpr, &[]).expect("compile");
-    let a_host = HostArray::from_vec_f32(vec![1.0, 2.0, 3.0, 4.0]);
-    let b_host = HostArray::from_vec_f32(vec![10.0, 20.0, 30.0, 40.0]);
+    let a_host = NdArrayValue::from_vec_f32(vec![1.0, 2.0, 3.0, 4.0]);
+    let b_host = NdArrayValue::from_vec_f32(vec![10.0, 20.0, 30.0, 40.0]);
     let a_dev = host_to_device(&backend.client, device, &a_host).expect("upload a");
     let b_dev = host_to_device(&backend.client, device, &b_host).expect("upload b");
     let outputs = execute_compiled(&loaded, &[&a_dev, &b_dev], Some(device)).expect("execute");
@@ -97,7 +97,7 @@ fn optional_live_plugin_executes_add_end_to_end() {
     let out_host = device_to_host(&outputs[0]).expect("download output");
     assert_eq!(
         out_host.storage(),
-        &HostStorage::F32(vec![11.0, 22.0, 33.0, 44.0])
+        &NdArrayStorage::F32(vec![11.0, 22.0, 33.0, 44.0])
     );
 }
 

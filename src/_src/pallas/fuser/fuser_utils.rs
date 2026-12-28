@@ -75,7 +75,7 @@ pub fn jaxpr_total_eqns(jaxpr: &Jaxpr) -> Result<usize, SourceError> {
 use std::sync::Arc;
 
 use crate::_src::core::{AbstractValueRef, Atom, CoreIrValue, JaxprParams, Var};
-use crate::_src::host_array::HostArray;
+use crate::_src::ndarray_host::NdArrayValue;
 use crate::_src::pallas::core::{BlockSpec, IndexMapFunc};
 use crate::_src::tree_util::{RustTreeList, RustTreeTuple};
 
@@ -196,8 +196,8 @@ fn same_value(left: &CoreIrValue, right: &CoreIrValue, depth: usize) -> bool {
     let left_any = &**left as &dyn std::any::Any;
     let right_any = &**right as &dyn std::any::Any;
     if let (Some(a), Some(b)) = (
-        left_any.downcast_ref::<HostArray>(),
-        right_any.downcast_ref::<HostArray>(),
+        left_any.downcast_ref::<NdArrayValue>(),
+        right_any.downcast_ref::<NdArrayValue>(),
     ) {
         return a == b;
     }

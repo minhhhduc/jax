@@ -6,16 +6,16 @@ use nalgebra::{DMatrix, linalg::Schur};
 use num_complex::Complex64;
 
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue};
-use crate::_src::host_array::{HostArray, HostStorage, Num, storage_to_nums};
+use crate::_src::ndarray_host::{NdArrayValue, NdArrayStorage, Num, storage_to_nums};
 
 
-fn host(array: &CoreIrValue) -> Result<&HostArray, CoreIrError> {
+fn host(array: &CoreIrValue) -> Result<&NdArrayValue, CoreIrError> {
     (&**array as &dyn std::any::Any)
-        .downcast_ref::<HostArray>()
+        .downcast_ref::<NdArrayValue>()
         .ok_or_else(|| value_error("expected a square array_like input"))
 }
 
-fn complex_data(array: &HostArray) -> Vec<Complex64> {
+fn complex_data(array: &NdArrayValue) -> Vec<Complex64> {
     storage_to_nums(array.storage())
         .into_iter()
         .map(|value| match value {
@@ -81,7 +81,7 @@ where
     }
     let n = shape[0];
     if n == 0 {
-        let empty = HostArray::from_storage(vec![0, 0], HostStorage::C128(Vec::new()))
+        let empty = NdArrayValue::from_storage(vec![0, 0], NdArrayStorage::C128(Vec::new()))
             .map_err(|error| value_error(error.to_string()))?;
         return Ok(FunmResult {
             value: Arc::new(empty) as CoreIrValue,
@@ -111,7 +111,7 @@ where
     let has_infinite = values
         .iter()
         .any(|value| value.re.is_infinite() || value.im.is_infinite());
-    let output = HostArray::from_storage(vec![n, n], HostStorage::C128(values))
+    let output = NdArrayValue::from_storage(vec![n, n], NdArrayStorage::C128(values))
         .map_err(|error| value_error(error.to_string()))?;
     if disp {
         return Ok(FunmResult {

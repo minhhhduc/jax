@@ -1,8 +1,8 @@
-//! Port of `jax/_src/flatten_util.py` (`ravel_list` / `unravel_list` over `HostArray`).
+//! Port of `jax/_src/flatten_util.py` (`ravel_list` / `unravel_list` over `NdArrayValue`).
 
 use crate::_src::core::{value_error, CoreIrError, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
-use crate::_src::host_array::{HostArray, nums_to_storage, numpy_result_type, storage_to_nums};
+use crate::_src::ndarray_host::{NdArrayValue, nums_to_storage, numpy_result_type, storage_to_nums};
 
 
 fn type_error(message: impl Into<String>) -> CoreIrError {
@@ -10,7 +10,7 @@ fn type_error(message: impl Into<String>) -> CoreIrError {
 }
 
 /// Captured structure enabling [`UnravelList::unravel`] to reconstruct a list
-/// of [`HostArray`] leaves from a flat 1-D vector.
+/// of [`NdArrayValue`] leaves from a flat 1-D vector.
 #[derive(Clone, Debug)]
 pub struct UnravelList {
     sizes: Vec<usize>,
@@ -20,8 +20,8 @@ pub struct UnravelList {
 }
 
 impl UnravelList {
-    /// Reconstruct the original leaf list from a flat 1-D [`HostArray`].
-    pub fn unravel(&self, flat: &HostArray) -> Result<Vec<HostArray>, CoreIrError> {
+    /// Reconstruct the original leaf list from a flat 1-D [`NdArrayValue`].
+    pub fn unravel(&self, flat: &NdArrayValue) -> Result<Vec<NdArrayValue>, CoreIrError> {
         if self.sizes.is_empty() {
             return Ok(Vec::new());
         }
@@ -53,7 +53,7 @@ impl UnravelList {
             };
             let storage = nums_to_storage(chunk, dtype);
             out.push(
-                HostArray::from_storage(shape.clone(), storage)
+                NdArrayValue::from_storage(shape.clone(), storage)
                     .map_err(|e| value_error(e.to_string()))?,
             );
         }
@@ -61,14 +61,14 @@ impl UnravelList {
     }
 }
 
-/// Flatten a slice of [`HostArray`] leaves into a single 1-D [`HostArray`]
+/// Flatten a slice of [`NdArrayValue`] leaves into a single 1-D [`NdArrayValue`]
 /// (promoting dtypes if needed) and return the matching [`UnravelList`] handle.
 ///
 /// Mirrors `jax._src.flatten_util._ravel_list`, returning an empty `float32`
 /// vector when `leaves` is empty.
-pub fn ravel_list(leaves: &[HostArray]) -> Result<(HostArray, UnravelList), CoreIrError> {
+pub fn ravel_list(leaves: &[NdArrayValue]) -> Result<(NdArrayValue, UnravelList), CoreIrError> {
     if leaves.is_empty() {
-        let empty = HostArray::from_storage(vec![0], nums_to_storage(&[], DType::Float32))
+        let empty = NdArrayValue::from_storage(vec![0], nums_to_storage(&[], DType::Float32))
             .map_err(|e| value_error(e.to_string()))?;
         return Ok((
             empty,
@@ -81,7 +81,7 @@ pub fn ravel_list(leaves: &[HostArray]) -> Result<(HostArray, UnravelList), Core
         ));
     }
 
-    let from_dtypes: Vec<DType> = leaves.iter().map(HostArray::dtype).collect();
+    let from_dtypes: Vec<DType> = leaves.iter().map(NdArrayValue::dtype).collect();
     let to_dtype = numpy_result_type(&from_dtypes).map_err(|e| value_error(e.to_string()))?;
     let all_same = from_dtypes.iter().all(|&dt| dt == to_dtype);
 
@@ -96,7 +96,7 @@ pub fn ravel_list(leaves: &[HostArray]) -> Result<(HostArray, UnravelList), Core
         flat_nums.extend(storage_to_nums(leaf.storage()));
     }
 
-    let flat = HostArray::from_storage(vec![flat_nums.len()], nums_to_storage(&flat_nums, to_dtype))
+    let flat = NdArrayValue::from_storage(vec![flat_nums.len()], nums_to_storage(&flat_nums, to_dtype))
         .map_err(|e| value_error(e.to_string()))?;
     let unravel = if all_same {
         UnravelList {

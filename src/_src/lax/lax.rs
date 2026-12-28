@@ -3766,7 +3766,7 @@ pub fn cond(
         )));
     }
     let index_value: super::super::core::CoreIrValue =
-        Arc::new(crate::_src::host_array::HostArray::from_vec_i32(vec![
+        Arc::new(crate::_src::ndarray_host::NdArrayValue::from_vec_i32(vec![
             index as i32,
         ])) as super::super::core::CoreIrValue;
     cond_on(&index_value, operands, branches)

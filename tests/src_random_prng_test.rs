@@ -1,7 +1,7 @@
 use std::any::Any;
 
 use jax::_src::core::CoreIrValue;
-use jax::_src::host_array::HostArray;
+use jax::_src::ndarray_host::NdArrayValue;
 use jax::_src::random::core::{bernoulli_f64, uniform, uniform_f64};
 use jax::_src::random::prng::{PrngKey, key_shape, validate_key_shape};
 use jax::_src::random::stateful_rng::StatefulRng;
@@ -45,8 +45,8 @@ fn prng_key_shape_contract_matches_source_validation() {
 
 fn shape(value: &CoreIrValue) -> Vec<usize> {
     (&**value as &dyn Any)
-        .downcast_ref::<HostArray>()
-        .expect("expected HostArray")
+        .downcast_ref::<NdArrayValue>()
+        .expect("expected NdArrayValue")
         .shape()
         .to_vec()
 }

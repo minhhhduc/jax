@@ -3,8 +3,8 @@
 use jax::_src::dtypes::DType;
 use jax::_src::{
     core::{CoreIrError, CoreIrValue, SourceErrorClass},
-    host_array::{HostArray, HostStorage as S},
-    lax::eval::value_as_host_array,
+    ndarray_host::{NdArrayValue, NdArrayStorage as S},
+    lax::eval::value_as_ndarray_host,
     numpy::{lax_numpy as np, reductions as r},
 };
 use num_complex::Complex32;
@@ -18,13 +18,13 @@ fn ints(xs: &[i32]) -> CoreIrValue {
 }
 #[track_caller]
 fn check(y: Output, shape: &[usize], expected: S) {
-    let a = value_as_host_array(&y.unwrap()).unwrap();
+    let a = value_as_ndarray_host(&y.unwrap()).unwrap();
     assert_eq!(a.shape(), shape);
     assert_eq!(a.storage(), &expected);
 }
 #[track_caller]
 fn nan(y: Output) {
-    let a = value_as_host_array(&y.unwrap()).unwrap();
+    let a = value_as_ndarray_host(&y.unwrap()).unwrap();
     assert!(a.shape().is_empty());
     let S::F32(v) = a.storage() else {
         panic!("expected float32, got {:?}", a.dtype())
@@ -110,7 +110,7 @@ fn all_nan_identities() {
 }
 #[test]
 fn complex_nanvar_uses_magnitude_squared() {
-    let x: CoreIrValue = Arc::new(HostArray::from_vec_c64(vec![
+    let x: CoreIrValue = Arc::new(NdArrayValue::from_vec_c64(vec![
         Complex32::new(1., 1.),
         Complex32::new(-1., -1.),
         Complex32::new(f32::NAN, 1.),
@@ -131,17 +131,17 @@ fn nanstd_zero_degrees_of_freedom() {
 }
 #[test]
 fn cumsum_default_keeps_int8() {
-    let x: CoreIrValue = Arc::new(HostArray::from_vec_i8(vec![127, 1]));
+    let x: CoreIrValue = Arc::new(NdArrayValue::from_vec_i8(vec![127, 1]));
     check(r::cumsum(&x, None, None), &[2], S::I8(vec![127, -128]));
 }
 #[test]
 fn cumprod_default_keeps_uint8() {
-    let x: CoreIrValue = Arc::new(HostArray::from_vec_u8(vec![128, 2]));
+    let x: CoreIrValue = Arc::new(NdArrayValue::from_vec_u8(vec![128, 2]));
     check(r::cumprod(&x, None, None), &[2], S::U8(vec![128, 0]));
 }
 #[test]
 fn cumsum_explicit_dtype_casts_before_accumulation() {
-    let x: CoreIrValue = Arc::new(HostArray::from_vec_i8(vec![127, 1]));
+    let x: CoreIrValue = Arc::new(NdArrayValue::from_vec_i8(vec![127, 1]));
     check(
         r::cumsum(&x, None, Some(DType::Int32)),
         &[2],
@@ -150,7 +150,7 @@ fn cumsum_explicit_dtype_casts_before_accumulation() {
 }
 #[test]
 fn cumprod_explicit_dtype_casts_before_accumulation() {
-    let x: CoreIrValue = Arc::new(HostArray::from_vec_u8(vec![128, 2]));
+    let x: CoreIrValue = Arc::new(NdArrayValue::from_vec_u8(vec![128, 2]));
     check(
         r::cumprod(&x, None, Some(DType::Uint32)),
         &[2],

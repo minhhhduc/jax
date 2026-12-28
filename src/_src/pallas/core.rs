@@ -1374,14 +1374,14 @@ impl BlockMapping {
                 return false;
             };
             let value = literal.val();
-            let zero = crate::_src::lax::eval::value_as_host_array(&value)
+            let zero = crate::_src::lax::eval::value_as_ndarray_host(&value)
                 .ok()
                 .and_then(|array| array.scalar_value().ok())
                 .is_some_and(|scalar| match scalar {
-                    crate::_src::host_array::HostScalar::I64(value) => value == 0,
-                    crate::_src::host_array::HostScalar::U64(value) => value == 0,
-                    crate::_src::host_array::HostScalar::F32(value) => value == 0.0,
-                    crate::_src::host_array::HostScalar::F64(value) => value == 0.0,
+                    crate::_src::ndarray_host::NdArrayScalar::I64(value) => value == 0,
+                    crate::_src::ndarray_host::NdArrayScalar::U64(value) => value == 0,
+                    crate::_src::ndarray_host::NdArrayScalar::F32(value) => value == 0.0,
+                    crate::_src::ndarray_host::NdArrayScalar::F64(value) => value == 0.0,
                     _ => false,
                 });
             if !zero {

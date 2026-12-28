@@ -213,7 +213,7 @@ pub fn pad_to_block_dimension(
     value: &CoreIrValue,
     block_shape: &[usize],
 ) -> Result<CoreIrValue, CoreIrError> {
-    let shape = crate::_src::lax::eval::value_as_host_array(value)
+    let shape = crate::_src::lax::eval::value_as_ndarray_host(value)
         .map_err(|error| error)?
         .shape()
         .to_vec();
@@ -245,7 +245,7 @@ pub fn pad_to_block_dimension(
         .zip(shape.iter())
         .map(|(&padded, &dim)| (0, (padded - dim) as isize, 0))
         .collect();
-    let dtype = crate::_src::lax::eval::value_as_host_array(value)
+    let dtype = crate::_src::lax::eval::value_as_ndarray_host(value)
         .map_err(|error| error)?
         .dtype();
     let pad_value = super::primitives::uninitialized_value(&[], dtype)?;

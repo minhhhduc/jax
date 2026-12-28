@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use jax::_src::core::{AbstractValueRef, CoreIrValue, ShapedArray, SourceError};
 use jax::_src::dtypes::DType;
-use jax::_src::host_array::{HostArray, HostStorage};
+use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use jax::_src::pallas::einshape::{Transform, einshape, get_einshape_transforms};
 
 fn source_error(error: jax::_src::core::CoreIrError) -> SourceError {
@@ -20,22 +20,22 @@ fn f32_arr(shape: &[usize]) -> CoreIrValue {
     let size: usize = shape.iter().product();
     let data: Vec<f32> = (0..size).map(|index| index as f32).collect();
     let dims: Vec<isize> = shape.iter().map(|&dim| dim as isize).collect();
-    Arc::new(HostArray::from_vec_f32(data).reshape(&dims).unwrap()) as CoreIrValue
+    Arc::new(NdArrayValue::from_vec_f32(data).reshape(&dims).unwrap()) as CoreIrValue
 }
 
 fn f32_data(value: &CoreIrValue) -> Vec<f32> {
     let host = (&**value as &dyn Any)
-        .downcast_ref::<HostArray>()
+        .downcast_ref::<NdArrayValue>()
         .expect("host array");
     match host.storage() {
-        HostStorage::F32(values) => values.clone(),
+        NdArrayStorage::F32(values) => values.clone(),
         other => panic!("expected f32 storage, got {other:?}"),
     }
 }
 
 fn shape_of(value: &CoreIrValue) -> Vec<usize> {
     (&**value as &dyn Any)
-        .downcast_ref::<HostArray>()
+        .downcast_ref::<NdArrayValue>()
         .expect("host array")
         .shape()
         .to_vec()

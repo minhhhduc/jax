@@ -9,7 +9,7 @@ use jax::_src::blocked_sampler::{
 use jax::_src::core::{CoreIrValue, SourceError};
 use jax::_src::random::prng::PrngKey;
 use jax::_src::random::threefry2x32::threefry_2x32;
-use jax::_src::host_array::{HostArray, HostStorage};
+use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 
 fn source_error(error: jax::_src::core::CoreIrError) -> SourceError {
     match error {
@@ -20,17 +20,17 @@ fn source_error(error: jax::_src::core::CoreIrError) -> SourceError {
 
 fn f32_values(value: &CoreIrValue) -> Vec<f32> {
     let host = (&**value as &dyn Any)
-        .downcast_ref::<HostArray>()
+        .downcast_ref::<NdArrayValue>()
         .expect("host array");
     match host.storage() {
-        HostStorage::F32(values) => values.clone(),
+        NdArrayStorage::F32(values) => values.clone(),
         other => panic!("expected f32 storage, got {other:?}"),
     }
 }
 
 fn shape_of(value: &CoreIrValue) -> Vec<usize> {
     (&**value as &dyn Any)
-        .downcast_ref::<HostArray>()
+        .downcast_ref::<NdArrayValue>()
         .expect("host array")
         .shape()
         .to_vec()
@@ -96,7 +96,7 @@ fn sample_block_concatenates_tiles_per_axis() {
         let size: usize = tile.iter().product();
         let data = vec![key.0[1] as f32; size];
         let dims: Vec<isize> = tile.iter().map(|&dim| dim as isize).collect();
-        let array = HostArray::from_vec_f32(data).reshape(&dims).unwrap();
+        let array = NdArrayValue::from_vec_f32(data).reshape(&dims).unwrap();
         Ok(Arc::new(array) as CoreIrValue)
     };
     let block = sample_block(sampler, &grid, &[2, 2], &[1, 1]).unwrap();

@@ -4,20 +4,20 @@ use std::any::Any;
 use std::sync::Arc;
 
 use jax::_src::core::{CoreIrValue, SourceErrorClass};
-use jax::_src::host_array::{HostArray, HostStorage};
+use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use jax::_src::numpy::ufuncs::{hypot, isinf, isnan, logaddexp, positive};
 use num_complex::Complex32;
 
 fn f64_arr(data: Vec<f64>) -> CoreIrValue {
     let dims = vec![data.len() as isize];
-    Arc::new(HostArray::from_vec_f64(data).reshape(&dims).unwrap()) as CoreIrValue
+    Arc::new(NdArrayValue::from_vec_f64(data).reshape(&dims).unwrap()) as CoreIrValue
 }
 
 fn data_f64(value: &CoreIrValue) -> Vec<f64> {
-    let host = (&**value as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    let host = (&**value as &dyn Any).downcast_ref::<NdArrayValue>().unwrap();
     match host.storage() {
-        HostStorage::F64(v) => v.clone(),
-        HostStorage::F32(v) => v.iter().map(|&x| x as f64).collect(),
+        NdArrayStorage::F64(v) => v.clone(),
+        NdArrayStorage::F32(v) => v.iter().map(|&x| x as f64).collect(),
         other => panic!("expected float, got {other:?}"),
     }
 }
@@ -41,7 +41,7 @@ fn hypot_contract_is_stable_and_rejects_complex_inputs() {
     let result = data_f64(&hypot(&left, &right).unwrap());
     assert!((result[0] - 5.0e200).abs() / 5.0e200 < 1e-15);
 
-    let complex = Arc::new(HostArray::from_vec_c64(vec![Complex32::new(3.0, 4.0)]))
+    let complex = Arc::new(NdArrayValue::from_vec_c64(vec![Complex32::new(3.0, 4.0)]))
         as CoreIrValue;
     let error = hypot(&complex, &left).unwrap_err();
     assert_eq!(error.source_class(), Some(SourceErrorClass::ValueError));
