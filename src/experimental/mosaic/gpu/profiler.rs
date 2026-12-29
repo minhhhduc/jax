@@ -1,4 +1,5 @@
 //! Port of `jax/experimental/mosaic/gpu/profiler.py`.
+use crate::_src::core::{runtime_error};
 pub use crate::_src::profiler::ProfileOptions;
 
 use std::collections::BTreeMap;
@@ -11,9 +12,6 @@ fn overflow_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::OverflowError, message))
 }
 
-fn runtime_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::RuntimeError, message))
-}
 
 /// Source `enter`/`exit` trace tag markers.
 pub const ENTER: u32 = 0;

@@ -1,8 +1,9 @@
 //! Port of `jax/_src/shard_map.py` frontend contracts.
 
+use crate::_src::core::{type_error};
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::_src::core::{value_error, CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError};
 use crate::_src::mesh::AxisType;
 use crate::_src::partition_spec::{Partition, PartitionSpec};
 
@@ -244,7 +245,4 @@ pub fn validate_spec_shapes(
     Ok(())
 }
 
-fn type_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, message))
-}
 

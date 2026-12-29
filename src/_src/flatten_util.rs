@@ -1,13 +1,11 @@
 //! Port of `jax/_src/flatten_util.py` (`ravel_list` / `unravel_list` over `NdArrayValue`).
 
-use crate::_src::core::{value_error, CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{type_error};
+use crate::_src::core::{value_error, CoreIrError};
 use crate::_src::dtypes::DType;
 use crate::_src::ndarray_host::{NdArrayValue, nums_to_storage, numpy_result_type, storage_to_nums};
 
 
-fn type_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, message))
-}
 
 /// Captured structure enabling [`UnravelList::unravel`] to reconstruct a list
 /// of [`NdArrayValue`] leaves from a flat 1-D vector.

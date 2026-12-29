@@ -1,14 +1,12 @@
 //! Source translation of `jax/experimental/mosaic/gpu/mma_utils.py`
 //! (`Dim`, `encode_addr`, and `SmemDescriptor` slicing math).
 
+use crate::_src::core::{value_error};
 use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
 pub use crate::_src::pallas::utils::cdiv;
 
 pub const MMA_ATOM_ROWS: usize = 8;
 
-fn value_error(msg: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, msg))
-}
 
 fn overflow_error(msg: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::OverflowError, msg))

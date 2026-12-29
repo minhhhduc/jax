@@ -1,14 +1,12 @@
 //! Source translation of `jax/experimental/pallas/ops/gpu/hopper_matmul_mgpu.py`
 //! (`MatmulDimension`, `TuningConfig`, tile/shape validation).
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error};
+use crate::_src::core::{CoreIrError};
 use crate::_src::dtypes::DType;
 
 pub const KERNEL_NAME: &str = "hopper_matmul_mgpu";
 
-fn value_error(msg: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, msg))
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]

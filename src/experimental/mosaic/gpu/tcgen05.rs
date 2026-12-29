@@ -1,6 +1,7 @@
 //! Source translation of `jax/experimental/mosaic/gpu/tcgen05.py`
 //! (constants and `create_instr_descriptor` bit encoder).
 
+use crate::_src::core::{value_error};
 use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
 use crate::experimental::mosaic::gpu::fragmented_array::{LayoutDim, TiledLayoutSpec, Tiling};
@@ -20,9 +21,6 @@ fn not_implemented(msg: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::NotImplementedError, msg))
 }
 
-fn value_error(msg: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, msg))
-}
 
 fn input_encoding(ty: DType, acc_dtype: DType) -> Result<u32, CoreIrError> {
     match ty {

@@ -1,14 +1,12 @@
 //! Source translation of `jax/experimental/pallas/ops/gpu/blackwell_matmul_mgpu.py`
 //! (`MatmulDimension`, `TuningConfig`, and `matmul_kernel` validation).
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error};
+use crate::_src::core::{CoreIrError};
 use crate::_src::dtypes::DType;
 
 pub const KERNEL_NAME: &str = "blackwell_matmul_mgpu";
 
-fn value_error(msg: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, msg))
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]

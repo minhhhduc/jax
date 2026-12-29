@@ -1,5 +1,6 @@
 //! Port of `jax/_src/scipy/stats/_core.py` (`mode`, `rankdata`, `sem`).
 
+use crate::_src::core::{shape_error};
 use std::sync::Arc;
 
 use crate::_src::ndarray_host::NdArrayValue;
@@ -16,9 +17,6 @@ fn not_implemented(message: impl Into<String>) -> CoreIrError {
     ))
 }
 
-fn shape_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 
 fn check_nan_policy(name: &str, nan_policy: &str) -> Result<(), CoreIrError> {

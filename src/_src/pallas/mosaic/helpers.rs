@@ -1,10 +1,8 @@
 //! Full source translation of `jax/_src/pallas/mosaic/helpers.py`.
 
+use crate::_src::core::{value_error};
 use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
 
-fn value_error(msg: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, msg))
-}
 
 /// Joins sub-byte bit segments (`two_bits`, `four_bits`) into an 8-bit container (`i8`).
 ///

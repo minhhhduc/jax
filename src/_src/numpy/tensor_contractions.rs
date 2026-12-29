@@ -1,12 +1,13 @@
 //! Tensor contractions from jax/_src/numpy/tensor_contractions.py.
 
+use crate::_src::core::{type_error};
 use std::sync::Arc;
 
 use super::lax_numpy::{
     apply, host_shape, int_tuple, is_dynamic_tracer, parameter, params, reshape, shape_error,
 };
 use super::ufuncs::multiply;
-use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
+use crate::_src::core::{CoreIrError, CoreIrValue};
 use crate::_src::lax::lax::{self, DotDimensionNumbers};
 use crate::_src::tree_util::RustTreeTuple;
 
@@ -53,9 +54,6 @@ fn py_shape(shape: &[usize]) -> String {
     }
 }
 
-fn type_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, message))
-}
 
 pub fn validate_tensordot_axes(
     a_shape: &[usize],

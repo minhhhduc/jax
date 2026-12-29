@@ -1,6 +1,7 @@
 //! Source translation of `jax/experimental/pallas/ops/tpu/paged_attention/paged_attention_kernel.py`
 //! (`DEFAULT_MASK_VALUE` and host-side input validation).
 
+use crate::_src::core::{value_error};
 use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
 
@@ -9,9 +10,6 @@ pub const KERNEL_NAME: &str = "paged_attention_kernel";
 /// Exact value `-0.7 * float(np.finfo(np.float32).max)`.
 pub const DEFAULT_MASK_VALUE: f32 = -0.7 * f32::MAX;
 
-fn value_error(msg: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, msg))
-}
 
 fn zero_division_error(msg: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ZeroDivisionError, msg))

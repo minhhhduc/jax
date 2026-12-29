@@ -1,13 +1,11 @@
 //! Port of `jax/_src/numpy/vectorize.py` (signature parsing helpers).
 
+use crate::_src::core::{type_error};
 use std::collections::BTreeMap;
 
-use crate::_src::core::{value_error, CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError};
 
 
-fn type_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, message))
-}
 
 fn format_py_tuple(items: &[String]) -> String {
     match items {

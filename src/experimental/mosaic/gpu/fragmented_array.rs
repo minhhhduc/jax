@@ -1,14 +1,12 @@
 //! Source translation of `jax/experimental/mosaic/gpu/fragmented_array.py`
 //! (`Tiling` expression, validation, and `tile_shape`).
 
+use crate::_src::core::{value_error};
 use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
 
 pub const SMEM_BANKS: usize = 32;
 pub const SMEM_BANK_BYTES: usize = 4;
 
-fn value_error(msg: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, msg))
-}
 
 fn assertion_error(msg: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::AssertionError, msg))

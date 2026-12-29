@@ -1,5 +1,6 @@
 //! Ufunc wrappers from jax/_src/numpy/ufuncs.py.
 
+use crate::_src::core::{type_error};
 use std::sync::Arc;
 
 use super::lax_numpy::{binary, ndarray_host, shape_error, unary, value_dtype};
@@ -9,9 +10,6 @@ use crate::_src::dtypes::{self, ArrayDType, DType, DTypeInput};
 use crate::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use crate::_src::lax::lax;
 
-fn type_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, message))
-}
 
 macro_rules! unary_op {
     ($($name:ident => $prim:ident),* $(,)?) => {
@@ -401,36 +399,28 @@ pub fn isfinite(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     unary(lax::is_finite_p(), x)
 }
 
-fn host_predicate(
-    x: &CoreIrValue,
-    op: crate::_src::ndarray_host::UnOp,
-) -> Result<CoreIrValue, CoreIrError> {
-    let array = ndarray_host(x)?
-        .unary(op)
-        .map_err(|error| shape_error(error.to_string()))?;
-    Ok(std::sync::Arc::new(array) as CoreIrValue)
-}
-
+/// `jnp.isnan`: `lax.ne(x, x)` matching `jax/_src/numpy/ufuncs.py:3909`.
 pub fn isnan(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    // Traced/device path: `x != x` is exactly "not equal to itself", which is true only for NaN.
-    if super::lax_numpy::is_dynamic_tracer(x) {
-        return super::lax_numpy::binary(crate::_src::lax::lax::ne_p(), x, x);
-    }
-    host_predicate(x, crate::_src::ndarray_host::UnOp::IsNan)
+    super::lax_numpy::binary(lax::ne_p(), x, x)
 }
 
+/// `jnp.isinf`: matches `jax/_src/numpy/ufuncs.py:3772-3786`.
 pub fn isinf(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    if super::lax_numpy::is_dynamic_tracer(x) {
-        let dtype = super::lax_numpy::value_dtype(x)?;
+    let dtype = super::lax_numpy::value_dtype(x)?;
+    if matches!(dtype, dtypes::DType::Float32 | dtypes::DType::Float64) {
         let inf = float_scalar_for(x, f64::INFINITY)?;
-        let _ = dtype;
-        return super::lax_numpy::binary(
-            crate::_src::lax::lax::eq_p(),
-            &absolute(x)?,
-            &inf,
-        );
+        super::lax_numpy::binary(lax::eq_p(), &abs(x)?, &inf)
+    } else if is_complex_dtype(dtype) {
+        let re = unary(lax::real_p(), x)?;
+        let im = unary(lax::imag_p(), x)?;
+        let inf = float_scalar_for(&re, f64::INFINITY)?;
+        let re_inf = super::lax_numpy::binary(lax::eq_p(), &abs(&re)?, &inf)?;
+        let im_inf = super::lax_numpy::binary(lax::eq_p(), &abs(&im)?, &inf)?;
+        super::lax_numpy::binary(lax::or_p(), &re_inf, &im_inf)
+    } else {
+        let shape = super::lax_numpy::host_shape(x)?;
+        super::array_creation::full(&shape, crate::_src::ndarray_host::NdArrayScalar::Bool(false))
     }
-    host_predicate(x, crate::_src::ndarray_host::UnOp::IsInf)
 }
 
 fn float_scalar_for(x: &CoreIrValue, value: f64) -> Result<CoreIrValue, CoreIrError> {

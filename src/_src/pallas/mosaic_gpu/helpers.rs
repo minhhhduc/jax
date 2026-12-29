@@ -1,11 +1,9 @@
 //! Source translation of `jax/_src/pallas/mosaic_gpu/helpers.py`
 //! (`NDLoopInfo` and `nd_loop_schedule` interleaved partitioning + tiling).
 
+use crate::_src::core::{value_error};
 use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
 
-fn value_error(msg: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, msg))
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NDLoopInfo {

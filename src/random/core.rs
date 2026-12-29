@@ -5,6 +5,7 @@
 //! two-key, `2 * nbits` sampling scheme. Both consume keys laid out as
 //! `uint32[..., 2]` and produce host arrays.
 
+use crate::_src::core::{type_error};
 use std::sync::Arc;
 
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
@@ -13,9 +14,6 @@ use crate::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 
 use super::threefry2x32 as fry;
 
-fn type_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, message))
-}
 
 
 fn host(array: &CoreIrValue) -> Result<&NdArrayValue, CoreIrError> {

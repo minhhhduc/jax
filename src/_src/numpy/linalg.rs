@@ -4,17 +4,15 @@
 //! are not part of this module; the provided norms and solvers reuse the
 //! translated `jax.scipy.linalg` host routines.
 
+use crate::_src::core::{type_error};
 use std::sync::Arc;
 
 use crate::_src::abstract_arrays::dtype_config;
-use crate::_src::core::{value_error, CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError, CoreIrValue};
 use crate::_src::dtypes::DType;
 use crate::scipy::linalg as scipy_linalg;
 
 
-fn type_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, message))
-}
 
 fn py_shape(shape: &[usize]) -> String {
     match shape.len() {

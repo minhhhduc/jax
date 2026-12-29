@@ -3,9 +3,9 @@
 use std::sync::Arc;
 
 
-use crate::_src::core::{value_error, CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError, CoreIrValue};
 use crate::_src::dtypes::DType;
-use crate::_src::ndarray_host::{NdArrayValue, Num, nums_to_storage, storage_to_nums};
+use crate::_src::ndarray_host::{NdArrayScalar, NdArrayValue, Num, nums_to_storage, storage_to_nums};
 
 fn host(array: &CoreIrValue) -> Result<&NdArrayValue, CoreIrError> {
     (&**array as &dyn std::any::Any)
@@ -26,28 +26,74 @@ fn last_dim(value: &CoreIrValue) -> Option<usize> {
 
 
 
+/// Port of `_fft_norm` from `jax/_src/numpy/fft.py:34-46`.
+fn apply_fft_norm(
+    transformed: CoreIrValue,
+    n: usize,
+    is_inverse: bool,
+    norm: &str,
+) -> Result<CoreIrValue, CoreIrError> {
+    let scale = match norm {
+        "backward" => return Ok(transformed),
+        "ortho" => {
+            if n == 0 {
+                return Ok(transformed);
+            }
+            if is_inverse {
+                (n as f64).sqrt()
+            } else {
+                1.0 / (n as f64).sqrt()
+            }
+        }
+        "forward" => {
+            if n == 0 {
+                return Ok(transformed);
+            }
+            if is_inverse {
+                n as f64
+            } else {
+                1.0 / (n as f64)
+            }
+        }
+        other => {
+            return Err(value_error(format!(
+                "Invalid norm value {other}; should be \"backward\",\"ortho\" or \"forward\"."
+            )));
+        }
+    };
+    let dtype = crate::_src::numpy::lax_numpy::value_dtype(&transformed)?;
+    let scalar = if matches!(dtype, DType::Float64 | DType::Complex128) {
+        NdArrayScalar::F64(scale)
+    } else {
+        NdArrayScalar::F32(scale as f32)
+    };
+    let factor = crate::_src::numpy::array_creation::full(&[], scalar)?;
+    crate::_src::numpy::ufuncs::multiply(&transformed, &factor)
+}
+
+fn validate_fft_norm(norm: &str) -> Result<(), CoreIrError> {
+    match norm {
+        "backward" | "ortho" | "forward" => Ok(()),
+        other => Err(value_error(format!(
+            "Invalid norm value {other}; should be \"backward\",\"ortho\" or \"forward\"."
+        ))),
+    }
+}
+
 /// `jax.numpy.fft.fft` (along the last axis).
 fn fft_core(a: &CoreIrValue, n: Option<usize>, norm: &str) -> Result<CoreIrValue, CoreIrError> {
-    if norm != "backward" {
-        return Err(CoreIrError::Source(SourceError::new(
-            SourceErrorClass::NotImplementedError,
-            format!("fft norm '{norm}' is not yet lowered"),
-        )));
-    }
-    let lengths = vec![n.unwrap_or_else(|| last_dim(a).unwrap_or(0))];
-    crate::_src::lax::fft::fft(a, crate::_src::lax::fft::FftType::FFT, &lengths)
+    validate_fft_norm(norm)?;
+    let len = n.unwrap_or_else(|| last_dim(a).unwrap_or(0));
+    let out = crate::_src::lax::fft::fft(a, crate::_src::lax::fft::FftType::FFT, &[len])?;
+    apply_fft_norm(out, len, false, norm)
 }
 
 /// `jax.numpy.fft.ifft` (along the last axis).
 fn ifft_core(a: &CoreIrValue, n: Option<usize>, norm: &str) -> Result<CoreIrValue, CoreIrError> {
-    if norm != "backward" {
-        return Err(CoreIrError::Source(SourceError::new(
-            SourceErrorClass::NotImplementedError,
-            format!("fft norm '{norm}' is not yet lowered"),
-        )));
-    }
-    let lengths = vec![n.unwrap_or_else(|| last_dim(a).unwrap_or(0))];
-    crate::_src::lax::fft::fft(a, crate::_src::lax::fft::FftType::IFFT, &lengths)
+    validate_fft_norm(norm)?;
+    let len = n.unwrap_or_else(|| last_dim(a).unwrap_or(0));
+    let out = crate::_src::lax::fft::fft(a, crate::_src::lax::fft::FftType::IFFT, &[len])?;
+    apply_fft_norm(out, len, true, norm)
 }
 
 /// `jax.numpy.fft.rfft` (along the last axis of a real array).
@@ -58,26 +104,18 @@ fn rfft_core(a: &CoreIrValue, n: Option<usize>, norm: &str) -> Result<CoreIrValu
     ) {
         return Err(value_error("only real valued inputs supported for rfft"));
     }
-    if norm != "backward" {
-        return Err(CoreIrError::Source(SourceError::new(
-            SourceErrorClass::NotImplementedError,
-            format!("fft norm '{norm}' is not yet lowered"),
-        )));
-    }
-    let lengths = vec![n.unwrap_or_else(|| last_dim(a).unwrap_or(0))];
-    crate::_src::lax::fft::fft(a, crate::_src::lax::fft::FftType::RFFT, &lengths)
+    validate_fft_norm(norm)?;
+    let len = n.unwrap_or_else(|| last_dim(a).unwrap_or(0));
+    let out = crate::_src::lax::fft::fft(a, crate::_src::lax::fft::FftType::RFFT, &[len])?;
+    apply_fft_norm(out, len, false, norm)
 }
 
 /// `jax.numpy.fft.irfft` (Hermitian-symmetric inverse transform along the last axis).
 fn irfft_core(a: &CoreIrValue, n: Option<usize>, norm: &str) -> Result<CoreIrValue, CoreIrError> {
-    if norm != "backward" {
-        return Err(CoreIrError::Source(SourceError::new(
-            SourceErrorClass::NotImplementedError,
-            format!("fft norm '{norm}' is not yet lowered"),
-        )));
-    }
-    let lengths = vec![n.unwrap_or_else(|| last_dim(a).map(|l| l.saturating_sub(1) * 2).unwrap_or(0))];
-    crate::_src::lax::fft::fft(a, crate::_src::lax::fft::FftType::IRFFT, &lengths)
+    validate_fft_norm(norm)?;
+    let len = n.unwrap_or_else(|| last_dim(a).map(|l| l.saturating_sub(1) * 2).unwrap_or(0));
+    let out = crate::_src::lax::fft::fft(a, crate::_src::lax::fft::FftType::IRFFT, &[len])?;
+    apply_fft_norm(out, len, true, norm)
 }
 
 /// `jax.numpy.fft.fftfreq`.
@@ -181,5 +219,50 @@ mod tests {
 
         assert_eq!(fftfreq(4, 0.25), vec![0.0, 1.0, -2.0, -1.0]);
         assert_eq!(rfftfreq(4, 0.25), vec![0.0, 1.0, 2.0]);
+    }
+
+    #[test]
+    fn fft_norm_modes_and_invalid_norm() {
+        let x = crate::numpy::array(vec![1.0_f64, 2.0, 3.0, 4.0]);
+
+        let fwd_ortho = fft(&x, None, "ortho");
+        let rt_ortho = ifft(&fwd_ortho, None, "ortho");
+        let rt_ortho_vals = rt_ortho.as_f64_vec().unwrap_or_else(|_| {
+            let h = rt_ortho.to_host().unwrap();
+            let NdArrayValue { .. } = &h;
+            storage_to_nums(h.storage())
+                .into_iter()
+                .map(|v| match v {
+                    Num::C(re, _) => re,
+                    Num::F(re) => re,
+                    _ => panic!("unexpected numeric type"),
+                })
+                .collect()
+        });
+        for (a, b) in rt_ortho_vals.iter().zip([1.0, 2.0, 3.0, 4.0]) {
+            assert!((a - b).abs() < 1e-6, "ortho roundtrip mismatch: {a} vs {b}");
+        }
+
+        let fwd_forward = fft(&x, None, "forward");
+        let rt_forward = ifft(&fwd_forward, None, "forward");
+        let h_f = rt_forward.to_host().unwrap();
+        let vals_f: Vec<f64> = storage_to_nums(h_f.storage())
+            .into_iter()
+            .map(|v| match v {
+                Num::C(re, _) => re,
+                Num::F(re) => re,
+                _ => panic!("unexpected numeric type"),
+            })
+            .collect();
+        for (a, b) in vals_f.iter().zip([1.0, 2.0, 3.0, 4.0]) {
+            assert!((a - b).abs() < 1e-6, "forward roundtrip mismatch: {a} vs {b}");
+        }
+
+        let err = fft_core(&x.to_core().unwrap(), None, "bogus").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Invalid norm value bogus; should be \"backward\",\"ortho\" or \"forward\"."),
+            "unexpected error: {err}"
+        );
     }
 }

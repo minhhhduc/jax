@@ -1,13 +1,11 @@
 //! Source translation of `jax/experimental/pallas/ops/tpu/splash_attention/splash_attention_mask_info.py`
 //! (`SmallIntArray`, `downcast_to_small_type`, block-mask classification).
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error};
+use crate::_src::core::{CoreIrError};
 
 pub const KERNEL_NAME: &str = "splash_attention_mask_info";
 
-fn value_error(msg: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, msg))
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SmallIntArray {

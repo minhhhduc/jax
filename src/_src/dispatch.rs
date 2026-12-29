@@ -5,6 +5,7 @@
 //! bindings. No fallback backend is fabricated: device operations require a
 //! real [`PjrtClient`]/[`PjrtDevice`]/[`PjrtLoadedExecutable`].
 
+use crate::_src::core::{runtime_error};
 use core::ffi::c_void;
 use std::ptr;
 
@@ -21,15 +22,12 @@ use num_complex::{Complex32, Complex64};
 
 use crate::_src::array::{Array, dtype_to_pjrt_type};
 use crate::_src::core::{value_error, 
-    subjaxprs, CoreIrError, Jaxpr, PrimitiveRef, SourceError, SourceErrorClass,
+    subjaxprs, CoreIrError, Jaxpr, PrimitiveRef,
 };
 use crate::_src::dtypes::DType;
 use crate::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 
 
-fn runtime_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::RuntimeError, message))
-}
 
 fn buf_err(err: PjrtBufferError) -> CoreIrError {
     runtime_error(format!("PJRT buffer error: {err}"))

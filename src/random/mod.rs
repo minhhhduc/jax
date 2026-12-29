@@ -12,13 +12,14 @@
 //! This is an explicit representation seam, not a silent fallback: values that
 //! are not `uint32[... , 2]` are rejected as invalid keys.
 
+use crate::_src::core::{type_error};
 pub mod core;
 pub mod philox;
 pub mod threefry2x32;
 
 use std::sync::Arc;
 
-use crate::_src::core::{value_error, CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError, CoreIrValue};
 use crate::_src::dtypes::DType;
 use crate::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 
@@ -92,9 +93,6 @@ pub const IMPL_NAME: &str = "threefry2x32";
 /// Implementation tag (`PRNGImpl.tag`), as in `key<fry>`.
 pub const IMPL_TAG: &str = "fry";
 
-fn type_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, message))
-}
 
 
 fn host(array: &CoreIrValue) -> Result<&NdArrayValue, CoreIrError> {

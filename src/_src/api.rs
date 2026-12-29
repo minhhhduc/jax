@@ -5,6 +5,7 @@
 //! backend or silent JIT passthrough: [`jit`] and [`jit_compile_jaxpr`] lower
 //! through StableHLO and compile via PJRT.
 
+use crate::_src::core::{type_error, runtime_error};
 use std::any::{Any, TypeId};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -1611,11 +1612,5 @@ fn jaxpr_err_to_core(err: JaxprError) -> CoreIrError {
     }
 }
 
-fn type_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, message))
-}
 
 
-fn runtime_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::RuntimeError, message))
-}

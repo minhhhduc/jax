@@ -1,14 +1,12 @@
 //! Source translation of `jax/experimental/pallas/ops/gpu/attention_mgpu.py`
 //! (`TuningConfig` and input validation).
 
+use crate::_src::core::{value_error};
 use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
 
 pub const KERNEL_NAME: &str = "attention_mgpu";
 
-fn value_error(msg: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, msg))
-}
 
 /// Exact translation of `TuningConfig`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

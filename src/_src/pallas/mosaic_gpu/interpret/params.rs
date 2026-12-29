@@ -1,16 +1,14 @@
 //! Source translation of `jax/_src/pallas/mosaic_gpu/interpret/params.py`.
 
+use crate::_src::core::{value_error};
 use std::cell::RefCell;
 use std::sync::{Mutex, OnceLock};
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{CoreIrError};
 pub use crate::_src::pallas::mosaic::interpret::params::{
     LoggingMode, OnRace, SharedInterpretParams,
 };
 
-fn value_error(msg: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, msg))
-}
 
 /// Exact translation of `InterpretGPUParams`.
 #[derive(Debug, Clone, PartialEq, Eq)]

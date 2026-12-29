@@ -4,15 +4,13 @@
 //! Keys use the same physical representation seam as the threefry module:
 //! `uint32` host arrays with a trailing axis of size 1 (2x32) or 2 (4x32).
 
+use crate::_src::core::{type_error};
 use std::sync::Arc;
 
-use crate::_src::core::{value_error, CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError, CoreIrValue};
 use crate::_src::dtypes::DType;
 use crate::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 
-fn type_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, message))
-}
 
 
 fn host(array: &CoreIrValue) -> Result<&NdArrayValue, CoreIrError> {

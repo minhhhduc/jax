@@ -1,14 +1,12 @@
 //! Source translation of `jax/experimental/pallas/ops/tpu/random/threefry.py`
 //! (shape/block validation and grid dimension planning).
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error};
+use crate::_src::core::{CoreIrError};
 
 pub const KERNEL_NAME: &str = "threefry";
 pub const BLOCK_SIZE: (usize, usize) = (256, 256);
 
-fn value_error(msg: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, msg))
-}
 
 /// Validates shape and block_size for `threefry_2x32_count` and returns grid dimensions.
 pub fn validate_threefry_grid(
