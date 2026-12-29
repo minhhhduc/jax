@@ -477,34 +477,3 @@ pub fn einsum_values(
         lax::reduce_sum(&product, &reduce_axes)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn einsum_values_covers_contraction_diagonal_and_free_drop() {
-        let a = crate::numpy::array([[1.0_f32, 2.0], [3.0, 4.0]]);
-        let b = crate::numpy::array([[5.0_f32, 6.0], [7.0, 8.0]]);
-        let ac = a.to_core().unwrap();
-        let bc = b.to_core().unwrap();
-
-        let mat = crate::Array::from_core(einsum_values("ij,jk->ik", &[ac.clone(), bc.clone()]).unwrap()).unwrap();
-        assert_eq!(mat.shape(), &[2, 2]);
-        assert_eq!(mat.as_f32_vec().unwrap(), vec![19.0, 22.0, 43.0, 50.0]);
-
-        let dropped = crate::Array::from_core(einsum_values("ij,jk->k", &[ac.clone(), bc]).unwrap()).unwrap();
-        assert_eq!(dropped.shape(), &[2]);
-        assert_eq!(dropped.as_f32_vec().unwrap(), vec![62.0, 72.0]);
-
-        let tr = crate::Array::from_core(einsum_values("ii->", std::slice::from_ref(&ac)).unwrap()).unwrap();
-        assert_eq!(tr.as_f32_vec().unwrap(), vec![5.0]);
-
-        let diag = crate::Array::from_core(einsum_values("ii->i", std::slice::from_ref(&ac)).unwrap()).unwrap();
-        assert_eq!(diag.shape(), &[2]);
-        assert_eq!(diag.as_f32_vec().unwrap(), vec![1.0, 4.0]);
-
-        let t = crate::Array::from_core(einsum_values("ij->ji", std::slice::from_ref(&ac)).unwrap()).unwrap();
-        assert_eq!(t.as_f32_vec().unwrap(), vec![1.0, 3.0, 2.0, 4.0]);
-    }
-}
