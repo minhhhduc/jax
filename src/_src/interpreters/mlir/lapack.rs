@@ -11,7 +11,7 @@ use crate::_src::core::{
 use crate::_src::dtypes::DType;
 
 use super::{
-    aval_to_ir_type, column_major_matrix_layout, extract_bool, fresh_ssa, layout_attr_text,
+    aval_to_ir_type, column_major_matrix_layout, extract_bool, format_i64_array, fresh_ssa, layout_attr_text,
     nan_literal_for, not_implemented, parse_tensor_type, resolve_atom, row_major_layout,
     LoweringPlatform,
 };
@@ -373,6 +373,23 @@ pub(super) fn lower_svd_eqn(
     let m = shape[rank - 2];
     let n = shape[rank - 1];
     let k = m.min(n);
+    let subset = eqn
+        .params()
+        .read()
+        .ok()
+        .and_then(|params| params.get("subset_by_index").cloned())
+        .and_then(|value| {
+            (&*value as &dyn std::any::Any)
+                .downcast_ref::<Vec<i64>>()
+                .cloned()
+        });
+    if let Some(range) = subset {
+        if range.as_slice() != [0, k as i64] {
+            return Err(not_implemented(
+                "subset_by_index not implemented for CPU and GPU",
+            ));
+        }
+    }
     let batch_shape = &shape[..rank - 2];
     let batch_rank = rank - 2;
     let batch_big: Vec<BigInt> = batch_shape.iter().map(|&d| BigInt::from(d)).collect();
@@ -636,6 +653,23 @@ pub(super) fn lower_eigh_eqn(
     let target = format!("lapack_{prefix}{kind}evd_ffi");
     let shape: Vec<usize> = dims.iter().map(|&d| d.max(0) as usize).collect();
     let n = shape[rank - 1];
+    let subset = eqn
+        .params()
+        .read()
+        .ok()
+        .and_then(|params| params.get("subset_by_index").cloned())
+        .and_then(|value| {
+            (&*value as &dyn std::any::Any)
+                .downcast_ref::<Vec<i64>>()
+                .cloned()
+        });
+    if let Some(range) = subset {
+        if range.as_slice() != [0, n as i64] {
+            return Err(not_implemented(
+                "subset_by_index not supported on CPU and GPU",
+            ));
+        }
+    }
     let batch_shape = &shape[..rank - 2];
     let batch_rank = rank - 2;
     let batch_big: Vec<BigInt> = batch_shape.iter().map(|&d| BigInt::from(d)).collect();
@@ -826,6 +860,278 @@ pub(super) fn lower_geqrf_eqn(
     body.push(line);
     env.push((outvars[0].clone(), format!("{call}#0")));
     env.push((outvars[1].clone(), format!("{call}#1")));
+    Ok(())
+}
+
+/// CPU lowering for `qr_p` (`jax/_src/lax/linalg.py::_qr_lowering`):
+/// `geqrf`/`geqp3` followed by `householder_product`, triangular cleanup, and
+/// the Python `p -= 1` permutation adjustment.
+pub(super) fn lower_qr_eqn(
+    eqn: &JaxprEqn,
+    invars: &[Atom],
+    outvars: &[Var],
+    env: &mut Vec<(Var, String)>,
+    body: &mut Vec<String>,
+    next_ssa: &mut usize,
+    platform: LoweringPlatform,
+) -> Result<(), CoreIrError> {
+    let pivoting = extract_bool(eqn, "pivoting", false)?;
+    let full_matrices = extract_bool(eqn, "full_matrices", true)?;
+    let expected_out = if pivoting { 3 } else { 2 };
+    if invars.len() != 1 || outvars.len() != expected_out {
+        return Err(value_error("qr expects one operand and two or three outputs"));
+    }
+    let (arg, aty) = resolve_atom(&invars[0], env, body, next_ssa)?;
+    let dtype = outvars[0]
+        .aval()
+        .comparison()
+        .map(|comparison| comparison.dtype)
+        .ok_or_else(|| value_error("qr output must be a shaped array"))?;
+    if platform != LoweringPlatform::Cpu
+        || !matches!(
+            dtype,
+            DType::Float32 | DType::Float64 | DType::Complex64 | DType::Complex128
+        )
+    {
+        return Err(not_implemented(
+            "mlir lowering: qr supports the CPU LAPACK custom call for float/complex dtypes only",
+        ));
+    }
+    let (dims, elem) = parse_tensor_type(&aty)?;
+    let rank = dims.len();
+    if rank < 2 {
+        return Err(value_error("qr operand must have rank >= 2"));
+    }
+    let shape: Vec<usize> = dims.iter().map(|&d| d.max(0) as usize).collect();
+    let batch = &shape[..rank - 2];
+    let m = shape[rank - 2];
+    let n = shape[rank - 1];
+    let k = m.min(n);
+    if m == 0 || n == 0 {
+        return Err(not_implemented(
+            "mlir lowering: qr with an empty matrix dimension is not implemented",
+        ));
+    }
+    let tensor_ty = |dims: &[usize]| {
+        if dims.is_empty() {
+            format!("tensor<{elem}>")
+        } else {
+            format!(
+                "tensor<{}x{elem}>",
+                dims.iter().map(ToString::to_string).collect::<Vec<_>>().join("x")
+            )
+        }
+    };
+    let batch_rank = rank - 2;
+    let (prefix, orgqr) = match dtype {
+        DType::Float32 => ('s', "sorgqr"),
+        DType::Float64 => ('d', "dorgqr"),
+        DType::Complex64 => ('c', "cungqr"),
+        _ => ('z', "zungqr"),
+    };
+    let ctx_attrs = |layouts: Vec<String>| {
+        format!(
+            "backend_config = \"\", mhlo.backend_config = {{}}, mhlo.frontend_attributes = {{num_batch_dims = \"{batch_rank}\"}}, operand_layouts = [{}]",
+            layouts.join(", ")
+        )
+    };
+    let emit_zero_scalar = |body: &mut Vec<String>, next_ssa: &mut usize| -> String {
+        if elem.starts_with("complex") {
+            let real_ty = if elem == "complex<f32>" { "f32" } else { "f64" };
+            let r = fresh_ssa(next_ssa);
+            body.push(format!(
+                "    {r} = stablehlo.constant dense<0.0> : tensor<{real_ty}>"
+            ));
+            let z = fresh_ssa(next_ssa);
+            body.push(format!(
+                "    {z} = stablehlo.complex {r}, {r} : (tensor<{real_ty}>, tensor<{real_ty}>) -> tensor<{elem}>"
+            ));
+            z
+        } else {
+            let z = fresh_ssa(next_ssa);
+            body.push(format!("    {z} = stablehlo.constant dense<0.0> : tensor<{elem}>"));
+            z
+        }
+    };
+    let tau_dims = {
+        let mut d = batch.to_vec();
+        d.push(k);
+        d
+    };
+    let tau_ty = tensor_ty(&tau_dims);
+    let (r_raw, taus, perm_raw) = if pivoting {
+        let p_ty = aval_to_ir_type(&outvars[2].aval())?;
+        let jpvt = fresh_ssa(next_ssa);
+        body.push(format!("    {jpvt} = stablehlo.constant dense<0> : {p_ty}"));
+        let call = fresh_ssa(next_ssa);
+        let layouts = vec![
+            layout_attr_text(&column_major_matrix_layout(rank)),
+            layout_attr_text(&row_major_layout(rank - 1)),
+        ];
+        body.push(format!(
+            "    {call}:3 = stablehlo.custom_call @lapack_{prefix}geqp3_ffi({arg}, {jpvt}) {{{}, result_layouts = [{}, {}, {}]}} : ({aty}, {p_ty}) -> ({aty}, {p_ty}, {tau_ty})",
+            ctx_attrs(layouts),
+            layout_attr_text(&column_major_matrix_layout(rank)),
+            layout_attr_text(&row_major_layout(rank - 1)),
+            layout_attr_text(&row_major_layout(rank - 1)),
+        ));
+        (
+            format!("{call}#0"),
+            format!("{call}#2"),
+            Some((format!("{call}#1"), p_ty)),
+        )
+    } else {
+        let call = fresh_ssa(next_ssa);
+        body.push(format!(
+            "    {call}:2 = stablehlo.custom_call @lapack_{prefix}geqrf_ffi({arg}) {{{}, output_operand_aliases = [#stablehlo.output_operand_alias<output_tuple_indices = [0], operand_index = 0, operand_tuple_indices = []>], result_layouts = [{}, {}]}} : ({aty}) -> ({aty}, {tau_ty})",
+            ctx_attrs(vec![layout_attr_text(&column_major_matrix_layout(rank))]),
+            layout_attr_text(&column_major_matrix_layout(rank)),
+            layout_attr_text(&row_major_layout(rank - 1)),
+        ));
+        (format!("{call}#0"), format!("{call}#1"), None)
+    };
+
+    let q_out_ty = aval_to_ir_type(&outvars[0].aval())?;
+    let r_out_ty = aval_to_ir_type(&outvars[1].aval())?;
+    let (q_in, q_in_ty) = if m < n {
+        let mut qin_dims = batch.to_vec();
+        qin_dims.push(m);
+        qin_dims.push(m);
+        let qin_ty = tensor_ty(&qin_dims);
+        let slice = fresh_ssa(next_ssa);
+        let mut limits: Vec<String> = shape.iter().map(ToString::to_string).collect();
+        limits[rank - 2] = m.to_string();
+        limits[rank - 1] = m.to_string();
+        let starts: Vec<String> = vec!["0".to_owned(); rank];
+        let steps: Vec<String> = vec!["1".to_owned(); rank];
+        let spec = starts
+            .iter()
+            .zip(limits.iter())
+            .zip(steps.iter())
+            .map(|((s, l), st)| format!("{s}:{l}:{st}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        body.push(format!(
+            "    {slice} = stablehlo.slice {r_raw} [{spec}] : ({aty}) -> {qin_ty}"
+        ));
+        (slice, qin_ty)
+    } else if full_matrices {
+        let mut qin_dims = batch.to_vec();
+        qin_dims.push(m);
+        qin_dims.push(m);
+        let qin_ty = tensor_ty(&qin_dims);
+        let zero = emit_zero_scalar(body, next_ssa);
+        let mut low: Vec<i64> = vec![0; rank];
+        let mut high: Vec<i64> = vec![0; rank];
+        low[rank - 2] = 0;
+        high[rank - 1] = (m - n) as i64;
+        let interior: Vec<i64> = vec![0; rank];
+        let pad = fresh_ssa(next_ssa);
+        body.push(format!(
+            "    {pad} = \"stablehlo.pad\"({r_raw}, {zero}) {{edge_padding_low = {}, edge_padding_high = {}, interior_padding = {}}} : ({aty}, tensor<{elem}>) -> {qin_ty}",
+            format_i64_array(&low),
+            format_i64_array(&high),
+            format_i64_array(&interior),
+        ));
+        (pad, qin_ty)
+    } else {
+        (r_raw.clone(), aty.clone())
+    };
+    let orgqr_out = fresh_ssa(next_ssa);
+    let layouts = vec![
+        layout_attr_text(&column_major_matrix_layout(rank)),
+        layout_attr_text(&row_major_layout(rank - 1)),
+    ];
+    body.push(format!(
+        "    {orgqr_out} = stablehlo.custom_call @lapack_{orgqr}_ffi({q_in}, {taus}) {{{}, output_operand_aliases = [#stablehlo.output_operand_alias<output_tuple_indices = [], operand_index = 0, operand_tuple_indices = []>], result_layouts = [{}]}} : ({q_in_ty}, {tau_ty}) -> {q_out_ty}",
+        ctx_attrs(layouts),
+        layout_attr_text(&column_major_matrix_layout(rank)),
+    ));
+
+    let r_input = if m >= n && !full_matrices {
+        let slice = fresh_ssa(next_ssa);
+        let mut limits: Vec<String> = shape.iter().map(ToString::to_string).collect();
+        limits[rank - 2] = n.to_string();
+        limits[rank - 1] = n.to_string();
+        let starts: Vec<String> = vec!["0".to_owned(); rank];
+        let steps: Vec<String> = vec!["1".to_owned(); rank];
+        let spec = starts
+            .iter()
+            .zip(limits.iter())
+            .zip(steps.iter())
+            .map(|((s, l), st)| format!("{s}:{l}:{st}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        body.push(format!(
+            "    {slice} = stablehlo.slice {r_raw} [{spec}] : ({aty}) -> {r_out_ty}"
+        ));
+        slice
+    } else {
+        r_raw
+    };
+    // `_triu(r, 0)`: keep entries where row <= col, zero below the diagonal.
+    let (r_dims, _r_elem) = parse_tensor_type(&r_out_ty)?;
+    let r_iota_ty = {
+        let dims_str = r_dims
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("x");
+        format!("tensor<{dims_str}xi32>")
+    };
+    let pred_ty = {
+        let dims_str = r_dims
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("x");
+        format!("tensor<{dims_str}xi1>")
+    };
+    let rows = fresh_ssa(next_ssa);
+    let cols = fresh_ssa(next_ssa);
+    body.push(format!(
+        "    {rows} = stablehlo.iota dim = {} : {r_iota_ty}",
+        rank - 2
+    ));
+    body.push(format!(
+        "    {cols} = stablehlo.iota dim = {} : {r_iota_ty}",
+        rank - 1
+    ));
+    let mask = fresh_ssa(next_ssa);
+    body.push(format!(
+        "    {mask} = stablehlo.compare LE, {rows}, {cols}, SIGNED : ({r_iota_ty}, {r_iota_ty}) -> {pred_ty}"
+    ));
+    let zero_full = if elem.starts_with("complex") {
+        let zero = emit_zero_scalar(body, next_ssa);
+        let z = fresh_ssa(next_ssa);
+        body.push(format!(
+            "    {z} = stablehlo.broadcast_in_dim {zero}, dims = [] : (tensor<{elem}>) -> {r_out_ty}"
+        ));
+        z
+    } else {
+        let z = fresh_ssa(next_ssa);
+        body.push(format!("    {z} = stablehlo.constant dense<0.0> : {r_out_ty}"));
+        z
+    };
+    let r_upper = fresh_ssa(next_ssa);
+    body.push(format!(
+        "    {r_upper} = stablehlo.select {mask}, {r_input}, {zero_full} : {pred_ty}, {r_out_ty}"
+    ));
+    env.push((outvars[0].clone(), orgqr_out));
+    env.push((outvars[1].clone(), r_upper));
+    if let Some((perm_raw, p_ty)) = perm_raw {
+        let one = fresh_ssa(next_ssa);
+        body.push(format!("    {one} = stablehlo.constant dense<1> : tensor<i32>"));
+        let one_b = fresh_ssa(next_ssa);
+        body.push(format!(
+            "    {one_b} = stablehlo.broadcast_in_dim {one}, dims = [] : (tensor<i32>) -> {p_ty}"
+        ));
+        let p = fresh_ssa(next_ssa);
+        body.push(format!(
+            "    {p} = stablehlo.subtract {perm_raw}, {one_b} : ({p_ty}, {p_ty}) -> {p_ty}"
+        ));
+        env.push((outvars[2].clone(), p));
+    }
     Ok(())
 }
 

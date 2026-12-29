@@ -84,6 +84,21 @@ fn funm_uses_complex_schur_and_honors_disp() {
 }
 
 #[test]
+fn unsupported_window_reports_source_import_error() {
+    let error = _triage_segments(
+        WindowSpec::Named("blackman".to_owned()),
+        Some(4),
+        8,
+        DType::Float64,
+    )
+    .expect_err("non-hann windows require scipy");
+    assert_eq!(
+        error.source_class(),
+        Some(jax::_src::core::SourceErrorClass::ImportError)
+    );
+}
+
+#[test]
 fn signal_helpers_match_periodic_hann_and_median_bias() {
     let (window, nperseg) = _triage_segments(
         WindowSpec::Named("hann".to_owned()),

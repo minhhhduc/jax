@@ -1160,3 +1160,263 @@ fn lowers_valid_select_n_pad_rev_sort_and_integer_pow() {
     assert!(pow_mlir.contains("stablehlo.constant dense<1.0> : tensor<4xf32>"), "{pow_mlir}");
     assert!(pow_mlir.contains("stablehlo.divide"), "{pow_mlir}");
 }
+
+/// One-operand cond/while region body: `neg x` for `"neg"`, otherwise `x op x`.
+fn region_branch_jaxpr(op: &str, dims: &[i64]) -> Jaxpr {
+    let aval = AbstractValueRef::new(shaped(dims, DType::Float32));
+    let x = Var::new(aval.clone());
+    let out = Var::new(aval);
+    let args = if op == "neg" {
+        vec![Atom::Var(x.clone())]
+    } else {
+        vec![Atom::Var(x.clone()), Atom::Var(x.clone())]
+    };
+    Jaxpr::new_normal(
+        &Ctx,
+        vec![],
+        vec![x],
+        vec![Atom::Var(out.clone())],
+        vec![eqn(args, vec![out], op)],
+        Effects::new(),
+        None,
+        false,
+        None,
+    )
+    .unwrap()
+}
+
+/// `cond` params carrying the branch jaxprs exactly as `lax::cond_on` stores them.
+fn cond_eqn_params(branches: &[Jaxpr]) -> JaxprParams {
+    use jax::_src::tree_util::RustTreeList;
+
+    let params = JaxprParams::default();
+    params.write().unwrap().insert(
+        "branches".to_owned(),
+        Arc::new(RustTreeList(
+            branches
+                .iter()
+                .map(|branch| Arc::new(branch.clone()) as CoreIrValue)
+                .collect(),
+        )) as CoreIrValue,
+    );
+    params
+}
+
+fn region_return_lines(mlir: &str) -> Vec<&str> {
+    mlir.lines()
+        .filter(|line| line.contains("\"stablehlo.return\""))
+        .collect()
+}
+
+#[test]
+fn multi_branch_cond_lowers_to_stablehlo_case_with_one_region_per_branch() {
+    let branches = [
+        region_branch_jaxpr("neg", &[2]),
+        region_branch_jaxpr("add", &[2]),
+        region_branch_jaxpr("mul", &[2]),
+    ];
+    let index = Var::new(AbstractValueRef::new(shaped(&[], DType::Int32)));
+    let x = Var::new(AbstractValueRef::new(shaped(&[2], DType::Float32)));
+    let out = Var::new(AbstractValueRef::new(shaped(&[2], DType::Float32)));
+    let jaxpr = Jaxpr::new_normal(
+        &Ctx,
+        vec![],
+        vec![index.clone(), x.clone()],
+        vec![Atom::Var(out.clone())],
+        vec![eqn_with_params(
+            vec![Atom::Var(index), Atom::Var(x)],
+            vec![out],
+            "cond",
+            cond_eqn_params(&branches),
+        )],
+        Effects::new(),
+        None,
+        false,
+        None,
+    )
+    .unwrap();
+    let mlir = lower_jaxpr_to_stablehlo("case3", &jaxpr).unwrap();
+
+    // `cond_p` takes the branch index as its first operand and the branch operands after it.
+    assert!(mlir.contains("\"stablehlo.case\"(%arg0)"), "{mlir}");
+    assert!(mlir.contains(": (tensor<i32>) -> tensor<2xf32>"), "{mlir}");
+    assert!(!mlir.contains("stablehlo.if"), "{mlir}");
+
+    // One `^bb0` region per branch, each returning the branch result type.
+    assert_eq!(mlir.matches("^bb0:").count(), 3, "{mlir}");
+    let returns = region_return_lines(&mlir);
+    assert_eq!(returns.len(), 3, "{mlir}");
+    for ret in returns {
+        assert!(ret.trim_end().ends_with(": (tensor<2xf32>) -> ()"), "{mlir}");
+    }
+
+    // The three regions are genuinely distinct branch bodies.
+    assert!(mlir.contains("stablehlo.negate"), "{mlir}");
+    assert!(mlir.contains("stablehlo.add"), "{mlir}");
+    assert!(mlir.contains("stablehlo.multiply"), "{mlir}");
+}
+
+#[test]
+fn two_branch_cond_lowers_to_stablehlo_if_not_case() {
+    let branches = [region_branch_jaxpr("neg", &[2]), region_branch_jaxpr("add", &[2])];
+    let index = Var::new(AbstractValueRef::new(shaped(&[], DType::Int32)));
+    let x = Var::new(AbstractValueRef::new(shaped(&[2], DType::Float32)));
+    let out = Var::new(AbstractValueRef::new(shaped(&[2], DType::Float32)));
+    let jaxpr = Jaxpr::new_normal(
+        &Ctx,
+        vec![],
+        vec![index.clone(), x.clone()],
+        vec![Atom::Var(out.clone())],
+        vec![eqn_with_params(
+            vec![Atom::Var(index), Atom::Var(x)],
+            vec![out],
+            "cond",
+            cond_eqn_params(&branches),
+        )],
+        Effects::new(),
+        None,
+        false,
+        None,
+    )
+    .unwrap();
+    let mlir = lower_jaxpr_to_stablehlo("if2", &jaxpr).unwrap();
+
+    assert!(mlir.contains("\"stablehlo.if\""), "{mlir}");
+    assert!(!mlir.contains("stablehlo.case"), "{mlir}");
+    // The branch index is compared against zero to build the i1 predicate.
+    assert!(mlir.contains("stablehlo.constant dense<0> : tensor<i32>"), "{mlir}");
+    assert!(mlir.contains("stablehlo.compare EQ, %arg0,"), "{mlir}");
+    assert!(mlir.contains(": (tensor<i1>) -> tensor<2xf32>"), "{mlir}");
+
+    assert_eq!(mlir.matches("^bb0:").count(), 2, "{mlir}");
+    let returns = region_return_lines(&mlir);
+    assert_eq!(returns.len(), 2, "{mlir}");
+    for ret in returns {
+        assert!(ret.trim_end().ends_with(": (tensor<2xf32>) -> ()"), "{mlir}");
+    }
+    assert!(mlir.contains("stablehlo.negate"), "{mlir}");
+    assert!(mlir.contains("stablehlo.add"), "{mlir}");
+}
+
+#[test]
+fn while_loop_lowers_to_stablehlo_while_with_cond_and_body_regions() {
+    // cond: x < 5.0
+    let x = Var::new(AbstractValueRef::new(shaped(&[], DType::Float32)));
+    let pred = Var::new(AbstractValueRef::new(shaped(&[], DType::Bool)));
+    let five = Literal::new(
+        Arc::new(NdArrayValue::scalar(NdArrayScalar::F32(5.0)).unwrap()) as CoreIrValue,
+        AbstractValueRef::new(shaped(&[], DType::Float32)),
+    );
+    let cond_jaxpr = Jaxpr::new_normal(
+        &Ctx,
+        vec![],
+        vec![x.clone()],
+        vec![Atom::Var(pred.clone())],
+        vec![eqn(vec![Atom::Var(x), Atom::Literal(five)], vec![pred], "lt")],
+        Effects::new(),
+        None,
+        false,
+        None,
+    )
+    .unwrap();
+    // body: x + x
+    let body_jaxpr = region_branch_jaxpr("add", &[]);
+
+    let x0 = Var::new(AbstractValueRef::new(shaped(&[], DType::Float32)));
+    let out = Var::new(AbstractValueRef::new(shaped(&[], DType::Float32)));
+    let params = JaxprParams::default();
+    {
+        let mut guard = params.write().unwrap();
+        guard.insert("cond_jaxpr".to_owned(), Arc::new(cond_jaxpr) as CoreIrValue);
+        guard.insert("body_jaxpr".to_owned(), Arc::new(body_jaxpr) as CoreIrValue);
+        guard.insert("cond_nconsts".to_owned(), Arc::new(0_i64) as CoreIrValue);
+        guard.insert("body_nconsts".to_owned(), Arc::new(0_i64) as CoreIrValue);
+    }
+    let jaxpr = Jaxpr::new_normal(
+        &Ctx,
+        vec![],
+        vec![x0.clone()],
+        vec![Atom::Var(out.clone())],
+        vec![eqn_with_params(
+            vec![Atom::Var(x0)],
+            vec![out],
+            "while",
+            params,
+        )],
+        Effects::new(),
+        None,
+        false,
+        None,
+    )
+    .unwrap();
+    let mlir = lower_jaxpr_to_stablehlo("while_mlir", &jaxpr).unwrap();
+
+    assert!(mlir.contains("\"stablehlo.while\"(%arg0)"), "{mlir}");
+    // Carry arguments are threaded through the cond (`^bb0`) and body (`^bb1`) regions.
+    assert!(mlir.contains("^bb0(%w0: tensor<f32>):"), "{mlir}");
+    assert!(mlir.contains("^bb1(%w0: tensor<f32>):"), "{mlir}");
+    assert!(mlir.contains("stablehlo.compare LT,"), "{mlir}");
+    assert!(mlir.contains(": (tensor<f32>) -> (tensor<f32>)"), "{mlir}");
+
+    let returns = region_return_lines(&mlir);
+    assert_eq!(returns.len(), 2, "{mlir}");
+    assert!(
+        returns
+            .iter()
+            .any(|ret| ret.trim_end().ends_with(": (tensor<i1>) -> ()")),
+        "{mlir}"
+    );
+    assert!(
+        returns
+            .iter()
+            .any(|ret| ret.trim_end().ends_with(": (tensor<f32>) -> ()")),
+        "{mlir}"
+    );
+}
+
+#[test]
+fn select_predicate_broadcasts_only_for_non_scalar_shape_mismatch() {
+    let f_aval = AbstractValueRef::new(shaped(&[4], DType::Float32));
+    let select_jaxpr = |pred_dims: &[i64]| {
+        let pred = Var::new(AbstractValueRef::new(shaped(pred_dims, DType::Bool)));
+        let on_false = Var::new(f_aval.clone());
+        let on_true = Var::new(f_aval.clone());
+        let out = Var::new(f_aval.clone());
+        Jaxpr::new_normal(
+            &Ctx,
+            vec![],
+            vec![pred.clone(), on_false.clone(), on_true.clone()],
+            vec![Atom::Var(out.clone())],
+            vec![eqn(
+                vec![Atom::Var(pred), Atom::Var(on_false), Atom::Var(on_true)],
+                vec![out],
+                "select_n",
+            )],
+            Effects::new(),
+            None,
+            false,
+            None,
+        )
+        .unwrap()
+    };
+
+    // A scalar predicate is used as-is; nothing needs broadcasting.
+    let scalar = lower_jaxpr_to_stablehlo("sel_scalar_pred", &select_jaxpr(&[])).unwrap();
+    assert!(
+        scalar.contains("stablehlo.select %arg0, %arg2, %arg1 : tensor<i1>, tensor<4xf32>"),
+        "{scalar}"
+    );
+    assert!(!scalar.contains("broadcast_in_dim"), "{scalar}");
+
+    // A rank-1 predicate with a mismatched size is broadcast to the case shape.
+    let vector = lower_jaxpr_to_stablehlo("sel_vector_pred", &select_jaxpr(&[1])).unwrap();
+    assert!(
+        vector.contains(
+            "stablehlo.broadcast_in_dim %arg0, dims = [0] : (tensor<1xi1>) -> tensor<4xi1>"
+        ),
+        "{vector}"
+    );
+    assert!(vector.contains("stablehlo.select"), "{vector}");
+    assert!(vector.contains(": tensor<4xi1>, tensor<4xf32>"), "{vector}");
+    assert!(!vector.contains(": tensor<i1>, tensor<4xf32>"), "{vector}");
+}
