@@ -338,44 +338,83 @@ pub fn einsum_values(
         && same_non_broadcast(&in_specs[0], &shapes[0])
         && same_non_broadcast(&in_specs[1], &shapes[1])
     {
-        let a_labels: Vec<char> = in_specs[0].chars().collect();
-        let b_labels: Vec<char> = in_specs[1].chars().collect();
-        let (mut lhs_b, mut rhs_b, mut lhs_c, mut rhs_c) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        let mut res_labels = Vec::new();
-        for (i, &c) in a_labels.iter().enumerate() {
-            if let Some(j) = b_labels.iter().position(|&bc| bc == c) {
-                if out_chars.contains(&c) {
-                    lhs_b.push(i);
-                    rhs_b.push(j);
-                    res_labels.push(c);
-                } else {
-                    lhs_c.push(i);
-                    rhs_c.push(j);
-                }
+        // Match `jax/_src/numpy/einsum.py:541-600`: sum_uniques before dot_general,
+        // order batch_names by result_names, compute remaining names via remove_chars,
+        // and try (rhs, lhs) first to avoid an explicit transpose.
+        let remove_chars = |names: &[char], del: &[char]| -> Vec<char> {
+            names.iter().copied().filter(|c| !del.contains(c)).collect()
+        };
+        let sum_uniques = |mut arr: CoreIrValue,
+                           names: Vec<char>,
+                           other: &[char]|
+         -> Result<(CoreIrValue, Vec<char>), CoreIrError> {
+            let uniques: Vec<usize> = names
+                .iter()
+                .enumerate()
+                .filter_map(|(i, c)| (!other.contains(c) && !out_chars.contains(c)).then_some(i))
+                .collect();
+            if uniques.is_empty() {
+                return Ok((arr, names));
             }
-        }
-        for &c in &a_labels {
-            if !b_labels.contains(&c) {
-                res_labels.push(c);
-            }
-        }
-        for &c in &b_labels {
-            if !a_labels.contains(&c) {
-                res_labels.push(c);
-            }
-        }
-        let mut out = lax::dot_general(&cast_ops[0], &cast_ops[1], &((lhs_c, rhs_c), (lhs_b, rhs_b)))?;
-        let mut cur_labels = res_labels;
-        // Reduce any non-output free labels produced by one-sided labels absent from out_spec.
-        let free_drop: Vec<usize> = cur_labels
+            arr = lax::reduce_sum(&arr, &uniques)?;
+            let kept = names
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, c)| (!uniques.contains(&i)).then_some(c))
+                .collect();
+            Ok((arr, kept))
+        };
+        let (lhs, lhs_names) = sum_uniques(cast_ops[0].clone(), in_specs[0].chars().collect(), &in_specs[1].chars().collect::<Vec<_>>())?;
+        let (rhs, rhs_names) = sum_uniques(cast_ops[1].clone(), in_specs[1].chars().collect(), &lhs_names)?;
+        let batch_names: Vec<char> = out_chars
             .iter()
-            .enumerate()
-            .filter_map(|(i, c)| (!out_chars.contains(c)).then_some(i))
+            .copied()
+            .filter(|c| lhs_names.contains(c) && rhs_names.contains(c))
             .collect();
-        if !free_drop.is_empty() {
-            out = lax::reduce_sum(&out, &free_drop)?;
-            cur_labels = cur_labels.into_iter().filter(|c| out_chars.contains(c)).collect();
-        }
+        let contracted_names: Vec<char> = lhs_names
+            .iter()
+            .copied()
+            .filter(|c| rhs_names.contains(c) && !batch_names.contains(c))
+            .collect();
+        let lhs_batch: Vec<usize> = batch_names
+            .iter()
+            .map(|c| lhs_names.iter().position(|n| n == c).expect("batch label"))
+            .collect();
+        let rhs_batch: Vec<usize> = batch_names
+            .iter()
+            .map(|c| rhs_names.iter().position(|n| n == c).expect("batch label"))
+            .collect();
+        let lhs_cont: Vec<usize> = contracted_names
+            .iter()
+            .map(|c| lhs_names.iter().position(|n| n == c).expect("contracted label"))
+            .collect();
+        let rhs_cont: Vec<usize> = contracted_names
+            .iter()
+            .map(|c| rhs_names.iter().position(|n| n == c).expect("contracted label"))
+            .collect();
+        let mut deleted_names = batch_names.clone();
+        deleted_names.extend_from_slice(&contracted_names);
+        let remaining_lhs_names = remove_chars(&lhs_names, &deleted_names);
+        let remaining_rhs_names = remove_chars(&rhs_names, &deleted_names);
+        let swapped_names: Vec<char> = batch_names
+            .iter()
+            .chain(remaining_rhs_names.iter())
+            .chain(remaining_lhs_names.iter())
+            .copied()
+            .collect();
+        let (mut out, cur_labels) = if swapped_names == out_chars {
+            let o = lax::dot_general(&rhs, &lhs, &((rhs_cont, lhs_cont), (rhs_batch, lhs_batch)))?;
+            (o, swapped_names)
+        } else {
+            let names: Vec<char> = batch_names
+                .iter()
+                .chain(remaining_lhs_names.iter())
+                .chain(remaining_rhs_names.iter())
+                .copied()
+                .collect();
+            let o = lax::dot_general(&lhs, &rhs, &((lhs_cont, rhs_cont), (lhs_batch, rhs_batch)))?;
+            (o, names)
+        };
         if cur_labels != out_chars {
             let perm: Vec<usize> = out_chars
                 .iter()
