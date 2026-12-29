@@ -314,9 +314,7 @@ pub fn select_n_lowering_helper(
             return Ok(cases[0].clone());
         }
         let mid = cases.len() / 2;
-        let dtype = crate::_src::lax::eval::value_as_ndarray_host(which)
-            .map_err(|error| error)?
-            .dtype();
+        let dtype = crate::_src::numpy::lax_numpy::value_dtype(which)?;
         let bound = NdArrayValue::from_vec_i32(vec![(offset + mid) as i32])
             .cast(dtype)
             .map_err(|error| {
@@ -629,9 +627,7 @@ pub fn sign_lowering_helper(
     use crate::_src::dtypes::{DTypeKind, isdtype};
     use crate::_src::lax::lax;
 
-    let dtype = crate::_src::lax::eval::value_as_ndarray_host(x)
-        .map_err(|error| error)?
-        .dtype();
+    let dtype = crate::_src::numpy::lax_numpy::value_dtype(x)?;
     if isdtype(dtype, DTypeKind::UnsignedInteger) {
         let nonzero = lax::ne(x, &zero_like(x)?)?;
         return lax::convert_element_type(&nonzero, dtype);
@@ -665,9 +661,7 @@ pub fn sign_lowering_helper(
 fn zero_like(
     x: &crate::_src::core::CoreIrValue,
 ) -> Result<crate::_src::core::CoreIrValue, CoreIrError> {
-    let dtype = crate::_src::lax::eval::value_as_ndarray_host(x)
-        .map_err(|error| error)?
-        .dtype();
+    let dtype = crate::_src::numpy::lax_numpy::value_dtype(x)?;
     let zeros = NdArrayValue::zeros(Vec::new(), dtype).map_err(|error| {
         CoreIrError::Source(SourceError::new(
             SourceErrorClass::ValueError,

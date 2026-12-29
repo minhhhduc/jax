@@ -1,7 +1,7 @@
 use crate::_src::core::{Atom, CoreIrError, Jaxpr, JaxprEqn, Var};
 
 use super::{
-    aval_to_ir_type, block_signature, extract_int, indent_lines, lower_region, not_implemented,
+    aval_to_ir_type, block_signature, extract_int, indent_lines, lower_region,
     parse_tensor_type, resolve_atom, tuple_signature, value_error, LoweringPlatform,
 };
 
@@ -92,7 +92,7 @@ pub(super) fn lower_cond_or_while(
             .cloned()
             .ok_or_else(|| value_error("cond requires a branch index"))?;
         let branch_operands = &operands[1..];
-        if branches.len() > 2 {
+        if branches.len() != 2 {
             let case_line = lower_case(
                 &branches,
                 &which,
@@ -109,12 +109,6 @@ pub(super) fn lower_cond_or_while(
                 env.push((var, name));
             }
             return Ok(());
-        }
-        if branches.len() != 2 {
-            return Err(not_implemented(format!(
-                "mlir lowering: cond with {} branches is not lowered",
-                branches.len()
-            )));
         }
         let (which_shape, _) = parse_tensor_type(&which_ty)?;
         let pred_ty = if which_shape.is_empty() {

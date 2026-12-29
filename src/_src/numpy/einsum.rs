@@ -441,21 +441,40 @@ pub fn einsum_values(
         let mut cur = op;
         let mut cur_labels: Vec<char> = spec.chars().collect();
         let mut cur_shape = shape.clone();
-        // Collapse duplicate labels on this operand (e.g. "ii->i" or "ii->").
+        // Collapse duplicate labels on this operand matching `jax/_src/numpy/einsum.py:475-486`
+        // (`sum_repeats`: mask full diagonal, reduce `axes[:-1]` if kept or all `axes` if dropped).
         let mut i = 0;
         while i < cur_labels.len() {
             let c = cur_labels[i];
-            if let Some(j) = cur_labels[i + 1..].iter().position(|&x| x == c).map(|off| off + i + 1) {
-                let ia = lax::iota(DType::Int32, &cur_shape, i)?;
-                let ib = lax::iota(DType::Int32, &cur_shape, j)?;
-                let mask = ufuncs::equal(&ia, &ib)?;
+            let axes: Vec<usize> = cur_labels
+                .iter()
+                .enumerate()
+                .filter_map(|(k, &x)| (x == c).then_some(k))
+                .collect();
+            if axes.len() > 1 {
+                let base = lax::iota(DType::Int32, &cur_shape, axes[0])?;
+                let mut mask = ufuncs::equal(&base, &lax::iota(DType::Int32, &cur_shape, axes[1])?)?;
+                for &ax in &axes[2..] {
+                    let eq_ax = ufuncs::equal(&base, &lax::iota(DType::Int32, &cur_shape, ax)?)?;
+                    mask = lax::bitwise_and(&mask, &eq_ax)?;
+                }
                 let zero = crate::_src::numpy::array_creation::zeros(&[], out_dtype)?;
                 let zero_b = lax::broadcast_in_dim(&zero, &cur_shape, &[])?;
                 cur = lax_numpy::where_(&mask, &cur, &zero_b)?;
-                cur = lax::reduce_sum(&cur, &[j])?;
-                cur_labels.remove(j);
-                cur_shape.remove(j);
-                continue;
+                let kept = out_chars.contains(&c);
+                let reduce_axes: Vec<usize> = if kept {
+                    axes[..axes.len() - 1].to_vec()
+                } else {
+                    axes.clone()
+                };
+                cur = lax::reduce_sum(&cur, &reduce_axes)?;
+                for &ax in reduce_axes.iter().rev() {
+                    cur_labels.remove(ax);
+                    cur_shape.remove(ax);
+                }
+                if !kept {
+                    continue;
+                }
             }
             i += 1;
         }
