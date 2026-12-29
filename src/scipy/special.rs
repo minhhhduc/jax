@@ -153,9 +153,29 @@ pub fn logit<X: NumpyOperand + ?Sized>(x: &X) -> X::Output {
     X::finish(x.core_value().and_then(|v| logit_core(&v)))
 }
 
-/// `jax.scipy.special.ndtr`.
+/// `jax.scipy.special.ndtr` (`0.5 * erfc(-x / sqrt(2))`, `jax/_src/scipy/special.py:2216`).
+fn ndtr_core(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    use crate::_src::lax::{eval::host_shape, lax};
+    use crate::_src::numpy::lax_numpy as jnp;
+    let x = promote_inexact_core(x)?;
+    let dt = jnp::value_dtype(&x)?;
+    let shape = host_shape(&x)?;
+    let bcast = |v: f64| -> Result<CoreIrValue, CoreIrError> {
+        let s = scalar_like_dtype(dt, v)?;
+        if shape.is_empty() {
+            Ok(s)
+        } else {
+            lax::broadcast_in_dim(&s, &shape, &[])
+        }
+    };
+    let half = bcast(0.5)?;
+    let neg_inv_sqrt2 = bcast(-std::f64::consts::FRAC_1_SQRT_2)?;
+    let scaled = lax::mul(&x, &neg_inv_sqrt2)?;
+    let erfc_val = jnp::unary(lax::erfc_p(), &scaled)?;
+    lax::mul(&half, &erfc_val)
+}
 pub fn ndtr<X: NumpyOperand + ?Sized>(x: &X) -> X::Output {
-    X::finish(x.core_value().and_then(|v| unary(&v, reference::ndtr)))
+    X::finish(x.core_value().and_then(|v| ndtr_core(&v)))
 }
 
 /// `jax.scipy.special.log_ndtr`.
