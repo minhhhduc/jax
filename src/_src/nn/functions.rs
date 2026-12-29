@@ -148,36 +148,6 @@ pub fn log1mexp(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
     where_aligned(&below, &branch_low, &branch_high)
 }
 
-fn map_f64_inexact(x: &CoreIrValue, f: impl Fn(f64) -> f64) -> Result<CoreIrValue, SourceError> {
-    let host = (&**x as &dyn std::any::Any)
-        .downcast_ref::<NdArrayValue>()
-        .ok_or_else(|| SourceError::new(SourceErrorClass::TypeError, "expected a host array"))?;
-    let target = dtypes::to_inexact_dtype(host.dtype());
-    let storage = match (host.storage(), target) {
-        (NdArrayStorage::F64(values), _) => NdArrayStorage::F64(values.iter().map(|&v| f(v)).collect()),
-        (NdArrayStorage::F32(values), _) => {
-            NdArrayStorage::F32(values.iter().map(|&v| f(f64::from(v)) as f32).collect())
-        }
-        (other, DType::Float64) => {
-            let out: Vec<f64> = crate::_src::ndarray_host::storage_to_nums(other)
-                .into_iter()
-                .map(|n| f(crate::_src::ndarray_host::num_to_f64(n)))
-                .collect();
-            NdArrayStorage::F64(out)
-        }
-        (other, _) => {
-            let out: Vec<f32> = crate::_src::ndarray_host::storage_to_nums(other)
-                .into_iter()
-                .map(|n| f(crate::_src::ndarray_host::num_to_f64(n)) as f32)
-                .collect();
-            NdArrayStorage::F32(out)
-        }
-    };
-    let out = NdArrayValue::from_storage(host.shape().to_vec(), storage)
-        .map_err(|e| SourceError::new(SourceErrorClass::ValueError, e.to_string()))?;
-    Ok(Arc::new(out) as CoreIrValue)
-}
-
 /// Rectified linear unit: `max(x, 0)` (propagates NaN; traced with custom JVP
 /// `select(x > 0, g, 0)` matching `jax/_src/nn/functions.py:103-105`).
 pub fn relu(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
@@ -305,8 +275,25 @@ pub fn gelu(x: &CoreIrValue, approximate: bool) -> Result<CoreIrValue, SourceErr
             .map_err(source_error)?;
         jnp::multiply(&x, &factor).map_err(source_error)
     } else {
-        let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
-        map_f64_inexact(x, |v| 0.5 * v * (1.0 + so_special::erf(v * inv_sqrt2)))
+        let x = promote_to_inexact(x)?;
+        let dt = value_dtype(&x).map_err(source_error)?;
+        let shape = host_shape(&x).map_err(source_error)?;
+        let bcast = |v: f64| -> Result<CoreIrValue, SourceError> {
+            let s = scalar_of(dt, v)?;
+            if shape.is_empty() {
+                Ok(s)
+            } else {
+                lax::broadcast_in_dim(&s, &shape, &[]).map_err(source_error)
+            }
+        };
+        let half = bcast(0.5)?;
+        let one = bcast(1.0)?;
+        let inv_sqrt2 = bcast(std::f64::consts::FRAC_1_SQRT_2)?;
+        let scaled = lax::mul(&x, &inv_sqrt2).map_err(source_error)?;
+        let e = crate::_src::numpy::lax_numpy::unary(lax::erf_p(), &scaled).map_err(source_error)?;
+        let factor = lax::mul(&half, &lax::add(&one, &e).map_err(source_error)?)
+            .map_err(source_error)?;
+        lax::mul(&x, &factor).map_err(source_error)
     }
 }
 
