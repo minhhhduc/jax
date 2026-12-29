@@ -16,7 +16,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use jax::_src::core::SourceErrorClass;
-use jax::_src::ndarray_host::NdArrayValue;
+use jax::_src::ndarray_host::{NdArrayStorage, NdArrayValue};
 use jax::_src::pallas::hlo_interpreter::{
     eval_jaxpr_recursive, kernel_to_hlo_jaxpr, pallas_call_hlo_interpret,
 };
@@ -241,16 +241,32 @@ fn pallas_interpreter_reports_the_native_boundary() {
 
 #[test]
 fn public_eager_execution_never_falls_back_to_host_evaluation() {
+    let plugin_configured = ["PJRT_CPU_PLUGIN_PATH", "JAX_PJRT_PLUGIN_PATH"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .any(|path| !path.is_empty() && std::path::Path::new(&path).exists());
     let operand = Array::from_host(NdArrayValue::from_vec_f32(vec![-1.0, 2.5]));
     let outcome =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| jax::lax::abs(&operand)));
     match outcome {
-        Ok(result) => assert!(
-            result.as_host().is_none(),
-            "public eager execution returned a host-evaluated array; public operations must \
-             lower through StableHLO/PJRT (see docs/architectures/ndarray-host.md)"
-        ),
+        Ok(result) => {
+            assert!(
+                plugin_configured,
+                "public eager execution succeeded without a PJRT plugin; public operations must \
+                 lower through StableHLO/PJRT (see docs/architectures/ndarray-host.md)"
+            );
+            let host = result.as_host().expect("eager result must materialize");
+            match host.storage() {
+                NdArrayStorage::F32(values) => assert_eq!(values, &[1.0, 2.5]),
+                other => panic!("unexpected abs storage: {other:?}"),
+            }
+        }
         Err(payload) => {
+            assert!(
+                !plugin_configured,
+                "public eager execution failed with a PJRT plugin configured: {}",
+                panic_message(payload)
+            );
             let message = panic_message(payload);
             assert!(
                 message.contains("requires a StableHLO/PJRT backend"),
@@ -258,7 +274,6 @@ fn public_eager_execution_never_falls_back_to_host_evaluation() {
             );
         }
     }
-
     // The reference interpreter still refuses to execute, so it cannot be the
     // path behind a public result.
     assert!(pallas_call_hlo_interpret().is_err());
