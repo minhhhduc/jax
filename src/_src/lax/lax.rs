@@ -330,6 +330,16 @@ make_getter!(
     ResultKind::Input,
     true
 );
+make_getter!(erf_p, ERF_P, "erf", &[FLOAT], ResultKind::Input, true);
+make_getter!(erfc_p, ERFC_P, "erfc", &[FLOAT], ResultKind::Input, true);
+make_getter!(
+    erf_inv_p,
+    ERF_INV_P,
+    "erf_inv",
+    &[FLOAT],
+    ResultKind::Input,
+    true
+);
 
 /// Source `_pow_dtype_rule`.
 pub fn pow_dtype_rule(avals: &[&AbstractValueRef]) -> Result<DType, SourceError> {

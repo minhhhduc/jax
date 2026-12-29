@@ -72,14 +72,85 @@ pub fn digamma<X: NumpyOperand + ?Sized>(x: &X) -> X::Output {
     X::finish(x.core_value().and_then(|v| unary(&v, reference::digamma)))
 }
 
-/// `jax.scipy.special.expit`.
-pub fn expit<X: NumpyOperand + ?Sized>(x: &X) -> X::Output {
-    X::finish(x.core_value().and_then(|v| unary(&v, reference::expit)))
+fn promote_inexact_core(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    use crate::_src::dtypes::DType;
+    let dt = crate::_src::numpy::lax_numpy::value_dtype(x)?;
+    let target = match dt {
+        DType::Float32 | DType::Float64 | DType::Complex64 | DType::Complex128 => dt,
+        DType::Int64 | DType::Uint64 => DType::Float64,
+        _ => DType::Float32,
+    };
+    if dt == target {
+        Ok(Arc::clone(x))
+    } else {
+        crate::_src::numpy::lax_numpy::astype(x, target)
+    }
 }
 
-/// `jax.scipy.special.logit`.
+fn scalar_like_dtype(dtype: crate::_src::dtypes::DType, value: f64) -> Result<CoreIrValue, CoreIrError> {
+    use crate::_src::dtypes::DType;
+    use crate::_src::ndarray_host::NdArrayStorage;
+    let storage = match dtype {
+        DType::Float64 => NdArrayStorage::F64(vec![value]),
+        _ => NdArrayStorage::F32(vec![value as f32]),
+    };
+    let arr = NdArrayValue::from_storage(vec![], storage).map_err(host_error)?;
+    Ok(wrap(arr))
+}
+
+fn unary_prim(
+    x: &CoreIrValue,
+    prim: &crate::_src::core::PrimitiveRef,
+) -> Result<CoreIrValue, CoreIrError> {
+    let x = promote_inexact_core(x)?;
+    crate::_src::numpy::lax_numpy::unary(prim, &x)
+}
+
+/// `jax.scipy.special.expit` (matching `jax/_src/scipy/special.py:1589-1604`).
+pub fn expit<X: NumpyOperand + ?Sized>(x: &X) -> X::Output {
+    X::finish(
+        x.core_value()
+            .and_then(|v| unary_prim(&v, crate::_src::lax::lax::logistic_p())),
+    )
+}
+
+/// `jax.scipy.special.logit` (matching `jax/_src/scipy/special.py:1539-1586`).
+fn logit_core(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    use crate::_src::lax::{eval::host_shape, lax};
+    use crate::_src::numpy::lax_numpy as jnp;
+    let x = promote_inexact_core(x)?;
+    let dt = jnp::value_dtype(&x)?;
+    let shape = host_shape(&x)?;
+    let scalar_bcast = |v: f64| -> Result<CoreIrValue, CoreIrError> {
+        let s = scalar_like_dtype(dt, v)?;
+        if shape.is_empty() {
+            Ok(s)
+        } else {
+            lax::broadcast_in_dim(&s, &shape, &[])
+        }
+    };
+    let half = scalar_bcast(0.5)?;
+    let one = scalar_bcast(1.0)?;
+    let two = scalar_bcast(2.0)?;
+    let quarter = scalar_bcast(0.25)?;
+    let lt_half = lax::lt(&x, &half)?;
+    let one_minus_x = lax::sub(&one, &x)?;
+    let p = lax::select(&lt_half, &x, &one_minus_x)?;
+    let half_minus_x = lax::sub(&half, &x)?;
+    let x_minus_half = lax::sub(&x, &half)?;
+    let d = lax::select(&lt_half, &half_minus_x, &x_minus_half)?;
+    let near_half = lax::le(&d, &quarter)?;
+    let two_d_over_p = lax::div(&lax::mul(&two, &d)?, &p)?;
+    let neg_p = lax::neg(&p)?;
+    let l1p = lax::log1p(&lax::select(&near_half, &two_d_over_p, &neg_p)?)?;
+    let neg_l1p = lax::neg(&l1p)?;
+    let far_branch = lax::sub(&lax::log(&p)?, &l1p)?;
+    let res = lax::select(&near_half, &neg_l1p, &far_branch)?;
+    let neg_res = lax::neg(&res)?;
+    lax::select(&lt_half, &res, &neg_res)
+}
 pub fn logit<X: NumpyOperand + ?Sized>(x: &X) -> X::Output {
-    X::finish(x.core_value().and_then(|v| unary(&v, reference::logit)))
+    X::finish(x.core_value().and_then(|v| logit_core(&v)))
 }
 
 /// `jax.scipy.special.ndtr`.
@@ -97,19 +168,28 @@ pub fn ndtri<X: NumpyOperand + ?Sized>(x: &X) -> X::Output {
     X::finish(x.core_value().and_then(|v| unary(&v, reference::ndtri)))
 }
 
-/// `jax.scipy.special.erf`.
+/// `jax.scipy.special.erf` (`chlo.erf`).
 pub fn erf<X: NumpyOperand + ?Sized>(x: &X) -> X::Output {
-    X::finish(x.core_value().and_then(|v| unary(&v, reference::erf)))
+    X::finish(
+        x.core_value()
+            .and_then(|v| unary_prim(&v, crate::_src::lax::lax::erf_p())),
+    )
 }
 
-/// `jax.scipy.special.erfc`.
+/// `jax.scipy.special.erfc` (`chlo.erfc`).
 pub fn erfc<X: NumpyOperand + ?Sized>(x: &X) -> X::Output {
-    X::finish(x.core_value().and_then(|v| unary(&v, reference::erfc)))
+    X::finish(
+        x.core_value()
+            .and_then(|v| unary_prim(&v, crate::_src::lax::lax::erfc_p())),
+    )
 }
 
-/// `jax.scipy.special.erfinv`.
+/// `jax.scipy.special.erfinv` (`chlo.erf_inv`).
 pub fn erfinv<X: NumpyOperand + ?Sized>(x: &X) -> X::Output {
-    X::finish(x.core_value().and_then(|v| unary(&v, reference::erf_inv)))
+    X::finish(
+        x.core_value()
+            .and_then(|v| unary_prim(&v, crate::_src::lax::lax::erf_inv_p())),
+    )
 }
 
 fn promote_real_inexact_dtype(dtypes: &[crate::_src::dtypes::DType]) -> crate::_src::dtypes::DType {
