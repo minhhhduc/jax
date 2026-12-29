@@ -71,42 +71,81 @@ fn validate_fft_norm(norm: &str) -> Result<(), CoreIrError> {
     }
 }
 
+/// Match `jax/_src/numpy/fft.py:55-96`: check positive lengths before dtype/lowering,
+/// then crop or zero-pad the last axis using `lax` primitives.
+fn fft_core_1d(
+    a: &CoreIrValue,
+    fft_type: crate::_src::lax::fft::FftType,
+    n: Option<usize>,
+    is_inverse: bool,
+    norm: &str,
+) -> Result<CoreIrValue, CoreIrError> {
+    if let Some(len) = n
+        && len == 0
+    {
+        return Err(value_error("Shape should be positive."));
+    }
+    if fft_type == crate::_src::lax::fft::FftType::RFFT
+        && matches!(
+            crate::_src::numpy::lax_numpy::value_dtype(a)?,
+            DType::Complex64 | DType::Complex128
+        )
+    {
+        return Err(value_error("only real valued inputs supported for rfft"));
+    }
+    validate_fft_norm(norm)?;
+
+    let mut arr = a.clone();
+    let shape = crate::_src::lax::eval::host_shape(&arr)?;
+    let rank = shape.len();
+    let len = if let Some(target_n) = n {
+        if rank > 0 {
+            let mut in_last = target_n;
+            if fft_type == crate::_src::lax::fft::FftType::IRFFT {
+                in_last = target_n / 2 + 1;
+            }
+            let cur_last = shape[rank - 1];
+            if cur_last > in_last {
+                let starts = vec![0usize; rank];
+                let mut limits = shape.clone();
+                limits[rank - 1] = in_last;
+                arr = crate::_src::lax::lax::slice(&arr, &starts, &limits, None)?;
+            } else if cur_last < in_last {
+                let mut pad_shape = shape.clone();
+                pad_shape[rank - 1] = in_last - cur_last;
+                let dtype = crate::_src::numpy::lax_numpy::value_dtype(&arr)?;
+                let zeros = crate::_src::numpy::array_creation::zeros(&pad_shape, dtype)?;
+                arr = crate::_src::lax::lax::concatenate(&[arr, zeros], rank - 1)?;
+            }
+        }
+        target_n
+    } else if fft_type == crate::_src::lax::fft::FftType::IRFFT {
+        last_dim(&arr).map(|l| l.saturating_sub(1) * 2).unwrap_or(0)
+    } else {
+        last_dim(&arr).unwrap_or(0)
+    };
+    let out = crate::_src::lax::fft::fft(&arr, fft_type, &[len])?;
+    apply_fft_norm(out, len, is_inverse, norm)
+}
+
 /// `jax.numpy.fft.fft` (along the last axis).
 fn fft_core(a: &CoreIrValue, n: Option<usize>, norm: &str) -> Result<CoreIrValue, CoreIrError> {
-    validate_fft_norm(norm)?;
-    let len = n.unwrap_or_else(|| last_dim(a).unwrap_or(0));
-    let out = crate::_src::lax::fft::fft(a, crate::_src::lax::fft::FftType::FFT, &[len])?;
-    apply_fft_norm(out, len, false, norm)
+    fft_core_1d(a, crate::_src::lax::fft::FftType::FFT, n, false, norm)
 }
 
 /// `jax.numpy.fft.ifft` (along the last axis).
 fn ifft_core(a: &CoreIrValue, n: Option<usize>, norm: &str) -> Result<CoreIrValue, CoreIrError> {
-    validate_fft_norm(norm)?;
-    let len = n.unwrap_or_else(|| last_dim(a).unwrap_or(0));
-    let out = crate::_src::lax::fft::fft(a, crate::_src::lax::fft::FftType::IFFT, &[len])?;
-    apply_fft_norm(out, len, true, norm)
+    fft_core_1d(a, crate::_src::lax::fft::FftType::IFFT, n, true, norm)
 }
 
 /// `jax.numpy.fft.rfft` (along the last axis of a real array).
 fn rfft_core(a: &CoreIrValue, n: Option<usize>, norm: &str) -> Result<CoreIrValue, CoreIrError> {
-    if matches!(
-        crate::_src::numpy::lax_numpy::value_dtype(a)?,
-        DType::Complex64 | DType::Complex128
-    ) {
-        return Err(value_error("only real valued inputs supported for rfft"));
-    }
-    validate_fft_norm(norm)?;
-    let len = n.unwrap_or_else(|| last_dim(a).unwrap_or(0));
-    let out = crate::_src::lax::fft::fft(a, crate::_src::lax::fft::FftType::RFFT, &[len])?;
-    apply_fft_norm(out, len, false, norm)
+    fft_core_1d(a, crate::_src::lax::fft::FftType::RFFT, n, false, norm)
 }
 
 /// `jax.numpy.fft.irfft` (Hermitian-symmetric inverse transform along the last axis).
 fn irfft_core(a: &CoreIrValue, n: Option<usize>, norm: &str) -> Result<CoreIrValue, CoreIrError> {
-    validate_fft_norm(norm)?;
-    let len = n.unwrap_or_else(|| last_dim(a).map(|l| l.saturating_sub(1) * 2).unwrap_or(0));
-    let out = crate::_src::lax::fft::fft(a, crate::_src::lax::fft::FftType::IRFFT, &[len])?;
-    apply_fft_norm(out, len, true, norm)
+    fft_core_1d(a, crate::_src::lax::fft::FftType::IRFFT, n, true, norm)
 }
 
 /// `jax.numpy.fft.fftfreq`.
