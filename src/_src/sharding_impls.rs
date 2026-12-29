@@ -135,8 +135,8 @@ pub fn validate_partition_spec_resources(
 
 fn unsupported_sharding_conversion() -> SourceError {
     SourceError::new(
-        SourceErrorClass::NotImplementedError,
-        "Failed to convert OpSharding into a ShardingSpec. Please open a bug report!",
+        SourceErrorClass::AssertionError,
+        "Unhandled OpSharding type. Please open a bug report!",
     )
 }
 

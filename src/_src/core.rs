@@ -974,6 +974,7 @@ pub enum SourceErrorClass {
     BufferError,
     KeyError,
     NameError,
+    ImportError,
     NotImplementedError,
     JaxTypeError,
     JaxIndexError,

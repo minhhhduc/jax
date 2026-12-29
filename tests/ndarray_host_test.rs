@@ -4,8 +4,8 @@ use num_complex::{Complex32, Complex64};
 
 use jax::_src::dtypes::DType;
 use jax::_src::ndarray_host::{
-    BinOp, NdArrayValue, NdArrayValueError, NdArrayStorage, ReduceOp, UnOp, broadcast_shapes,
-    numpy_result_type,
+    BinOp, NdArrayScalar, NdArrayValue, NdArrayValueError, NdArrayStorage, ReduceOp,
+    SUPPORTED_DTYPES, UnOp, broadcast_shapes, numpy_result_type,
 };
 
 fn f64_values(array: &NdArrayValue) -> Vec<f64> {
@@ -13,6 +13,50 @@ fn f64_values(array: &NdArrayValue) -> Vec<f64> {
         NdArrayStorage::F64(values) => values.clone(),
         NdArrayStorage::F32(values) => values.iter().map(|v| f64::from(*v)).collect(),
         other => panic!("expected float storage, found {:?}", other.dtype()),
+    }
+}
+
+/// Canonical scalar holding `2` in every accumulator dtype reductions can pick.
+fn two_like(dtype: DType) -> NdArrayScalar {
+    match dtype {
+        DType::Float32 => NdArrayScalar::F32(2.0),
+        DType::Float64 => NdArrayScalar::F64(2.0),
+        DType::Complex64 => NdArrayScalar::C64(Complex32::new(2.0, 0.0)),
+        DType::Complex128 => NdArrayScalar::C128(Complex64::new(2.0, 0.0)),
+        DType::Uint64 => NdArrayScalar::U64(2),
+        _ => NdArrayScalar::I64(2),
+    }
+}
+
+/// Canonical scalar holding `1` in every dtype `mean` can pick.
+fn mean_one_like(dtype: DType) -> NdArrayScalar {
+    match dtype {
+        DType::Float32 => NdArrayScalar::F32(1.0),
+        DType::Complex64 => NdArrayScalar::C64(Complex32::new(1.0, 0.0)),
+        DType::Complex128 => NdArrayScalar::C128(Complex64::new(1.0, 0.0)),
+        _ => NdArrayScalar::F64(1.0),
+    }
+}
+
+/// Build a filled array and reinterpret it as `dtype` (matching `np.full` + astype).
+fn filled(shape: Vec<usize>, dtype: DType, value: NdArrayScalar) -> NdArrayValue {
+    NdArrayValue::full(shape, value).unwrap().cast(dtype).unwrap()
+}
+
+fn sum_dtype(dtype: DType) -> DType {
+    match dtype {
+        DType::Bool | DType::Int8 | DType::Int16 | DType::Int32 | DType::Int64 => DType::Int64,
+        DType::Uint8 | DType::Uint16 | DType::Uint32 | DType::Uint64 => DType::Uint64,
+        other => other,
+    }
+}
+
+fn mean_dtype(dtype: DType) -> DType {
+    match dtype {
+        DType::Float32 => DType::Float32,
+        DType::Complex64 => DType::Complex64,
+        DType::Complex128 => DType::Complex128,
+        _ => DType::Float64,
     }
 }
 
@@ -504,4 +548,607 @@ fn unsupported_operations_report_explicit_errors() {
     );
 
     assert!(NdArrayValue::full(vec![2], jax::_src::ndarray_host::NdArrayScalar::F64(3.0)).is_ok());
+}
+
+#[test]
+fn every_supported_dtype_covers_binary_unary_reduce_and_pad() {
+    for &dtype in SUPPORTED_DTYPES {
+        let ones = NdArrayValue::ones(vec![2], dtype).unwrap();
+
+        let doubled = ones.binary(&ones, BinOp::Add).unwrap();
+        assert_eq!(doubled.dtype(), dtype);
+        assert_eq!(doubled, filled(vec![2], dtype, two_like(dtype)));
+
+        let conjugated = ones.unary(UnOp::Conjugate).unwrap();
+        assert_eq!(conjugated.dtype(), dtype);
+        assert_eq!(conjugated, ones);
+
+        let total = ones.sum(None, false).unwrap();
+        assert_eq!(total.dtype(), sum_dtype(dtype));
+        assert_eq!(
+            total,
+            NdArrayValue::full(vec![], two_like(sum_dtype(dtype))).unwrap()
+        );
+
+        let mean = ones.mean(None, false).unwrap();
+        assert_eq!(mean.dtype(), mean_dtype(dtype));
+        assert_eq!(
+            mean,
+            NdArrayValue::scalar(mean_one_like(mean_dtype(dtype))).unwrap()
+        );
+
+        let identity = NdArrayValue::ones(vec![], dtype).unwrap();
+        assert_eq!(ones.max(None, false).unwrap(), identity);
+        assert_eq!(ones.min(None, false).unwrap(), identity);
+
+        let truth = NdArrayValue::ones(vec![], DType::Bool).unwrap();
+        assert_eq!(ones.any(None, false).unwrap(), truth);
+        assert_eq!(ones.all(None, false).unwrap(), truth);
+
+        let fill = NdArrayValue::zeros(vec![1], dtype).unwrap().scalar_value().unwrap();
+        let padded = NdArrayValue::ones(vec![1], dtype)
+            .unwrap()
+            .pad(&[(1, 1)], &fill)
+            .unwrap();
+        assert_eq!(padded.shape(), &[3]);
+        assert_eq!(
+            padded,
+            NdArrayValue::concatenate(
+                &[
+                    NdArrayValue::zeros(vec![1], dtype).unwrap(),
+                    NdArrayValue::ones(vec![1], dtype).unwrap(),
+                    NdArrayValue::zeros(vec![1], dtype).unwrap(),
+                ],
+                0,
+            )
+            .unwrap()
+        );
+
+        let updated = NdArrayValue::zeros(vec![3], dtype)
+            .unwrap()
+            .dynamic_update_slice(&NdArrayValue::ones(vec![2], dtype).unwrap(), &[1])
+            .unwrap();
+        assert_eq!(updated.shape(), &[3]);
+        assert_eq!(
+            updated,
+            NdArrayValue::concatenate(
+                &[
+                    NdArrayValue::zeros(vec![1], dtype).unwrap(),
+                    NdArrayValue::ones(vec![2], dtype).unwrap(),
+                ],
+                0,
+            )
+            .unwrap()
+        );
+    }
+}
+
+#[test]
+fn integer_binary_wraps_and_matches_python_floor_division() {
+    let i8_bin = |a: i8, b: i8, op: BinOp| {
+        NdArrayValue::from_vec_i8(vec![a])
+            .binary(&NdArrayValue::from_vec_i8(vec![b]), op)
+            .unwrap()
+    };
+    assert_eq!(i8_bin(127, 1, BinOp::Add).storage(), &NdArrayStorage::I8(vec![-128]));
+    assert_eq!(
+        i8_bin(100, 2, BinOp::Multiply).storage(),
+        &NdArrayStorage::I8(vec![-56])
+    );
+    assert_eq!(
+        i8_bin(-7, 2, BinOp::FloorDivide).storage(),
+        &NdArrayStorage::I8(vec![-4])
+    );
+    assert_eq!(
+        i8_bin(7, -2, BinOp::FloorDivide).storage(),
+        &NdArrayStorage::I8(vec![-4])
+    );
+    assert_eq!(
+        i8_bin(-7, 2, BinOp::Remainder).storage(),
+        &NdArrayStorage::I8(vec![1])
+    );
+    assert_eq!(
+        i8_bin(7, -2, BinOp::Remainder).storage(),
+        &NdArrayStorage::I8(vec![-1])
+    );
+    assert_eq!(
+        i8_bin(-7, -2, BinOp::FloorDivide).storage(),
+        &NdArrayStorage::I8(vec![3])
+    );
+    assert_eq!(
+        i8_bin(-7, -2, BinOp::Remainder).storage(),
+        &NdArrayStorage::I8(vec![-1])
+    );
+    assert_eq!(i8_bin(-2, 3, BinOp::Power).storage(), &NdArrayStorage::I8(vec![-8]));
+    assert_eq!(i8_bin(0, 0, BinOp::Power).storage(), &NdArrayStorage::I8(vec![1]));
+
+    let i16_bin = |a: i16, b: i16, op: BinOp| {
+        NdArrayValue::from_vec_i16(vec![a])
+            .binary(&NdArrayValue::from_vec_i16(vec![b]), op)
+            .unwrap()
+    };
+    assert_eq!(
+        i16_bin(i16::MAX, 1, BinOp::Add).storage(),
+        &NdArrayStorage::I16(vec![i16::MIN])
+    );
+    assert_eq!(
+        i16_bin(i16::MIN, -1, BinOp::FloorDivide).storage(),
+        &NdArrayStorage::I16(vec![i16::MIN])
+    );
+    assert_eq!(
+        i16_bin(i16::MIN, -1, BinOp::Remainder).storage(),
+        &NdArrayStorage::I16(vec![0])
+    );
+
+    let i32_bin = |a: i32, b: i32, op: BinOp| {
+        NdArrayValue::from_vec_i32(vec![a])
+            .binary(&NdArrayValue::from_vec_i32(vec![b]), op)
+            .unwrap()
+    };
+    assert_eq!(
+        i32_bin(i32::MAX, 1, BinOp::Add).storage(),
+        &NdArrayStorage::I32(vec![i32::MIN])
+    );
+    assert_eq!(
+        i32_bin(-7, 2, BinOp::Remainder).storage(),
+        &NdArrayStorage::I32(vec![1])
+    );
+
+    let i64_bin = |a: i64, b: i64, op: BinOp| {
+        NdArrayValue::from_vec_i64(vec![a])
+            .binary(&NdArrayValue::from_vec_i64(vec![b]), op)
+            .unwrap()
+    };
+    assert_eq!(
+        i64_bin(i64::MAX, 1, BinOp::Add).storage(),
+        &NdArrayStorage::I64(vec![i64::MIN])
+    );
+    assert_eq!(
+        i64_bin(i64::MIN, -1, BinOp::FloorDivide).storage(),
+        &NdArrayStorage::I64(vec![i64::MIN])
+    );
+    assert_eq!(
+        i64_bin(i64::MIN, -1, BinOp::Remainder).storage(),
+        &NdArrayStorage::I64(vec![0])
+    );
+    assert_eq!(
+        i64_bin(7, 0, BinOp::Remainder).storage(),
+        &NdArrayStorage::I64(vec![0])
+    );
+
+    let u8_bin = |a: u8, b: u8, op: BinOp| {
+        NdArrayValue::from_vec_u8(vec![a])
+            .binary(&NdArrayValue::from_vec_u8(vec![b]), op)
+            .unwrap()
+    };
+    assert_eq!(u8_bin(250, 10, BinOp::Add).storage(), &NdArrayStorage::U8(vec![4]));
+    assert_eq!(
+        u8_bin(20, 13, BinOp::Multiply).storage(),
+        &NdArrayStorage::U8(vec![4])
+    );
+    assert_eq!(
+        u8_bin(250, 7, BinOp::FloorDivide).storage(),
+        &NdArrayStorage::U8(vec![35])
+    );
+    assert_eq!(
+        u8_bin(250, 7, BinOp::Remainder).storage(),
+        &NdArrayStorage::U8(vec![5])
+    );
+    // XLA integer power wraps in the unsigned dtype.
+    assert_eq!(u8_bin(2, 10, BinOp::Power).storage(), &NdArrayStorage::U8(vec![0]));
+
+    let u16_bin = |a: u16, b: u16, op: BinOp| {
+        NdArrayValue::from_vec_u16(vec![a])
+            .binary(&NdArrayValue::from_vec_u16(vec![b]), op)
+            .unwrap()
+    };
+    assert_eq!(
+        u16_bin(u16::MAX, 1, BinOp::Add).storage(),
+        &NdArrayStorage::U16(vec![0])
+    );
+    assert_eq!(
+        u16_bin(300, 300, BinOp::Multiply).storage(),
+        &NdArrayStorage::U16(vec![24464])
+    );
+
+    let u32_bin = |a: u32, b: u32, op: BinOp| {
+        NdArrayValue::from_vec_u32(vec![a])
+            .binary(&NdArrayValue::from_vec_u32(vec![b]), op)
+            .unwrap()
+    };
+    assert_eq!(
+        u32_bin(u32::MAX, 1, BinOp::Add).storage(),
+        &NdArrayStorage::U32(vec![0])
+    );
+
+    let u64_bin = |a: u64, b: u64, op: BinOp| {
+        NdArrayValue::from_vec_u64(vec![a])
+            .binary(&NdArrayValue::from_vec_u64(vec![b]), op)
+            .unwrap()
+    };
+    assert_eq!(
+        u64_bin(u64::MAX, 1, BinOp::Add).storage(),
+        &NdArrayStorage::U64(vec![0])
+    );
+    assert_eq!(
+        u64_bin(4_294_967_296, 4_294_967_296, BinOp::Multiply).storage(),
+        &NdArrayStorage::U64(vec![0])
+    );
+    assert_eq!(
+        u64_bin(u64::MAX, 3, BinOp::FloorDivide).storage(),
+        &NdArrayStorage::U64(vec![6_148_914_691_236_517_205])
+    );
+    assert_eq!(
+        u64_bin(u64::MAX, 3, BinOp::Remainder).storage(),
+        &NdArrayStorage::U64(vec![0])
+    );
+
+    let bool_bin = |a: bool, b: bool, op: BinOp| {
+        NdArrayValue::from_vec_bool(vec![a])
+            .binary(&NdArrayValue::from_vec_bool(vec![b]), op)
+            .unwrap()
+    };
+    assert_eq!(
+        bool_bin(true, false, BinOp::Multiply).storage(),
+        &NdArrayStorage::Bool(vec![false])
+    );
+    assert_eq!(
+        bool_bin(true, false, BinOp::LogicalOr).storage(),
+        &NdArrayStorage::Bool(vec![true])
+    );
+    assert_eq!(
+        bool_bin(true, false, BinOp::BitwiseXor).storage(),
+        &NdArrayStorage::Bool(vec![true])
+    );
+}
+
+#[test]
+fn float_and_complex_binary_cover_nan_and_complex_ordering() {
+    let f32_bin = |a: f32, b: f32, op: BinOp| {
+        NdArrayValue::from_vec_f32(vec![a])
+            .binary(&NdArrayValue::from_vec_f32(vec![b]), op)
+            .unwrap()
+    };
+    for maximum in [
+        f32_bin(f32::NAN, 1.0, BinOp::Maximum),
+        f32_bin(1.0, f32::NAN, BinOp::Minimum),
+    ] {
+        match maximum.storage() {
+            NdArrayStorage::F32(values) => assert!(values[0].is_nan()),
+            other => panic!("unexpected storage {:?}", other.dtype()),
+        }
+    }
+    assert_eq!(f32_bin(1.0, 2.0, BinOp::Maximum).storage(), &NdArrayStorage::F32(vec![2.0]));
+    // The host layer computes real true-division in float64 regardless of the input width.
+    let f32_division = f32_bin(1.0, 0.0, BinOp::TrueDivide);
+    assert_eq!(f32_division.dtype(), DType::Float64);
+    assert_eq!(f64_values(&f32_division), vec![f64::INFINITY]);
+    assert_eq!(f64_values(&f32_bin(1.0, 4.0, BinOp::TrueDivide)), vec![0.25]);
+
+    let f64_bin = |a: f64, b: f64, op: BinOp| {
+        NdArrayValue::from_vec_f64(vec![a])
+            .binary(&NdArrayValue::from_vec_f64(vec![b]), op)
+            .unwrap()
+    };
+    assert_eq!(f64_values(&f64_bin(-7.5, 2.0, BinOp::FloorDivide)), vec![-4.0]);
+    assert_eq!(f64_values(&f64_bin(-7.5, 2.0, BinOp::Remainder)), vec![0.5]);
+    assert_eq!(f64_values(&f64_bin(7.5, -2.0, BinOp::Remainder)), vec![-0.5]);
+    assert!(f64_values(&f64_bin(5.0, 0.0, BinOp::Remainder))[0].is_nan());
+
+    let divided = NdArrayValue::from_vec_i32(vec![7])
+        .binary(&NdArrayValue::from_vec_i32(vec![2]), BinOp::TrueDivide)
+        .unwrap();
+    assert_eq!(divided.dtype(), DType::Float64);
+    assert_eq!(f64_values(&divided), vec![3.5]);
+
+    let c64 = NdArrayValue::from_vec_c64(vec![Complex32::new(1.0, 2.0), Complex32::new(1.0, 2.0)]);
+    let other = NdArrayValue::from_vec_c64(vec![Complex32::new(1.0, 1.0), Complex32::new(2.0, 0.0)]);
+    let maximum = c64.binary(&other, BinOp::Maximum).unwrap();
+    assert_eq!(
+        maximum.storage(),
+        &NdArrayStorage::C64(vec![Complex32::new(1.0, 2.0), Complex32::new(2.0, 0.0)])
+    );
+    let minimum = c64.binary(&other, BinOp::Minimum).unwrap();
+    assert_eq!(
+        minimum.storage(),
+        &NdArrayStorage::C64(vec![Complex32::new(1.0, 1.0), Complex32::new(1.0, 2.0)])
+    );
+
+    let product = NdArrayValue::from_vec_c128(vec![Complex64::new(1.0, 1.0)])
+        .binary(
+            &NdArrayValue::from_vec_c128(vec![Complex64::new(1.0, -1.0)]),
+            BinOp::Multiply,
+        )
+        .unwrap();
+    assert_eq!(
+        product.storage(),
+        &NdArrayStorage::C128(vec![Complex64::new(2.0, 0.0)])
+    );
+    let quotient = NdArrayValue::from_vec_c128(vec![Complex64::new(1.0, 1.0)])
+        .binary(
+            &NdArrayValue::from_vec_c128(vec![Complex64::new(1.0, -1.0)]),
+            BinOp::TrueDivide,
+        )
+        .unwrap();
+    assert_eq!(quotient.dtype(), DType::Complex128);
+    assert_eq!(
+        quotient.storage(),
+        &NdArrayStorage::C128(vec![Complex64::new(0.0, 1.0)])
+    );
+}
+
+#[test]
+fn reductions_cover_accumulator_dtypes_nan_and_multiple_axes() {
+    assert_eq!(
+        NdArrayValue::from_vec_i8(vec![-128, 127])
+            .sum(None, false)
+            .unwrap()
+            .storage(),
+        &NdArrayStorage::I64(vec![-1])
+    );
+    assert_eq!(
+        NdArrayValue::from_vec_i8(vec![100, 2])
+            .prod(None, false)
+            .unwrap()
+            .storage(),
+        &NdArrayStorage::I64(vec![200])
+    );
+    assert_eq!(
+        NdArrayValue::from_vec_u8(vec![16, 16])
+            .prod(None, false)
+            .unwrap()
+            .storage(),
+        &NdArrayStorage::U64(vec![256])
+    );
+    assert_eq!(
+        NdArrayValue::from_vec_u64(vec![u64::MAX - 1, 2])
+            .sum(None, false)
+            .unwrap()
+            .storage(),
+        &NdArrayStorage::U64(vec![0])
+    );
+
+    let cube = NdArrayValue::from_vec_i32((1..=8).collect())
+        .reshape(&[2, 2, 2])
+        .unwrap();
+    let collapsed = cube.sum(Some(&[0, 2]), false).unwrap();
+    assert_eq!(collapsed.shape(), &[2]);
+    assert_eq!(collapsed.storage(), &NdArrayStorage::I64(vec![14, 22]));
+    let kept = cube.sum(Some(&[0, 2]), true).unwrap();
+    assert_eq!(kept.shape(), &[1, 2, 1]);
+    assert_eq!(kept.storage(), &NdArrayStorage::I64(vec![14, 22]));
+    assert_eq!(cube.sum(Some(&[-3, -1]), false).unwrap(), collapsed);
+    assert_eq!(cube.sum(Some(&[2, 0, 2]), false).unwrap(), collapsed);
+
+    let rows = NdArrayValue::from_vec_f64(vec![1.0, f64::NAN, 3.0, 4.0])
+        .reshape(&[2, 2])
+        .unwrap();
+    let row_max = rows.max(Some(&[1]), false).unwrap();
+    assert_eq!(row_max.shape(), &[2]);
+    assert!(f64_values(&row_max)[0].is_nan());
+    assert_eq!(f64_values(&row_max)[1], 4.0);
+    let row_min = rows.min(Some(&[-1]), true).unwrap();
+    assert_eq!(row_min.shape(), &[2, 1]);
+    assert!(f64_values(&row_min)[0].is_nan());
+    assert_eq!(f64_values(&row_min)[1], 3.0);
+
+    let empty = NdArrayValue::zeros(vec![0, 2], DType::Float64).unwrap();
+    let empty_mean = empty.mean(Some(&[0]), false).unwrap();
+    assert_eq!(empty_mean.shape(), &[2]);
+    assert!(f64_values(&empty_mean).iter().all(|value| value.is_nan()));
+    assert!(
+        empty
+            .max(Some(&[0]), false)
+            .unwrap_err()
+            .to_string()
+            .contains("zero-size array")
+    );
+
+    let c64 = NdArrayValue::from_vec_c64(vec![Complex32::new(1.0, 1.0), Complex32::new(3.0, -1.0)]);
+    let c64_mean = c64.mean(None, false).unwrap();
+    assert_eq!(c64_mean.dtype(), DType::Complex64);
+    assert_eq!(
+        c64_mean.storage(),
+        &NdArrayStorage::C64(vec![Complex32::new(2.0, 0.0)])
+    );
+    let c128 = NdArrayValue::from_vec_c128(vec![Complex64::new(2.0, 2.0), Complex64::new(4.0, 0.0)]);
+    let c128_mean = c128.mean(None, false).unwrap();
+    assert_eq!(c128_mean.dtype(), DType::Complex128);
+    assert_eq!(
+        c128_mean.storage(),
+        &NdArrayStorage::C128(vec![Complex64::new(3.0, 1.0)])
+    );
+}
+
+#[test]
+fn unary_semantics_cover_signed_unsigned_and_complex_dtypes() {
+    let i8_unary = |value: i8, op: UnOp| NdArrayValue::from_vec_i8(vec![value]).unary(op).unwrap();
+    assert_eq!(i8_unary(-128, UnOp::Negative).storage(), &NdArrayStorage::I8(vec![-128]));
+    assert_eq!(i8_unary(-128, UnOp::Abs).storage(), &NdArrayStorage::I8(vec![-128]));
+    assert_eq!(i8_unary(-5, UnOp::Sign).storage(), &NdArrayStorage::I8(vec![-1]));
+    assert_eq!(i8_unary(0, UnOp::Sign).storage(), &NdArrayStorage::I8(vec![0]));
+    assert_eq!(i8_unary(0, UnOp::BitwiseNot).storage(), &NdArrayStorage::I8(vec![-1]));
+
+    assert_eq!(
+        NdArrayValue::from_vec_i16(vec![i16::MIN])
+            .unary(UnOp::Negative)
+            .unwrap()
+            .storage(),
+        &NdArrayStorage::I16(vec![i16::MIN])
+    );
+    assert_eq!(
+        NdArrayValue::from_vec_i32(vec![i32::MIN])
+            .unary(UnOp::Negative)
+            .unwrap()
+            .storage(),
+        &NdArrayStorage::I32(vec![i32::MIN])
+    );
+    assert_eq!(
+        NdArrayValue::from_vec_i64(vec![i64::MIN])
+            .unary(UnOp::Abs)
+            .unwrap()
+            .storage(),
+        &NdArrayStorage::I64(vec![i64::MIN])
+    );
+
+    let u8_unary = |value: u8, op: UnOp| NdArrayValue::from_vec_u8(vec![value]).unary(op).unwrap();
+    assert_eq!(u8_unary(1, UnOp::Negative).storage(), &NdArrayStorage::U8(vec![255]));
+    assert_eq!(u8_unary(0, UnOp::BitwiseNot).storage(), &NdArrayStorage::U8(vec![255]));
+    assert_eq!(u8_unary(0, UnOp::Sign).storage(), &NdArrayStorage::U8(vec![0]));
+    assert_eq!(u8_unary(7, UnOp::Sign).storage(), &NdArrayStorage::U8(vec![1]));
+    assert_eq!(
+        NdArrayValue::from_vec_u16(vec![2])
+            .unary(UnOp::Negative)
+            .unwrap()
+            .storage(),
+        &NdArrayStorage::U16(vec![65534])
+    );
+    assert_eq!(
+        NdArrayValue::from_vec_u32(vec![65_536])
+            .unary(UnOp::Square)
+            .unwrap()
+            .storage(),
+        &NdArrayStorage::U32(vec![0])
+    );
+    assert_eq!(
+        NdArrayValue::from_vec_u64(vec![0])
+            .unary(UnOp::BitwiseNot)
+            .unwrap()
+            .storage(),
+        &NdArrayStorage::U64(vec![u64::MAX])
+    );
+
+    assert_eq!(
+        NdArrayValue::from_vec_f32(vec![-2.0])
+            .unary(UnOp::Sign)
+            .unwrap()
+            .storage(),
+        &NdArrayStorage::F32(vec![-1.0])
+    );
+    assert_eq!(
+        NdArrayValue::from_vec_f32(vec![4.0])
+            .unary(UnOp::Reciprocal)
+            .unwrap()
+            .storage(),
+        &NdArrayStorage::F32(vec![0.25])
+    );
+    assert_eq!(
+        NdArrayValue::from_vec_f32(vec![-1.5])
+            .unary(UnOp::Floor)
+            .unwrap()
+            .storage(),
+        &NdArrayStorage::F32(vec![-2.0])
+    );
+    let reciprocal_zero = NdArrayValue::from_vec_f64(vec![-0.0])
+        .unary(UnOp::Reciprocal)
+        .unwrap();
+    assert_eq!(f64_values(&reciprocal_zero), vec![f64::NEG_INFINITY]);
+    let is_nan = NdArrayValue::from_vec_f64(vec![f64::NAN, 1.0])
+        .unary(UnOp::IsNan)
+        .unwrap();
+    assert_eq!(is_nan.storage(), &NdArrayStorage::Bool(vec![true, false]));
+
+    assert_eq!(
+        NdArrayValue::from_vec_c64(vec![Complex32::new(1.0, 2.0)])
+            .unary(UnOp::Conjugate)
+            .unwrap()
+            .storage(),
+        &NdArrayStorage::C64(vec![Complex32::new(1.0, -2.0)])
+    );
+    assert_eq!(
+        NdArrayValue::from_vec_c64(vec![Complex32::new(3.0, 4.0)])
+            .unary(UnOp::Sign)
+            .unwrap()
+            .storage(),
+        &NdArrayStorage::C64(vec![Complex32::new(0.6, 0.8)])
+    );
+    let c128_abs = NdArrayValue::from_vec_c128(vec![Complex64::new(5.0, 12.0)])
+        .unary(UnOp::Abs)
+        .unwrap();
+    assert_eq!(c128_abs.dtype(), DType::Float64);
+    assert_eq!(c128_abs.storage(), &NdArrayStorage::F64(vec![13.0]));
+    assert_eq!(
+        NdArrayValue::from_vec_c128(vec![Complex64::new(0.0, 0.0)])
+            .unary(UnOp::Sign)
+            .unwrap()
+            .storage(),
+        &NdArrayStorage::C128(vec![Complex64::new(0.0, 0.0)])
+    );
+
+    assert_eq!(
+        NdArrayValue::from_vec_bool(vec![true])
+            .unary(UnOp::Abs)
+            .unwrap()
+            .storage(),
+        &NdArrayStorage::Bool(vec![true])
+    );
+    assert_eq!(
+        NdArrayValue::from_vec_bool(vec![true, false])
+            .unary(UnOp::LogicalNot)
+            .unwrap()
+            .storage(),
+        &NdArrayStorage::Bool(vec![false, true])
+    );
+    assert!(
+        NdArrayValue::from_vec_bool(vec![true])
+            .unary(UnOp::Negative)
+            .unwrap_err()
+            .to_string()
+            .contains("numpy boolean negative")
+    );
+}
+
+#[test]
+fn pad_and_dynamic_update_slice_cover_batched_shapes_and_errors() {
+    let batched = NdArrayValue::from_vec_i32(vec![1, 2, 3, 4])
+        .reshape(&[2, 1, 2])
+        .unwrap();
+    let padded = batched
+        .pad(&[(1, 0), (0, 1), (0, 1)], &NdArrayScalar::I64(0))
+        .unwrap();
+    assert_eq!(padded.shape(), &[3, 2, 3]);
+    assert_eq!(
+        padded.storage(),
+        &NdArrayStorage::I32(vec![
+            0, 0, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 3, 4, 0, 0, 0, 0,
+        ])
+    );
+
+    // The constant fill is cast to the array dtype before it is written.
+    let narrow = NdArrayValue::ones(vec![1], DType::Int8)
+        .unwrap()
+        .pad(&[(1, 1)], &NdArrayScalar::I64(300))
+        .unwrap();
+    assert_eq!(narrow.storage(), &NdArrayStorage::I8(vec![44, 1, 44]));
+
+    let base = NdArrayValue::zeros(vec![2, 2, 2], DType::Float64).unwrap();
+    let update = NdArrayValue::from_vec_f64(vec![1.0, 2.0])
+        .reshape(&[2, 1, 1])
+        .unwrap();
+    let updated = base.dynamic_update_slice(&update, &[0, 1, 1]).unwrap();
+    assert_eq!(updated.shape(), &[2, 2, 2]);
+    assert_eq!(
+        f64_values(&updated),
+        vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 2.0]
+    );
+
+    assert!(
+        batched
+            .pad(&[(1, 0), (0, 1)], &NdArrayScalar::I64(0))
+            .unwrap_err()
+            .to_string()
+            .contains("pad widths must match")
+    );
+    assert!(
+        base.dynamic_update_slice(&NdArrayValue::zeros(vec![2, 2], DType::Float64).unwrap(), &[0, 0])
+            .unwrap_err()
+            .to_string()
+            .contains("matching rank")
+    );
+    assert!(
+        base.dynamic_update_slice(&NdArrayValue::zeros(vec![2, 2, 2], DType::Float64).unwrap(), &[1, 0, 0])
+            .unwrap_err()
+            .to_string()
+            .contains("out of bounds")
+    );
 }

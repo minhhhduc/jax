@@ -8,7 +8,7 @@ fn unavailable_window(window: &WindowSpec) -> CoreIrError {
     // shortcut: SciPy-only window families stay an explicit provider boundary;
     // add a native get_window provider before accepting them.
     CoreIrError::Source(SourceError::new(
-        SourceErrorClass::NotImplementedError,
+        SourceErrorClass::ImportError,
         format!("scipy must be available to use window={window:?}"),
     ))
 }

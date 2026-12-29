@@ -699,6 +699,93 @@ pub(super) fn register_standard_ad_rules() {
         }),
     );
 
+    // `jax/_src/lax/lax.py:5470`: `ad.primitive_jvps[conj_p] = partial(ad.linear_jvp, conj_p)`.
+    // Reverse mode keeps `_conj_transpose_rule` (conj for complex inputs, real for
+    // real inputs), so only the JVP half is registered here.
+    let conj_prim = lax::conj_p().as_primitive().expect("conj");
+    let conj_for_rule = conj_prim.clone();
+    ad::register_jvp(
+        &conj_prim,
+        Arc::new(move |parent, primals, tangents, params, provider| {
+            ad::linear_jvp(
+                &conj_for_rule,
+                parent,
+                primals,
+                tangents,
+                params,
+                provider,
+            )
+        }),
+    );
+
+    // `jax/_src/lax/slicing.py:1509`, `lax.py:5416` and `lax.py:5421`:
+    // slice/real/imag use the generic `linear_jvp` rule.
+    for prim_ref in [
+        crate::_src::lax::lax::slice_p(),
+        crate::_src::lax::lax::real_p(),
+        crate::_src::lax::lax::imag_p(),
+    ] {
+        let prim = prim_ref.as_primitive().expect("linear primitive");
+        let prim_for_rule = prim.clone();
+        ad::register_jvp(
+            &prim,
+            Arc::new(move |parent, primals, tangents, params, provider| {
+                ad::linear_jvp(
+                    &prim_for_rule,
+                    parent,
+                    primals,
+                    tangents,
+                    params,
+                    provider,
+                )
+            }),
+        );
+    }
+
+    // `jax/_src/lax/lax.py:6465`: `_convert_element_type_jvp_rule`.
+    let convert_prim = lax::convert_element_type_p()
+        .as_primitive()
+        .expect("convert_element_type");
+    let convert_for_rule = convert_prim.clone();
+    ad::register_jvp(
+        &convert_prim,
+        Arc::new(move |parent, primals, tangents, params, provider| {
+            let prim_ref = PrimitiveRef::from(convert_for_rule.clone());
+            let primal_out =
+                ad::bind_primitive_with_parent(parent, &prim_ref, primals, params, provider)?;
+            if tangents.iter().all(ad::is_zero) {
+                return Ok((primal_out.clone(), ad::p2tz_core(&primal_out, provider)?));
+            }
+            let new_dtype = params
+                .read()
+                .ok()
+                .and_then(|params| params.get("new_dtype").cloned())
+                .and_then(|value| {
+                    (&*value as &dyn Any)
+                        .downcast_ref::<DType>()
+                        .copied()
+                })
+                .ok_or_else(|| type_error("convert_element_type requires new_dtype"))?;
+            let tangent_dtype = match crate::_src::core::primal_dtype_to_tangent_dtype(
+                &crate::_src::dtypes::DynDType::Builtin(new_dtype),
+            ) {
+                crate::_src::dtypes::DynDType::Builtin(dtype) => dtype,
+                crate::_src::dtypes::DynDType::Extended(extended) => extended.rules.tangent_dtype,
+            };
+            if tangent_dtype == DType::Float0 {
+                return Ok((primal_out.clone(), ad::p2tz_core(&primal_out, provider)?));
+            }
+            let tangents = tangents
+                .iter()
+                .cloned()
+                .map(|t| ad::instantiate_zeros(t, provider))
+                .collect::<Result<Vec<_>, _>>()?;
+            let tangent_out =
+                ad::bind_primitive_with_parent(parent, &prim_ref, &tangents, params, provider)?;
+            Ok((primal_out, tangent_out))
+        }),
+    );
+
     // Shape & reduction linear primitives: reduce_sum, broadcast_in_dim, reshape, transpose, squeeze
     ad::deflinear2(
         &lax::reduce_sum_p().as_primitive().expect("reduce_sum"),

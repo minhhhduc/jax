@@ -830,6 +830,9 @@ fn emit_eqn(
     if name == "geqrf" {
         return lapack::lower_geqrf_eqn(&invars, &outvars, env, body, next_ssa, platform);
     }
+    if name == "qr" {
+        return lapack::lower_qr_eqn(eqn, &invars, &outvars, env, body, next_ssa, platform);
+    }
     if name == "geqp3" {
         return lapack::lower_geqp3_eqn(&invars, &outvars, env, body, next_ssa, platform);
     }

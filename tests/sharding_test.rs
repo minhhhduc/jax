@@ -261,6 +261,11 @@ fn sharding_impls_host_assignment_contracts_round_trip() {
     assert_eq!(strides_for_sizes(&[2, 3, 4]).unwrap(), [12, 4, 1]);
     let dims = unflatten_superdims(&[0, 1, 2, 3, 4, 5]).unwrap();
     assert_eq!(dims, [(6, 1)]);
+    let error = unflatten_superdims(&[1]).expect_err("invalid assignment");
+    assert_eq!(
+        error.class,
+        jax::_src::core::SourceErrorClass::AssertionError
+    );
     assert_eq!(explode_superdims(&[2, 3], &dims).unwrap(), [(2, 3), (3, 1)]);
     assert_eq!(
         unflatten_array(

@@ -390,6 +390,7 @@ fn call(op: &str, a: &[Array], params: &Value) -> Result<Vec<Array>, String> {
             let (w, v) = nla::eig(&a[0]);
             Ok(vec![w, v])
         }
+        "la_eigvals" => Ok(vec![nla::eigvals(&a[0])]),
         "la_slogdet" => {
             let (sign, logabs) = nla::slogdet(&a[0]);
             Ok(vec![sign, logabs])
