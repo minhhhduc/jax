@@ -6,6 +6,7 @@
 //! shape/abstract rules only and report that the native backend is required
 //! for execution, matching the existing `lax.reduce` boundary.
 
+use crate::_src::core::{type_error};
 use std::sync::{Arc, LazyLock};
 
 use num_bigint::BigInt;
@@ -23,9 +24,6 @@ use super::convolution::{PaddingSpec, conv_vjp_lhs_padding};
 use super::eval::value_as_ndarray_host;
 use super::lax;
 
-fn type_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, message))
-}
 
 
 fn shape_of(value: &CoreIrValue) -> Result<Vec<usize>, CoreIrError> {

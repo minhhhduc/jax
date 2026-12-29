@@ -2,12 +2,10 @@
 //!
 //! Coefficients follow NumPy's descending-power order (`p[0]*x^(n-1) + ... + p[n-1]`).
 
-use crate::_src::core::{value_error, CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{type_error};
+use crate::_src::core::{value_error, CoreIrError};
 
 
-fn type_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, message))
-}
 
 fn trim_zeros(p: &[f64]) -> Vec<f64> {
     let start = p.iter().position(|&c| c != 0.0).unwrap_or(p.len());

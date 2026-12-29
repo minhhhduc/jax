@@ -1,5 +1,6 @@
 //! `jax._src.scipy.stats.bernoulli`.
 
+use crate::_src::core::{type_error};
 use std::any::Any;
 use std::sync::Arc;
 
@@ -15,9 +16,6 @@ fn source_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
 }
 
-fn type_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, message))
-}
 
 fn promoted_dtype(values: &[&CoreIrValue]) -> Result<DType, CoreIrError> {
     let dtypes = values

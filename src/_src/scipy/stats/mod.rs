@@ -1,5 +1,6 @@
 //! Private implementations for `jax._src.scipy.stats`.
 
+use crate::_src::core::{type_error};
 use std::any::Any;
 use std::sync::Arc;
 
@@ -14,9 +15,6 @@ fn source_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
 }
 
-fn type_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, message))
-}
 
 /// Source `promote_args_inexact` for the host-array distribution seam.
 pub(crate) fn promote_args_inexact(

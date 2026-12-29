@@ -177,3 +177,32 @@ pub fn kron_row_major(
     faer::linalg::kron::kron(out.as_mut(), lhs.as_ref(), rhs.as_ref());
     mat_to_row_major(out.as_ref())
 }
+
+/// Solve `A x = b` for symmetric positive-definite row-major `[n, n]` matrix `A`.
+pub fn cholesky_solve(a: &[f64], b: &[f64], n: usize) -> Option<Vec<f64>> {
+    let mat = mat_ref_from_row_major(a, n, n);
+    let rhs = mat_ref_from_row_major(b, n, 1);
+    let chol = mat.llt(Side::Lower).ok()?;
+    let sol = chol.solve(rhs);
+    Some((0..n).map(|r| sol[(r, 0)]).collect())
+}
+
+/// Complex Schur decomposition `A = Q * T * Q^H` via `nalgebra::linalg::Schur`
+/// (`faer` 0.24 does not expose Schur factorization). Returns row-major `(Q, T)`.
+pub fn complex_schur(
+    a: &[num_complex::Complex64],
+    n: usize,
+) -> Option<(Vec<num_complex::Complex64>, Vec<num_complex::Complex64>)> {
+    let matrix = nalgebra::DMatrix::from_row_slice(n, n, a);
+    let schur = nalgebra::linalg::Schur::try_new(matrix, f64::EPSILON, 0)?;
+    let (q_mat, t_mat) = schur.unpack();
+    let mut q = Vec::with_capacity(n * n);
+    let mut t = Vec::with_capacity(n * n);
+    for r in 0..n {
+        for c in 0..n {
+            q.push(q_mat[(r, c)]);
+            t.push(t_mat[(r, c)]);
+        }
+    }
+    Some((q, t))
+}

@@ -1,6 +1,7 @@
 //! `jax._src.random.threefry2x32` host kernel (threefry 2x32 hash).
 
-use crate::_src::core::{value_error, CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
+use crate::_src::core::{type_error};
+use crate::_src::core::{value_error, CoreIrError, CoreIrValue};
 use crate::_src::dtypes::DType;
 use crate::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 
@@ -8,9 +9,6 @@ use crate::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 const ROTATIONS: [[u32; 4]; 2] = [[13, 15, 26, 6], [17, 29, 16, 24]];
 const KEY_PARITY: u32 = 0x1BD1_1BDA;
 
-fn type_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, message))
-}
 
 
 fn rotate_left(value: u32, distance: u32) -> u32 {

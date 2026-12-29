@@ -1,12 +1,10 @@
 //! Exact translation of `jax/experimental/pallas/ops/tpu/random/prng_utils.py`.
 
+use crate::_src::core::{value_error};
 use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
 
 pub use crate::_src::random::prng::PrngKey;
 
-fn value_error(msg: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, msg))
-}
 
 fn overflow_error(msg: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::OverflowError, msg))

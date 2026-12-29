@@ -1071,20 +1071,14 @@ pub fn kron(
 }
 
 /// Solves `A x = b` for symmetric positive-definite row-major `[n, n]` matrix `A`
-/// using `faer`'s Cholesky (`llt`) factorization.
+/// via `linalg_adapter::cholesky_solve`.
 pub fn cholesky_solve(a: &[f64], b: &[f64]) -> Result<Vec<f64>, CoreIrError> {
     let n = b.len();
     if a.len() != n * n {
         return Err(value_error("matrix A length must equal n * n"));
     }
-    let mat = faer::Mat::from_fn(n, n, |r, c| a[r * n + c]);
-    let rhs = faer::Mat::from_fn(n, 1, |r, _| b[r]);
-    use faer::linalg::solvers::Solve;
-    let chol = mat
-        .llt(faer::Side::Lower)
-        .map_err(|_| value_error("matrix is not positive definite"))?;
-    let sol = chol.solve(&rhs);
-    Ok((0..n).map(|r| sol[(r, 0)]).collect())
+    linalg_adapter::cholesky_solve(a, b, n)
+        .ok_or_else(|| value_error("matrix is not positive definite"))
 }
 
 #[cfg(test)]

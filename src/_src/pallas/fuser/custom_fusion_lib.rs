@@ -1,13 +1,11 @@
 //! Source translation of `jax/_src/pallas/fuser/custom_fusion_lib.py`
 //! (`CustomEvalContext` and rule validation).
 
+use crate::_src::core::{value_error};
 use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
 
 pub const PRIMITIVE_NAME: &str = "custom_fusion";
 
-fn value_error(msg: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, msg))
-}
 
 fn not_implemented(msg: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::NotImplementedError, msg))

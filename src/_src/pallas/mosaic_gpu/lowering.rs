@@ -1,6 +1,7 @@
 //! Port of `jax/_src/pallas/mosaic_gpu/lowering.py` (pure frontend types,
 //! resource accounting/estimation, scope/axis helpers, and indexer merging).
 
+use crate::_src::core::{runtime_error};
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -116,9 +117,6 @@ impl ClusterDimension {
 }
 
 
-fn runtime_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::RuntimeError, message))
-}
 
 fn lookup_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::KeyError, message))

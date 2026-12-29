@@ -1,6 +1,7 @@
 //! Source translation of `jax/experimental/pallas/ops/tpu/ragged_paged_attention/kernel.py`
 //! (`DEFAULT_MASK_VALUE`, `static_validate_inputs`, and `dynamic_validate_inputs`).
 
+use crate::_src::core::{value_error};
 use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
 use crate::_src::dtypes::{itemsize_bits, DType};
 
@@ -9,9 +10,6 @@ pub const KERNEL_NAME: &str = "kernel";
 /// Exact value `-0.7 * float(jnp.finfo(jnp.float32).max)`.
 pub const DEFAULT_MASK_VALUE: f32 = -0.7 * f32::MAX;
 
-fn value_error(msg: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, msg))
-}
 
 fn zero_division_error(msg: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ZeroDivisionError, msg))

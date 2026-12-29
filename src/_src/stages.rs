@@ -1,6 +1,7 @@
 //! Staged compilation pipeline (`Wrapped` -> `Lowered` -> `Compiled`)
 //! following upstream `jax/_src/stages.py`.
 
+use crate::_src::core::{type_error};
 use num_bigint::BigInt;
 
 use jaxlib::pjrt_client::{PjrtClient, PjrtDevice};
@@ -15,9 +16,6 @@ use crate::_src::core::{CoreIrError, CoreIrValue, Jaxpr, SourceError, SourceErro
 use crate::_src::dispatch::execute_compiled_raw;
 use crate::_src::interpreters::mlir::lower_jaxpr_to_stablehlo_with_consts;
 
-fn type_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, message))
-}
 
 /// Source `ArgInfo`: the aval and donation bit carried by a staged argument.
 #[derive(Clone, Debug)]

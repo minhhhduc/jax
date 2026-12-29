@@ -1,6 +1,7 @@
 //! Multi-device / mesh executable lowering metadata and execution dispatch
 //! (upstream `jax/_src/interpreters/pxla.py`).
 
+use crate::_src::core::{type_error};
 use std::sync::Arc;
 
 use jaxlib::pjrt_client::PjrtDevice;
@@ -16,9 +17,6 @@ use crate::_src::partition_spec::{KindUpdate, Partition, PartitionInput, Partiti
 use crate::_src::tree_util::RustTreeTuple;
 
 
-fn type_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, message))
-}
 
 fn name_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::NameError, message))

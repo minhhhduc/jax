@@ -1,5 +1,6 @@
 //! Public callable adapters over the existing tracing, AD, batching and PJRT APIs.
 
+use crate::_src::core::{runtime_error};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::marker::PhantomData;
@@ -537,9 +538,6 @@ fn call_values<C: JaxCallable>(fun: &C, args: &[&Array]) -> Result<Vec<Array>, C
         .collect()
 }
 
-fn runtime_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::RuntimeError, message))
-}
 
 type Signature = Vec<(Vec<usize>, crate::_src::dtypes::DType)>;
 type CacheKey = (usize, usize, Signature);

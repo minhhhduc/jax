@@ -6,6 +6,7 @@
 //! host implementation composes `lax.convert_element_type`, `lax.mul` and
 //! `lax.dot_general` exactly like the source `_scaled_dot_impl`.
 
+use crate::_src::core::{type_error};
 use std::sync::{Arc, LazyLock};
 
 use num_bigint::BigInt;
@@ -22,9 +23,6 @@ use crate::_src::numpy::lax_numpy as jnp;
 use super::eval::value_as_ndarray_host;
 use super::lax::{self, DotDimensionNumbers};
 
-fn type_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, message))
-}
 
 fn source_shape(value: &CoreIrValue) -> Result<Vec<usize>, CoreIrError> {
     value_as_ndarray_host(value).map(|array| array.shape().to_vec())

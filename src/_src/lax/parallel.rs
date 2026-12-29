@@ -9,6 +9,7 @@
 //! context report that boundary instead of guessing the axis size. `axis_index`
 //! and `pargmin`/`pargmax` need the per-device index and remain unimplemented.
 
+use crate::_src::core::{type_error};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
@@ -29,9 +30,6 @@ fn name_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::NameError, message))
 }
 
-fn type_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, message))
-}
 
 fn dtype_of(value: &CoreIrValue) -> Result<DType, CoreIrError> {
     value_as_ndarray_host(value).map(|array| array.dtype())

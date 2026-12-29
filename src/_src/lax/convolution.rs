@@ -8,6 +8,7 @@
 //! convolution kernel; it reports an explicit `NotImplementedError` rather than
 //! silently computing the ungrouped convolution.
 
+use crate::_src::core::{type_error};
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
 
@@ -15,9 +16,6 @@ use super::eval::value_as_ndarray_host;
 use super::lax;
 
 
-fn type_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, message))
-}
 
 fn not_implemented(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::NotImplementedError, message))

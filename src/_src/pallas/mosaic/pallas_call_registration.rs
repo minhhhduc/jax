@@ -1,12 +1,10 @@
 //! Source translation of `jax/_src/pallas/mosaic/pallas_call_registration.py`
 //! (`get_memory_space_for_core`).
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error};
+use crate::_src::core::{CoreIrError};
 use crate::_src::pallas::mosaic::core::{CoreType, HasSideEffects, SideEffectType};
 
-fn value_error(msg: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, msg))
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PallasMemorySpace {

@@ -1,14 +1,12 @@
 //! Source translation of `jax/experimental/pallas/ops/gpu/reduce_scatter_mgpu.py`
 //! (bounds checking, `vec_size` inference, and scatter shape planning).
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error};
+use crate::_src::core::{CoreIrError};
 use crate::_src::dtypes::DType;
 
 pub const KERNEL_NAME: &str = "reduce_scatter_mgpu";
 
-fn value_error(msg: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, msg))
-}
 
 fn checked_product(values: &[usize], name: &str) -> Result<usize, CoreIrError> {
     values.iter().try_fold(1usize, |product, &value| {

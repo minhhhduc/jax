@@ -198,6 +198,7 @@ pub fn asarray<T: AsArrayInput>(value: T) -> T::Output {
 pub fn try_asarray_array(value: impl IntoPublicArray) -> Result<Array, CoreIrError> {
     try_array(value)
 }
+/// Array-specific alias of [`asarray`] accepting any [`IntoPublicArray`].
 pub fn asarray_array(value: impl IntoPublicArray) -> Array {
     array(value)
 }
@@ -1116,6 +1117,8 @@ pub fn try_sum_axis(
 ) -> Result<Array, CoreIrError> {
     Array::from_core(reductions::sum(&a.borrow().to_core()?, axis, keepdims)?)
 }
+/// Convenience wrapper over `reductions::sum` taking an explicit axis slice;
+/// prefer [`sum`] when matching the canonical single-axis/all-axis signature.
 pub fn sum_axis(a: impl Borrow<Array>, axis: Option<&[isize]>, keepdims: bool) -> Array {
     or_panic(try_sum_axis(a, axis, keepdims))
 }
@@ -1147,6 +1150,7 @@ pub fn try_stack_arrays(arrays: &[&Array], axis: isize) -> Result<Array, CoreIrE
         .collect::<Result<Vec<_>, _>>()?;
     Array::from_core(core::stack(&vals, axis)?)
 }
+/// Borrowed-slice wrapper over `core::stack` returning a concrete [`Array`].
 pub fn stack_arrays(arrays: &[&Array], axis: isize) -> Array {
     or_panic(try_stack_arrays(arrays, axis))
 }
@@ -1330,6 +1334,8 @@ pub fn try_histogram_array(
     let (hist, edges) = core::histogram(&a.borrow().to_core()?, bins, range)?;
     Ok((Array::from_core(hist)?, Array::from_core(edges)?))
 }
+/// Concrete-[`Array`] wrapper over `core::histogram`; prefer [`histogram`]
+/// for generic [`NumpyOperand`] callers.
 pub fn histogram_array(
     a: impl Borrow<Array>,
     bins: usize,

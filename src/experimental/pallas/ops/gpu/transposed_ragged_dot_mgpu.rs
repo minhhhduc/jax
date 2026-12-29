@@ -1,14 +1,12 @@
 //! Source translation of `jax/experimental/pallas/ops/gpu/transposed_ragged_dot_mgpu.py`
 //! (`transposed_ragged_dot` validation and group block span computation).
 
+use crate::_src::core::{value_error};
 use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
 
 pub const KERNEL_NAME: &str = "transposed_ragged_dot_mgpu";
 
-fn value_error(msg: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, msg))
-}
 
 fn not_implemented(msg: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::NotImplementedError, msg))

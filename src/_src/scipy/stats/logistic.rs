@@ -1,5 +1,6 @@
 //! Source-shaped implementation of `jax._src.scipy.stats.logistic`.
 
+use crate::_src::core::{type_error};
 use std::any::Any;
 use std::sync::Arc;
 
@@ -15,9 +16,6 @@ fn source_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
 }
 
-fn type_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, message))
-}
 
 /// The source's weak integer defaults, materialized for the typed host seam.
 #[doc(hidden)]

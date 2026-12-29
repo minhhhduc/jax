@@ -2,10 +2,10 @@
 
 use std::sync::Arc;
 
-use nalgebra::{DMatrix, linalg::Schur};
 use num_complex::Complex64;
 
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue};
+use crate::_src::linalg_adapter;
 use crate::_src::ndarray_host::{NdArrayValue, NdArrayStorage, Num, storage_to_nums};
 
 
@@ -88,24 +88,34 @@ where
             error: (!disp).then_some(0.0),
         });
     }
-    let matrix = DMatrix::from_row_slice(n, n, &complex_data(array));
-    let schur = Schur::try_new(matrix, f64::EPSILON, 0)
+    let (q_vals, t) = linalg_adapter::complex_schur(&complex_data(array), n)
         .ok_or_else(|| value_error("Schur decomposition did not converge"))?;
-    let (q, t_matrix) = schur.unpack();
-    let mut t = vec![Complex64::new(0.0, 0.0); n * n];
     let mut f = vec![Complex64::new(0.0, 0.0); n * n];
-    for row in 0..n {
-        for column in 0..n {
-            t[row * n + column] = t_matrix[(row, column)];
-        }
-        f[row * n + row] = func(t_matrix[(row, row)]);
+    for i in 0..n {
+        f[i * n + i] = func(t[i * n + i]);
     }
     let min_denominator = _algorithm_11_1_1(&mut f, &t, n)?;
-    let result = &q * DMatrix::from_row_slice(n, n, &f) * q.adjoint();
-    let mut values = Vec::with_capacity(n * n);
-    for row in 0..n {
-        for column in 0..n {
-            values.push(result[(row, column)]);
+    // Q * F * Q^H via row-major complex matrix multiplication.
+    let q_ref = q_vals.as_slice();
+    let f_ref = f.as_slice();
+    let mut qf = vec![Complex64::new(0.0, 0.0); n * n];
+    for r in 0..n {
+        for c in 0..n {
+            let mut acc = Complex64::new(0.0, 0.0);
+            for k in 0..n {
+                acc += q_ref[r * n + k] * f_ref[k * n + c];
+            }
+            qf[r * n + c] = acc;
+        }
+    }
+    let mut values = vec![Complex64::new(0.0, 0.0); n * n];
+    for r in 0..n {
+        for c in 0..n {
+            let mut acc = Complex64::new(0.0, 0.0);
+            for k in 0..n {
+                acc += qf[r * n + k] * q_ref[c * n + k].conj();
+            }
+            values[r * n + c] = acc;
         }
     }
     let has_infinite = values

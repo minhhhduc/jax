@@ -1,13 +1,11 @@
 //! Exact translation of `jax/experimental/pallas/ops/tpu/paged_attention/quantization_utils.py`.
 
+use crate::_src::core::{value_error};
 use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
 
 pub const KERNEL_NAME: &str = "quantization_utils";
 pub const MAX_INT8: f32 = 127.5;
 
-fn value_error(msg: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, msg))
-}
 
 fn overflow_error(msg: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::OverflowError, msg))

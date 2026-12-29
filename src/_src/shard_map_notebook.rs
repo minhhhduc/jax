@@ -4,9 +4,10 @@
 //! execution remain native/provider work.  This module validates the mesh/spec
 //! descriptors and collective metadata that those examples pass downstream.
 
+use crate::_src::core::{type_error};
 use std::collections::BTreeSet;
 
-use crate::_src::core::{value_error, CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{value_error, CoreIrError};
 use crate::_src::lax::parallel::{
     all_gather_output_shape, reduce_scatter_output_shape, validate_collective_axes,
     validate_pcast_contract, validate_ppermute_pairs, AxisName,
@@ -18,9 +19,6 @@ use crate::_src::shard_map::{
 };
 
 
-fn type_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, message))
-}
 
 /// The complete descriptor validated before a notebook `shard_map` body is
 /// handed to the native sharding path.

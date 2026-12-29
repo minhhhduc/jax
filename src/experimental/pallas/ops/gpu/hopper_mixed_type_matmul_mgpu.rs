@@ -1,15 +1,13 @@
 //! Source translation of `jax/experimental/pallas/ops/gpu/hopper_mixed_type_matmul_mgpu.py`
 //! (`mixed_matmul_kernel` dtype/shape/tile validation).
 
+use crate::_src::core::{value_error};
 use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
 pub use super::hopper_matmul_mgpu::{MatmulDimension, TuningConfig};
 
 pub const KERNEL_NAME: &str = "hopper_mixed_type_matmul_mgpu";
 
-fn value_error(msg: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, msg))
-}
 
 fn not_implemented(msg: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::NotImplementedError, msg))
