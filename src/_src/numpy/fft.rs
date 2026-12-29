@@ -1,3 +1,245 @@
-//! Port of `jax/_src/numpy/fft.py` facade over `crate::numpy::fft`.
+//! Port of `jax/_src/numpy/fft.py` (1-D FFT family composing `lax.fft` and `jnp.roll`).
 
-pub use crate::numpy::fft::{fft, fftfreq, fftshift, ifft, ifftshift, irfft, rfft, rfftfreq};
+use crate::_src::core::{value_error, CoreIrError, CoreIrValue};
+use crate::_src::dtypes::DType;
+use crate::_src::ndarray_host::NdArrayScalar;
+
+fn last_dim(value: &CoreIrValue) -> Option<usize> {
+    crate::_src::lax::eval::host_shape(value).ok()?.last().copied()
+}
+
+
+
+
+
+
+
+
+
+
+/// Port of `_fft_norm` from `jax/_src/numpy/fft.py:34-46`.
+fn apply_fft_norm(
+    transformed: CoreIrValue,
+    n: usize,
+    is_inverse: bool,
+    norm: &str,
+) -> Result<CoreIrValue, CoreIrError> {
+    let scale = match norm {
+        "backward" => return Ok(transformed),
+        "ortho" => {
+            if n == 0 {
+                return Ok(transformed);
+            }
+            if is_inverse {
+                (n as f64).sqrt()
+            } else {
+                1.0 / (n as f64).sqrt()
+            }
+        }
+        "forward" => {
+            if n == 0 {
+                return Ok(transformed);
+            }
+            if is_inverse {
+                n as f64
+            } else {
+                1.0 / (n as f64)
+            }
+        }
+        other => {
+            return Err(value_error(format!(
+                "Invalid norm value {other}; should be \"backward\",\"ortho\" or \"forward\"."
+            )));
+        }
+    };
+    let dtype = crate::_src::numpy::lax_numpy::value_dtype(&transformed)?;
+    let scalar = if matches!(dtype, DType::Float64 | DType::Complex128) {
+        NdArrayScalar::F64(scale)
+    } else {
+        NdArrayScalar::F32(scale as f32)
+    };
+    let factor = crate::_src::numpy::array_creation::full(&[], scalar)?;
+    crate::_src::numpy::ufuncs::multiply(&transformed, &factor)
+}
+
+fn validate_fft_norm(norm: &str) -> Result<(), CoreIrError> {
+    match norm {
+        "backward" | "ortho" | "forward" => Ok(()),
+        other => Err(value_error(format!(
+            "Invalid norm value {other}; should be \"backward\",\"ortho\" or \"forward\"."
+        ))),
+    }
+}
+
+/// `jax.numpy.fft.fft` (along the last axis).
+fn fft_core(a: &CoreIrValue, n: Option<usize>, norm: &str) -> Result<CoreIrValue, CoreIrError> {
+    validate_fft_norm(norm)?;
+    let len = n.unwrap_or_else(|| last_dim(a).unwrap_or(0));
+    let out = crate::_src::lax::fft::fft(a, crate::_src::lax::fft::FftType::FFT, &[len])?;
+    apply_fft_norm(out, len, false, norm)
+}
+
+/// `jax.numpy.fft.ifft` (along the last axis).
+fn ifft_core(a: &CoreIrValue, n: Option<usize>, norm: &str) -> Result<CoreIrValue, CoreIrError> {
+    validate_fft_norm(norm)?;
+    let len = n.unwrap_or_else(|| last_dim(a).unwrap_or(0));
+    let out = crate::_src::lax::fft::fft(a, crate::_src::lax::fft::FftType::IFFT, &[len])?;
+    apply_fft_norm(out, len, true, norm)
+}
+
+/// `jax.numpy.fft.rfft` (along the last axis of a real array).
+fn rfft_core(a: &CoreIrValue, n: Option<usize>, norm: &str) -> Result<CoreIrValue, CoreIrError> {
+    if matches!(
+        crate::_src::numpy::lax_numpy::value_dtype(a)?,
+        DType::Complex64 | DType::Complex128
+    ) {
+        return Err(value_error("only real valued inputs supported for rfft"));
+    }
+    validate_fft_norm(norm)?;
+    let len = n.unwrap_or_else(|| last_dim(a).unwrap_or(0));
+    let out = crate::_src::lax::fft::fft(a, crate::_src::lax::fft::FftType::RFFT, &[len])?;
+    apply_fft_norm(out, len, false, norm)
+}
+
+/// `jax.numpy.fft.irfft` (Hermitian-symmetric inverse transform along the last axis).
+fn irfft_core(a: &CoreIrValue, n: Option<usize>, norm: &str) -> Result<CoreIrValue, CoreIrError> {
+    validate_fft_norm(norm)?;
+    let len = n.unwrap_or_else(|| last_dim(a).map(|l| l.saturating_sub(1) * 2).unwrap_or(0));
+    let out = crate::_src::lax::fft::fft(a, crate::_src::lax::fft::FftType::IRFFT, &[len])?;
+    apply_fft_norm(out, len, true, norm)
+}
+
+/// `jax.numpy.fft.fftfreq`.
+pub fn fftfreq(n: usize, d: f64) -> Vec<f64> {
+    let val = 1.0 / (n as f64 * d);
+    let mut out = Vec::with_capacity(n);
+    let pos_end = (n + 1) / 2;
+    for k in 0..pos_end {
+        out.push(k as f64 * val);
+    }
+    let neg_start = -((n / 2) as isize);
+    for k in neg_start..0 {
+        out.push(k as f64 * val);
+    }
+    out
+}
+
+/// `jax.numpy.fft.rfftfreq`.
+pub fn rfftfreq(n: usize, d: f64) -> Vec<f64> {
+    let val = 1.0 / (n as f64 * d);
+    (0..=(n / 2)).map(|k| k as f64 * val).collect()
+}
+
+/// `jax.numpy.fft.fftfreq` returning a `jax::Array`.
+pub fn fftfreq_array(n: usize, d: f64) -> crate::Array {
+    crate::numpy::array(fftfreq(n, d))
+}
+
+/// `jax.numpy.fft.rfftfreq` returning a `jax::Array`.
+pub fn rfftfreq_array(n: usize, d: f64) -> crate::Array {
+    crate::numpy::array(rfftfreq(n, d))
+}
+
+fn shift_all_axes(a: &CoreIrValue, inverse: bool) -> Result<CoreIrValue, CoreIrError> {
+    let shape = crate::_src::lax::eval::host_shape(a)?;
+    if shape.is_empty() || shape.iter().any(|&dim| dim == 0) {
+        return Ok(a.clone());
+    }
+    let axes: Vec<isize> = (0..shape.len() as isize).collect();
+    let shifts: Vec<isize> = shape
+        .iter()
+        .map(|&dim| {
+            let half = (dim / 2) as isize;
+            if inverse { -half } else { half }
+        })
+        .collect();
+    crate::_src::numpy::indexing::roll(a, &shifts, Some(&axes))
+}
+
+/// `jax.numpy.fft.fftshift` (shifts all axes).
+pub fn fftshift<A: crate::numpy::NumpyOperand + ?Sized>(a: &A) -> A::Output {
+    A::finish(a.core_value().and_then(|v| shift_all_axes(&v, false)))
+}
+
+/// `jax.numpy.fft.ifftshift` (inverse shift on all axes).
+pub fn ifftshift<A: crate::numpy::NumpyOperand + ?Sized>(a: &A) -> A::Output {
+    A::finish(a.core_value().and_then(|v| shift_all_axes(&v, true)))
+}
+
+pub fn fft<A: crate::numpy::NumpyOperand + ?Sized>(a: &A, n: Option<usize>, norm: &str) -> A::Output {
+    A::finish(a.core_value().and_then(|v| fft_core(&v, n, norm)))
+}
+pub fn ifft<A: crate::numpy::NumpyOperand + ?Sized>(a: &A, n: Option<usize>, norm: &str) -> A::Output {
+    A::finish(a.core_value().and_then(|v| ifft_core(&v, n, norm)))
+}
+pub fn rfft<A: crate::numpy::NumpyOperand + ?Sized>(a: &A, n: Option<usize>, norm: &str) -> A::Output {
+    A::finish(a.core_value().and_then(|v| rfft_core(&v, n, norm)))
+}
+pub fn irfft<A: crate::numpy::NumpyOperand + ?Sized>(a: &A, n: Option<usize>, norm: &str) -> A::Output {
+    A::finish(a.core_value().and_then(|v| irfft_core(&v, n, norm)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::_src::ndarray_host::{NdArrayValue, Num, storage_to_nums};
+
+    #[test]
+    fn fftfreq_array_and_rfftfreq_array_match_vec_helpers() {
+        let f = fftfreq_array(4, 0.25);
+        assert_eq!(f.shape(), &[4]);
+        assert_eq!(f.as_f32_vec().unwrap(), vec![0.0, 1.0, -2.0, -1.0]);
+
+        let rf = rfftfreq_array(4, 0.25);
+        assert_eq!(rf.shape(), &[3]);
+        assert_eq!(rf.as_f32_vec().unwrap(), vec![0.0, 1.0, 2.0]);
+
+        assert_eq!(fftfreq(4, 0.25), vec![0.0, 1.0, -2.0, -1.0]);
+        assert_eq!(rfftfreq(4, 0.25), vec![0.0, 1.0, 2.0]);
+    }
+
+    #[test]
+    fn fft_norm_modes_and_invalid_norm() {
+        let x = crate::numpy::array(vec![1.0_f64, 2.0, 3.0, 4.0]);
+
+        let fwd_ortho = fft(&x, None, "ortho");
+        let rt_ortho = ifft(&fwd_ortho, None, "ortho");
+        let rt_ortho_vals = rt_ortho.as_f64_vec().unwrap_or_else(|_| {
+            let h = rt_ortho.to_host().unwrap();
+            let NdArrayValue { .. } = &h;
+            storage_to_nums(h.storage())
+                .into_iter()
+                .map(|v| match v {
+                    Num::C(re, _) => re,
+                    Num::F(re) => re,
+                    _ => panic!("unexpected numeric type"),
+                })
+                .collect()
+        });
+        for (a, b) in rt_ortho_vals.iter().zip([1.0, 2.0, 3.0, 4.0]) {
+            assert!((a - b).abs() < 1e-6, "ortho roundtrip mismatch: {a} vs {b}");
+        }
+
+        let fwd_forward = fft(&x, None, "forward");
+        let rt_forward = ifft(&fwd_forward, None, "forward");
+        let h_f = rt_forward.to_host().unwrap();
+        let vals_f: Vec<f64> = storage_to_nums(h_f.storage())
+            .into_iter()
+            .map(|v| match v {
+                Num::C(re, _) => re,
+                Num::F(re) => re,
+                _ => panic!("unexpected numeric type"),
+            })
+            .collect();
+        for (a, b) in vals_f.iter().zip([1.0, 2.0, 3.0, 4.0]) {
+            assert!((a - b).abs() < 1e-6, "forward roundtrip mismatch: {a} vs {b}");
+        }
+
+        let err = fft_core(&x.to_core().unwrap(), None, "bogus").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Invalid norm value bogus; should be \"backward\",\"ortho\" or \"forward\"."),
+            "unexpected error: {err}"
+        );
+    }
+}
