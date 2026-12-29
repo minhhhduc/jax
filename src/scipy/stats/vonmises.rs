@@ -38,7 +38,7 @@ fn logpdf_core(x: &CoreIrValue, kappa: &CoreIrValue) -> Result<CoreIrValue, Core
     let promoted = promote_args_inexact(&[x, kappa])?;
     let x = &promoted[0];
     let kappa = &promoted[1];
-    let dtype = crate::_src::lax::eval::value_as_ndarray_host(x)?.dtype();
+    let dtype = crate::_src::numpy::lax_numpy::value_dtype(x)?;
     let zero = typed(0.0, dtype)?;
     let valid = jnp::greater_equal(kappa, &zero)?;
     let linear = jnp::multiply(kappa, &jnp::subtract(&jnp::cos(x)?, &jnp::sign(kappa)?)?)?;

@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use crate::_src::core::{ShapeDtypeStruct, SourceError, SourceErrorClass};
+use crate::_src::core::{ShapeDtypeStruct, SourceError, source_value_error};
 use crate::_src::tree_util::RustTreeDef;
 
 pub use super::ColocatedSpec;
@@ -30,7 +30,7 @@ impl FunctionInfo {
 
     pub fn validate(&self) -> Result<(), SourceError> {
         if self.name.is_empty() {
-            return Err(value_error("colocated function name must be non-empty"));
+            return Err(source_value_error("colocated function name must be non-empty"));
         }
         Ok(())
     }
@@ -59,10 +59,10 @@ impl ArraySpec {
 
     pub fn validate(&self) -> Result<(), SourceError> {
         if self.dtype.is_empty() {
-            return Err(value_error("array dtype must be non-empty"));
+            return Err(source_value_error("array dtype must be non-empty"));
         }
         if self.device_ids.windows(2).any(|pair| pair[0] == pair[1]) {
-            return Err(value_error("array device IDs must be unique"));
+            return Err(source_value_error("array device IDs must be unique"));
         }
         Ok(())
     }
@@ -92,13 +92,13 @@ impl ColocatedCallableContract {
 impl SpecializationContract {
     pub fn validate(&self) -> Result<(), SourceError> {
         if self.has_output_specs && !self.has_input_specs {
-            return Err(value_error("output specs require input specs"));
+            return Err(source_value_error("output specs require input specs"));
         }
         if self.device_ids.is_empty() {
-            return Err(value_error("colocated function requires at least one device"));
+            return Err(source_value_error("colocated function requires at least one device"));
         }
         if self.device_ids.windows(2).any(|pair| pair[0] == pair[1]) {
-            return Err(value_error("specialization device IDs must be unique"));
+            return Err(source_value_error("specialization device IDs must be unique"));
         }
         Ok(())
     }
@@ -153,42 +153,42 @@ impl Specialization {
         let in_specs_treedef = match update.in_specs_treedef {
             None => self.in_specs_treedef.clone(),
             Some(_) if self.in_specs_treedef.is_some() => {
-                return Err(value_error("in_specs already specified"));
+                return Err(source_value_error("in_specs already specified"));
             }
             Some(value) => Some(value),
         };
         let in_specs_leaves = match update.in_specs_leaves {
             None => self.in_specs_leaves.clone(),
             Some(_) if self.in_specs_leaves.is_some() => {
-                return Err(value_error("in_specs already specified"));
+                return Err(source_value_error("in_specs already specified"));
             }
             Some(value) => Some(value),
         };
         let out_specs_fn = match update.out_specs_fn {
             None => self.out_specs_fn.clone(),
             Some(_) if self.out_specs_fn.is_some() => {
-                return Err(value_error("out_specs_fn already specified"));
+                return Err(source_value_error("out_specs_fn already specified"));
             }
             Some(value) => Some(value),
         };
         let out_specs_treedef = match update.out_specs_treedef {
             None => self.out_specs_treedef.clone(),
             Some(_) if self.out_specs_treedef.is_some() => {
-                return Err(value_error("out_specs already specified"));
+                return Err(source_value_error("out_specs already specified"));
             }
             Some(value) => Some(value),
         };
         let out_specs_leaves = match update.out_specs_leaves {
             None => self.out_specs_leaves.clone(),
             Some(_) if self.out_specs_leaves.is_some() => {
-                return Err(value_error("out_specs already specified"));
+                return Err(source_value_error("out_specs already specified"));
             }
             Some(value) => Some(value),
         };
         let devices = match update.devices {
             None => self.devices.clone(),
             Some(_) if self.devices.is_some() => {
-                return Err(value_error("devices already specified"));
+                return Err(source_value_error("devices already specified"));
             }
             Some(value) => Some(value),
         };
@@ -204,16 +204,16 @@ impl Specialization {
 
     pub fn validate(&self) -> Result<(), SourceError> {
         if self.in_specs_treedef.is_some() != self.in_specs_leaves.is_some() {
-            return Err(value_error("in_specs treedef and leaves must be provided together"));
+            return Err(source_value_error("in_specs treedef and leaves must be provided together"));
         }
         if self.out_specs_treedef.is_some() != self.out_specs_leaves.is_some() {
-            return Err(value_error("out_specs treedef and leaves must be provided together"));
+            return Err(source_value_error("out_specs treedef and leaves must be provided together"));
         }
         if self.out_specs_fn.is_some() && self.out_specs_leaves.is_some() {
-            return Err(value_error("out_specs_fn cannot be combined with out_specs"));
+            return Err(source_value_error("out_specs_fn cannot be combined with out_specs"));
         }
         if self.devices.as_ref().is_some_and(Vec::is_empty) {
-            return Err(value_error("devices must be non-empty"));
+            return Err(source_value_error("devices must be non-empty"));
         }
         Ok(())
     }
@@ -230,7 +230,7 @@ pub fn infer_devices_from_args(args: &[ArraySpec]) -> Result<Option<Vec<u64>>, S
     match lists.len() {
         0 => Ok(None),
         1 => Ok(lists.into_iter().next()),
-        _ => Err(value_error(
+        _ => Err(source_value_error(
             "All arguments must use the same device list, but got multiple device lists",
         )),
     }
@@ -261,7 +261,7 @@ pub fn validate_call_specs(
     expected: &[ArraySpec],
 ) -> Result<(), SourceError> {
     if args.len() != expected.len() {
-        return Err(value_error(format!(
+        return Err(source_value_error(format!(
             "expected {} arguments, got {}",
             expected.len(),
             args.len()
@@ -271,12 +271,9 @@ pub fn validate_call_specs(
         arg.validate()?;
         spec.validate()?;
         if arg.shape != spec.shape || arg.dtype != spec.dtype {
-            return Err(value_error(format!("argument {index} does not match its input spec")));
+            return Err(source_value_error(format!("argument {index} does not match its input spec")));
         }
     }
     Ok(())
 }
 
-fn value_error(message: impl Into<String>) -> SourceError {
-    SourceError::new(SourceErrorClass::ValueError, message)
-}

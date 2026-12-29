@@ -12,6 +12,7 @@
 //! Explicit sharding specs are opaque handles, so the sharding-shape checks
 //! report an unsupported provider instead of guessing partition metadata.
 
+use crate::_src::core::{source_value_error};
 use std::any::Any;
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -28,9 +29,6 @@ use super::super::indexing::{DimValue, Slice};
 use super::super::pretty_printer as pp;
 use super::types::{AbstractRef, Transform};
 
-fn value_error(message: impl Into<String>) -> SourceError {
-    SourceError::new(SourceErrorClass::ValueError, message)
-}
 
 fn python_tuple_of_str(items: &[String]) -> String {
     match items {
@@ -201,7 +199,7 @@ impl NDIndexer {
             validate,
         };
         if indexer.indices.len() != indexer.shape.len() {
-            return Err(value_error(format!(
+            return Err(source_value_error(format!(
                 "`indices` must be the same length as `Ref` shape.: {}.",
                 indexer.repr()
             )));
@@ -214,14 +212,14 @@ impl NDIndexer {
                 DimIndexer::Slice(slice) => {
                     if let Some(start) = maybe_concretize(&slice.start) {
                         if start >= *dim {
-                            return Err(value_error(format!(
+                            return Err(source_value_error(format!(
                                 "Out of bound slice: start={start}, dim={dim}."
                             )));
                         }
                         if let Some(size) = maybe_concretize(&slice.size) {
                             let end = &start + (&size - BigInt::from(1)) * &slice.stride;
                             if end >= *dim {
-                                return Err(value_error(format!(
+                                return Err(source_value_error(format!(
                                     "Out of bound slice: start={start}, size={size}, \
                                      stride={}, dim={dim}.",
                                     slice.stride
@@ -236,14 +234,14 @@ impl NDIndexer {
                         if let Some(value) = index_value.concrete_int()
                             && value >= *dim
                         {
-                            return Err(value_error(format!(
+                            return Err(source_value_error(format!(
                                 "Out of bound indexer: idx={value}, dim={dim}."
                             )));
                         }
                         continue;
                     }
                     if idx_shape.len() != indexer.int_indexer_shape.len() {
-                        return Err(value_error(format!(
+                        return Err(source_value_error(format!(
                             "Indexer must have rank {}: idx={} vs. int_indexer_shape={}",
                             idx_shape.len(),
                             index_value.repr(),
@@ -265,7 +263,7 @@ impl NDIndexer {
                     if let (Some(left), Some(right)) = (static_idx, static_shape)
                         && broadcast_shapes_usize(&left, &right).is_none()
                     {
-                        return Err(value_error(format!(
+                        return Err(source_value_error(format!(
                             "Could not broadcast integer indexer: idx={} vs. int_indexer_shape={}",
                             index_value.repr(),
                             dims_repr(&indexer.int_indexer_shape)
@@ -340,7 +338,7 @@ impl NDIndexer {
             .map(|(position, _)| position)
             .collect();
         if ellipsis_positions.len() > 1 {
-            return Err(value_error("Only one ellipsis is supported."));
+            return Err(source_value_error("Only one ellipsis is supported."));
         }
         if let Some(position) = ellipsis_positions.first() {
             let fill = shape.len().saturating_sub(indices.len()) + 1;
@@ -348,7 +346,7 @@ impl NDIndexer {
             indices.splice(*position..=*position, replacement);
         }
         if indices.len() > shape.len() {
-            return Err(value_error(format!(
+            return Err(source_value_error(format!(
                 "`indices` must not be longer than `shape`: indices={}, shape={}",
                 indices.len(),
                 shape_repr(shape)
@@ -381,7 +379,7 @@ impl NDIndexer {
             })
             .collect();
         let int_indexer_shape = broadcast_indexer_shapes(&indexer_shapes).ok_or_else(|| {
-            value_error(format!(
+            source_value_error(format!(
                 "Cannot broadcast shapes for indexing: {}",
                 python_tuple_of_str(
                     &indexer_shapes
@@ -446,7 +444,7 @@ impl NDIndexer {
     pub fn get_indexer_shape_static(&self) -> Result<Vec<BigInt>, SourceError> {
         self.get_indexer_shape()
             .into_iter()
-            .map(|dim| static_dim(&dim).ok_or_else(|| value_error("Indexer shape is not static")))
+            .map(|dim| static_dim(&dim).ok_or_else(|| source_value_error("Indexer shape is not static")))
             .collect()
     }
 

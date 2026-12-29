@@ -13,6 +13,7 @@
 //! * the JVP/VJP/batching/mlir rules and jaxpr pretty-print rules live in the
 //!   unported interpreter modules.
 
+use crate::_src::core::{source_value_error};
 use std::sync::{Arc, LazyLock};
 
 use super::super::core::PySliceSpec;
@@ -46,9 +47,6 @@ pub fn addupdate_p() -> &'static PrimitiveRef {
     &ADD_UPDATE
 }
 
-fn value_error(message: impl Into<String>) -> SourceError {
-    SourceError::new(SourceErrorClass::ValueError, message)
-}
 
 fn aval_repr(aval: &AbstractValueRef) -> String {
     aval.source_repr()
@@ -97,7 +95,7 @@ pub fn get_ref_and_transforms(
     function_name: &str,
 ) -> Result<(RefInput, Vec<Arc<dyn Transform>>), SourceError> {
     let (inner, _) = ref_input.aval.ref_parts().ok_or_else(|| {
-        value_error(format!(
+        source_value_error(format!(
             "Can only call `{function_name}` on a `Ref`: {}.",
             aval_repr(&ref_input.aval)
         ))
@@ -140,7 +138,7 @@ fn ref_inner(
 ) -> Result<AbstractValueRef, SourceError> {
     match ref_aval.ref_parts() {
         Some((inner, _)) => Ok(inner),
-        None => Err(value_error(format!(
+        None => Err(source_value_error(format!(
             "`{function_name}` must be called on `Ref` types: {}.",
             aval_repr(ref_aval)
         ))),
@@ -165,7 +163,7 @@ fn write_shape_mismatch(
     value: &[num_bigint::BigInt],
     transforms: &[Arc<dyn Transform>],
 ) -> SourceError {
-    value_error(format!(
+    source_value_error(format!(
         "Invalid shape for `{name}`. Ref shape: {}. Expected shape: {}. Value shape: {}. \
          Transforms: {}.",
         python_tuple(ref_shape),
@@ -198,14 +196,14 @@ pub fn get_abstract_eval(
     let inner = match ref_aval.ref_parts() {
         Some((inner, _)) => inner,
         None => {
-            return Err(value_error(format!(
+            return Err(source_value_error(format!(
                 "`get` must be called on `Ref` types: {}.",
                 aval_repr(ref_aval)
             )));
         }
     };
     if !transforms.is_empty() && inner.is_high() {
-        return Err(value_error(
+        return Err(source_value_error(
             "high ref transforms need ref_get_abstract_eval",
         ));
     }
@@ -219,7 +217,7 @@ pub fn get_abstract_eval(
         })?
     } else {
         if !transforms.is_empty() {
-            return Err(value_error(
+            return Err(source_value_error(
                 "Cannot index non-shaped array with nontrivial indices.",
             ));
         }
@@ -237,14 +235,14 @@ pub fn swap_abstract_eval(
 ) -> Result<(AbstractValueRef, Vec<EffectValue>), SourceError> {
     let inner = ref_inner(ref_aval, "swap")?;
     if val_aval.ref_parts().is_some() {
-        return Err(value_error(
+        return Err(source_value_error(
             "Cannot store a Ref into another Ref. Did you forget to load from it using `[...]`?",
         ));
     }
     let out_aval = if let Some(inner_comparison) = inner.comparison() {
         let value_comparison = val_aval
             .comparison()
-            .ok_or_else(|| value_error("Invalid value for `swap`: expected a shaped array."))?;
+            .ok_or_else(|| source_value_error("Invalid value for `swap`: expected a shaped array."))?;
         let expected = transformed_inner(ref_aval, transforms).map_err(|error| {
             SourceError::new(
                 error.source_class().unwrap_or(SourceErrorClass::TypeError),
@@ -253,7 +251,7 @@ pub fn swap_abstract_eval(
         })?;
         let expected_comparison = expected
             .comparison()
-            .ok_or_else(|| value_error("Invalid expected type for `swap`."))?;
+            .ok_or_else(|| source_value_error("Invalid expected type for `swap`."))?;
         if expected_comparison.shape != value_comparison.shape {
             return Err(write_shape_mismatch(
                 "swap",
@@ -264,7 +262,7 @@ pub fn swap_abstract_eval(
             ));
         }
         if expected_comparison.dtype != value_comparison.dtype {
-            return Err(value_error(format!(
+            return Err(source_value_error(format!(
                 "Invalid dtype for `swap`. Ref dtype: {}. Value dtype: {}.",
                 expected_comparison.dtype, value_comparison.dtype
             )));
@@ -272,7 +270,7 @@ pub fn swap_abstract_eval(
         expected
     } else {
         if !transforms.is_empty() {
-            return Err(value_error(
+            return Err(source_value_error(
                 "Cannot index non-shaped array with nontrivial indices.",
             ));
         }
@@ -291,7 +289,7 @@ pub fn addupdate_abstract_eval(
     let inner = ref_inner(ref_aval, "addupdate")?;
     if let Some(inner_comparison) = inner.comparison() {
         let value_comparison = val_aval.comparison().ok_or_else(|| {
-            value_error("Invalid value for `addupdate`: expected a shaped array.")
+            source_value_error("Invalid value for `addupdate`: expected a shaped array.")
         })?;
         let expected = transformed_inner(ref_aval, transforms).map_err(|error| {
             SourceError::new(
@@ -301,7 +299,7 @@ pub fn addupdate_abstract_eval(
         })?;
         let expected_comparison = expected
             .comparison()
-            .ok_or_else(|| value_error("Invalid expected type for `addupdate`."))?;
+            .ok_or_else(|| source_value_error("Invalid expected type for `addupdate`."))?;
         if expected_comparison.shape != value_comparison.shape {
             return Err(write_shape_mismatch(
                 "addupdate",
@@ -312,7 +310,7 @@ pub fn addupdate_abstract_eval(
             ));
         }
         if expected_comparison.dtype != value_comparison.dtype {
-            return Err(value_error(format!(
+            return Err(source_value_error(format!(
                 "Invalid dtype for `addupdate`. Ref dtype: {}. Value shape: {}.",
                 expected_comparison.dtype, value_comparison.dtype
             )));
@@ -324,7 +322,7 @@ pub fn addupdate_abstract_eval(
             ));
         }
     } else if !transforms.is_empty() {
-        return Err(value_error(
+        return Err(source_value_error(
             "Cannot index non-shaped array with nontrivial indices.",
         ));
     }
@@ -345,7 +343,7 @@ pub fn ensure_ref_aval(ref_aval: &AbstractValueRef) -> Result<(), SourceError> {
     if ref_aval.ref_parts().is_some() {
         Ok(())
     } else {
-        Err(value_error(format!(
+        Err(source_value_error(format!(
             "Expected a `Ref` aval, got {}.",
             aval_repr(ref_aval)
         )))
@@ -650,7 +648,7 @@ pub fn validate_pin_target(to: Option<&str>) -> Result<(), CoreIrError> {
     if matches!(to, None | Some("hbm") | Some("vmem")) {
         Ok(())
     } else {
-        Err(CoreIrError::Source(value_error("")))
+        Err(CoreIrError::Source(source_value_error("")))
     }
 }
 

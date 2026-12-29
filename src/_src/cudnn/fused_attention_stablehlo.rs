@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass, value_error};
 
 /// Upstream `AttentionLayout` enum.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,9 +96,6 @@ fn source_error(class: SourceErrorClass, message: impl Into<String>) -> CoreIrEr
     CoreIrError::Source(SourceError::new(class, message))
 }
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    source_error(SourceErrorClass::ValueError, message)
-}
 
 fn not_implemented(message: impl Into<String>) -> CoreIrError {
     source_error(SourceErrorClass::NotImplementedError, message)

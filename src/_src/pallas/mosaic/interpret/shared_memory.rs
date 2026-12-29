@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass, value_error};
 
 use super::params::{
     BufferBounds, DmaExecutionMode, InterpretParams, LoggingMode, OutOfBoundsReads,
@@ -22,9 +22,6 @@ fn source_error(class: SourceErrorClass, message: impl Into<String>) -> CoreIrEr
     CoreIrError::Source(SourceError::new(class, message))
 }
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    source_error(SourceErrorClass::ValueError, message)
-}
 
 fn unsupported(operation: &'static str) -> CoreIrError {
     CoreIrError::UnsupportedProvider { operation }

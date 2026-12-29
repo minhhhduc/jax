@@ -1,5 +1,6 @@
 //! Port of `jax/_src/tpu_info.py` (TPU chip versions and hardware info).
 
+use crate::_src::core::{value_error};
 use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -144,12 +145,6 @@ impl Tiling {
     }
 }
 
-fn value_error(message: impl Into<String>) -> crate::_src::core::CoreIrError {
-    crate::_src::core::CoreIrError::Source(crate::_src::core::SourceError::new(
-        crate::_src::core::SourceErrorClass::ValueError,
-        message,
-    ))
-}
 
 /// Source `_get_tpu_info_impl`.
 pub fn tpu_info_impl(

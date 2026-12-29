@@ -19,10 +19,7 @@ use std::sync::{Arc, LazyLock};
 
 use num_bigint::BigInt;
 
-use crate::_src::core::{value_error, 
-    AbstractValueRef, CoreIrError, CoreIrValue, JaxprParams, Primitive, PrimitiveRef, ShapedArray,
-    SourceError, SourceErrorClass,
-};
+use crate::_src::core::{value_error, AbstractValueRef, CoreIrError, CoreIrValue, JaxprParams, Primitive, PrimitiveRef, ShapedArray, SourceError, SourceErrorClass, source_type_error};
 use crate::_src::dtypes::{self, DType, DTypeKind, DtypeConfig};
 use crate::_src::effects::{self, Effect, EffectValue, IntoEffectValue};
 use crate::_src::ndarray_host::{NdArrayValue, Num, nums_to_storage};
@@ -35,9 +32,6 @@ fn overflow_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::OverflowError, message))
 }
 
-fn type_error(message: impl Into<String>) -> SourceError {
-    SourceError::new(SourceErrorClass::TypeError, message)
-}
 
 fn not_implemented(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::NotImplementedError, message))
@@ -57,7 +51,7 @@ pub fn program_id_p() -> &'static PrimitiveRef {
         let primitive = Primitive::new("program_id");
         crate::_src::lax::lax::register_param_abstract_eval(&primitive, |avals, _params| {
             if !avals.is_empty() {
-                return Err(type_error("program_id takes no operands"));
+                return Err(source_type_error("program_id takes no operands"));
             }
             Ok(int32_scalar())
         });
@@ -91,7 +85,7 @@ pub fn num_programs_p() -> &'static PrimitiveRef {
         let primitive = Primitive::new("num_programs");
         crate::_src::lax::lax::register_param_abstract_eval(&primitive, |avals, _params| {
             if !avals.is_empty() {
-                return Err(type_error("num_programs takes no operands"));
+                return Err(source_type_error("num_programs takes no operands"));
             }
             Ok(int32_scalar())
         });
@@ -132,7 +126,7 @@ pub fn multiple_of_p() -> &'static PrimitiveRef {
             avals
                 .first()
                 .map(|aval| (*aval).clone())
-                .ok_or_else(|| type_error("multiple_of requires one operand"))
+                .ok_or_else(|| source_type_error("multiple_of requires one operand"))
         });
         PrimitiveRef::new(primitive)
     });
@@ -256,7 +250,7 @@ fn transforms_from_params(params: &JaxprParams) -> Result<TransformsParam, Sourc
                 .downcast_ref::<TransformsParam>()
                 .cloned()
         })
-        .ok_or_else(|| type_error("load/swap require a transforms parameter"))
+        .ok_or_else(|| source_type_error("load/swap require a transforms parameter"))
 }
 
 /// The `TransformedRef` type after applying the static transforms.
@@ -274,7 +268,7 @@ pub fn transformed_ref_aval(
 fn shaped_parts(aval: &AbstractValueRef) -> Result<(Vec<BigInt>, DType), SourceError> {
     aval.comparison()
         .map(|comparison| (comparison.shape, comparison.dtype))
-        .ok_or_else(|| type_error("expected a shaped aval"))
+        .ok_or_else(|| source_type_error("expected a shaped aval"))
 }
 
 fn source_error(error: CoreIrError) -> SourceError {
@@ -328,7 +322,7 @@ pub fn load_abstract_eval(
 ) -> Result<AbstractValueRef, SourceError> {
     let ref_aval = avals
         .first()
-        .ok_or_else(|| type_error("load requires a ref operand"))?;
+        .ok_or_else(|| source_type_error("load requires a ref operand"))?;
     let transforms = transforms_from_params(params)?;
     let transformed = transformed_ref_aval(ref_aval, &transforms.0).map_err(source_error)?;
     let (shape, dtype) = shaped_parts(&transformed)?;
@@ -374,13 +368,13 @@ pub fn swap_abstract_eval(
 ) -> Result<AbstractValueRef, SourceError> {
     let ref_aval = avals
         .first()
-        .ok_or_else(|| type_error("swap requires a ref operand"))?;
+        .ok_or_else(|| source_type_error("swap requires a ref operand"))?;
     let transforms = transforms_from_params(params)?;
     let transformed = transformed_ref_aval(ref_aval, &transforms.0).map_err(source_error)?;
     let (shape, dtype) = shaped_parts(&transformed)?;
     let value_aval = avals
         .get(1)
-        .ok_or_else(|| type_error("swap requires a value operand"))?;
+        .ok_or_else(|| source_type_error("swap requires a value operand"))?;
     let (value_shape, value_dtype) = shaped_parts(value_aval)?;
     if shape != value_shape {
         return Err(SourceError::new(SourceErrorClass::ValueError, format!(
@@ -517,7 +511,7 @@ pub fn reciprocal_p() -> &'static PrimitiveRef {
             avals
                 .first()
                 .map(|aval| (*aval).clone())
-                .ok_or_else(|| type_error("reciprocal requires one operand"))
+                .ok_or_else(|| source_type_error("reciprocal requires one operand"))
         });
         PrimitiveRef::new(primitive)
     });
@@ -684,7 +678,7 @@ pub fn get_global_abstract_eval(
         super::core::ScratchShape::MemorySpace(space, shape, dtype) => {
             space.array(shape, *dtype).get_array_aval()
         }
-        super::core::ScratchShape::BlockSpec(_) => Err(CoreIrError::Source(type_error(
+        super::core::ScratchShape::BlockSpec(_) => Err(CoreIrError::Source(source_type_error(
             "get_global does not accept a BlockSpec scratch shape",
         ))),
     }
@@ -696,7 +690,7 @@ pub fn get_global_p() -> &'static PrimitiveRef {
         let primitive = Primitive::new("get_global");
         crate::_src::lax::lax::register_param_abstract_eval(&primitive, |avals, params| {
             if !avals.is_empty() {
-                return Err(type_error("get_global takes no operands"));
+                return Err(source_type_error("get_global takes no operands"));
             }
             let what = params
                 .read()
@@ -707,7 +701,7 @@ pub fn get_global_p() -> &'static PrimitiveRef {
                         .downcast_ref::<super::core::ScratchShape>()
                         .cloned()
                 })
-                .ok_or_else(|| type_error("get_global requires a scratch shape"))?;
+                .ok_or_else(|| source_type_error("get_global requires a scratch shape"))?;
             get_global_abstract_eval(&what).map_err(source_error)
         });
         PrimitiveRef::new(primitive)
@@ -803,9 +797,9 @@ pub fn transform_semaphore(
 pub fn delay_abstract_eval(nanos: &AbstractValueRef) -> Result<AbstractValueRef, SourceError> {
     let comparison = nanos
         .comparison()
-        .ok_or_else(|| type_error("delay requires a shaped operand"))?;
+        .ok_or_else(|| source_type_error("delay requires a shaped operand"))?;
     if !comparison.shape.is_empty() {
-        return Err(type_error("delay requires a scalar operand"));
+        return Err(source_type_error("delay requires a scalar operand"));
     }
     Ok((*nanos).clone())
 }

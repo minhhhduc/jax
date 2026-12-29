@@ -14,27 +14,8 @@ pub enum BwMethod {
 }
 
 fn factorize(matrix: &[f64], dimension: usize) -> Result<(Vec<f64>, f64), CoreIrError> {
-    let matrix = faer::Mat::from_fn(dimension, dimension, |row, column| {
-        matrix[row * dimension + column]
-    });
-    let chol = matrix
-        .llt(faer::Side::Lower)
-        .map_err(|_| value_error("covariance matrix must be positive definite"))?;
-    let l = chol.L();
-    let log_det = 2.0
-        * (0..dimension)
-            .map(|index| l[(index, index)].ln())
-            .sum::<f64>();
-    let mut inverse = vec![0.0; dimension * dimension];
-    use faer::linalg::solvers::Solve;
-    for column in 0..dimension {
-        let rhs = faer::Mat::from_fn(dimension, 1, |row, _| if row == column { 1.0 } else { 0.0 });
-        let solved = chol.solve(&rhs);
-        for row in 0..dimension {
-            inverse[row * dimension + column] = solved[(row, 0)];
-        }
-    }
-    Ok((inverse, log_det))
+    crate::_src::linalg_adapter::cholesky_inverse_and_logdet(matrix, dimension)
+        .ok_or_else(|| value_error("covariance matrix must be positive definite"))
 }
 
 fn bandwidth_factor(neff: f64, dimension: usize, method: BwMethod) -> Result<f64, CoreIrError> {

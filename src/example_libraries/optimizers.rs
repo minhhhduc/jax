@@ -3,15 +3,12 @@
 use std::fmt;
 use std::sync::Arc;
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass, type_error};
 
 fn source_error(class: SourceErrorClass, message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(class, message))
 }
 
-fn type_error(message: impl Into<String>) -> CoreIrError {
-    source_error(SourceErrorClass::TypeError, message)
-}
 
 /// A Rust representation of a source `Schedule` callable.
 #[derive(Clone)]

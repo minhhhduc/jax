@@ -4425,6 +4425,14 @@ pub fn runtime_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::RuntimeError, message))
 }
 
+pub fn source_value_error(message: impl Into<String>) -> SourceError {
+    SourceError::new(SourceErrorClass::ValueError, message)
+}
+
+pub fn source_type_error(message: impl Into<String>) -> SourceError {
+    SourceError::new(SourceErrorClass::TypeError, message)
+}
+
 pub type JaxprParams = Arc<RwLock<IndexMap<String, CoreIrValue>>>;
 pub type JaxprValueIterator = Box<dyn Iterator<Item = Result<CoreIrValue, SourceError>>>;
 

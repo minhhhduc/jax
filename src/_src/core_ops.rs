@@ -24,7 +24,7 @@ use std::fmt;
 use std::ops::{Add, Deref, Div, Mul, Neg, Sub};
 use std::sync::Arc;
 
-use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
+use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass, type_error};
 use crate::_src::ndarray_host::{NdArrayValue, NdArrayScalar};
 use crate::_src::interpreters::partial_eval::DynamicJaxprTracer;
 use crate::numpy::{add, divide, multiply, negative, subtract};
@@ -210,9 +210,6 @@ fn scalar_core_value(scalar: NdArrayScalar) -> Result<CoreIrValue, CoreIrError> 
     Ok(Arc::new(array) as CoreIrValue)
 }
 
-fn type_error(message: &'static str) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, message))
-}
 
 fn extract_ndarray_host(value: CoreIrValue) -> Result<NdArrayValue, CoreIrError> {
     value

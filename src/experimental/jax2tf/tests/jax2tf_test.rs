@@ -1,6 +1,6 @@
 //! Contract descriptors for the main jax2tf test suite.
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass, value_error, type_error};
 use crate::export::DisabledSafetyCheck;
 
 use super::flax_models::unsupported;
@@ -64,13 +64,7 @@ fn source_error(class: SourceErrorClass, message: impl Into<String>) -> CoreIrEr
     CoreIrError::Source(SourceError::new(class, message))
 }
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    source_error(SourceErrorClass::ValueError, message)
-}
 
-fn type_error(message: impl Into<String>) -> CoreIrError {
-    source_error(SourceErrorClass::TypeError, message)
-}
 
 pub fn validate_convert_boundary(callable: bool, tensor_arguments: bool) -> Result<(), CoreIrError> {
     if !callable { return Err(type_error(EXPECTED_CALLABLE_ERROR)); }

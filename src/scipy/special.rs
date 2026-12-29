@@ -261,7 +261,7 @@ fn f32_scalar(value: f32) -> Result<CoreIrValue, CoreIrError> {
 }
 
 fn const_like(x: &CoreIrValue, value: f32) -> Result<CoreIrValue, CoreIrError> {
-    let dtype = value_as_ndarray_host(x)?.dtype();
+    let dtype = crate::_src::numpy::lax_numpy::value_dtype(x)?;
     jnp::astype(&f32_scalar(value)?, dtype)
 }
 
@@ -368,7 +368,7 @@ pub fn comb<A: NumpyOperand + ?Sized, B: NumpyOperand + ?Sized>(
 
 /// `jax.scipy.special.entr`.
 fn entr_core(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    if is_complex_dtype(value_as_ndarray_host(x)?.dtype()) {
+    if is_complex_dtype(crate::_src::numpy::lax_numpy::value_dtype(x)?) {
         return Err(CoreIrError::Source(SourceError::new(
             SourceErrorClass::ValueError,
             "entr does not support complex-valued inputs.",

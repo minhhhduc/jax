@@ -149,21 +149,17 @@ fn logpdf_core(
     let cov_values = to_f64_vec(&cov_h);
     let batch_size = output_shape.iter().product::<usize>().max(1);
     let mut outputs = Vec::with_capacity(batch_size);
-    use faer::linalg::solvers::Solve;
     for batch in 0..batch_size {
-        let cov_mat = faer::Mat::from_fn(n, n, |row, column| {
-            cov_values[batch * n * n + row * n + column]
-        });
-        let chol = cov_mat
-            .llt(faer::Side::Lower)
-            .map_err(|_| value_error("covariance matrix must be positive definite"))?;
-        let l = chol.L();
-        let rhs = faer::Mat::from_fn(n, 1, |row, _| diff_values[batch * n + row]);
-        let solved = chol.solve(&rhs);
-        let quadratic: f64 = (0..n)
-            .map(|index| diff_values[batch * n + index] * solved[(index, 0)])
+        let cov_slice = &cov_values[batch * n * n..(batch + 1) * n * n];
+        let diff_slice = &diff_values[batch * n..(batch + 1) * n];
+        let (solved, log_det_half) =
+            crate::_src::linalg_adapter::cholesky_solve_and_logdet_half(cov_slice, diff_slice, n)
+                .ok_or_else(|| value_error("covariance matrix must be positive definite"))?;
+        let quadratic: f64 = diff_slice
+            .iter()
+            .zip(solved.iter())
+            .map(|(&d, &s)| d * s)
             .sum();
-        let log_det_half: f64 = (0..n).map(|index| l[(index, index)].ln()).sum();
         outputs.push(-0.5 * quadratic - (n as f64) * 0.5 * (2.0 * PI).ln() - log_det_half);
     }
     Ok(array_output(outputs, &output_shape, dtype))

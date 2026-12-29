@@ -567,16 +567,14 @@ pub fn roll(
     shifts: &[isize],
     axes: Option<&[isize]>,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let orig = ndarray_host(a)?.into_owned();
-    let orig_shape = orig.shape().to_vec();
-    if orig_shape.is_empty() || orig.size() == 0 {
-        return Ok(Arc::new(orig) as CoreIrValue);
+    let orig_shape = crate::_src::lax::eval::host_shape(a)?;
+    if orig_shape.is_empty() || orig_shape.contains(&0) {
+        return Ok(a.clone());
     }
     let (mut current, ops, restore_shape) = match axes {
         None => {
-            let flat = orig
-                .reshape(&[-1])
-                .map_err(|error| shape_error(error.to_string()))?;
+            let total_elems: usize = orig_shape.iter().product();
+            let flat = crate::_src::lax::lax::reshape(a, &[total_elems as isize])?;
             let total: isize = shifts.iter().copied().sum();
             (flat, vec![(0usize, total)], Some(orig_shape))
         }
@@ -597,53 +595,34 @@ pub fn roll(
             } else {
                 return Err(value_error("shift and axis must have the same length"));
             };
-            (orig, pairs, None)
+            (a.clone(), pairs, None)
         }
     };
-    let rank = current.shape().len();
     for (axis, shift) in ops {
-        let shape = current.shape().to_vec();
+        let shape = crate::_src::lax::eval::host_shape(&current)?;
         let length = shape[axis];
-        if length == 0 || current.size() == 0 {
+        if length <= 1 {
             continue;
         }
-        let mut out_shape = shape.clone();
-        out_shape[axis] = length;
-        let strides = row_major_strides(&shape);
-        let out_strides = row_major_strides(&out_shape);
-        let values = storage_to_nums(current.storage());
-        if values.is_empty() {
-            continue;
-        }
-        let mut output = vec![values[0]; values.len()];
         let shift = ((shift % length as isize) + length as isize) as usize % length;
-        let out_size: usize = out_shape.iter().product();
-        for (out_flat, slot) in output.iter_mut().enumerate().take(out_size) {
-            let mut remainder = out_flat;
-            let mut base = 0usize;
-            let mut axis_coordinate = 0usize;
-            for dim in 0..rank {
-                let coordinate = remainder.checked_div(out_strides[dim]).unwrap_or(0);
-                remainder %= out_strides[dim].max(1);
-                if dim == axis {
-                    axis_coordinate = coordinate;
-                    continue;
-                }
-                base += coordinate * strides[dim];
-            }
-            let source = (axis_coordinate + length - shift) % length;
-            *slot = values[base + source * strides[axis]];
+        if shift == 0 {
+            continue;
         }
-        current = NdArrayValue::from_storage(out_shape, nums_to_storage(&output, current.dtype()))
-            .map_err(|error| shape_error(error.to_string()))?;
+        let split = length - shift;
+        let zeros = vec![0usize; shape.len()];
+        let mut head_limit = shape.clone();
+        head_limit[axis] = split;
+        let mut tail_start = zeros.clone();
+        tail_start[axis] = split;
+        let tail = crate::_src::lax::lax::slice(&current, &tail_start, &shape, None)?;
+        let head = crate::_src::lax::lax::slice(&current, &zeros, &head_limit, None)?;
+        current = crate::_src::lax::lax::concatenate(&[tail, head], axis)?;
     }
     if let Some(shape) = restore_shape {
         let signed: Vec<isize> = shape.into_iter().map(|d| d as isize).collect();
-        current = current
-            .reshape(&signed)
-            .map_err(|error| shape_error(error.to_string()))?;
+        current = crate::_src::lax::lax::reshape(&current, &signed)?;
     }
-    Ok(Arc::new(current) as CoreIrValue)
+    Ok(current)
 }
 
 /// `jnp.flip` (reversal along the given axes, all axes when `None`).

@@ -7,6 +7,7 @@
 //! primitives without host implementations (reduce/reduce_window/conv/gather/
 //! scatter and the control-flow calls) report an explicit provider error.
 
+use crate::_src::core::{type_error};
 use std::any::Any;
 use std::sync::Arc;
 
@@ -30,9 +31,6 @@ use super::lax::{
     param_dimension_numbers, param_dtype, param_int, param_ints, param_padding_config,
 };
 
-fn provider_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, message))
-}
 
 fn host_error(error: NdArrayValueError) -> CoreIrError {
     CoreIrError::Source(SourceError::new(
@@ -60,7 +58,7 @@ fn to_i64(value: &BigInt, parameter: &str) -> Result<i64, CoreIrError> {
 
 fn require_args(args: &[NdArrayValue], count: usize, name: &str) -> Result<(), CoreIrError> {
     if args.len() != count {
-        return Err(provider_error(format!(
+        return Err(type_error(format!(
             "{name} expects {count} operands, got {}",
             args.len()
         )));
@@ -76,7 +74,7 @@ fn as_array(value: &CoreIrValue) -> Result<NdArrayValue, CoreIrError> {
     if let Some(arr) = any.downcast_ref::<Array>() {
         return arr.to_host();
     }
-    Err(provider_error("host evaluation received a non-host value"))
+    Err(type_error("host evaluation received a non-host value"))
 }
 
 fn as_value(array: NdArrayValue) -> CoreIrValue {
@@ -260,7 +258,7 @@ fn eval_lax_primitive(
                     NdArrayStorage::U64(out)
                 }
                 _ => {
-                    return Err(provider_error(format!(
+                    return Err(type_error(format!(
                         "{name} supports matching I32/I64/U32/U64 host arrays"
                     )));
                 }
@@ -467,21 +465,21 @@ fn eval_lax_primitive(
             require_args(arrays, 1, name)?;
             let dtype = param_dtype(params, "new_dtype")
                 .map_err(CoreIrError::Source)?
-                .ok_or_else(|| provider_error("convert_element_type requires new_dtype"))?;
+                .ok_or_else(|| type_error("convert_element_type requires new_dtype"))?;
             single(arrays[0].cast(dtype).map_err(host_error)?)
         }
         "bitcast_convert_type" => {
             require_args(arrays, 1, name)?;
             let dtype = param_dtype(params, "new_dtype")
                 .map_err(CoreIrError::Source)?
-                .ok_or_else(|| provider_error("bitcast_convert_type requires new_dtype"))?;
+                .ok_or_else(|| type_error("bitcast_convert_type requires new_dtype"))?;
             single(reference::bitcast_convert_type(&arrays[0], dtype).map_err(host_error)?)
         }
         "reshape" => {
             require_args(arrays, 1, name)?;
             let new_sizes = param_ints(params, "new_sizes")
                 .map_err(CoreIrError::Source)?
-                .ok_or_else(|| provider_error("reshape requires new_sizes"))?;
+                .ok_or_else(|| type_error("reshape requires new_sizes"))?;
             let dimensions = param_ints(params, "dimensions").map_err(CoreIrError::Source)?;
             let shape: Vec<isize> = new_sizes
                 .iter()
@@ -504,7 +502,7 @@ fn eval_lax_primitive(
             require_args(arrays, 1, name)?;
             let shape = param_ints(params, "shape")
                 .map_err(CoreIrError::Source)?
-                .ok_or_else(|| provider_error("broadcast_in_dim requires shape"))?;
+                .ok_or_else(|| type_error("broadcast_in_dim requires shape"))?;
             let dims = param_ints(params, "broadcast_dimensions")
                 .map_err(CoreIrError::Source)?
                 .unwrap_or_default();
@@ -522,7 +520,7 @@ fn eval_lax_primitive(
             require_args(arrays, 1, name)?;
             let permutation = param_ints(params, "permutation")
                 .map_err(CoreIrError::Source)?
-                .ok_or_else(|| provider_error("transpose requires permutation"))?;
+                .ok_or_else(|| type_error("transpose requires permutation"))?;
             let permutation: Vec<usize> = permutation
                 .iter()
                 .map(|dim| to_usize(dim, "transpose permutation"))
@@ -548,10 +546,10 @@ fn eval_lax_primitive(
             require_args(arrays, 1, name)?;
             let starts = param_ints(params, "start_indices")
                 .map_err(CoreIrError::Source)?
-                .ok_or_else(|| provider_error("slice requires start_indices"))?;
+                .ok_or_else(|| type_error("slice requires start_indices"))?;
             let limits = param_ints(params, "limit_indices")
                 .map_err(CoreIrError::Source)?
-                .ok_or_else(|| provider_error("slice requires limit_indices"))?;
+                .ok_or_else(|| type_error("slice requires limit_indices"))?;
             let strides = param_ints(params, "strides").map_err(CoreIrError::Source)?;
             let starts: Vec<i64> = starts
                 .iter()
@@ -576,13 +574,13 @@ fn eval_lax_primitive(
         }
         "dynamic_slice" => {
             if arrays.len() < 2 {
-                return Err(provider_error(
+                return Err(type_error(
                     "dynamic_slice expects an operand and starts",
                 ));
             }
             let sizes = param_ints(params, "slice_sizes")
                 .map_err(CoreIrError::Source)?
-                .ok_or_else(|| provider_error("dynamic_slice requires slice_sizes"))?;
+                .ok_or_else(|| type_error("dynamic_slice requires slice_sizes"))?;
             let sizes: Vec<usize> = sizes
                 .iter()
                 .map(|dim| to_usize(dim, "dynamic slice size"))
@@ -596,7 +594,7 @@ fn eval_lax_primitive(
         }
         "dynamic_update_slice" => {
             if arrays.len() < 3 {
-                return Err(provider_error(
+                return Err(type_error(
                     "dynamic_update_slice expects operand, update, and starts",
                 ));
             }
@@ -614,7 +612,7 @@ fn eval_lax_primitive(
             require_args(arrays, 2, name)?;
             let config = param_padding_config(params, "padding_config")
                 .map_err(CoreIrError::Source)?
-                .ok_or_else(|| provider_error("pad requires padding_config"))?;
+                .ok_or_else(|| type_error("pad requires padding_config"))?;
             let config: Vec<(i64, i64, i64)> = config
                 .into_iter()
                 .map(|(low, high, interior)| {
@@ -630,11 +628,11 @@ fn eval_lax_primitive(
         }
         "concatenate" => {
             if arrays.is_empty() {
-                return Err(provider_error("concatenate expects at least one operand"));
+                return Err(type_error("concatenate expects at least one operand"));
             }
             let dimension = param_int(params, "dimension")
                 .map_err(CoreIrError::Source)?
-                .ok_or_else(|| provider_error("concatenate requires dimension"))?;
+                .ok_or_else(|| type_error("concatenate requires dimension"))?;
             let dimension = to_usize(&dimension, "concatenate dimension")?;
             single(NdArrayValue::concatenate(arrays, dimension).map_err(host_error)?)
         }
@@ -660,7 +658,7 @@ fn eval_lax_primitive(
             require_args(arrays, 1, name)?;
             let sizes = param_ints(params, "sizes")
                 .map_err(CoreIrError::Source)?
-                .ok_or_else(|| provider_error("split requires sizes"))?;
+                .ok_or_else(|| type_error("split requires sizes"))?;
             let axis = param_int(params, "axis")
                 .map_err(CoreIrError::Source)?
                 .unwrap_or_else(|| BigInt::from(0));
@@ -692,10 +690,10 @@ fn eval_lax_primitive(
             require_args(arrays, 0, name)?;
             let shape = param_ints(params, "shape")
                 .map_err(CoreIrError::Source)?
-                .ok_or_else(|| provider_error("iota requires shape"))?;
+                .ok_or_else(|| type_error("iota requires shape"))?;
             let dtype = param_dtype(params, "dtype")
                 .map_err(CoreIrError::Source)?
-                .ok_or_else(|| provider_error("iota requires dtype"))?;
+                .ok_or_else(|| type_error("iota requires dtype"))?;
             let dimension = param_int(params, "dimension")
                 .map_err(CoreIrError::Source)?
                 .unwrap_or_else(|| BigInt::from(0));
@@ -703,7 +701,7 @@ fn eval_lax_primitive(
         }
         "select_n" => {
             if arrays.len() < 2 {
-                return Err(provider_error("select requires at least one case"));
+                return Err(type_error("select requires at least one case"));
             }
             let which = arrays[0].clone();
             let cases = &arrays[1..];
@@ -721,7 +719,7 @@ fn eval_lax_primitive(
             require_args(arrays, 1, name)?;
             let shape = param_ints(params, "shape")
                 .map_err(CoreIrError::Source)?
-                .ok_or_else(|| provider_error("broadcast_to requires shape"))?;
+                .ok_or_else(|| type_error("broadcast_to requires shape"))?;
             let shape: Vec<usize> = shape
                 .iter()
                 .map(|dim| to_usize(dim, "broadcast_to shape"))
@@ -734,7 +732,7 @@ fn eval_lax_primitive(
                 .expect("JaxprParams lock poisoned")
                 .get("jaxpr")
                 .and_then(|value| value.downcast_ref::<super::super::core::Jaxpr>().cloned())
-                .ok_or_else(|| provider_error("remat requires a jaxpr parameter"))?;
+                .ok_or_else(|| type_error("remat requires a jaxpr parameter"))?;
             let consts = jaxpr
                 .consts()
                 .read()
@@ -750,7 +748,7 @@ fn eval_lax_primitive(
                 super::super::core::eval_jaxpr(&jaxpr, &consts, &values, false, &mut provider)
                     .map_err(|error| match error {
                         super::super::core::JaxprError::Core(error) => error,
-                        other => provider_error(other.to_string()),
+                        other => type_error(other.to_string()),
                     })?;
             Ok(EvalOutput::Multiple(outs))
         }
@@ -762,14 +760,14 @@ fn eval_lax_primitive(
             require_args(arrays, 1, name)?;
             let axes = param_ints(params, "axes")
                 .map_err(CoreIrError::Source)?
-                .ok_or_else(|| provider_error("argmin/argmax requires axes"))?;
+                .ok_or_else(|| type_error("argmin/argmax requires axes"))?;
             if axes.len() != 1 {
-                return Err(provider_error("argmin/argmax requires exactly one axis"));
+                return Err(type_error("argmin/argmax requires exactly one axis"));
             }
             let axis = to_usize(&axes[0], "argmin/argmax axis")?;
             let index_dtype = param_dtype(params, "index_dtype")
                 .map_err(CoreIrError::Source)?
-                .ok_or_else(|| provider_error("argmin/argmax requires index_dtype"))?;
+                .ok_or_else(|| type_error("argmin/argmax requires index_dtype"))?;
             let op = if name == "argmax" {
                 super::super::ndarray_host::ArgReduceOp::Max
             } else {
@@ -792,7 +790,7 @@ fn eval_lax_primitive(
         }
         "empty" => {
             if !arrays.is_empty() {
-                return Err(provider_error("empty takes no operands"));
+                return Err(type_error("empty takes no operands"));
             }
             let shape: Vec<usize> = param_ints(params, "shape")
                 .map_err(CoreIrError::Source)?
@@ -802,10 +800,10 @@ fn eval_lax_primitive(
                 .collect::<Result<_, _>>()?;
             let dtype = super::lax::param_dtype(params, "dtype")
                 .map_err(CoreIrError::Source)?
-                .ok_or_else(|| provider_error("empty requires a dtype"))?;
+                .ok_or_else(|| type_error("empty requires a dtype"))?;
             single(
                 NdArrayValue::zeros(shape, dtype)
-                    .map_err(|error| provider_error(error.to_string()))?,
+                    .map_err(|error| type_error(error.to_string()))?,
             )
         }
         "scaled_dot" => {
@@ -830,7 +828,7 @@ fn eval_lax_primitive(
         }
         "sort" => {
             if arrays.is_empty() {
-                return Err(provider_error("sort requires at least one operand"));
+                return Err(type_error("sort requires at least one operand"));
             }
             let dimension = param_int(params, "dimension")
                 .map_err(CoreIrError::Source)?
@@ -842,7 +840,7 @@ fn eval_lax_primitive(
                 .unwrap_or(1);
             let rank = arrays[0].shape().len() as isize;
             if rank == 0 {
-                return Err(provider_error("sort requires a non-scalar operand"));
+                return Err(type_error("sort requires a non-scalar operand"));
             }
             let axis = if dimension < 0 {
                 (rank + dimension) as usize
@@ -850,7 +848,7 @@ fn eval_lax_primitive(
                 dimension as usize
             };
             if axis >= rank as usize {
-                return Err(provider_error(format!(
+                return Err(type_error(format!(
                     "sort: dimension {dimension} is out of bounds for rank {rank}"
                 )));
             }
@@ -898,7 +896,7 @@ fn eval_lax_primitive(
             let numbers = super::lax::gather_numbers(params).map_err(CoreIrError::Source)?;
             let slice_sizes = param_ints(params, "slice_sizes")
                 .map_err(CoreIrError::Source)?
-                .ok_or_else(|| provider_error("gather requires slice_sizes"))?;
+                .ok_or_else(|| type_error("gather requires slice_sizes"))?;
             let slice_sizes: Vec<usize> = slice_sizes
                 .iter()
                 .map(|dim| to_usize(dim, "gather slice size"))
@@ -970,7 +968,7 @@ fn eval_lax_primitive(
         }
         "cond" => {
             if arrays.is_empty() {
-                return Err(provider_error("cond requires a branch index"));
+                return Err(type_error("cond requires a branch index"));
             }
             let branches = super::lax::read_branches(params).map_err(CoreIrError::Source)?;
             let index = match arrays[0].storage() {
@@ -981,7 +979,7 @@ fn eval_lax_primitive(
                     values.first().copied().unwrap_or(0) as usize
                 }
                 other => {
-                    return Err(provider_error(format!(
+                    return Err(type_error(format!(
                         "cond branch index must be an integer, got {other:?}"
                     )));
                 }
@@ -1016,7 +1014,7 @@ fn eval_lax_primitive(
                 .map(|value| value.to_string().parse::<usize>().unwrap_or(0))
                 .unwrap_or(0);
             if arrays.len() < cond_nconsts + body_nconsts {
-                return Err(provider_error(
+                return Err(type_error(
                     "while requires cond consts, body consts and the carry",
                 ));
             }
@@ -1032,7 +1030,7 @@ fn eval_lax_primitive(
                         values.first().copied().unwrap_or(false)
                     }
                     other => {
-                        return Err(provider_error(format!(
+                        return Err(type_error(format!(
                             "while cond jaxpr must return a boolean, got {other:?}"
                         )));
                     }
@@ -1053,7 +1051,7 @@ fn eval_lax_primitive(
         }
         "reduce_window" => {
             if arrays.len() < 2 || !arrays.len().is_multiple_of(2) {
-                return Err(provider_error(
+                return Err(type_error(
                     "reduce_window requires operands and init_values in equal numbers",
                 ));
             }
@@ -1064,7 +1062,7 @@ fn eval_lax_primitive(
                 super::lax::read_jaxpr_param(params, "jaxpr").map_err(CoreIrError::Source)?;
             let dimensions = param_ints(params, "window_dimensions")
                 .map_err(CoreIrError::Source)?
-                .ok_or_else(|| provider_error("reduce_window requires window_dimensions"))?;
+                .ok_or_else(|| type_error("reduce_window requires window_dimensions"))?;
             let dimensions: Vec<usize> = dimensions
                 .iter()
                 .map(|dim| to_usize(dim, "window dimension"))
@@ -1133,7 +1131,7 @@ fn eval_lax_primitive(
                     g.get("fft_type")
                         .and_then(|v| (&**v as &dyn std::any::Any).downcast_ref::<String>().cloned())
                 })
-                .ok_or_else(|| provider_error("fft requires fft_type"))?;
+                .ok_or_else(|| type_error("fft requires fft_type"))?;
             let fft_type = super::fft::FftType::parse(&fft_type)?;
             let fft_lengths: Vec<usize> = params
                 .read()
@@ -1151,7 +1149,7 @@ fn eval_lax_primitive(
             let out_host = (&*out as &dyn std::any::Any)
                 .downcast_ref::<NdArrayValue>()
                 .cloned()
-                .ok_or_else(|| provider_error("fft host eval did not return a host array"))?;
+                .ok_or_else(|| type_error("fft host eval did not return a host array"))?;
             single(out_host)
         }
         "reduce_window_sum" | "reduce_window_max" | "reduce_window_min" => {
@@ -1164,7 +1162,7 @@ fn eval_lax_primitive(
             let dimensions: Vec<usize> =
                 param_ints(params, "window_dimensions")
                     .map_err(CoreIrError::Source)?
-                    .ok_or_else(|| provider_error(format!("{name} requires window_dimensions")))?
+                    .ok_or_else(|| type_error(format!("{name} requires window_dimensions")))?
                     .iter()
                     .map(|dim| to_usize(dim, "window dimension"))
                     .collect::<Result<_, _>>()?;
@@ -1221,7 +1219,7 @@ fn eval_lax_primitive(
             let out = outputs
                 .into_iter()
                 .next()
-                .ok_or_else(|| provider_error("windowed reduction produced no result"))?;
+                .ok_or_else(|| type_error("windowed reduction produced no result"))?;
             single(out)
         }
         "conv_general_dilated" => {
@@ -1236,7 +1234,7 @@ fn eval_lax_primitive(
                             .downcast_ref::<String>()
                             .cloned()
                     })
-                    .ok_or_else(|| provider_error(format!("conv requires {key}")))
+                    .ok_or_else(|| type_error(format!("conv requires {key}")))
             };
             let lhs_spec = spec("lhs_spec")?;
             let rhs_spec = spec("rhs_spec")?;
@@ -1277,7 +1275,7 @@ fn eval_lax_primitive(
                 .map(|value| value.to_string().parse::<usize>().unwrap_or(1))
                 .unwrap_or(1);
             if batch_group_count != 1 {
-                return Err(provider_error(
+                return Err(type_error(
                     "conv_general_dilated with batch_group_count != 1 is not implemented by the \
                      host provider",
                 ));
@@ -1336,14 +1334,14 @@ fn eval_lax_primitive(
                 single(reference::reduce(&arrays[0], init, computation, &axes).map_err(host_error)?)
             }
         }
-        "reduce" => Err(provider_error(format!(
+        "reduce" => Err(type_error(format!(
             "{name} has no host execution path; use the native backend"
         ))),
-        "psum" | "pmax" | "pmin" | "pxor" => Err(provider_error(format!(
+        "psum" | "pmax" | "pmin" | "pxor" => Err(type_error(format!(
             "{name} requires a mapped axis context/device mesh; the host-array provider cannot \
              execute collectives"
         ))),
-        other => Err(provider_error(format!(
+        other => Err(type_error(format!(
             "primitive {other} is not implemented by the host evaluation provider"
         ))),
     }
@@ -1384,7 +1382,7 @@ impl PartialEvalValueProvider for HostPartialEvalValueProvider {
                 false,
             )));
         }
-        Err(provider_error(
+        Err(type_error(
             "dynamic tracing received an unsupported non-array value",
         ))
     }
@@ -1418,7 +1416,7 @@ impl PartialEvalRuntime for HostPartialEvalRuntime {
 pub(crate) fn aval_shape(aval: &AbstractValueRef) -> Result<Vec<usize>, CoreIrError> {
     let cmp = aval
         .comparison()
-        .ok_or_else(|| provider_error("expected a shaped abstract value"))?;
+        .ok_or_else(|| type_error("expected a shaped abstract value"))?;
     cmp.shape
         .iter()
         .map(|dim| to_usize(dim, "abstract shape dimension"))
@@ -1478,7 +1476,7 @@ pub fn trace_primitive(
     };
     let prim = primitive
         .as_primitive()
-        .ok_or_else(|| provider_error("dynamic tracing requires a concrete Primitive"))?;
+        .ok_or_else(|| type_error("dynamic tracing requires a concrete Primitive"))?;
     let inputs = args
         .iter()
         .map(|arg| {
@@ -1654,12 +1652,12 @@ fn host_iota(shape: &[BigInt], dtype: DType, dimension: BigInt) -> Result<NdArra
 
 fn host_select(which: &NdArrayValue, cases: &[NdArrayValue]) -> Result<NdArrayValue, CoreIrError> {
     if cases.is_empty() {
-        return Err(provider_error("select requires at least one case"));
+        return Err(type_error("select requires at least one case"));
     }
     let bool_predicate = which.dtype() == DType::Bool;
     if bool_predicate {
         if cases.len() > 2 {
-            return Err(provider_error(
+            return Err(type_error(
                 "select with boolean `which` cannot have > 2 cases.",
             ));
         }
@@ -1798,12 +1796,12 @@ fn host_gather(
     fill_value: Option<&NdArrayValue>,
 ) -> Result<NdArrayValue, CoreIrError> {
     if !numbers.operand_batching_dims.is_empty() {
-        return Err(provider_error(
+        return Err(type_error(
             "gather with operand_batching_dims is not implemented by the host provider",
         ));
     }
     if !matches!(mode, "promise_in_bounds" | "clip" | "fill") {
-        return Err(provider_error(format!(
+        return Err(type_error(format!(
             "gather mode {mode:?} is not implemented by the host provider"
         )));
     }
@@ -1811,7 +1809,7 @@ fn host_gather(
     let operand_rank = operand_shape.len();
     let index_shape = indices.shape().to_vec();
     if index_shape.is_empty() {
-        return Err(provider_error("gather indices must have rank >= 1"));
+        return Err(type_error("gather indices must have rank >= 1"));
     }
     let index_vector_dim = index_shape.len() - 1;
     let k = index_shape[index_vector_dim];
@@ -1866,7 +1864,7 @@ fn host_gather(
     for position in 0..output_rank {
         if numbers.offset_dims.contains(&position) {
             let operand_dim = *offset_operand_dims.get(next_offset).ok_or_else(|| {
-                provider_error("gather offset_dims exceed the sliced operand rank")
+                type_error("gather offset_dims exceed the sliced operand rank")
             })?;
             output_shape.push(slice_sizes[operand_dim]);
             offset_positions.push((position, next_offset));
@@ -1937,12 +1935,12 @@ fn host_gather(
                     skip = true;
                     break;
                 }
-                return Err(provider_error(format!(
+                return Err(type_error(format!(
                     "gather index {value} is out of bounds for operand dimension {operand_dim}"
                 )));
             }
             if value < 0 || value + slice > limit {
-                return Err(provider_error(format!(
+                return Err(type_error(format!(
                     "gather index {value} is out of bounds for operand dimension {operand_dim}                      (promise_in_bounds)"
                 )));
             }
@@ -2034,17 +2032,17 @@ fn host_scatter(
 ) -> Result<NdArrayValue, CoreIrError> {
     use super::super::ndarray_host::{num_to_i128, nums_to_storage, storage_to_nums};
     if !numbers.operand_batching_dims.is_empty() {
-        return Err(provider_error(
+        return Err(type_error(
             "scatter with operand_batching_dims is not implemented by the host provider",
         ));
     }
     if !matches!(mode, "promise_in_bounds" | "clip" | "fill" | "drop") {
-        return Err(provider_error(format!(
+        return Err(type_error(format!(
             "scatter mode {mode:?} is not implemented by the host provider"
         )));
     }
     if !matches!(combine, "update" | "add" | "mul") {
-        return Err(provider_error(format!(
+        return Err(type_error(format!(
             "scatter combine {combine:?} is not implemented by the host provider"
         )));
     }
@@ -2052,7 +2050,7 @@ fn host_scatter(
     let operand_rank = operand_shape.len();
     let index_shape = indices.shape().to_vec();
     if index_shape.is_empty() {
-        return Err(provider_error("scatter indices must have rank >= 1"));
+        return Err(type_error("scatter indices must have rank >= 1"));
     }
     let index_vector_dim = index_shape.len() - 1;
     let k = index_shape[index_vector_dim];
@@ -2076,7 +2074,7 @@ fn host_scatter(
     let window_rank = window_extents.len();
     let updates_shape = updates.shape().to_vec();
     if updates_shape.len() != index_space.len() + window_rank {
-        return Err(provider_error(
+        return Err(type_error(
             "scatter updates rank must equal the index space rank plus the window rank",
         ));
     }
@@ -2085,7 +2083,7 @@ fn host_scatter(
     let mut updates_is_window = vec![false; updates_shape.len()];
     for &position in &numbers.update_window_dims {
         if position >= updates_shape.len() {
-            return Err(provider_error("scatter update_window_dims out of range"));
+            return Err(type_error("scatter update_window_dims out of range"));
         }
         updates_is_window[position] = true;
     }
@@ -2096,10 +2094,10 @@ fn host_scatter(
     for (position, &is_window) in updates_is_window.iter().enumerate() {
         if is_window {
             if next_window >= window_rank {
-                return Err(provider_error("scatter has too many update window dims"));
+                return Err(type_error("scatter has too many update window dims"));
             }
             if updates_shape[position] != window_extents[next_window] {
-                return Err(provider_error(
+                return Err(type_error(
                     "scatter window dimension size must match the operand dimension",
                 ));
             }
@@ -2108,7 +2106,7 @@ fn host_scatter(
         } else {
             if next_index >= index_space.len() || updates_shape[position] != index_space[next_index]
             {
-                return Err(provider_error(
+                return Err(type_error(
                     "scatter non-window update dims must match the index space",
                 ));
             }
@@ -2172,7 +2170,7 @@ fn host_scatter(
                     }
                     "clip" => {}
                     _ => {
-                        return Err(provider_error(format!(
+                        return Err(type_error(format!(
                             "scatter index {value} is out of bounds for operand dimension \
                              {operand_dim}"
                         )));
@@ -2180,7 +2178,7 @@ fn host_scatter(
                 }
             }
             if value < 0 || value + extent as i128 > limit {
-                return Err(provider_error(format!(
+                return Err(type_error(format!(
                     "scatter index {value} is out of bounds for operand dimension {operand_dim}"
                 )));
             }
@@ -2246,14 +2244,14 @@ fn eval_host_jaxpr(
     let outs = super::super::core::eval_jaxpr(jaxpr, &consts, &args, false, &mut provider)
         .map_err(|error| match error {
             super::super::core::JaxprError::Core(error) => error,
-            other => provider_error(other.to_string()),
+            other => type_error(other.to_string()),
         })?;
     outs.into_iter()
         .map(|value| {
             (&*value as &dyn std::any::Any)
                 .downcast_ref::<NdArrayValue>()
                 .cloned()
-                .ok_or_else(|| provider_error("control-flow jaxpr returned a non-host array"))
+                .ok_or_else(|| type_error("control-flow jaxpr returned a non-host array"))
         })
         .collect()
 }
@@ -2302,7 +2300,7 @@ fn monoid_identity(dtype: DType, op: BinOp) -> Result<NdArrayValue, CoreIrError>
             }
         }
         other => {
-            return Err(provider_error(format!(
+            return Err(type_error(format!(
                 "windowed reduction has no identity for {}",
                 other.name()
             )))
@@ -2397,7 +2395,7 @@ fn host_reduce_bitwise(
         NdArrayStorage::U32(vs) => fold_bits!(vs, if matches!(op, reference::ReduceComputation::And) { u32::MAX } else { 0 }, NdArrayStorage::U32),
         NdArrayStorage::U64(vs) => fold_bits!(vs, if matches!(op, reference::ReduceComputation::And) { u64::MAX } else { 0 }, NdArrayStorage::U64),
         other => {
-            return Err(provider_error(format!(
+            return Err(type_error(format!(
                 "bitwise reduction does not support dtype {:?}",
                 other.dtype()
             )));
@@ -2542,7 +2540,7 @@ fn host_reduce_window(
     let window_strides_flat = super::super::ndarray_host::row_major_strides(dimensions);
     let window_size: usize = dimensions.iter().product();
     if inits.len() != operands.len() {
-        return Err(provider_error(
+        return Err(type_error(
             "reduce_window requires one init_value per operand",
         ));
     }
@@ -2697,7 +2695,7 @@ fn host_reduce_window(
             storage_to_nums(init.storage())
                 .first()
                 .copied()
-                .ok_or_else(|| provider_error("reduce_window init_values must be scalars"))
+                .ok_or_else(|| type_error("reduce_window init_values must be scalars"))
         })
         .collect::<Result<_, _>>()?;
 
@@ -2759,7 +2757,7 @@ fn host_reduce_window(
             let value = storage_to_nums(accumulator.storage())
                 .first()
                 .copied()
-                .ok_or_else(|| provider_error("reduce_window reducer returned no value"))?;
+                .ok_or_else(|| type_error("reduce_window reducer returned no value"))?;
             result[operand_index].push(value);
         }
     }

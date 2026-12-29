@@ -168,23 +168,24 @@ pub fn polyfit(x: &[f64], y: &[f64], deg: usize) -> Result<Vec<f64>, CoreIrError
     }
     let n = x.len();
     let m = deg + 1;
-    let v = faer::Mat::<f64>::from_fn(n, m, |r, c| x[r].powi((m - 1 - c) as i32));
-    let svd = v
-        .thin_svd()
-        .map_err(|e| value_error(format!("SVD failed in polyfit: {e:?}")))?;
-    let u = svd.U();
-    let s = svd.S().column_vector();
-    let vt = svd.V();
-    let k = s.nrows();
-    let max_s = (0..k).map(|i| s[i]).fold(0.0_f64, f64::max);
+    let mut v = Vec::with_capacity(n * m);
+    for &xi in x {
+        for c in 0..m {
+            v.push(xi.powi((m - 1 - c) as i32));
+        }
+    }
+    let (u, s, vt) = crate::_src::linalg_adapter::thin_svd(&v, n, m)
+        .ok_or_else(|| value_error("SVD failed in polyfit"))?;
+    let k = s.len();
+    let max_s = s.iter().copied().fold(0.0_f64, f64::max);
     let rcond = (n.max(m) as f64) * f64::EPSILON * max_s;
     let mut c = vec![0.0_f64; m];
     for i in 0..k {
         if s[i] > rcond {
-            let ut_y: f64 = (0..n).map(|r| u[(r, i)] * y[r]).sum();
+            let ut_y: f64 = (0..n).map(|r| u[r * k + i] * y[r]).sum();
             let scale = ut_y / s[i];
             for j in 0..m {
-                c[j] += vt[(j, i)] * scale;
+                c[j] += vt[j * k + i] * scale;
             }
         }
     }

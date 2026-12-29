@@ -3,7 +3,7 @@
 use std::any::type_name;
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
+use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass, shape_error};
 
 pub use crate::_src::effects::control_flow_allowed_effects;
 pub use crate::_src::interpreters::ad::{GradAccum, UndefinedPrimal, instantiate_zeros,
@@ -258,9 +258,6 @@ impl HiPrim {
     }
 }
 
-fn shape_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(source_error(SourceErrorClass::ValueError, message))
-}
 
 /// Contract form of source `unmap_avals` for shape descriptors.
 pub fn unmap_avals(

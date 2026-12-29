@@ -180,11 +180,69 @@ pub fn kron_row_major(
 
 /// Solve `A x = b` for symmetric positive-definite row-major `[n, n]` matrix `A`.
 pub fn cholesky_solve(a: &[f64], b: &[f64], n: usize) -> Option<Vec<f64>> {
+    cholesky_solve_and_logdet_half(a, b, n).map(|(sol, _)| sol)
+}
+
+/// Solve `A x = b` and compute `0.5 * log|A| = sum(log(diag(L)))` for SPD row-major `[n, n]` `A`.
+pub fn cholesky_solve_and_logdet_half(a: &[f64], b: &[f64], n: usize) -> Option<(Vec<f64>, f64)> {
     let mat = mat_ref_from_row_major(a, n, n);
     let rhs = mat_ref_from_row_major(b, n, 1);
     let chol = mat.llt(Side::Lower).ok()?;
+    let l = chol.L();
+    let log_det_half: f64 = (0..n).map(|i| l[(i, i)].ln()).sum();
     let sol = chol.solve(rhs);
-    Some((0..n).map(|r| sol[(r, 0)]).collect())
+    Some(((0..n).map(|r| sol[(r, 0)]).collect(), log_det_half))
+}
+
+/// Invert SPD row-major `[n, n]` matrix `A` via Cholesky and return `(A^-1, log|A|)`.
+pub fn cholesky_inverse_and_logdet(a: &[f64], n: usize) -> Option<(Vec<f64>, f64)> {
+    let mat = mat_ref_from_row_major(a, n, n);
+    let chol = mat.llt(Side::Lower).ok()?;
+    let l = chol.L();
+    let log_det = 2.0 * (0..n).map(|i| l[(i, i)].ln()).sum::<f64>();
+    let mut inverse = vec![0.0; n * n];
+    for column in 0..n {
+        let rhs = Mat::<f64>::from_fn(n, 1, |row, _| if row == column { 1.0 } else { 0.0 });
+        let solved = chol.solve(&rhs);
+        for row in 0..n {
+            inverse[row * n + column] = solved[(row, 0)];
+        }
+    }
+    Some((inverse, log_det))
+}
+
+/// Thin SVD of row-major `[m, n]` matrix `A`. Returns `(U[m*k], S[k], V[n*k])`.
+pub fn thin_svd(a: &[f64], m: usize, n: usize) -> Option<(Vec<f64>, Vec<f64>, Vec<f64>)> {
+    let mat = mat_ref_from_row_major(a, m, n);
+    let svd = mat.thin_svd().ok()?;
+    let u = svd.U();
+    let s = svd.S().column_vector();
+    let v = svd.V();
+    let k = s.nrows();
+    let u_out = mat_to_row_major(u);
+    let s_out = (0..k).map(|i| s[i]).collect();
+    let v_out = mat_to_row_major(v);
+    Some((u_out, s_out, v_out))
+}
+
+/// Symmetric eigendecomposition of row-major `[n, n]` matrix `A` (lower triangle).
+/// Returns `(eigenvalues[n], eigenvectors[n*n])`.
+pub fn self_adjoint_eigen(a: &[f64], n: usize) -> Option<(Vec<f64>, Vec<f64>)> {
+    let mat = mat_ref_from_row_major(a, n, n);
+    let eig = mat.self_adjoint_eigen(Side::Lower).ok()?;
+    let v = eig.U();
+    let w = eig.S().column_vector();
+    Some(((0..n).map(|i| w[i]).collect(), mat_to_row_major(v)))
+}
+
+/// QR decomposition of row-major `[n, n]` matrix `A`. Returns `(Q[n*n], diag(R)[n])`.
+pub fn qr_q_and_r_diag(a: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
+    let mat = mat_ref_from_row_major(a, n, n);
+    let qr = mat.qr();
+    let q = qr.compute_Q();
+    let r = qr.R();
+    let r_diag = (0..n).map(|i| r[(i, i)]).collect();
+    (mat_to_row_major(q.as_ref()), r_diag)
 }
 
 /// Complex Schur decomposition `A = Q * T * Q^H` via `nalgebra::linalg::Schur`

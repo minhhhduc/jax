@@ -8,6 +8,7 @@
 //! unported sharding layer; identical opaque sharding handles are propagated
 //! and mixed handles report the provider boundary.
 
+use crate::_src::core::{source_type_error};
 use num_bigint::BigInt;
 
 use super::super::abstract_arrays::dtype_config;
@@ -24,13 +25,13 @@ pub fn try_broadcast_shapes(
     name: &str,
 ) -> Result<Vec<BigInt>, SourceError> {
     if shapes.is_empty() {
-        return Err(type_error(format!(
+        return Err(source_type_error(format!(
             "{name}: At least one shape is required."
         )));
     }
     let ranks: std::collections::BTreeSet<usize> = shapes.iter().map(|shape| shape.len()).collect();
     if ranks.len() != 1 {
-        return Err(type_error(format!(
+        return Err(source_type_error(format!(
             "{name}: arrays must have the same number of dimensions, got {ranks:?}"
         )));
     }
@@ -49,7 +50,7 @@ pub fn try_broadcast_shapes(
             result.push(non_ones[0].clone());
         } else {
             let rendered: Vec<String> = shapes.iter().map(|shape| python_shape(shape)).collect();
-            return Err(type_error(format!(
+            return Err(source_type_error(format!(
                 "{name} got incompatible shapes for broadcasting: {}.",
                 rendered.join(", ")
             )));
@@ -73,9 +74,6 @@ fn python_shape(shape: &[BigInt]) -> String {
     }
 }
 
-fn type_error(message: impl Into<String>) -> SourceError {
-    SourceError::new(SourceErrorClass::TypeError, message)
-}
 
 /// Source `input_dtype`: use an explicit output dtype when supplied and
 /// otherwise read the first shaped aval.
@@ -88,7 +86,7 @@ pub fn input_dtype(
     }
     aval.comparison()
         .map(|comparison| comparison.dtype)
-        .ok_or_else(|| type_error("expected a shaped aval"))
+        .ok_or_else(|| source_type_error("expected a shaped aval"))
 }
 
 /// Source `_argnum_weak_type` for the already-resolved positional indices.
@@ -98,7 +96,7 @@ pub fn argnum_weak_type(
 ) -> Result<bool, SourceError> {
     argnums.iter().try_fold(true, |weak, &argnum| {
         let aval = avals.get(argnum).ok_or_else(|| {
-            type_error(format!(
+            source_type_error(format!(
                 "argument index {argnum} out of bounds for {} arguments",
                 avals.len()
             ))
@@ -108,7 +106,7 @@ pub fn argnum_weak_type(
                 .comparison()
                 .map(|comparison| comparison.weak_type)
                 .ok_or_else(|| {
-                    type_error("Attempting to pass an unexpected type to a primitive")
+                    source_type_error("Attempting to pass an unexpected type to a primitive")
                 })?)
     })
 }
@@ -175,7 +173,7 @@ pub fn ensure_shaped(avals: &[&AbstractValueRef]) -> Result<Vec<AbstractValueRef
                     .unwrap_or_else(|_| "<unknown>".to_owned())
             })
             .collect::<Vec<_>>();
-        return Err(type_error(format!(
+        return Err(source_type_error(format!(
             "Expected ShapedArray; got {rendered:?}"
         )));
     }
@@ -233,7 +231,7 @@ pub fn naryop_dtype_rule(
     out_dtype: Option<DType>,
 ) -> Result<DType, SourceError> {
     if avals.len() != accepted_dtypes.len() {
-        return Err(type_error(format!(
+        return Err(source_type_error(format!(
             "{name}: expected {} accepted dtype groups for {} avals",
             accepted_dtypes.len(),
             avals.len()
@@ -241,13 +239,13 @@ pub fn naryop_dtype_rule(
     }
     for (index, (aval, accepted)) in avals.iter().zip(accepted_dtypes.iter()).enumerate() {
         let comparison = aval.comparison().ok_or_else(|| {
-            type_error(format!(
+            source_type_error(format!(
                 "Attempting to pass an unexpected type to primitive {name}"
             ))
         })?;
         if !kind_matches(comparison.dtype, accepted) {
             if comparison.dtype == DType::Float0 {
-                return Err(type_error(format!(
+                return Err(source_type_error(format!(
                     "Called {name} with a float0 at position {index}. float0s do not support any \
                      operations by design, because they are not compatible with non-trivial \
                      vector spaces. No implicit dtype conversion is done. You can use \
@@ -262,7 +260,7 @@ pub fn naryop_dtype_rule(
                 .map(|kind| format!("{kind:?}"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            return Err(type_error(format!(
+            return Err(source_type_error(format!(
                 "{name} does not accept dtype {typename} at position {index}. Accepted dtypes \
                  at position {index} are subtypes of {typenames}."
             )));
@@ -282,7 +280,7 @@ pub fn check_same_dtypes(name: &str, avals: &[&AbstractValueRef]) -> Result<(), 
     let mut dtypes = Vec::with_capacity(avals.len());
     for aval in avals {
         let comparison = aval.comparison().ok_or_else(|| {
-            type_error(format!(
+            source_type_error(format!(
                 "Attempting to pass an unexpected type to primitive {name}"
             ))
         })?;
@@ -298,7 +296,7 @@ pub fn check_same_dtypes(name: &str, avals: &[&AbstractValueRef]) -> Result<(), 
             .map(|dtype| dtype.to_string())
             .collect::<Vec<_>>()
             .join(", ");
-        return Err(type_error(format!(
+        return Err(source_type_error(format!(
             "lax.{name} requires arguments to have the same dtypes, got {rendered}."
         )));
     }
@@ -311,7 +309,7 @@ pub fn standard_weak_type_rule(avals: &[&AbstractValueRef]) -> Result<bool, Sour
     for aval in avals {
         let comparison = aval
             .comparison()
-            .ok_or_else(|| type_error("Attempting to pass an unexpected type to a primitive"))?;
+            .ok_or_else(|| source_type_error("Attempting to pass an unexpected type to a primitive"))?;
         weak = weak && comparison.weak_type;
     }
     Ok(weak)

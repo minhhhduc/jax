@@ -41,7 +41,7 @@ fn logpdf_core(
     let df = &promoted[1];
     let loc = &promoted[2];
     let scale = &promoted[3];
-    let dtype = crate::_src::lax::eval::value_as_ndarray_host(x)?.dtype();
+    let dtype = crate::_src::numpy::lax_numpy::value_dtype(x)?;
     let two = typed(2.0, dtype)?;
     let quadratic = jnp::divide(
         &jnp::multiply(

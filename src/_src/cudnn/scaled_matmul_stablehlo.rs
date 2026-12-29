@@ -1,6 +1,6 @@
 //! Port of `jax/_src/cudnn/scaled_matmul_stablehlo.py`.
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass, value_error};
 
 /// Upstream `block_scaled_dot_name = "__op$block_scaled_dot"`.
 pub const BLOCK_SCALED_DOT_NAME: &str = "__op$block_scaled_dot";
@@ -144,9 +144,6 @@ fn source_error(class: SourceErrorClass, message: impl Into<String>) -> CoreIrEr
     CoreIrError::Source(SourceError::new(class, message))
 }
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    source_error(SourceErrorClass::ValueError, message)
-}
 
 /// Source dot-general dimension numbers after ensure_tuple.
 #[derive(Debug, Clone, PartialEq, Eq)]

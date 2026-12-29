@@ -14,12 +14,13 @@
 //!   `abstract_mesh_context_manager` config state all need the config/host
 //!   layers, so they remain provider boundaries rather than silent stubs.
 
+use crate::_src::core::{source_value_error};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 
 use num_bigint::BigInt;
 
-use super::core::{SourceError, SourceErrorClass};
+use super::core::SourceError;
 
 /// Source `AxisType`.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -45,9 +46,6 @@ impl fmt::Display for AxisType {
     }
 }
 
-fn value_error(message: impl Into<String>) -> SourceError {
-    SourceError::new(SourceErrorClass::ValueError, message)
-}
 
 /// Python tuple repr for already-rendered items (singletons keep a comma).
 pub(crate) fn python_tuple(items: &[String]) -> String {
@@ -87,7 +85,7 @@ pub fn normalize_axis_types(
         Some(values) => values.to_vec(),
     };
     if axis_names.len() != axis_types.len() {
-        return Err(value_error(format!(
+        return Err(source_value_error(format!(
             "Number of axis names should match the number of axis_types. Got \
              axis_names={} and axis_types={}",
             python_str_tuple(axis_names),
@@ -307,10 +305,10 @@ impl<D> MeshDevices<D> {
     pub fn new(shape: Vec<usize>, devices: Vec<D>) -> Result<Self, SourceError> {
         let expected = shape.iter().try_fold(1usize, |size, &dimension| {
             size.checked_mul(dimension)
-                .ok_or_else(|| value_error("Mesh device array shape overflows usize"))
+                .ok_or_else(|| source_value_error("Mesh device array shape overflows usize"))
         })?;
         if expected != devices.len() {
-            return Err(value_error(format!(
+            return Err(source_value_error(format!(
                 "Mesh device array shape {shape:?} does not match the {} supplied devices",
                 devices.len()
             )));
@@ -377,7 +375,7 @@ impl<D: MeshDevice> Mesh<D> {
         axis_types: Option<&[AxisType]>,
     ) -> Result<Self, SourceError> {
         if devices.shape().len() != axis_names.len() {
-            return Err(value_error(format!(
+            return Err(source_value_error(format!(
                 "Mesh requires the ndim of its first argument (`devices`) to equal \
                  the length of its second argument (`axis_names`), but got \
                  devices.ndim == {} and len(axis_names) == {}.",
@@ -540,7 +538,7 @@ impl<D: MeshDevice> Mesh<D> {
             strides[axis] = stride;
             stride = stride
                 .checked_mul(shape[axis])
-                .ok_or_else(|| value_error("mesh shape overflows usize"))?;
+                .ok_or_else(|| source_value_error("mesh shape overflows usize"))?;
         }
 
         let mut bounds: Option<(Vec<usize>, Vec<usize>)> = None;
@@ -563,7 +561,7 @@ impl<D: MeshDevice> Mesh<D> {
             }
         }
         let Some((lower, upper)) = bounds else {
-            return Err(value_error("no devices belong to the requested process"));
+            return Err(source_value_error("no devices belong to the requested process"));
         };
         let local_shape = lower
             .iter()
@@ -572,7 +570,7 @@ impl<D: MeshDevice> Mesh<D> {
             .collect::<Vec<_>>();
         let local_size = local_shape.iter().try_fold(1usize, |size, dim| {
             size.checked_mul(*dim)
-                .ok_or_else(|| value_error("local mesh shape overflows usize"))
+                .ok_or_else(|| source_value_error("local mesh shape overflows usize"))
         })?;
         let mut local_strides = vec![1; local_shape.len()];
         let mut local_stride = 1usize;
@@ -580,10 +578,10 @@ impl<D: MeshDevice> Mesh<D> {
             local_strides[axis] = local_stride;
             local_stride = local_stride
                 .checked_mul(local_shape[axis])
-                .ok_or_else(|| value_error("local mesh shape overflows usize"))?;
+                .ok_or_else(|| source_value_error("local mesh shape overflows usize"))?;
         }
         let contiguous_error = || {
-            value_error(
+            source_value_error(
                 "When passing host local inputs to pjit, devices connected to a single host must form a contiguous subcube of the global device mesh",
             )
         };
@@ -593,7 +591,7 @@ impl<D: MeshDevice> Mesh<D> {
                 let coordinate = (local_index / local_strides[axis]) % local_shape[axis];
                 index
                     .checked_add((lower[axis] + coordinate) * strides[axis])
-                    .ok_or_else(|| value_error("mesh device index overflows usize"))
+                    .ok_or_else(|| source_value_error("mesh device index overflows usize"))
             })?;
             let device = self
                 .flat_devices()
@@ -738,7 +736,7 @@ impl AbstractMesh {
     /// the thread-local mesh.
     pub fn validate_context_swap(&self, next: &Self) -> Result<(), SourceError> {
         if !self.empty() && !next.empty() && self.size != next.size {
-            return Err(value_error(format!(
+            return Err(source_value_error(format!(
                 "use_abstract_mesh cannot change the size of the mesh. Got new mesh: {next}"
             )));
         }
@@ -783,7 +781,7 @@ impl AbstractMesh {
     /// Source `shape_tuple`, including `safe_zip`'s strict length check.
     pub fn shape_tuple(&self) -> Result<Vec<(String, BigInt)>, SourceError> {
         if self.axis_names().len() != self.axis_sizes().len() {
-            return Err(value_error("zip() argument 2 is shorter than argument 1"));
+            return Err(source_value_error("zip() argument 2 is shorter than argument 1"));
         }
         Ok(self
             .axis_names()
@@ -858,5 +856,5 @@ impl fmt::Display for AbstractMesh {
 
 /// Source `_raise_value_error`.
 fn abstract_mesh_value_error(name: &str) -> SourceError {
-    value_error(format!("AbstractMesh does not implement {name}"))
+    source_value_error(format!("AbstractMesh does not implement {name}"))
 }
