@@ -10,6 +10,3 @@ pub use aliases::*;
 pub use elementwise::*;
 pub use operands::*;
 pub use ops::*;
-
-#[cfg(test)]
-mod tests;

@@ -15,7 +15,6 @@ use crate::_src::ndarray_host::{NdArrayValue, NdArrayValueError, Num, nums_to_st
 use super::convolution::{
     ConvDimensionNumbersSpec, PaddingSpec, conv_dimension_numbers, conv_general_dilated,
 };
-use super::eval::value_as_ndarray_host;
 use super::lax::{self, PrecisionLike};
 
 
@@ -28,11 +27,11 @@ fn host_error(error: NdArrayValueError) -> CoreIrError {
 }
 
 fn dtype_of(value: &CoreIrValue) -> Result<DType, CoreIrError> {
-    value_as_ndarray_host(value).map(|array| array.dtype())
+    crate::_src::numpy::lax_numpy::value_dtype(value)
 }
 
 fn shape_of(value: &CoreIrValue) -> Result<Vec<usize>, CoreIrError> {
-    value_as_ndarray_host(value).map(|array| array.shape().to_vec())
+    super::eval::host_shape(value)
 }
 
 fn canonicalize_axis(axis: isize, rank: usize) -> Result<usize, CoreIrError> {

@@ -1,7 +1,7 @@
-use super::*;
-use crate::_src::core::{CoreIrError, CoreIrValue};
-use crate::_src::dtypes::DType;
-use crate::Array;
+use jax::numpy::*;
+use jax::_src::core::{CoreIrError, CoreIrValue};
+use jax::_src::dtypes::DType;
+use jax::Array;
 
 
     #[test]

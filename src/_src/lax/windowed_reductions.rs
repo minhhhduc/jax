@@ -27,11 +27,11 @@ use super::lax;
 
 
 fn shape_of(value: &CoreIrValue) -> Result<Vec<usize>, CoreIrError> {
-    value_as_ndarray_host(value).map(|array| array.shape().to_vec())
+    super::eval::host_shape(value)
 }
 
 fn dtype_of(value: &CoreIrValue) -> Result<DType, CoreIrError> {
-    value_as_ndarray_host(value).map(|array| array.dtype())
+    crate::_src::numpy::lax_numpy::value_dtype(value)
 }
 
 fn bigints(values: &[usize]) -> Vec<BigInt> {
