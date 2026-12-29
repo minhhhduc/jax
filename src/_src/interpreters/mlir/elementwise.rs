@@ -190,6 +190,7 @@ pub(super) fn lower(
         | "cosh"
         | "expm1"
         | "log1p"
+        | "logistic"
         | "population_count"
         | "erf"
         | "erfc"

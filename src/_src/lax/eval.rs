@@ -1122,36 +1122,7 @@ fn eval_lax_primitive(
                     .collect(),
             ))
         }
-        "fft" => {
-            require_args(arrays, 1, name)?;
-            let fft_type = params
-                .read()
-                .ok()
-                .and_then(|g| {
-                    g.get("fft_type")
-                        .and_then(|v| (&**v as &dyn std::any::Any).downcast_ref::<String>().cloned())
-                })
-                .ok_or_else(|| type_error("fft requires fft_type"))?;
-            let fft_type = super::fft::FftType::parse(&fft_type)?;
-            let fft_lengths: Vec<usize> = params
-                .read()
-                .ok()
-                .and_then(|g| {
-                    g.get("fft_length")
-                        .and_then(|v| (&**v as &dyn std::any::Any).downcast_ref::<Vec<i64>>().cloned())
-                })
-                .unwrap_or_default()
-                .into_iter()
-                .map(|v| v as usize)
-                .collect();
-            let input = Arc::new(arrays[0].clone()) as CoreIrValue;
-            let out = super::fft::fft_host_eval(&input, fft_type, &fft_lengths)?;
-            let out_host = (&*out as &dyn std::any::Any)
-                .downcast_ref::<NdArrayValue>()
-                .cloned()
-                .ok_or_else(|| type_error("fft host eval did not return a host array"))?;
-            single(out_host)
-        }
+        "fft" => Err(CoreIrError::UnsupportedProvider { operation: "fft" }),
         "reduce_window_sum" | "reduce_window_max" | "reduce_window_min" => {
             require_args(arrays, 1, name)?;
             let op = match name {
