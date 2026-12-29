@@ -1406,40 +1406,8 @@ pub fn unique_array(
 }
 
 pub fn try_einsum_arrays(subscripts: &str, operands: &[&Array]) -> Result<Array, CoreIrError> {
-    use crate::_src::core::{SourceError, SourceErrorClass};
-    use crate::_src::dtypes::{
-        ArrayDType, DTypeInput, canonicalize_dtype, lattice_builtin_result_type,
-    };
-    use crate::_src::ndarray_host::{NdArrayValue, Num, num_to_f64, nums_to_storage, storage_to_nums};
-
-    let mut prepared: Vec<(Vec<usize>, Vec<f64>)> = Vec::with_capacity(operands.len());
-    let mut dtypes_in = Vec::with_capacity(operands.len());
-    for &op in operands {
-        let host = op.to_host()?;
-        dtypes_in.push(DTypeInput::Array(ArrayDType::strong(host.dtype())));
-        let data: Vec<f64> = storage_to_nums(host.storage())
-            .into_iter()
-            .map(num_to_f64)
-            .collect();
-        prepared.push((host.shape().to_vec(), data));
-    }
-    let refs: Vec<(&[usize], &[f64])> = prepared
-        .iter()
-        .map(|(s, d)| (s.as_slice(), d.as_slice()))
-        .collect();
-    let (shape, data) = einsum::einsum(subscripts, &refs)?;
-    let cfg = crate::_src::abstract_arrays::dtype_config();
-    let out_dtype = if dtypes_in.is_empty() {
-        DType::Float32
-    } else {
-        let (dt, _) = lattice_builtin_result_type(&cfg, &dtypes_in)
-            .map_err(|e| CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, e.to_string())))?;
-        canonicalize_dtype(&cfg, dt)
-    };
-    let nums: Vec<Num> = data.into_iter().map(Num::F).collect();
-    let host = NdArrayValue::from_storage(shape, nums_to_storage(&nums, out_dtype))
-        .map_err(|e| core::shape_error(e.to_string()))?;
-    Ok(Array::from_host(host))
+    let cores = arrays_to_cores(operands)?;
+    Array::from_core(einsum::einsum_values(subscripts, &cores)?)
 }
 
 pub fn einsum_arrays(subscripts: &str, operands: &[&Array]) -> Array {
