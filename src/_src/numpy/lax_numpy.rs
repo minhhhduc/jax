@@ -477,9 +477,33 @@ pub fn where_(
     x: &CoreIrValue,
     y: &CoreIrValue,
 ) -> Result<CoreIrValue, CoreIrError> {
+    let ps = host_shape(predicate)?;
+    let xs = host_shape(x)?;
+    let ys = host_shape(y)?;
+    let (p, xv, yv) = if ps == xs && xs == ys {
+        (predicate.clone(), x.clone(), y.clone())
+    } else {
+        let target = super::util::broadcast_shapes(&[ps.as_slice(), xs.as_slice(), ys.as_slice()])?;
+        let pb = if ps == target {
+            predicate.clone()
+        } else {
+            broadcast_to(predicate, &target)?
+        };
+        let xb = if xs == target {
+            x.clone()
+        } else {
+            broadcast_to(x, &target)?
+        };
+        let yb = if ys == target {
+            y.clone()
+        } else {
+            broadcast_to(y, &target)?
+        };
+        (pb, xb, yb)
+    };
     apply(
         lax::select_p(),
-        &[predicate.clone(), y.clone(), x.clone()],
+        &[p, yv, xv],
         JaxprParams::default(),
     )
 }

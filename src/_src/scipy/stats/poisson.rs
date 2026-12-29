@@ -99,7 +99,10 @@ fn entropy_sum(
     let k = jnp::astype(&jnp::reshape(&k, &[max_k as isize, 1])?, dtype)?;
     let log_probs = logpmf(&k, mu, &typed(0.0, dtype)?)?;
     let terms = jnp::negative(&jnp::multiply(&jnp::exp(&log_probs)?, &log_probs)?)?;
-    let mask = jnp::less(&k, upper)?;
+    let upper_shape = jnp::shape(upper)?;
+    let upper_cols: isize = upper_shape.iter().product::<usize>() as isize;
+    let upper_2d = jnp::reshape(upper, &[1, upper_cols])?;
+    let mask = jnp::less(&k, &upper_2d)?;
     let zeros = jnp::broadcast_to(&typed(0.0, dtype)?, &jnp::shape(&terms)?)?;
     let terms = jnp::where_(&mask, &terms, &zeros)?;
     crate::_src::numpy::reductions::sum(&terms, Some(&[0]), false)
