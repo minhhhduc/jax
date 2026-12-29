@@ -12,7 +12,6 @@ use crate::_src::core::{type_error};
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
 
-use super::eval::value_as_ndarray_host;
 use super::lax;
 
 
@@ -257,7 +256,7 @@ pub fn spec_roles(permutation: &[usize], batch: char, feature: char) -> String {
 }
 
 fn shape_of(value: &CoreIrValue) -> Result<Vec<usize>, CoreIrError> {
-    value_as_ndarray_host(value).map(|array| array.shape().to_vec())
+    super::eval::host_shape(value)
 }
 
 /// Source `conv_general_dilated`: resolve the dimension numbers and padding,
@@ -361,7 +360,7 @@ pub fn conv_general_dilated(
     match preferred_element_type {
         None => Ok(output),
         Some(dtype) => {
-            if value_as_ndarray_host(&output)?.dtype() == dtype {
+            if crate::_src::numpy::lax_numpy::value_dtype(&output)? == dtype {
                 Ok(output)
             } else {
                 lax::convert_element_type(&output, dtype)

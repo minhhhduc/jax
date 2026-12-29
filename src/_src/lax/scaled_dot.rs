@@ -20,12 +20,11 @@ use crate::_src::ndarray_host::NdArrayValue;
 use crate::_src::interpreters::batching::{self, BatchDim};
 use crate::_src::numpy::lax_numpy as jnp;
 
-use super::eval::value_as_ndarray_host;
 use super::lax::{self, DotDimensionNumbers};
 
 
 fn source_shape(value: &CoreIrValue) -> Result<Vec<usize>, CoreIrError> {
-    value_as_ndarray_host(value).map(|array| array.shape().to_vec())
+    super::eval::host_shape(value)
 }
 
 /// Source `_validate_operand_scale`.
@@ -262,7 +261,7 @@ pub fn scaled_dot_impl(
     match preferred_element_type {
         None => Ok(result),
         Some(dtype) => {
-            if value_as_ndarray_host(&result)?.dtype() == dtype {
+            if jnp::value_dtype(&result)? == dtype {
                 Ok(result)
             } else {
                 lax::convert_element_type(&result, dtype)
