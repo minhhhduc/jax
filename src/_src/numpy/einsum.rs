@@ -8,25 +8,25 @@ use crate::_src::core::{value_error, CoreIrError};
 use crate::_src::ndarray_host::row_major_strides;
 
 
-fn expand_ellipsis(
+fn expand_ellipsis_shapes(
     subscripts: &str,
-    operands: &[(&[usize], &[f64])],
+    shapes: &[&[usize]],
 ) -> Result<(Vec<String>, String), CoreIrError> {
     let cleaned: String = subscripts.chars().filter(|c| !c.is_whitespace()).collect();
     let (lhs, explicit_rhs) = match cleaned.split_once("->") {
         Some((l, r)) => (l, Some(r)),
         None => (cleaned.as_str(), None),
     };
-    let in_specs: Vec<&str> = if lhs.is_empty() && operands.len() == 1 {
+    let in_specs: Vec<&str> = if lhs.is_empty() && shapes.len() == 1 {
         vec![""]
     } else {
         lhs.split(',').collect()
     };
-    if in_specs.len() != operands.len() {
+    if in_specs.len() != shapes.len() {
         return Err(value_error(format!(
             "einsum expected {} operands for subscripts {subscripts:?}, got {}",
             in_specs.len(),
-            operands.len()
+            shapes.len()
         )));
     }
     let used: Vec<char> = cleaned.chars().filter(|c| c.is_ascii_alphabetic()).collect();
@@ -35,7 +35,7 @@ fn expand_ellipsis(
         .filter(|c| !used.contains(c))
         .collect();
     let mut max_ellipsis = 0usize;
-    for (&spec, &(shape, _)) in in_specs.iter().zip(operands.iter()) {
+    for (&spec, &shape) in in_specs.iter().zip(shapes.iter()) {
         if let Some(rest) = spec.split_once("...") {
             let named = rest.0.len() + rest.1.len();
             if shape.len() < named {
@@ -52,8 +52,8 @@ fn expand_ellipsis(
     let ell_chars: Vec<char> = avail.drain(..max_ellipsis).collect();
     let expanded_inputs: Vec<String> = in_specs
         .iter()
-        .zip(operands.iter())
-        .map(|(&spec, &(shape, _))| {
+        .zip(shapes.iter())
+        .map(|(&spec, &shape)| {
             if let Some((pre, post)) = spec.split_once("...") {
                 let n = shape.len() - pre.len() - post.len();
                 let mid: String = ell_chars[max_ellipsis - n..].iter().collect();
@@ -97,6 +97,14 @@ fn expand_ellipsis(
         }
     };
     Ok((expanded_inputs, output_spec))
+}
+
+fn expand_ellipsis(
+    subscripts: &str,
+    operands: &[(&[usize], &[f64])],
+) -> Result<(Vec<String>, String), CoreIrError> {
+    let shapes: Vec<&[usize]> = operands.iter().map(|&(s, _)| s).collect();
+    expand_ellipsis_shapes(subscripts, &shapes)
 }
 
 fn eval_general_einsum(
@@ -238,4 +246,226 @@ pub fn einsum(
     let out_shape = result.shape().to_vec();
     let out_data: Vec<f64> = result.iter().copied().collect();
     Ok((out_shape, out_data))
+}
+
+/// Evaluate an Einstein summation by composing `lax` primitives (no host download).
+pub fn einsum_values(
+    subscripts: &str,
+    operands: &[crate::_src::core::CoreIrValue],
+) -> Result<crate::_src::core::CoreIrValue, CoreIrError> {
+    use crate::_src::core::{type_error, CoreIrValue};
+    use crate::_src::dtypes::{
+        canonicalize_dtype, lattice_builtin_result_type, ArrayDType, DType, DTypeInput,
+    };
+    use crate::_src::lax::{eval::host_shape, lax};
+    use crate::_src::numpy::{lax_numpy, ufuncs};
+
+    if operands.is_empty() {
+        return Err(value_error("einsum requires at least one operand"));
+    }
+    let shapes: Vec<Vec<usize>> = operands
+        .iter()
+        .map(host_shape)
+        .collect::<Result<Vec<_>, _>>()?;
+    let shape_refs: Vec<&[usize]> = shapes.iter().map(Vec::as_slice).collect();
+    let cleaned: String = subscripts.chars().filter(|c| !c.is_whitespace()).collect();
+    if cleaned.is_empty() {
+        if operands.len() == 1 && shapes[0].is_empty() {
+            return Ok(operands[0].clone());
+        }
+        return Err(value_error("einsum subscripts must not be empty"));
+    }
+    let (in_specs, out_spec) = expand_ellipsis_shapes(&cleaned, &shape_refs)?;
+    let mut dim_sizes: HashMap<char, usize> = HashMap::new();
+    for (spec, shape) in in_specs.iter().zip(shapes.iter()) {
+        if spec.len() != shape.len() {
+            return Err(value_error(format!(
+                "einsum operand shape {shape:?} does not match subscripts {spec:?}"
+            )));
+        }
+        for (ch, &size) in spec.chars().zip(shape.iter()) {
+            let entry = dim_sizes.entry(ch).or_insert(size);
+            if *entry == 1 {
+                *entry = size;
+            } else if size != 1 && size != *entry {
+                return Err(value_error(format!(
+                    "einsum dimension mismatch for '{ch}': {} vs {}",
+                    *entry, size
+                )));
+            }
+        }
+    }
+    let out_chars: Vec<char> = out_spec.chars().collect();
+    for &c in &out_chars {
+        if !dim_sizes.contains_key(&c) {
+            return Err(value_error(format!("output label '{c}' not in inputs")));
+        }
+    }
+
+    let dtypes_in: Vec<DTypeInput> = operands
+        .iter()
+        .map(|op| Ok(DTypeInput::Array(ArrayDType::strong(lax_numpy::value_dtype(op)?))))
+        .collect::<Result<Vec<_>, CoreIrError>>()?;
+    let cfg = crate::_src::abstract_arrays::dtype_config();
+    let (dt, _) = lattice_builtin_result_type(&cfg, &dtypes_in)
+        .map_err(|e| type_error(e.to_string()))?;
+    let out_dtype = canonicalize_dtype(&cfg, dt);
+    let cast_ops: Vec<CoreIrValue> = operands
+        .iter()
+        .map(|op| {
+            if lax_numpy::value_dtype(op)? == out_dtype {
+                Ok(op.clone())
+            } else {
+                lax::convert_element_type(op, out_dtype)
+            }
+        })
+        .collect::<Result<Vec<_>, CoreIrError>>()?;
+
+    let has_unique_labels = |spec: &str| {
+        let mut chars: Vec<char> = spec.chars().collect();
+        chars.sort_unstable();
+        chars.windows(2).all(|w| w[0] != w[1])
+    };
+    let same_non_broadcast = |spec: &str, shape: &[usize]| {
+        spec.chars().zip(shape.iter()).all(|(c, &s)| dim_sizes[&c] == s)
+    };
+
+    // Fast path: 2-operand contraction with unique labels lowers directly to `dot_general`.
+    if cast_ops.len() == 2
+        && has_unique_labels(&in_specs[0])
+        && has_unique_labels(&in_specs[1])
+        && has_unique_labels(&out_spec)
+        && same_non_broadcast(&in_specs[0], &shapes[0])
+        && same_non_broadcast(&in_specs[1], &shapes[1])
+    {
+        let a_labels: Vec<char> = in_specs[0].chars().collect();
+        let b_labels: Vec<char> = in_specs[1].chars().collect();
+        let (mut lhs_b, mut rhs_b, mut lhs_c, mut rhs_c) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut res_labels = Vec::new();
+        for (i, &c) in a_labels.iter().enumerate() {
+            if let Some(j) = b_labels.iter().position(|&bc| bc == c) {
+                if out_chars.contains(&c) {
+                    lhs_b.push(i);
+                    rhs_b.push(j);
+                    res_labels.push(c);
+                } else {
+                    lhs_c.push(i);
+                    rhs_c.push(j);
+                }
+            }
+        }
+        for &c in &a_labels {
+            if !b_labels.contains(&c) {
+                res_labels.push(c);
+            }
+        }
+        for &c in &b_labels {
+            if !a_labels.contains(&c) {
+                res_labels.push(c);
+            }
+        }
+        let mut out = lax::dot_general(&cast_ops[0], &cast_ops[1], &((lhs_c, rhs_c), (lhs_b, rhs_b)))?;
+        let mut cur_labels = res_labels;
+        // Reduce any non-output free labels produced by one-sided labels absent from out_spec.
+        let free_drop: Vec<usize> = cur_labels
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| (!out_chars.contains(c)).then_some(i))
+            .collect();
+        if !free_drop.is_empty() {
+            out = lax::reduce_sum(&out, &free_drop)?;
+            cur_labels = cur_labels.into_iter().filter(|c| out_chars.contains(c)).collect();
+        }
+        if cur_labels != out_chars {
+            let perm: Vec<usize> = out_chars
+                .iter()
+                .map(|c| cur_labels.iter().position(|lc| lc == c).expect("label present"))
+                .collect();
+            out = lax::transpose(&out, &perm)?;
+        }
+        return Ok(out);
+    }
+
+    // General path: collapse repeated labels via diagonal mask + reduce_sum, broadcast to unified
+    // label space, multiply, and reduce non-output axes.
+    let mut all_labels: Vec<char> = out_chars.clone();
+    for spec in &in_specs {
+        for ch in spec.chars() {
+            if !all_labels.contains(&ch) {
+                all_labels.push(ch);
+            }
+        }
+    }
+    let full_shape: Vec<usize> = all_labels.iter().map(|c| dim_sizes[c]).collect();
+    let mut acc: Option<CoreIrValue> = None;
+    for (op, (spec, shape)) in cast_ops.into_iter().zip(in_specs.iter().zip(shapes.iter())) {
+        let mut cur = op;
+        let mut cur_labels: Vec<char> = spec.chars().collect();
+        let mut cur_shape = shape.clone();
+        // Collapse duplicate labels on this operand (e.g. "ii->i" or "ii->").
+        let mut i = 0;
+        while i < cur_labels.len() {
+            let c = cur_labels[i];
+            if let Some(j) = cur_labels[i + 1..].iter().position(|&x| x == c).map(|off| off + i + 1) {
+                let ia = lax::iota(DType::Int32, &cur_shape, i)?;
+                let ib = lax::iota(DType::Int32, &cur_shape, j)?;
+                let mask = ufuncs::equal(&ia, &ib)?;
+                let zero = crate::_src::numpy::array_creation::zeros(&[], out_dtype)?;
+                let zero_b = lax::broadcast_in_dim(&zero, &cur_shape, &[])?;
+                cur = lax_numpy::where_(&mask, &cur, &zero_b)?;
+                cur = lax::reduce_sum(&cur, &[j])?;
+                cur_labels.remove(j);
+                cur_shape.remove(j);
+                continue;
+            }
+            i += 1;
+        }
+        let bcast_dims: Vec<usize> = cur_labels
+            .iter()
+            .map(|c| all_labels.iter().position(|x| x == c).expect("label present"))
+            .collect();
+        let expanded = lax::broadcast_in_dim(&cur, &full_shape, &bcast_dims)?;
+        acc = Some(match acc {
+            None => expanded,
+            Some(prev) => ufuncs::multiply(&prev, &expanded)?,
+        });
+    }
+    let product = acc.expect("operands is non-empty");
+    let reduce_axes: Vec<usize> = (out_chars.len()..all_labels.len()).collect();
+    if reduce_axes.is_empty() {
+        Ok(product)
+    } else {
+        lax::reduce_sum(&product, &reduce_axes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn einsum_values_covers_contraction_diagonal_and_free_drop() {
+        let a = crate::numpy::array([[1.0_f32, 2.0], [3.0, 4.0]]);
+        let b = crate::numpy::array([[5.0_f32, 6.0], [7.0, 8.0]]);
+        let ac = a.to_core().unwrap();
+        let bc = b.to_core().unwrap();
+
+        let mat = crate::Array::from_core(einsum_values("ij,jk->ik", &[ac.clone(), bc.clone()]).unwrap()).unwrap();
+        assert_eq!(mat.shape(), &[2, 2]);
+        assert_eq!(mat.as_f32_vec().unwrap(), vec![19.0, 22.0, 43.0, 50.0]);
+
+        let dropped = crate::Array::from_core(einsum_values("ij,jk->k", &[ac.clone(), bc]).unwrap()).unwrap();
+        assert_eq!(dropped.shape(), &[2]);
+        assert_eq!(dropped.as_f32_vec().unwrap(), vec![62.0, 72.0]);
+
+        let tr = crate::Array::from_core(einsum_values("ii->", std::slice::from_ref(&ac)).unwrap()).unwrap();
+        assert_eq!(tr.as_f32_vec().unwrap(), vec![5.0]);
+
+        let diag = crate::Array::from_core(einsum_values("ii->i", std::slice::from_ref(&ac)).unwrap()).unwrap();
+        assert_eq!(diag.shape(), &[2]);
+        assert_eq!(diag.as_f32_vec().unwrap(), vec![1.0, 4.0]);
+
+        let t = crate::Array::from_core(einsum_values("ij->ji", std::slice::from_ref(&ac)).unwrap()).unwrap();
+        assert_eq!(t.as_f32_vec().unwrap(), vec![1.0, 3.0, 2.0, 4.0]);
+    }
 }
