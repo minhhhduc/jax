@@ -224,10 +224,7 @@ pub fn max_contiguous(
     operand: &crate::_src::core::CoreIrValue,
     values: &[usize],
 ) -> Result<crate::_src::core::CoreIrValue, CoreIrError> {
-    let rank = crate::_src::lax::eval::value_as_ndarray_host(operand)
-        .map_err(|error| error)?
-        .shape()
-        .len();
+    let rank = crate::_src::lax::eval::host_shape(operand)?.len();
     validate_max_contiguous(rank, values)?;
     Ok(operand.clone())
 }

@@ -213,10 +213,7 @@ pub fn pad_to_block_dimension(
     value: &CoreIrValue,
     block_shape: &[usize],
 ) -> Result<CoreIrValue, CoreIrError> {
-    let shape = crate::_src::lax::eval::value_as_ndarray_host(value)
-        .map_err(|error| error)?
-        .shape()
-        .to_vec();
+    let shape = crate::_src::lax::eval::host_shape(value)?;
     if shape.len() != block_shape.len() {
         return Err(value_error(
             "value rank must match the block shape rank",
@@ -245,9 +242,7 @@ pub fn pad_to_block_dimension(
         .zip(shape.iter())
         .map(|(&padded, &dim)| (0, (padded - dim) as isize, 0))
         .collect();
-    let dtype = crate::_src::lax::eval::value_as_ndarray_host(value)
-        .map_err(|error| error)?
-        .dtype();
+    let dtype = crate::_src::numpy::lax_numpy::value_dtype(value)?;
     let pad_value = super::primitives::uninitialized_value(&[], dtype)?;
     crate::_src::lax::lax::pad(value, &pad_value, &padding_config)
 }

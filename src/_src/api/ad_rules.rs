@@ -1,6 +1,7 @@
 //! Standard AD primitive rules.
 
 use super::*;
+use crate::_src::core::TraceOwner;
 
 pub(super) fn register_standard_ad_rules() {
     let empty_params = JaxprParams::default();
@@ -993,6 +994,535 @@ pub(super) fn register_standard_ad_rules() {
             let cts_in = ad::unpack_multi_values(&ct)?;
             let (cts_out, _) = run_backward_pass(&sub, &sub_consts, primals, &cts_in, provider)?;
             Ok(cts_out.into_iter().map(Some).collect())
+        }),
+    );
+
+    // `jax/_src/lax/lax.py:10577-10585`: `_reduce_chooser_jvp_rule` for reduce_max/reduce_min.
+    for prim_ref in [lax::reduce_max_p(), lax::reduce_min_p()] {
+        ad::defjvp2(
+            &prim_ref.as_primitive().expect("reduce_max/min"),
+            vec![Some(Arc::new(|parent, g, ans, primals, params, provider| {
+                let operand = &primals[0];
+                let axes = read_usize_tuple_param(params, "axes")?;
+                let in_shape = shaped_usize_dims(&aval_to_shaped(&ad::typeof_core(provider, operand)?)?)?;
+                let mut reshaped_shape = in_shape.clone();
+                for &ax in &axes {
+                    if ax < reshaped_shape.len() {
+                        reshaped_shape[ax] = 1;
+                    }
+                }
+                let rs_params = make_params(vec![("new_sizes", usizes_param(&reshaped_shape))]);
+                let ans_rs = ad::bind_primitive_with_parent(
+                    parent,
+                    lax::reshape_p(),
+                    &[Arc::clone(ans)],
+                    &rs_params,
+                    provider,
+                )?;
+                let all_dims: Vec<usize> = (0..in_shape.len()).collect();
+                let b_params = make_params(vec![
+                    ("shape", usizes_param(&in_shape)),
+                    ("broadcast_dimensions", usizes_param(&all_dims)),
+                ]);
+                let ans_b = ad::bind_primitive_with_parent(
+                    parent,
+                    lax::broadcast_in_dim_p(),
+                    &[ans_rs],
+                    &b_params,
+                    provider,
+                )?;
+                let eq_mask = ad::bind_primitive_with_parent(
+                    parent,
+                    lax::eq_p(),
+                    &[Arc::clone(operand), ans_b],
+                    &JaxprParams::default(),
+                    provider,
+                )?;
+                let g_dtype = aval_to_shaped(&ad::typeof_core(provider, &g)?)?.dtype();
+                let cast_params = make_params(vec![("new_dtype", Arc::new(g_dtype) as CoreIrValue)]);
+                let indicators = ad::bind_primitive_with_parent(
+                    parent,
+                    lax::convert_element_type_p(),
+                    &[eq_mask],
+                    &cast_params,
+                    provider,
+                )?;
+                let red_params = make_params(vec![("axes", usizes_param(&axes))]);
+                let counts = ad::bind_primitive_with_parent(
+                    parent,
+                    lax::reduce_sum_p(),
+                    &[Arc::clone(&indicators)],
+                    &red_params,
+                    provider,
+                )?;
+                let weighted = ad::bind_primitive_with_parent(
+                    parent,
+                    lax::mul_p(),
+                    &[g, indicators],
+                    &JaxprParams::default(),
+                    provider,
+                )?;
+                let numerator = ad::bind_primitive_with_parent(
+                    parent,
+                    lax::reduce_sum_p(),
+                    &[weighted],
+                    &red_params,
+                    provider,
+                )?;
+                ad::bind_primitive_with_parent(
+                    parent,
+                    lax::div_p(),
+                    &[numerator, counts],
+                    &JaxprParams::default(),
+                    provider,
+                )
+            }))],
+        );
+    }
+
+    // `jax/_src/lax/control_flow/conditionals.py:596-620`: `_cond_jvp`.
+    let cond_prim = lax::cond_p().as_primitive().expect("cond");
+    ad::register_jvp(
+        &cond_prim,
+        Arc::new(|parent, primals, tangents, params, provider| {
+            let branches = lax::read_branches(params).map_err(CoreIrError::Source)?;
+            let ops_nz: Vec<bool> = tangents[1..].iter().map(|t| !ad::is_zero(t)).collect();
+            let out_len = branches
+                .first()
+                .map(|b| b.out_avals().len())
+                .unwrap_or(0);
+            let mut out_nz = vec![false; out_len];
+            for b in &branches {
+                let (_, b_nz) =
+                    ad::jvp_jaxpr(b, &ops_nz, &vec![false; b.out_avals().len()], provider)
+                        .map_err(jaxpr_err_to_core)?;
+                for (acc, nz) in out_nz.iter_mut().zip(b_nz) {
+                    *acc |= nz;
+                }
+            }
+            let branches_jvp: Vec<CoreIrValue> = branches
+                .iter()
+                .map(|b| {
+                    let (jb, _) = ad::jvp_jaxpr(b, &ops_nz, &out_nz, provider)
+                        .map_err(jaxpr_err_to_core)?;
+                    Ok(Arc::new(jb) as CoreIrValue)
+                })
+                .collect::<Result<_, CoreIrError>>()?;
+            let mut new_params_map = params.read().expect("cond params lock").clone();
+            new_params_map.insert(
+                "branches".to_owned(),
+                Arc::new(crate::_src::tree_util::RustTreeTuple(branches_jvp)) as CoreIrValue,
+            );
+            let new_params: JaxprParams = Arc::new(RwLock::new(new_params_map));
+            let mut args = primals.to_vec();
+            for t in &tangents[1..] {
+                if !ad::is_zero(t) {
+                    args.push(Arc::clone(t));
+                }
+            }
+            let packed = ad::bind_primitive_with_parent(
+                parent,
+                lax::cond_p(),
+                &args,
+                &new_params,
+                provider,
+            )?;
+            let outs = ad::unpack_multi_values(&packed)?;
+            let (out_primals, out_t_nz) = outs.split_at(out_len);
+            let mut t_iter = out_t_nz.iter();
+            let mut out_tangents = Vec::with_capacity(out_len);
+            for (p, &nz) in out_primals.iter().zip(out_nz.iter()) {
+                if nz {
+                    out_tangents.push(Arc::clone(
+                        t_iter
+                            .next()
+                            .ok_or_else(|| value_error("cond jvp tangent count mismatch"))?,
+                    ));
+                } else {
+                    out_tangents.push(ad::p2tz_core(p, provider)?);
+                }
+            }
+            Ok((
+                Arc::new(JaxprTuple::new(out_primals.to_vec())) as CoreIrValue,
+                Arc::new(JaxprTuple::new(out_tangents)) as CoreIrValue,
+            ))
+        }),
+    );
+
+    // `jax/_src/lax/control_flow/conditionals.py:539-595`: `_cond_linearize`.
+    ad::register_linearize(
+        &cond_prim,
+        Arc::new(|parent, is_vjp, in_nzs, primals, params, provider| {
+            let branches = lax::read_branches(params).map_err(CoreIrError::Source)?;
+            if in_nzs.first().copied().unwrap_or(false) {
+                return Err(type_error("cond index cannot be differentiated"));
+            }
+            let ops_nz = &in_nzs[1..];
+            let out_len = branches
+                .first()
+                .map(|b| b.out_avals().len())
+                .unwrap_or(0);
+            let mut out_nz = vec![false; out_len];
+            for b in &branches {
+                let res = ad::linearize_jaxpr(
+                    b,
+                    ops_nz,
+                    &vec![false; b.out_avals().len()],
+                    &[false],
+                    is_vjp,
+                    provider,
+                )
+                .map_err(jaxpr_err_to_core)?;
+                for (acc, nz) in out_nz.iter_mut().zip(res.out_nonzeros) {
+                    *acc |= nz;
+                }
+            }
+            let lin_results: Vec<ad::LinearizeJaxprResult> = branches
+                .iter()
+                .map(|b| {
+                    ad::linearize_jaxpr(b, ops_nz, &out_nz, &[false], is_vjp, provider)
+                        .map_err(jaxpr_err_to_core)
+                })
+                .collect::<Result<_, CoreIrError>>()?;
+
+            // Merge per-branch residual avals so all fwd/tangent branches share identical signatures.
+            let mut merged_res_avals: Vec<AbstractValueRef> = Vec::new();
+            let mut branch_res_slots: Vec<Vec<usize>> = Vec::with_capacity(lin_results.len());
+            for lin in &lin_results {
+                let res_avals = &lin.fwd_out_avals[out_len..];
+                let mut used = vec![false; merged_res_avals.len()];
+                let mut slots = Vec::with_capacity(res_avals.len());
+                for aval in res_avals {
+                    if let Some(slot) = (0..merged_res_avals.len()).find(|&idx| {
+                        !used[idx]
+                            && match (
+                                aval_to_shaped(&merged_res_avals[idx]),
+                                aval_to_shaped(aval),
+                            ) {
+                                (Ok(a), Ok(b)) => a.shape() == b.shape() && a.dtype() == b.dtype(),
+                                _ => merged_res_avals[idx].ptr_eq(aval),
+                            }
+                    }) {
+                        used[slot] = true;
+                        slots.push(slot);
+                    } else {
+                        let slot = merged_res_avals.len();
+                        merged_res_avals.push(aval.clone());
+                        used.push(true);
+                        slots.push(slot);
+                    }
+                }
+                branch_res_slots.push(slots);
+            }
+
+            let src = provider.current_source_info();
+            let mut joined_fwd_branches: Vec<CoreIrValue> =
+                Vec::with_capacity(lin_results.len());
+            let mut joined_tangent_branches: Vec<CoreIrValue> =
+                Vec::with_capacity(lin_results.len());
+            for (lin, slots) in lin_results.iter().zip(branch_res_slots.iter()) {
+                let fwd_dbg = lin.fwd_jaxpr.debug_info().with_unknown_names();
+                let fwd_trace = DynamicJaxprTrace::new(Some(fwd_dbg.clone()), None, false, false);
+                let in_tracers: Vec<CoreIrValue> = lin
+                    .fwd_jaxpr
+                    .in_avals()
+                    .iter()
+                    .map(|a| {
+                        Arc::new(partial_eval::dynamic_new_arg(
+                            &fwd_trace,
+                            a.clone(),
+                            src.clone(),
+                        )) as CoreIrValue
+                    })
+                    .collect();
+                let fwd_consts = lin.fwd_jaxpr.consts().read().expect("fwd consts lock").clone();
+                let fwd_outs = {
+                    let _g = push_active_dynamic_trace(Some(fwd_trace.clone()));
+                    let mut bridge = ApiJaxprEvalBridge;
+                    core::eval_jaxpr(&lin.fwd_jaxpr, &fwd_consts, &in_tracers, false, &mut bridge)
+                        .map_err(jaxpr_err_to_core)?
+                };
+                let mut joined_outs: Vec<CoreIrValue> = fwd_outs[..out_len].to_vec();
+                let branch_res = &fwd_outs[out_len..];
+                for (slot, aval) in merged_res_avals.iter().enumerate() {
+                    if let Some(pos) = slots.iter().position(|&s| s == slot) {
+                        joined_outs.push(Arc::clone(&branch_res[pos]));
+                    } else {
+                        let sh = aval_to_shaped(aval)?;
+                        let z = NdArrayValue::zeros(shaped_usize_dims(&sh)?, sh.dtype())
+                            .map_err(|e| value_error(e.to_string()))?;
+                        joined_outs.push(Arc::new(z) as CoreIrValue);
+                    }
+                }
+                let out_tracers: Vec<partial_eval::DynamicJaxprTracer> = joined_outs
+                    .iter()
+                    .map(|v| {
+                        partial_eval::dynamic_to_jaxpr_tracer(
+                            &fwd_trace,
+                            partial_eval::DynamicJaxprValue::Known(Arc::clone(v)),
+                            src.clone(),
+                            provider,
+                        )
+                    })
+                    .collect::<Result<_, _>>()?;
+                let (j_fwd_raw, j_fwd_consts) = fwd_trace
+                    .owner()
+                    .to_jaxpr(&out_tracers, fwd_dbg, provider)
+                    .map_err(jaxpr_err_to_core)?;
+                fwd_trace.owner().invalidate();
+                let j_fwd = j_fwd_raw.with_consts(j_fwd_consts).map_err(jaxpr_err_to_core)?;
+                joined_fwd_branches.push(Arc::new(j_fwd) as CoreIrValue);
+
+                // Joined tangent jaxpr takes [merged_res_avals..., nz_tangent_avals...].
+                let tan_dbg = lin.tangent_jaxpr.debug_info().with_unknown_names();
+                let tan_trace = DynamicJaxprTrace::new(Some(tan_dbg.clone()), None, false, false);
+                let res_tracers: Vec<CoreIrValue> = merged_res_avals
+                    .iter()
+                    .map(|a| {
+                        Arc::new(partial_eval::dynamic_new_arg(
+                            &tan_trace,
+                            a.clone(),
+                            src.clone(),
+                        )) as CoreIrValue
+                    })
+                    .collect();
+                let nz_tan_start = slots.len();
+                let tan_in_avals = lin.tangent_jaxpr.in_avals();
+                let nz_tan_tracers: Vec<CoreIrValue> = tan_in_avals[nz_tan_start..]
+                    .iter()
+                    .map(|a| {
+                        Arc::new(partial_eval::dynamic_new_arg(
+                            &tan_trace,
+                            a.clone(),
+                            src.clone(),
+                        )) as CoreIrValue
+                    })
+                    .collect();
+                let mut eval_args: Vec<CoreIrValue> =
+                    slots.iter().map(|&s| Arc::clone(&res_tracers[s])).collect();
+                eval_args.extend(nz_tan_tracers);
+                let tan_consts = lin
+                    .tangent_jaxpr
+                    .consts()
+                    .read()
+                    .expect("tan consts lock")
+                    .clone();
+                let tan_outs = {
+                    let _g = push_active_dynamic_trace(Some(tan_trace.clone()));
+                    let mut bridge = ApiJaxprEvalBridge;
+                    core::eval_jaxpr(
+                        &lin.tangent_jaxpr,
+                        &tan_consts,
+                        &eval_args,
+                        false,
+                        &mut bridge,
+                    )
+                    .map_err(jaxpr_err_to_core)?
+                };
+                let tan_out_tracers: Vec<partial_eval::DynamicJaxprTracer> = tan_outs
+                    .iter()
+                    .map(|v| {
+                        partial_eval::dynamic_to_jaxpr_tracer(
+                            &tan_trace,
+                            partial_eval::DynamicJaxprValue::Known(Arc::clone(v)),
+                            src.clone(),
+                            provider,
+                        )
+                    })
+                    .collect::<Result<_, _>>()?;
+                let (j_tan_raw, j_tan_consts) = tan_trace
+                    .owner()
+                    .to_jaxpr(&tan_out_tracers, tan_dbg, provider)
+                    .map_err(jaxpr_err_to_core)?;
+                tan_trace.owner().invalidate();
+                let j_tan = j_tan_raw.with_consts(j_tan_consts).map_err(jaxpr_err_to_core)?;
+                joined_tangent_branches.push(Arc::new(j_tan) as CoreIrValue);
+            }
+
+            let mut fwd_params_map = params.read().expect("cond params lock").clone();
+            fwd_params_map.insert(
+                "branches".to_owned(),
+                Arc::new(crate::_src::tree_util::RustTreeTuple(joined_fwd_branches)) as CoreIrValue,
+            );
+            let fwd_params: JaxprParams = Arc::new(RwLock::new(fwd_params_map));
+            let packed = ad::bind_primitive_with_parent(
+                parent,
+                lax::cond_p(),
+                primals,
+                &fwd_params,
+                provider,
+            )?;
+            let outs = ad::unpack_multi_values(&packed)?;
+            let out_primals = outs[..out_len].to_vec();
+            let mut residuals = Vec::with_capacity(1 + outs.len() - out_len);
+            residuals.push(Arc::clone(&primals[0]));
+            residuals.extend_from_slice(&outs[out_len..]);
+
+            let mut tan_params_map = params.read().expect("cond params lock").clone();
+            tan_params_map.insert(
+                "branches".to_owned(),
+                Arc::new(crate::_src::tree_util::RustTreeTuple(joined_tangent_branches))
+                    as CoreIrValue,
+            );
+            let tan_params: JaxprParams = Arc::new(RwLock::new(tan_params_map));
+            let out_nz_clone = out_nz.clone();
+            let out_t_avals: Vec<AbstractValueRef> = out_primals
+                .iter()
+                .map(|p| Ok(ad::typeof_core(provider, p)?.to_tangent_aval()?))
+                .collect::<Result<_, CoreIrError>>()?;
+            let linearized: ad::LinearizedFn = Box::new(
+                move |tan_parent, res, _sres, tangents, lin_provider| {
+                    let mut args = res.to_vec();
+                    for t in tangents {
+                        if !ad::is_zero(t) {
+                            args.push(Arc::clone(t));
+                        }
+                    }
+                    let packed = ad::bind_primitive_with_parent(
+                        tan_parent,
+                        lax::cond_p(),
+                        &args,
+                        &tan_params,
+                        lin_provider,
+                    )?;
+                    let nz_outs = ad::unpack_multi_values(&packed)?;
+                    let mut it = nz_outs.into_iter();
+                    let mut full_outs = Vec::with_capacity(out_nz_clone.len());
+                    for (&nz, aval) in out_nz_clone.iter().zip(out_t_avals.iter()) {
+                        if nz {
+                            full_outs.push(
+                                it.next()
+                                    .ok_or_else(|| value_error("cond tangent output mismatch"))?,
+                            );
+                        } else {
+                            full_outs.push(Arc::new(Zero::new(aval.clone())) as CoreIrValue);
+                        }
+                    }
+                    Ok(Arc::new(JaxprTuple::new(full_outs)) as CoreIrValue)
+                },
+            );
+            Ok(ad::LinearizeRuleOutput {
+                primal_out: Arc::new(JaxprTuple::new(out_primals)) as CoreIrValue,
+                tangent_nzs_out: out_nz,
+                residuals,
+                structured_res: None,
+                linearized,
+            })
+        }),
+    );
+
+    // `jax/_src/lax/control_flow/conditionals.py:934-975`: `_cond_transpose_fancy` (value grads).
+    ad::register_transpose(
+        &cond_prim,
+        Arc::new(|ct, primals, params, provider| {
+            let branches = lax::read_branches(params).map_err(CoreIrError::Source)?;
+            if ad::is_undefined_primal(&primals[0]) {
+                return Err(type_error("cond index cannot be transposed"));
+            }
+            let cts_in = ad::unpack_multi_values(&ct)?;
+            let arg_primals = &primals[1..];
+            let src = provider.current_source_info();
+            let trace_branch = |b: &Jaxpr,
+                                keep_mask: Option<&[bool]>|
+             -> Result<(Jaxpr, Vec<bool>), CoreIrError> {
+                upgrade_jaxpr_vars_for_ct(b);
+                let dbg = b.debug_info().with_unknown_names();
+                let trace = DynamicJaxprTrace::new(Some(dbg.clone()), None, false, false);
+                let mut b_primals = Vec::with_capacity(arg_primals.len());
+                for p in arg_primals {
+                    if ad::is_undefined_primal(p) {
+                        b_primals.push(Arc::clone(p));
+                    } else {
+                        let aval = ad::typeof_core(provider, p)?;
+                        b_primals.push(Arc::new(partial_eval::dynamic_new_arg(
+                            &trace,
+                            aval,
+                            src.clone(),
+                        )) as CoreIrValue);
+                    }
+                }
+                let mut b_cts = Vec::with_capacity(cts_in.len());
+                for c in &cts_in {
+                    if ad::is_zero(c) {
+                        b_cts.push(Arc::clone(c));
+                    } else {
+                        let aval = ad::typeof_core(provider, c)?;
+                        b_cts.push(Arc::new(partial_eval::dynamic_new_arg(
+                            &trace,
+                            aval,
+                            src.clone(),
+                        )) as CoreIrValue);
+                    }
+                }
+                let b_consts = b.consts().read().expect("cond branch consts lock").clone();
+                let (cts_out, _) = {
+                    let _g = push_active_dynamic_trace(Some(trace.clone()));
+                    run_backward_pass(b, &b_consts, &b_primals, &b_cts, provider)?
+                };
+                let nzs: Vec<bool> = cts_out.iter().map(|c| !ad::is_zero(c)).collect();
+                let mut out_tracers = Vec::new();
+                if let Some(mask) = keep_mask {
+                    for (c, &keep) in cts_out.iter().zip(mask.iter()) {
+                        if keep {
+                            let val = ad::instantiate_zeros(Arc::clone(c), provider)?;
+                            out_tracers.push(partial_eval::dynamic_to_jaxpr_tracer(
+                                &trace,
+                                partial_eval::DynamicJaxprValue::Known(val),
+                                src.clone(),
+                                provider,
+                            )?);
+                        }
+                    }
+                }
+                let (t_raw, t_consts) = trace
+                    .owner()
+                    .to_jaxpr(&out_tracers, dbg, provider)
+                    .map_err(jaxpr_err_to_core)?;
+                trace.owner().invalidate();
+                Ok((t_raw.with_consts(t_consts).map_err(jaxpr_err_to_core)?, nzs))
+            };
+
+            let mut out_nz = vec![false; arg_primals.len()];
+            for b in &branches {
+                let (_, b_nz) = trace_branch(b, None)?;
+                for (acc, nz) in out_nz.iter_mut().zip(b_nz) {
+                    *acc |= nz;
+                }
+            }
+            for (acc, p) in out_nz.iter_mut().zip(arg_primals.iter()) {
+                if !ad::is_undefined_primal(p) {
+                    *acc = false;
+                }
+            }
+            let trans_branches: Vec<CoreIrValue> = branches
+                .iter()
+                .map(|b| Ok(Arc::new(trace_branch(b, Some(&out_nz))?.0) as CoreIrValue))
+                .collect::<Result<_, CoreIrError>>()?;
+            let mut new_params_map = params.read().expect("cond params lock").clone();
+            new_params_map.insert(
+                "branches".to_owned(),
+                Arc::new(crate::_src::tree_util::RustTreeTuple(trans_branches)) as CoreIrValue,
+            );
+            let new_params: JaxprParams = Arc::new(RwLock::new(new_params_map));
+            let mut args = vec![Arc::clone(&primals[0])];
+            for p in arg_primals {
+                if !ad::is_undefined_primal(p) {
+                    args.push(Arc::clone(p));
+                }
+            }
+            for c in &cts_in {
+                if !ad::is_zero(c) {
+                    args.push(Arc::clone(c));
+                }
+            }
+            let packed =
+                provider.eval_primitive(lax::cond_p(), &args, &new_params)?;
+            let mut nz_outs = ad::unpack_multi_values(&packed)?.into_iter();
+            let mut result = vec![None];
+            for &nz in &out_nz {
+                result.push(if nz { nz_outs.next() } else { None });
+            }
+            Ok(result)
         }),
     );
 

@@ -211,17 +211,26 @@ pub(super) fn lower(
                 )
             } else {
                 let (updates, uty) = resolve_atom(&invars[2], env, body, next_ssa)?;
+                let element = parse_tensor_type(&oty)?.1;
                 let update_kind = extract_string(eqn, "update_kind").unwrap_or_else(|_| "update".to_string());
-                if update_kind != "update" {
-                    return Err(value_error(format!(
-                        "scatter with update_kind {update_kind:?} is not lowered"
-                    )));
-                }
+                let combine_body = match update_kind.as_str() {
+                    "update" => format!("\"stablehlo.return\"(%sc_b) : (tensor<{element}>) -> ()"),
+                    "add" => format!(
+                        "%sc_out = stablehlo.add %sc_a, %sc_b : tensor<{element}>\n        \"stablehlo.return\"(%sc_out) : (tensor<{element}>) -> ()"
+                    ),
+                    "mul" => format!(
+                        "%sc_out = stablehlo.multiply %sc_a, %sc_b : tensor<{element}>\n        \"stablehlo.return\"(%sc_out) : (tensor<{element}>) -> ()"
+                    ),
+                    other => {
+                        return Err(value_error(format!(
+                            "scatter with update_kind {other:?} is not lowered"
+                        )));
+                    }
+                };
                 // StableHLO scatter carries a region that combines the current value with the
                 // update; plain `.at[...].set(...)` is the identity on the update.
-                let element = parse_tensor_type(&oty)?.1;
                 format!(
-                    "    {out_name} = \"stablehlo.scatter\"({operand}, {indices}, {updates}) ({{\n      ^bb0(%sc_a: tensor<{element}>, %sc_b: tensor<{element}>):\n        \"stablehlo.return\"(%sc_b) : (tensor<{element}>) -> ()\n    }}) {{scatter_dimension_numbers = #stablehlo.scatter<update_window_dims = [{}], inserted_window_dims = [{}], scatter_dims_to_operand_dims = [{}], index_vector_dim = {index_vector_dim}>}} : ({oty}, {ity}, {uty}) -> {out_ty}",
+                    "    {out_name} = \"stablehlo.scatter\"({operand}, {indices}, {updates}) ({{\n      ^bb0(%sc_a: tensor<{element}>, %sc_b: tensor<{element}>):\n        {combine_body}\n    }}) {{scatter_dimension_numbers = #stablehlo.scatter<update_window_dims = [{}], inserted_window_dims = [{}], scatter_dims_to_operand_dims = [{}], index_vector_dim = {index_vector_dim}>}} : ({oty}, {ity}, {uty}) -> {out_ty}",
                     list(&dims[0]),
                     list(&dims[1]),
                     list(&dims[2]),

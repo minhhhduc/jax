@@ -3779,9 +3779,18 @@ pub fn cond(
         )));
     }
     let index_value: super::super::core::CoreIrValue =
-        Arc::new(crate::_src::ndarray_host::NdArrayValue::from_vec_i32(vec![
-            index as i32,
-        ])) as super::super::core::CoreIrValue;
+        Arc::new(
+            crate::_src::ndarray_host::NdArrayValue::from_storage(
+                vec![],
+                crate::_src::ndarray_host::NdArrayStorage::I32(vec![index as i32]),
+            )
+            .map_err(|error| {
+                super::super::core::CoreIrError::Source(SourceError::new(
+                    super::super::core::SourceErrorClass::ValueError,
+                    error.to_string(),
+                ))
+            })?,
+        ) as super::super::core::CoreIrValue;
     cond_on(&index_value, operands, branches)
 }
 

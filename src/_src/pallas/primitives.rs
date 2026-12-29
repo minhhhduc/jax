@@ -187,7 +187,7 @@ pub fn uninitialized_value(shape: &[usize], dtype: DType) -> Result<CoreIrValue,
 }
 
 fn host_dtype(value: &CoreIrValue) -> Result<DType, CoreIrError> {
-    crate::_src::lax::eval::value_as_ndarray_host(value).map(|array| array.dtype())
+    crate::_src::numpy::lax_numpy::value_dtype(value)
 }
 
 /// Source `_pad_values_to_avoid_dynamic_slice_oob_shift`.
@@ -444,15 +444,9 @@ pub fn dot(
     precision: Option<&crate::_src::lax::lax::PrecisionLike>,
 ) -> Result<CoreIrValue, CoreIrError> {
     let a_dtype = host_dtype(a)?;
-    let a_shape = crate::_src::lax::eval::value_as_ndarray_host(a)
-        .map_err(|error| error)?
-        .shape()
-        .to_vec();
+    let a_shape = crate::_src::lax::eval::host_shape(a)?;
     let b_dtype = host_dtype(b)?;
-    let b_shape = crate::_src::lax::eval::value_as_ndarray_host(b)
-        .map_err(|error| error)?
-        .shape()
-        .to_vec();
+    let b_shape = crate::_src::lax::eval::host_shape(b)?;
     if a_shape.len() != 2 || b_shape.len() != 2 {
         return Err(value_error("`a` and `b` must be 2D arrays."));
     }

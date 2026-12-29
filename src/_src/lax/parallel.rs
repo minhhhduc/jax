@@ -22,7 +22,7 @@ use crate::_src::core::{value_error,
 use crate::_src::dtypes::DType;
 use crate::_src::ndarray_host::{NdArrayValue, NdArrayScalar};
 
-use super::eval::value_as_ndarray_host;
+use crate::_src::numpy::lax_numpy::value_dtype;
 use super::lax;
 
 
@@ -32,7 +32,7 @@ fn name_error(message: impl Into<String>) -> CoreIrError {
 
 
 fn dtype_of(value: &CoreIrValue) -> Result<DType, CoreIrError> {
-    value_as_ndarray_host(value).map(|array| array.dtype())
+    value_dtype(value)
 }
 
 /// A collective axis name: a named mesh axis or a positional array axis.
