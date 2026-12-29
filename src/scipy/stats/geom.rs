@@ -39,7 +39,7 @@ fn logpmf_core(
     let k = &promoted[0];
     let p = &promoted[1];
     let loc = &promoted[2];
-    let dtype = crate::_src::lax::eval::value_as_ndarray_host(k)?.dtype();
+    let dtype = crate::_src::numpy::lax_numpy::value_dtype(k)?;
     let zero = typed(0.0, dtype)?;
     let one = typed(1.0, dtype)?;
     let x = jnp::subtract(k, loc)?;

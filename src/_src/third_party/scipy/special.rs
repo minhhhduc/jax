@@ -2,16 +2,13 @@
 
 use std::sync::Arc;
 
-use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
+use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass, value_error};
 use crate::_src::ndarray_host::{NdArrayValue, NdArrayStorage, num_to_f64, storage_to_nums};
 
 fn source_error(class: SourceErrorClass, message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(class, message))
 }
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    source_error(SourceErrorClass::ValueError, message)
-}
 
 fn not_implemented(message: impl Into<String>) -> CoreIrError {
     source_error(SourceErrorClass::NotImplementedError, message)

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::_src::core::{SourceError, SourceErrorClass};
+use crate::_src::core::{SourceError, SourceErrorClass, source_value_error};
 
 pub use super::ColocatedSpec;
 
@@ -42,27 +42,27 @@ impl CpuMesh {
 
     pub fn validate(&self) -> Result<(), SourceError> {
         if self.axis_names.len() != self.axis_sizes.len() {
-            return Err(value_error("mesh axis names and sizes must have the same length"));
+            return Err(source_value_error("mesh axis names and sizes must have the same length"));
         }
         if self.axis_names.iter().any(String::is_empty) {
-            return Err(value_error("mesh axis names must be non-empty"));
+            return Err(source_value_error("mesh axis names must be non-empty"));
         }
         let mut names = std::collections::BTreeSet::new();
         if self.axis_names.iter().any(|name| !names.insert(name)) {
-            return Err(value_error("mesh axis names must be unique"));
+            return Err(source_value_error("mesh axis names must be unique"));
         }
         if self.axis_sizes.iter().any(|&size| size == 0) {
-            return Err(value_error("mesh axis sizes must be positive"));
+            return Err(source_value_error("mesh axis sizes must be positive"));
         }
         let expected = self.axis_sizes.iter().product::<usize>();
         if expected != self.device_ids.len() {
-            return Err(value_error(format!(
+            return Err(source_value_error(format!(
                 "mesh has {expected} slots but {} devices",
                 self.device_ids.len()
             )));
         }
         if self.device_ids.windows(2).any(|pair| pair[0] == pair[1]) {
-            return Err(value_error("mesh device IDs must be unique"));
+            return Err(source_value_error("mesh device IDs must be unique"));
         }
         Ok(())
     }
@@ -177,7 +177,7 @@ pub fn colocated_cpu_mesh(
 ) -> Result<CpuMesh, SourceError> {
     mesh.validate()?;
     if devices.len() != mesh.device_ids.len() {
-        return Err(value_error(format!(
+        return Err(source_value_error(format!(
             "mesh has {} devices but received {}",
             mesh.device_ids.len(),
             devices.len()
@@ -195,7 +195,7 @@ pub fn fallback_cpu_device_ids(
     cpu_devices: &[ProcessDeviceInfo],
 ) -> Result<Vec<u64>, SourceError> {
     if devices.is_empty() {
-        return Err(value_error("devices must be non-empty"));
+        return Err(source_value_error("devices must be non-empty"));
     }
     let mut by_process: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
     for device in cpu_devices.iter().filter(|device| device.kind == "cpu") {
@@ -214,7 +214,7 @@ pub fn fallback_cpu_device_ids(
                 .get_mut(&device.process_index)
                 .and_then(Vec::pop)
                 .ok_or_else(|| {
-                    value_error(format!(
+                    source_value_error(format!(
                         "Process {} does not have enough local CPU devices",
                         device.process_index
                     ))
@@ -223,6 +223,3 @@ pub fn fallback_cpu_device_ids(
         .collect()
 }
 
-fn value_error(message: impl Into<String>) -> SourceError {
-    SourceError::new(SourceErrorClass::ValueError, message)
-}

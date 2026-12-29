@@ -9,6 +9,7 @@
 //! the unported state-primitives and host-array layers; the aval records and
 //! reports explicit errors instead of fabricating behavior.
 
+use crate::_src::core::{source_value_error};
 use std::any::Any;
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -32,9 +33,6 @@ pub struct AbstractRef {
     kind: Option<CoreIrValue>,
 }
 
-fn value_error(message: impl Into<String>) -> SourceError {
-    SourceError::new(SourceErrorClass::ValueError, message)
-}
 
 fn display_memory_space(memory_space: Option<MemorySpace>) -> String {
     match memory_space {
@@ -58,7 +56,7 @@ impl AbstractRef {
             if comparison.memory_space != MemorySpace::Device
                 && Some(comparison.memory_space) != memory_space
             {
-                return Err(value_error(format!(
+                return Err(source_value_error(format!(
                     "Aval memory space {} does not match the requested memory space {}.",
                     comparison.memory_space,
                     display_memory_space(memory_space)
@@ -690,7 +688,7 @@ pub fn canonicalize_reshape(
     let negative_ones = shape.iter().filter(|dim| **dim == BigInt::from(-1)).count();
     if negative_ones == 0 {
         if source_product(shape) != source_product(input_shape) {
-            return Err(value_error(format!(
+            return Err(source_value_error(format!(
                 "cannot reshape shape {} into shape {}",
                 python_shape_tuple(input_shape),
                 python_shape_tuple(shape)
@@ -705,14 +703,14 @@ pub fn canonicalize_reshape(
         .cloned()
         .collect();
     if defined.len() + 1 != shape.len() {
-        return Err(value_error(format!(
+        return Err(source_value_error(format!(
             "At most one dimension can be -1, but got {}",
             python_shape_tuple(shape)
         )));
     }
     let defined_product = source_product(&defined);
     if defined_product == BigInt::from(0) || &num_elements % &defined_product != BigInt::from(0) {
-        return Err(value_error(format!(
+        return Err(source_value_error(format!(
             "Specified dims {} do not evenly divide the size of the ref ({num_elements}).",
             python_shape_tuple(shape)
         )));
@@ -809,7 +807,7 @@ pub struct ReshapeTransform {
 impl ReshapeTransform {
     fn validate_shape(&self, input_shape: &[BigInt]) -> Result<(), SourceError> {
         if source_product(&self.shape) != source_product(input_shape) {
-            return Err(value_error(format!(
+            return Err(source_value_error(format!(
                 "cannot reshape ref of shape {} into shape {}",
                 python_shape_tuple(input_shape),
                 python_shape_tuple(&self.shape)
@@ -880,7 +878,7 @@ impl Transform for TransposeTransform {
         }
         if let Some(comparison) = x.comparison() {
             if self.permutation.len() != comparison.shape.len() {
-                return Err(CoreIrError::Source(value_error(format!(
+                return Err(CoreIrError::Source(source_value_error(format!(
                     "Permutation {} does not match the rank of the type ({})",
                     python_shape_list(
                         &self
@@ -1128,7 +1126,7 @@ impl TransformedRef {
     ) -> Result<Self, SourceError> {
         let value = Self { target, transforms };
         if value.multiref() && value.transforms.len() != 1 {
-            return Err(value_error(format!(
+            return Err(source_value_error(format!(
                 "Multi-ref TransformedRef requires a single transform: {}",
                 value.repr()
             )));
@@ -1139,7 +1137,7 @@ impl TransformedRef {
             .any(|transform| transform.as_multi_ref().is_some())
             && (!value.multiref() || value.transforms.len() != 1)
         {
-            return Err(value_error(format!(
+            return Err(source_value_error(format!(
                 "Multi-ref TransformedRef requires a single multiref transform: {}",
                 value.repr()
             )));
@@ -1150,7 +1148,7 @@ impl TransformedRef {
             .filter(|transform| transform.is_memory_space_cast())
             .count();
         if num_casts > 1 {
-            return Err(value_error("Multiple memory_space_casts are not allowed."));
+            return Err(source_value_error("Multiple memory_space_casts are not allowed."));
         }
         Ok(value)
     }
@@ -1192,12 +1190,12 @@ impl TransformedRef {
                     avals.push(typeof_value(value).map_err(CoreIrError::Source)?);
                 }
                 let Some(transform) = self.transforms.first() else {
-                    return Err(CoreIrError::Source(value_error(
+                    return Err(CoreIrError::Source(source_value_error(
                         "Multi-ref TransformedRef requires a multiref transform",
                     )));
                 };
                 let Some(multi) = transform.as_multi_ref() else {
-                    return Err(CoreIrError::Source(value_error(
+                    return Err(CoreIrError::Source(source_value_error(
                         "Multi-ref TransformedRef requires a multiref transform",
                     )));
                 };
@@ -1432,7 +1430,7 @@ pub fn apply_transform(
         return TransformedRef::new(ref_or_view.target.clone(), transforms);
     }
     let [single] = ref_or_view.transforms.as_slice() else {
-        return Err(value_error(format!(
+        return Err(source_value_error(format!(
             "Multi-ref TransformedRef requires a single transform: {}",
             ref_or_view.repr()
         )));

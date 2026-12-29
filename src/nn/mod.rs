@@ -1,7 +1,5 @@
 //! Public `jax.nn` namespace re-exporting `jax._src.nn.functions` and `initializers`.
 
-use std::sync::Arc;
-
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 pub use crate::_src::cudnn::scaled_matmul_stablehlo::{BlockScaleConfig, DotDimensionNumbers};
 pub use crate::_src::nn::functions::*;
@@ -276,10 +274,7 @@ pub fn get_scaled_dot_general_config(
 }
 
 fn host_shape(value: &CoreIrValue) -> Result<Vec<usize>, CoreIrError> {
-    (&**value as &dyn std::any::Any)
-        .downcast_ref::<crate::_src::ndarray_host::NdArrayValue>()
-        .map(|array| array.shape().to_vec())
-        .ok_or_else(|| CoreIrError::Source(source_error("expected a host array")))
+    crate::_src::lax::eval::host_shape(value)
 }
 
 fn fmt_shape(shape: &[usize]) -> String {
@@ -355,7 +350,7 @@ fn scaled_matmul_core(
     rhs: &CoreIrValue,
     lhs_scales: &CoreIrValue,
     rhs_scales: &CoreIrValue,
-    _preferred_element_type: Option<&str>,
+    preferred_element_type: Option<&str>,
 ) -> Result<CoreIrValue, CoreIrError> {
     let a = host_shape(lhs)?;
     let b = host_shape(rhs)?;
@@ -389,8 +384,7 @@ fn scaled_matmul_core(
             fmt_shape(&sb)
         ))));
     }
-    let (batch, m, k) = (a[0], a[1], a[2]);
-    let n = b[1];
+    let k = a[2];
     let k_blk = sa[2];
     if k_blk == 0 || !k.is_multiple_of(k_blk) {
         return Err(CoreIrError::Source(source_error(format!(
@@ -398,43 +392,31 @@ fn scaled_matmul_core(
         ))));
     }
     let block = k / k_blk;
-    let as_f64 = |v: &CoreIrValue| -> Result<Vec<f64>, CoreIrError> {
-        let h = (&**v as &dyn std::any::Any)
-            .downcast_ref::<crate::_src::ndarray_host::NdArrayValue>()
-            .ok_or_else(|| CoreIrError::Source(source_error("expected a host array")))?;
-        Ok(crate::_src::ndarray_host::storage_to_nums(h.storage())
-            .into_iter()
-            .map(crate::_src::ndarray_host::num_to_f64)
-            .collect())
+    let out_dtype = match preferred_element_type {
+        Some(name) => crate::_src::dtypes::DType::parse(name).ok_or_else(|| {
+            CoreIrError::Source(source_error(format!(
+                "Unsupported preferred_element_type: {name}"
+            )))
+        })?,
+        None => crate::_src::dtypes::DType::Float32,
     };
-    let av = as_f64(lhs)?;
-    let bv = as_f64(rhs)?;
-    let sav = as_f64(lhs_scales)?;
-    let sbv = as_f64(rhs_scales)?;
-    let mut out = vec![0.0f32; batch * m * n];
-    for bi in 0..batch {
-        let a_mat = faer::Mat::<f64>::from_fn(m, k, |mi, ki| {
-            av[(bi * m + mi) * k + ki] * sav[(bi * m + mi) * k_blk + ki / block]
-        });
-        let b_mat = faer::Mat::<f64>::from_fn(k, n, |ki, ni| {
-            bv[(bi * n + ni) * k + ki] * sbv[(bi * n + ni) * k_blk + ki / block]
-        });
-        let c_mat = &a_mat * &b_mat;
-        for mi in 0..m {
-            for ni in 0..n {
-                out[(bi * m + mi) * n + ni] = c_mat[(mi, ni)] as f32;
-            }
-        }
+    let lhs_scales_rep = crate::_src::numpy::lax_numpy::repeat(lhs_scales, block, Some(2))?;
+    let rhs_scales_rep = crate::_src::numpy::lax_numpy::repeat(rhs_scales, block, Some(2))?;
+    let a_scaled = crate::_src::numpy::ufuncs::multiply(lhs, &lhs_scales_rep)?;
+    let b_scaled = crate::_src::numpy::ufuncs::multiply(rhs, &rhs_scales_rep)?;
+    let dims = (
+        (vec![2usize], vec![2usize]),
+        (vec![0usize], vec![0usize]),
+    );
+    let out = crate::_src::lax::lax::dot_general(&a_scaled, &b_scaled, &dims)?;
+    if crate::_src::numpy::lax_numpy::value_dtype(&out)? == out_dtype {
+        Ok(out)
+    } else {
+        crate::_src::lax::lax::convert_element_type(&out, out_dtype)
     }
-    let arr = crate::_src::ndarray_host::NdArrayValue::from_storage(
-        vec![batch, m, n],
-        crate::_src::ndarray_host::NdArrayStorage::F32(out),
-    )
-    .map_err(|e| CoreIrError::Source(source_error(e.to_string())))?;
-    Ok(Arc::new(arr) as CoreIrValue)
 }
 
-/// Validate scaled-matmul inputs; compute block-scaled matmul on CPU host arrays.
+/// Validate scaled-matmul inputs and compose block-scaled matmul from primitives.
 pub fn scaled_matmul<
     A: crate::numpy::NumpyOperand + ?Sized,
     B: crate::numpy::NumpyOperand + ?Sized,
@@ -463,6 +445,7 @@ mod tests {
 
     #[test]
     fn attention_and_scaled_ops_work_for_array_and_core_value() {
+        use std::sync::Arc;
         let q = crate::numpy::array([[1.0_f32, 0.0], [0.0, 1.0]]);
         let k = q.clone();
         let v = crate::numpy::array([[10.0_f32, 0.0], [0.0, 20.0]]);

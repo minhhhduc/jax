@@ -6,7 +6,7 @@
 use std::cell::Cell;
 use std::fmt;
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass, value_error, type_error};
 use crate::export::{DisabledSafetyCheck, Exported};
 
 pub mod examples;
@@ -18,13 +18,7 @@ fn source_error(class: SourceErrorClass, message: impl Into<String>) -> CoreIrEr
     CoreIrError::Source(SourceError::new(class, message))
 }
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    source_error(SourceErrorClass::ValueError, message)
-}
 
-fn type_error(message: impl Into<String>) -> CoreIrError {
-    source_error(SourceErrorClass::TypeError, message)
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeSerializationOption {

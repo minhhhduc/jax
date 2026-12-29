@@ -1,7 +1,7 @@
 //! Source translation of `jax/_src/pallas/mosaic_gpu/primitives.py`
 //! (`WARP_SIZE`, `WARPGROUP_SIZE`, and `check_ref_is_abstract_ref`).
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass, type_error, value_error};
 
 pub const WARP_SIZE: usize = 32;
 pub const WARPGROUP_SIZE: usize = 128;
@@ -25,19 +25,7 @@ use crate::_src::layout::LayoutMode;
 use crate::_src::pallas::core::MemorySpace as PallasMemorySpace;
 use crate::_src::pallas::mosaic_gpu::core::MemorySpace;
 
-fn type_error(message: impl Into<String>) -> CoreIrError {
-    crate::_src::core::CoreIrError::Source(crate::_src::core::SourceError::new(
-        crate::_src::core::SourceErrorClass::TypeError,
-        message,
-    ))
-}
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    crate::_src::core::CoreIrError::Source(crate::_src::core::SourceError::new(
-        crate::_src::core::SourceErrorClass::ValueError,
-        message,
-    ))
-}
 
 fn overflow_error(message: impl Into<String>) -> CoreIrError {
     crate::_src::core::CoreIrError::Source(crate::_src::core::SourceError::new(

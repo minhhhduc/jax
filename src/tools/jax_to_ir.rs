@@ -1,6 +1,6 @@
 //! Port of `jax/tools/jax_to_ir.py` (StableHLO IR export helper).
 
-use crate::_src::core::{CoreIrError, Jaxpr};
+use crate::_src::core::{CoreIrError, Jaxpr, value_error};
 use crate::_src::interpreters::mlir::lower_jaxpr_to_stablehlo;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,10 +29,6 @@ pub fn has_jax_to_ir_export(name: &str) -> bool {
     JAX_TO_IR_PUBLIC_EXPORTS.contains(&name)
 }
 
-fn value_error(message: impl Into<String>) -> CoreIrError {
-    use crate::_src::core::{SourceError, SourceErrorClass};
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
 
 pub fn parse_ir_format(value: &str) -> Result<IrFormat, CoreIrError> {
     match value {

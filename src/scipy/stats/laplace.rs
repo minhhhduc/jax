@@ -37,7 +37,7 @@ fn logpdf_core(
     scale: &CoreIrValue,
 ) -> Result<CoreIrValue, CoreIrError> {
     let promoted = promote_args_inexact(&[x, loc, scale])?;
-    let dtype = crate::_src::lax::eval::value_as_ndarray_host(&promoted[0])?.dtype();
+    let dtype = crate::_src::numpy::lax_numpy::value_dtype(&promoted[0])?;
     let linear_term = jnp::divide(
         &jnp::abs(&jnp::subtract(&promoted[0], &promoted[1])?)?,
         &promoted[2],
@@ -60,7 +60,7 @@ fn cdf_core(
     scale: &CoreIrValue,
 ) -> Result<CoreIrValue, CoreIrError> {
     let promoted = promote_args_inexact(&[x, loc, scale])?;
-    let dtype = crate::_src::lax::eval::value_as_ndarray_host(&promoted[0])?.dtype();
+    let dtype = crate::_src::numpy::lax_numpy::value_dtype(&promoted[0])?;
     let half = typed(0.5, dtype)?;
     let one = typed(1.0, dtype)?;
     let diff = jnp::divide(&jnp::subtract(&promoted[0], &promoted[1])?, &promoted[2])?;

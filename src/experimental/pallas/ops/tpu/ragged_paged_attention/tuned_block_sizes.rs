@@ -1,14 +1,9 @@
 //! Source translation of `jax/experimental/pallas/ops/tpu/ragged_paged_attention/tuned_block_sizes.py`.
 
+use crate::_src::core::{value_error};
 pub const KERNEL_NAME: &str = "tuned_block_sizes";
 pub const MAX_PAGES_PER_SEQ: usize = 16;
 
-fn value_error(message: impl Into<String>) -> crate::_src::core::CoreIrError {
-    crate::_src::core::CoreIrError::Source(crate::_src::core::SourceError::new(
-        crate::_src::core::SourceErrorClass::ValueError,
-        message,
-    ))
-}
 
 fn assertion_error(message: impl Into<String>) -> crate::_src::core::CoreIrError {
     crate::_src::core::CoreIrError::Source(crate::_src::core::SourceError::new(

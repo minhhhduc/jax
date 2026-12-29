@@ -8,8 +8,6 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, OnceLock, RwLock};
 
-use rustfft::num_traits::ToPrimitive;
-
 use crate::_src::core::{JaxprEqnContext, Primitive, ShapedArray};
 use crate::_src::dtypes::DType;
 
@@ -66,7 +64,7 @@ impl RooflineShape {
             .shape()
             .iter()
             .map(|dim| {
-                dim.to_usize().ok_or_else(|| {
+                usize::try_from(dim).map_err(|_| {
                     RooflineError::new(format!(
                         "Roofline shapes require concrete dimensions, got {dim}."
                     ))

@@ -4,6 +4,7 @@
 //! `ndarray`: the storage is shared so reshape/transpose views can observe
 //! writes through one another, while advanced gathers allocate a new buffer.
 
+use crate::_src::core::{source_value_error};
 use std::any::{Any, TypeId};
 use std::cell::RefCell;
 use std::fmt;
@@ -580,7 +581,7 @@ pub fn validate_mesh_shape_contract(
             .ok_or_else(|| overflow_error("mesh_shape product overflows usize"))
     })?;
     if product != device_count {
-        return Err(value_error(format!(
+        return Err(source_value_error(format!(
             "Number of devices {device_count} must equal the product of mesh_shape {mesh_shape:?}"
         )));
     }
@@ -919,9 +920,6 @@ impl HybridDeviceMeshInput<PjrtDevice> for PjrtDeviceMeshInput<'_> {
     }
 }
 
-fn value_error(message: impl Into<String>) -> SourceError {
-    SourceError::new(SourceErrorClass::ValueError, message)
-}
 
 fn index_error(message: impl Into<String>) -> SourceError {
     SourceError::new(SourceErrorClass::IndexError, message)
@@ -940,7 +938,7 @@ fn memory_error(message: impl Into<String>) -> SourceError {
 }
 
 fn empty_max_error() -> SourceError {
-    value_error("max() arg is an empty sequence")
+    source_value_error("max() arg is an empty sequence")
 }
 
 fn unpack_coordinate_bounds(coords: Vec<BigInt>) -> Result<(BigInt, BigInt, BigInt), SourceError> {
@@ -953,10 +951,10 @@ fn unpack_coordinate_bounds(coords: Vec<BigInt>) -> Result<(BigInt, BigInt, BigI
                 coords.next().expect("checked coordinate length"),
             ))
         }
-        length if length < 3 => Err(value_error(format!(
+        length if length < 3 => Err(source_value_error(format!(
             "not enough values to unpack (expected 3, got {length})"
         ))),
-        _ => Err(value_error("too many values to unpack (expected 3)")),
+        _ => Err(source_value_error("too many values to unpack (expected 3)")),
     }
 }
 
@@ -993,7 +991,7 @@ where
     for device in &captured_devices {
         let coordinate = coordinates
             .next()
-            .ok_or_else(|| value_error("coordinate sequence ended before captured devices"))??;
+            .ok_or_else(|| source_value_error("coordinate sequence ended before captured devices"))??;
         let coordinate = coordinate.unwrap_or_else(|| vec![BigInt::from(0_u8); 3]);
         let key = coordinate.into_iter().rev().collect::<Vec<_>>();
         keyed_devices.push((key, device.clone()));
@@ -1066,7 +1064,7 @@ fn shape_list(values: &[BigInt]) -> String {
 }
 
 fn reshape_size_mismatch(values: &[BigInt], len: usize) -> SourceError {
-    value_error(format!(
+    source_value_error(format!(
         "cannot reshape array of size {len} into shape {}",
         shape_tuple(values)
     ))
@@ -1075,7 +1073,7 @@ fn reshape_size_mismatch(values: &[BigInt], len: usize) -> SourceError {
 fn shape_usizes(values: &[BigInt], len: usize) -> Result<Vec<usize>, SourceError> {
     const MAX_DIMS: usize = 64;
     if values.len() > MAX_DIMS {
-        return Err(value_error(format!(
+        return Err(source_value_error(format!(
             "maximum supported dimension for an ndarray is currently {MAX_DIMS}, found {}",
             values.len()
         )));
@@ -1090,7 +1088,7 @@ fn shape_usizes(values: &[BigInt], len: usize) -> Result<Vec<usize>, SourceError
         .map(|value| {
             isize::try_from(value)
                 .map(BigInt::from)
-                .map_err(|_| value_error("Maximum allowed dimension exceeded"))
+                .map_err(|_| source_value_error("Maximum allowed dimension exceeded"))
         })
         .collect::<Result<Vec<_>, _>>()?;
 
@@ -1100,7 +1098,7 @@ fn shape_usizes(values: &[BigInt], len: usize) -> Result<Vec<usize>, SourceError
     for (index, value) in converted.iter().enumerate() {
         if value.sign() == num_bigint::Sign::Minus {
             if unknown.replace(index).is_some() {
-                return Err(value_error("can only specify one unknown dimension"));
+                return Err(source_value_error("can only specify one unknown dimension"));
             }
         } else {
             let next = &product * value;
@@ -1126,7 +1124,7 @@ fn shape_usizes(values: &[BigInt], len: usize) -> Result<Vec<usize>, SourceError
         .iter()
         .map(|value| {
             usize::try_from(value).map_err(|_| {
-                value_error(format!(
+                source_value_error(format!(
                     "shape dimension is too large for this host: {value}"
                 ))
             })
@@ -1148,7 +1146,7 @@ impl<D> DeviceGrid<D> {
             .iter()
             .try_fold(1usize, |size, &dim| size.checked_mul(dim));
         if expected != Some(values.len()) {
-            return Err(value_error(format!(
+            return Err(source_value_error(format!(
                 "cannot reshape array of size {} into shape {shape:?}",
                 values.len()
             )));
@@ -1174,7 +1172,7 @@ impl<D> DeviceGrid<D> {
         strides: &[isize],
     ) -> Result<Self, SourceError> {
         if shape.len() != strides.len() {
-            return Err(value_error("grid shape and stride ranks differ"));
+            return Err(source_value_error("grid shape and stride ranks differ"));
         }
         let grid = Self {
             storage: Rc::new(RefCell::new(GridStorage {
@@ -1247,20 +1245,20 @@ impl<D> DeviceGrid<D> {
         let mut element_count = usize::from(!has_empty_dimension);
         for &dim in &self.shape {
             if dim > isize::MAX as usize {
-                return Err(value_error("grid dimension exceeds ndarray limits"));
+                return Err(source_value_error("grid dimension exceeds ndarray limits"));
             }
             if !has_empty_dimension {
                 element_count = element_count
                     .checked_mul(dim)
-                    .ok_or_else(|| value_error("grid shape size overflow"))?;
+                    .ok_or_else(|| source_value_error("grid shape size overflow"))?;
             }
         }
         if element_count > isize::MAX as usize || storage_len > isize::MAX as usize {
-            return Err(value_error("grid layout exceeds ndarray limits"));
+            return Err(source_value_error("grid layout exceeds ndarray limits"));
         }
         if self.is_empty() {
             if self.offset > storage_len {
-                return Err(value_error("grid view exceeds its backing storage"));
+                return Err(source_value_error("grid view exceeds its backing storage"));
             }
             return Ok(());
         }
@@ -1268,32 +1266,32 @@ impl<D> DeviceGrid<D> {
         let mut max_offset = self.offset as i128;
         for (&dim, &stride) in self.shape.iter().zip(&self.strides) {
             if stride.unsigned_abs() > isize::MAX as usize {
-                return Err(value_error("grid stride exceeds ndarray limits"));
+                return Err(source_value_error("grid stride exceeds ndarray limits"));
             }
             let delta = (dim.saturating_sub(1) as i128)
                 .checked_mul(stride as i128)
-                .ok_or_else(|| value_error("grid stride span overflow"))?;
+                .ok_or_else(|| source_value_error("grid stride span overflow"))?;
             if delta < 0 {
                 min_offset = min_offset
                     .checked_add(delta)
-                    .ok_or_else(|| value_error("grid stride span overflow"))?;
+                    .ok_or_else(|| source_value_error("grid stride span overflow"))?;
             } else {
                 max_offset = max_offset
                     .checked_add(delta)
-                    .ok_or_else(|| value_error("grid stride span overflow"))?;
+                    .ok_or_else(|| source_value_error("grid stride span overflow"))?;
             }
         }
         if (self.is_empty() && self.offset > storage_len)
             || (!self.is_empty()
                 && (min_offset < 0 || max_offset < min_offset || max_offset >= storage_len as i128))
         {
-            return Err(value_error("grid view exceeds its backing storage"));
+            return Err(source_value_error("grid view exceeds its backing storage"));
         }
         if max_offset
             .checked_sub(min_offset)
             .is_none_or(|span| span > isize::MAX as i128)
         {
-            return Err(value_error("grid stride span exceeds ndarray limits"));
+            return Err(source_value_error("grid stride span exceeds ndarray limits"));
         }
         Ok(())
     }
@@ -1302,7 +1300,7 @@ impl<D> DeviceGrid<D> {
         self.validate_layout()?;
         let (base_offset, encoded_strides) = self.positive_layout()?;
         if base_offset > values.len() {
-            return Err(value_error("grid view offset exceeds backing storage"));
+            return Err(source_value_error("grid view offset exceeds backing storage"));
         }
         let shape = IxDyn(&self.shape).strides(IxDyn(&encoded_strides));
         // Safety: validate_layout proves the nonzero shape product, signed
@@ -1326,16 +1324,16 @@ impl<D> DeviceGrid<D> {
             if stride < 0 {
                 let delta = (dim.saturating_sub(1) as i128)
                     .checked_mul(-(stride as i128))
-                    .ok_or_else(|| value_error("grid stride span overflow"))?;
+                    .ok_or_else(|| source_value_error("grid stride span overflow"))?;
                 base_offset = base_offset
                     .checked_sub(delta)
-                    .ok_or_else(|| value_error("grid stride span overflow"))?;
+                    .ok_or_else(|| source_value_error("grid stride span overflow"))?;
             }
             strides.push(stride.unsigned_abs());
         }
         usize::try_from(base_offset)
             .map(|offset| (offset, strides))
-            .map_err(|_| value_error("grid stride span overflow"))
+            .map_err(|_| source_value_error("grid stride span overflow"))
     }
 
     pub fn get(&self, index: &[usize]) -> Result<D, SourceError>
@@ -1347,7 +1345,7 @@ impl<D> DeviceGrid<D> {
             self.view(&storage.values)?
                 .get(IxDyn(index))
                 .cloned()
-                .ok_or_else(|| value_error(format!("index {index:?} is out of bounds")))?
+                .ok_or_else(|| source_value_error(format!("index {index:?} is out of bounds")))?
         };
         Ok(slot.as_ref().clone())
     }
@@ -1359,7 +1357,7 @@ impl<D> DeviceGrid<D> {
             self.view(&storage.values)?
                 .get(IxDyn(index))
                 .cloned()
-                .ok_or_else(|| value_error(format!("index {index:?} is out of bounds")))?
+                .ok_or_else(|| source_value_error(format!("index {index:?} is out of bounds")))?
         };
         let old = {
             let mut storage = self.storage.borrow_mut();
@@ -1367,7 +1365,7 @@ impl<D> DeviceGrid<D> {
                 .values
                 .iter()
                 .position(|slot| Rc::ptr_eq(slot, &target))
-                .ok_or_else(|| value_error("grid index is no longer available"))?;
+                .ok_or_else(|| source_value_error("grid index is no longer available"))?;
             std::mem::replace(&mut storage.values[position], Rc::new(value))
         };
         drop(old);
@@ -1418,12 +1416,12 @@ impl<D> DeviceGrid<D> {
 
     pub fn transpose(&self, axes: &[usize]) -> Result<Self, SourceError> {
         if axes.len() != self.shape.len() {
-            return Err(value_error("transpose permutation has the wrong rank"));
+            return Err(source_value_error("transpose permutation has the wrong rank"));
         }
         let mut seen = vec![false; axes.len()];
         for &axis in axes {
             if axis >= axes.len() || std::mem::replace(&mut seen[axis], true) {
-                return Err(value_error("transpose axes are not a permutation"));
+                return Err(source_value_error("transpose axes are not a permutation"));
             }
         }
         if self.is_empty() {
@@ -1462,7 +1460,7 @@ impl<D> DeviceGrid<D> {
             ));
         }
         if axis >= self.shape.len() {
-            return Err(value_error("gather axis is out of bounds"));
+            return Err(source_value_error("gather axis is out of bounds"));
         }
         if let Some(&index) = indices.iter().find(|&&index| index >= self.shape[axis]) {
             return Err(SourceError::new(
@@ -1515,7 +1513,7 @@ fn py_long_decimal_limit() -> &'static BigInt {
 
 fn source_decimal_string(value: &BigInt) -> Result<String, SourceError> {
     if value.magnitude() >= py_long_decimal_limit().magnitude() {
-        return Err(value_error(PY_LONG_STR_DIGITS_ERROR));
+        return Err(source_value_error(PY_LONG_STR_DIGITS_ERROR));
     }
     Ok(value.to_string())
 }
@@ -1586,7 +1584,7 @@ where
             .map(BigInt::from)
             .collect::<Vec<_>>();
         let topology = source_physical_tuple(&topology)?;
-        return Err(value_error(format!(
+        return Err(source_value_error(format!(
             "create_device_mesh cannot create contiguous submeshes for physical mesh topology {}",
             topology
         )));
@@ -1611,7 +1609,7 @@ where
             .collect::<Vec<_>>();
         let mesh_shape = source_physical_tuple(&mesh_shape)?;
         let topology = source_physical_tuple(&topology)?;
-        return Err(value_error(format!(
+        return Err(source_value_error(format!(
             "create_device_mesh cannot create contiguous submeshes for mesh_shape {} and physical mesh topology {}. Available mesh_shapes: {}",
             mesh_shape,
             topology,
@@ -1632,7 +1630,7 @@ where
 {
     let mut iterator = iterator;
     let mut result = iterator.next().ok_or_else(|| {
-        value_error(if maximum {
+        source_value_error(if maximum {
             "max() arg is an empty sequence"
         } else {
             "min() arg is an empty sequence"
@@ -1786,13 +1784,13 @@ fn physical_population_equals_bigint(population: &PhysicalPopulation, value: &Bi
 
 fn physical_host_dimension(value: &BigInt) -> Result<usize, SourceError> {
     if value.sign() == num_bigint::Sign::Minus {
-        return Err(value_error("negative dimensions are not allowed"));
+        return Err(source_value_error("negative dimensions are not allowed"));
     }
     let max_intp = BigInt::from(NumpyDefaultInt::MAX);
     if value > &max_intp {
-        return Err(value_error("Maximum allowed dimension exceeded"));
+        return Err(source_value_error("Maximum allowed dimension exceeded"));
     }
-    usize::try_from(value).map_err(|_| value_error("Maximum allowed dimension exceeded"))
+    usize::try_from(value).map_err(|_| source_value_error("Maximum allowed dimension exceeded"))
 }
 
 fn physical_coordinate_index(
@@ -1943,7 +1941,7 @@ where
         .map_err(|_| memory_error("unable to allocate physical mesh object grid"))?;
     raw_slots.resize_with(slot_count, || None::<D>);
     let mut slots = ndarray::ArrayD::from_shape_vec(IxDyn(&output_shape), raw_slots)
-        .map_err(|_| value_error("physical mesh shape does not match object grid"))?;
+        .map_err(|_| source_value_error("physical mesh shape does not match object grid"))?;
 
     for placement in devices.physical_placements()? {
         let device = placement?;
@@ -2461,7 +2459,7 @@ where
         Some(values) => values,
         None => {
             let source_repr = mesh_shape.source_repr()?;
-            return Err(value_error(format!(
+            return Err(source_value_error(format!(
                 "`mesh_shape` passed to `create_device_mesh` should be a sequence of ints. Got {source_repr}"
             )));
         }
@@ -2523,7 +2521,7 @@ where
     if bigint_product(new_mesh_shape) != BigInt::from(device_len) {
         let diagnostic_device_len = DeviceInput::device_len(devices)?;
         let mesh_shape_repr = source_physical_tuple(new_mesh_shape)?;
-        return Err(value_error(format!(
+        return Err(source_value_error(format!(
             "Number of devices {diagnostic_device_len} must equal the product of mesh_shape {mesh_shape_repr}"
         )));
     }
@@ -2742,7 +2740,7 @@ fn population_matches_len(population: &PhysicalPopulation, length: usize) -> boo
 fn hybrid_block_array<D: Clone>(mesh: &DeviceGrid<D>) -> Result<ArrayD<D>, SourceError> {
     let values = mesh.to_vec()?;
     ArrayD::from_shape_vec(IxDyn(mesh.shape()), values)
-        .map_err(|error| value_error(error.to_string()))
+        .map_err(|error| source_value_error(error.to_string()))
 }
 
 fn hybrid_block_tree<D: Clone>(
@@ -2756,7 +2754,7 @@ fn hybrid_block_tree<D: Clone>(
     if depth == dcn_rank {
         let leaf = leaves
             .get(*leaf_index)
-            .ok_or_else(|| value_error("hybrid block leaf count mismatch"))?
+            .ok_or_else(|| source_value_error("hybrid block leaf count mismatch"))?
             .clone();
         *leaf_index += 1;
         if leaf.ndim() == result_rank {
@@ -2766,13 +2764,13 @@ fn hybrid_block_tree<D: Clone>(
         padded_shape.extend_from_slice(leaf.shape());
         return leaf
             .into_shape_with_order(IxDyn(&padded_shape))
-            .map_err(|error| value_error(error.to_string()));
+            .map_err(|error| source_value_error(error.to_string()));
     }
 
     let children = dcn_shape
         .get(depth)
         .copied()
-        .ok_or_else(|| value_error("hybrid block nesting depth mismatch"))?;
+        .ok_or_else(|| source_value_error("hybrid block nesting depth mismatch"))?;
     let mut nested = Vec::with_capacity(children);
     for _ in 0..children {
         nested.push(hybrid_block_tree(
@@ -2786,7 +2784,7 @@ fn hybrid_block_tree<D: Clone>(
     }
     let axis = result_rank - dcn_rank + depth;
     let views = nested.iter().map(|array| array.view()).collect::<Vec<_>>();
-    concatenate(Axis(axis), &views).map_err(|error| value_error(error.to_string()))
+    concatenate(Axis(axis), &views).map_err(|error| source_value_error(error.to_string()))
 }
 
 /// Construct a hybrid mesh from an explicit provider-backed device sequence.
@@ -2823,7 +2821,7 @@ where
         }) => {
             let diagnostic_device = devices.first_device()?;
             let device_repr = devices.physical_device_repr(&diagnostic_device)?;
-            return Err(value_error(format!(
+            return Err(source_value_error(format!(
                 "Device {device_repr} does not have attribute {attr}. See `process_is_granule` option."
             )));
         }
@@ -2850,7 +2848,7 @@ where
     let dcn_population = numpy_population_product(&dcn_shape, &BigInt::from(1_u8))?;
     if !population_matches_len(&dcn_population, granules.len()) {
         let repr = dcn_mesh_shape.source_repr()?;
-        return Err(value_error(format!(
+        return Err(source_value_error(format!(
             "Number of slices {} must equal the product of dcn_mesh_shape {repr}",
             granules.len()
         )));
@@ -2868,7 +2866,7 @@ where
                 Some(values) => values,
                 None => {
                     let source_repr = mesh_shape.source_repr()?;
-                    return Err(value_error(format!(
+                    return Err(source_value_error(format!(
                         "`mesh_shape` passed to `create_device_mesh` should be a sequence of ints. Got {source_repr}"
                     )));
                 }
@@ -2908,7 +2906,7 @@ where
         dcn_shape_usizes.len(),
     )?;
     if leaf_index != leaves.len() {
-        return Err(value_error("hybrid block leaf count mismatch"));
+        return Err(source_value_error("hybrid block leaf count mismatch"));
     }
     let assembled = assembled.as_standard_layout().to_owned();
     let output_shape = assembled.shape().to_vec();
@@ -3156,7 +3154,7 @@ where
     let logical_product_values = mesh_shape.shape_values()?;
     let logical_device_count = numpy_population_product(&logical_product_values, &unit)?;
     if !physical_populations_equal(&physical_device_count, &logical_device_count) {
-        return Err(value_error(format!(
+        return Err(source_value_error(format!(
             "The number of devices in physical mesh {} does not match the number of devices in logical mesh {}.",
             physical_tuple(&physical_shape_values),
             mesh_shape.shape_repr(&logical_product_values)
@@ -3320,7 +3318,7 @@ where
             .into_iter()
             .map(BigInt::from)
             .collect::<Vec<_>>();
-        value_error(format!(
+        source_value_error(format!(
             "operands could not be broadcast together with remapped shapes [original->remapped]: {} and requested shape {}",
             shape_tuple(&source_shape),
             shape_tuple(&requested_shape)
@@ -3364,7 +3362,7 @@ where
         })
         .collect::<Vec<_>>();
     if triples.is_empty() {
-        return Err(value_error(
+        return Err(source_value_error(
             "not enough values to unpack (expected 3, got 0)",
         ));
     }
@@ -3509,7 +3507,7 @@ fn emit_floor_divide_warnings(
 }
 
 fn one_dimensional_broadcast_error(left: usize, right: usize) -> SourceError {
-    value_error(format!(
+    source_value_error(format!(
         "operands could not be broadcast together with shapes ({left},) ({right},)"
     ))
 }

@@ -1,17 +1,8 @@
-//! Port of `jax/_src/numpy/fft.py` (1-D FFT family over host arrays).
-
-use std::sync::Arc;
-
+//! Port of `jax/_src/numpy/fft.py` (1-D FFT family composing `lax.fft` and `jnp.roll`).
 
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue};
 use crate::_src::dtypes::DType;
-use crate::_src::ndarray_host::{NdArrayScalar, NdArrayValue, Num, nums_to_storage, storage_to_nums};
-
-fn host(array: &CoreIrValue) -> Result<&NdArrayValue, CoreIrError> {
-    (&**array as &dyn std::any::Any)
-        .downcast_ref::<NdArrayValue>()
-        .ok_or_else(|| value_error("expected a host array"))
-}
+use crate::_src::ndarray_host::NdArrayScalar;
 
 fn last_dim(value: &CoreIrValue) -> Option<usize> {
     crate::_src::lax::eval::host_shape(value).ok()?.last().copied()
@@ -150,34 +141,19 @@ pub fn rfftfreq_array(n: usize, d: f64) -> crate::Array {
 }
 
 fn shift_all_axes(a: &CoreIrValue, inverse: bool) -> Result<CoreIrValue, CoreIrError> {
-    let h = host(a)?;
-    let shape = h.shape();
-    let nums = storage_to_nums(h.storage());
-    let total = nums.len();
-    if shape.is_empty() || total == 0 {
-        return Ok(Arc::new(h.clone()) as CoreIrValue);
+    let shape = crate::_src::lax::eval::host_shape(a)?;
+    if shape.is_empty() || shape.iter().any(|&dim| dim == 0) {
+        return Ok(a.clone());
     }
-    let strides = crate::_src::ndarray_host::row_major_strides(shape);
-    let shifts: Vec<usize> = shape
+    let axes: Vec<isize> = (0..shape.len() as isize).collect();
+    let shifts: Vec<isize> = shape
         .iter()
-        .map(|&dim| if inverse { (dim + 1) / 2 } else { dim / 2 })
+        .map(|&dim| {
+            let half = (dim / 2) as isize;
+            if inverse { -half } else { half }
+        })
         .collect();
-    let mut out = vec![Num::I(0); total];
-    for (flat, &val) in nums.iter().enumerate() {
-        let mut rem = flat;
-        let mut dst = 0usize;
-        for d in 0..shape.len() {
-            let coord = rem / strides[d];
-            rem %= strides[d];
-            let shifted = (coord + shifts[d]) % shape[d];
-            dst += shifted * strides[d];
-        }
-        out[dst] = val;
-    }
-    Ok(Arc::new(
-        NdArrayValue::from_storage(shape.to_vec(), nums_to_storage(&out, h.dtype()))
-            .expect("shift result shape matches buffer"),
-    ) as CoreIrValue)
+    crate::_src::numpy::indexing::roll(a, &shifts, Some(&axes))
 }
 
 /// `jax.numpy.fft.fftshift` (shifts all axes).
@@ -206,6 +182,7 @@ pub fn irfft<A: crate::numpy::NumpyOperand + ?Sized>(a: &A, n: Option<usize>, no
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::_src::ndarray_host::{NdArrayValue, Num, storage_to_nums};
 
     #[test]
     fn fftfreq_array_and_rfftfreq_array_match_vec_helpers() {

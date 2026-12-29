@@ -25,7 +25,7 @@ fn typed(value: f32, dtype: crate::_src::dtypes::DType) -> Result<CoreIrValue, C
 }
 
 fn dtype_of(x: &CoreIrValue) -> Result<crate::_src::dtypes::DType, CoreIrError> {
-    Ok(crate::_src::lax::eval::value_as_ndarray_host(x)?.dtype())
+    Ok(crate::_src::numpy::lax_numpy::value_dtype(x)?)
 }
 
 super::wrap_stats_ops! {

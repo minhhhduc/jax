@@ -4,6 +4,7 @@
 //! decompositions remain delegated to the existing `faer`-backed SciPy and
 //! NumPy providers below; GPU/TPU lowering is intentionally a provider seam.
 
+use crate::_src::core::{source_value_error, source_type_error};
 use std::sync::{Arc, LazyLock};
 
 use num_bigint::BigInt;
@@ -24,11 +25,11 @@ pub fn cholesky_p() -> &'static PrimitiveRef {
         let primitive = Primitive::new("cholesky");
         super::lax::register_param_abstract_eval(&primitive, |avals, _params| {
             if avals.len() != 1 {
-                return Err(type_error("cholesky expects exactly 1 operand"));
+                return Err(source_type_error("cholesky expects exactly 1 operand"));
             }
             let cmp = avals[0]
                 .comparison()
-                .ok_or_else(|| type_error("cholesky requires a shaped array"))?;
+                .ok_or_else(|| source_type_error("cholesky requires a shaped array"))?;
             let out_shape = cholesky_shape_rule(&cmp.shape)?;
             Ok(AbstractValueRef::new(ShapedArray::new(
                 out_shape, cmp.dtype, false,
@@ -56,24 +57,24 @@ pub fn svd_p() -> &'static PrimitiveRef {
         primitive.def_abstract_eval(Arc::new(
             |args: &[CoreIrValue], params: &JaxprParams| {
                 if args.len() != 1 {
-                    return Err(CoreIrError::Source(type_error("svd expects exactly 1 operand")));
+                    return Err(CoreIrError::Source(source_type_error("svd expects exactly 1 operand")));
                 }
                 let aval = super::lax::value_as_aval(&args[0])?;
                 let comparison = aval.comparison().ok_or_else(|| {
-                    CoreIrError::Source(type_error("svd requires a shaped array"))
+                    CoreIrError::Source(source_type_error("svd requires a shaped array"))
                 })?;
                 if !matches!(
                     comparison.dtype,
                     DType::Float32 | DType::Float64 | DType::Complex64 | DType::Complex128
                 ) {
-                    return Err(CoreIrError::Source(type_error(format!(
+                    return Err(CoreIrError::Source(source_type_error(format!(
                         "svd does not accept dtype {:?}",
                         comparison.dtype
                     ))));
                 }
                 let shape = &comparison.shape;
                 if shape.len() < 2 {
-                    return Err(CoreIrError::Source(type_error(format!(
+                    return Err(CoreIrError::Source(source_type_error(format!(
                         "Input 0 to svd must have rank at least 2, but got shape={shape:?}"
                     ))));
                 }
@@ -179,7 +180,7 @@ pub fn solve_matrix(
     let b_shape = crate::_src::numpy::lax_numpy::host_shape(b)?;
     let rank = a_shape.len();
     if rank < 2 || a_shape[rank - 2] != a_shape[rank - 1] {
-        return Err(CoreIrError::Source(shape_error("Input must be square")));
+        return Err(CoreIrError::Source(source_value_error("Input must be square")));
     }
     let n = a_shape[rank - 1];
     let batch_shape = &a_shape[..rank - 2];
@@ -249,24 +250,24 @@ pub fn schur_p() -> &'static PrimitiveRef {
         primitive.def_abstract_eval(Arc::new(
             |args: &[CoreIrValue], params: &JaxprParams| {
                 if args.len() != 1 {
-                    return Err(CoreIrError::Source(type_error("schur expects exactly 1 operand")));
+                    return Err(CoreIrError::Source(source_type_error("schur expects exactly 1 operand")));
                 }
                 let aval = super::lax::value_as_aval(&args[0])?;
                 let comparison = aval.comparison().ok_or_else(|| {
-                    CoreIrError::Source(type_error("schur requires a shaped array"))
+                    CoreIrError::Source(source_type_error("schur requires a shaped array"))
                 })?;
                 if !matches!(
                     comparison.dtype,
                     DType::Float32 | DType::Float64 | DType::Complex64 | DType::Complex128
                 ) {
-                    return Err(CoreIrError::Source(type_error(format!(
+                    return Err(CoreIrError::Source(source_type_error(format!(
                         "schur does not accept dtype {:?}",
                         comparison.dtype
                     ))));
                 }
                 let shape = &comparison.shape;
                 if shape.len() < 2 || shape[shape.len() - 2] != shape[shape.len() - 1] {
-                    return Err(CoreIrError::Source(shape_error(format!(
+                    return Err(CoreIrError::Source(source_value_error(format!(
                         "The input to schur must be a square matrix. Got shape {shape:?}."
                     ))));
                 }
@@ -314,7 +315,7 @@ pub fn schur(
     )?;
     if compute_schur_vectors {
         if outputs.len() != 2 {
-            return Err(CoreIrError::Source(shape_error(format!(
+            return Err(CoreIrError::Source(source_value_error(format!(
                 "schur returned {} results but two were expected",
                 outputs.len()
             ))));
@@ -322,7 +323,7 @@ pub fn schur(
         Ok((outputs[0].clone(), Some(outputs[1].clone())))
     } else {
         if outputs.len() != 1 {
-            return Err(CoreIrError::Source(shape_error(format!(
+            return Err(CoreIrError::Source(source_value_error(format!(
                 "schur returned {} results but one was expected",
                 outputs.len()
             ))));
@@ -365,7 +366,7 @@ pub fn svd_with_options(
     )?;
     if compute_uv {
         if outputs.len() != 3 {
-            return Err(CoreIrError::Source(shape_error(format!(
+            return Err(CoreIrError::Source(source_value_error(format!(
                 "svd returned {} results but three were expected",
                 outputs.len()
             ))));
@@ -377,7 +378,7 @@ pub fn svd_with_options(
         ))
     } else {
         if outputs.len() != 1 {
-            return Err(CoreIrError::Source(shape_error(format!(
+            return Err(CoreIrError::Source(source_value_error(format!(
                 "svd returned {} results but one was expected",
                 outputs.len()
             ))));
@@ -394,24 +395,24 @@ pub fn eigh_p() -> &'static PrimitiveRef {
         primitive.def_abstract_eval(Arc::new(
             |args: &[CoreIrValue], params: &JaxprParams| {
                 if args.len() != 1 {
-                    return Err(CoreIrError::Source(type_error("eigh expects exactly 1 operand")));
+                    return Err(CoreIrError::Source(source_type_error("eigh expects exactly 1 operand")));
                 }
                 let aval = super::lax::value_as_aval(&args[0])?;
                 let comparison = aval.comparison().ok_or_else(|| {
-                    CoreIrError::Source(type_error("eigh requires a shaped array"))
+                    CoreIrError::Source(source_type_error("eigh requires a shaped array"))
                 })?;
                 if !matches!(
                     comparison.dtype,
                     DType::Float32 | DType::Float64 | DType::Complex64 | DType::Complex128
                 ) {
-                    return Err(CoreIrError::Source(type_error(format!(
+                    return Err(CoreIrError::Source(source_type_error(format!(
                         "eigh does not accept dtype {:?}",
                         comparison.dtype
                     ))));
                 }
                 let shape = &comparison.shape;
                 if shape.len() < 2 || shape[shape.len() - 2] != shape[shape.len() - 1] {
-                    return Err(CoreIrError::Source(shape_error(format!(
+                    return Err(CoreIrError::Source(source_value_error(format!(
                         "Argument to symmetric eigendecomposition must have shape [..., n, n], got shape {shape:?}"
                     ))));
                 }
@@ -491,7 +492,7 @@ pub fn eigh_with_options(
         params,
     )?;
     if outputs.len() != 2 {
-        return Err(CoreIrError::Source(shape_error(format!(
+        return Err(CoreIrError::Source(source_value_error(format!(
             "eigh returned {} results but two were expected",
             outputs.len()
         ))));
@@ -508,24 +509,24 @@ pub fn eig_p() -> &'static PrimitiveRef {
         primitive.def_abstract_eval(Arc::new(
             |args: &[CoreIrValue], params: &JaxprParams| {
                 if args.len() != 1 {
-                    return Err(CoreIrError::Source(type_error("eig expects exactly 1 operand")));
+                    return Err(CoreIrError::Source(source_type_error("eig expects exactly 1 operand")));
                 }
                 let aval = super::lax::value_as_aval(&args[0])?;
                 let comparison = aval.comparison().ok_or_else(|| {
-                    CoreIrError::Source(type_error("eig requires a shaped array"))
+                    CoreIrError::Source(source_type_error("eig requires a shaped array"))
                 })?;
                 if !matches!(
                     comparison.dtype,
                     DType::Float32 | DType::Float64 | DType::Complex64 | DType::Complex128
                 ) {
-                    return Err(CoreIrError::Source(type_error(format!(
+                    return Err(CoreIrError::Source(source_type_error(format!(
                         "eig does not accept dtype {:?}",
                         comparison.dtype
                     ))));
                 }
                 let shape = &comparison.shape;
                 if shape.len() < 2 || shape[shape.len() - 2] != shape[shape.len() - 1] {
-                    return Err(CoreIrError::Source(shape_error(format!(
+                    return Err(CoreIrError::Source(source_value_error(format!(
                         "The input to eig must be a square matrix. Got shape {shape:?}."
                     ))));
                 }
@@ -586,24 +587,24 @@ pub fn geqrf_p() -> &'static PrimitiveRef {
         primitive.def_abstract_eval(Arc::new(
             |args: &[CoreIrValue], _params: &JaxprParams| {
                 if args.len() != 1 {
-                    return Err(CoreIrError::Source(type_error("geqrf expects exactly 1 operand")));
+                    return Err(CoreIrError::Source(source_type_error("geqrf expects exactly 1 operand")));
                 }
                 let aval = super::lax::value_as_aval(&args[0])?;
                 let comparison = aval.comparison().ok_or_else(|| {
-                    CoreIrError::Source(type_error("geqrf requires a shaped array"))
+                    CoreIrError::Source(source_type_error("geqrf requires a shaped array"))
                 })?;
                 if !matches!(
                     comparison.dtype,
                     DType::Float32 | DType::Float64 | DType::Complex64 | DType::Complex128
                 ) {
-                    return Err(CoreIrError::Source(type_error(format!(
+                    return Err(CoreIrError::Source(source_type_error(format!(
                         "geqrf does not accept dtype {:?}",
                         comparison.dtype
                     ))));
                 }
                 let shape = &comparison.shape;
                 if shape.len() < 2 {
-                    return Err(CoreIrError::Source(type_error(format!(
+                    return Err(CoreIrError::Source(source_type_error(format!(
                         "Input 0 to geqrf must have rank at least 2, but got shape={shape:?}"
                     ))));
                 }
@@ -637,7 +638,7 @@ pub fn geqrf(a: &CoreIrValue) -> Result<(CoreIrValue, CoreIrValue), CoreIrError>
         JaxprParams::default(),
     )?;
     if outputs.len() != 2 {
-        return Err(CoreIrError::Source(shape_error(format!(
+        return Err(CoreIrError::Source(source_value_error(format!(
             "geqrf returned {} results but two were expected",
             outputs.len()
         ))));
@@ -651,24 +652,24 @@ pub fn householder_product_p() -> &'static PrimitiveRef {
         let primitive = Primitive::new("householder_product");
         super::lax::register_param_abstract_eval(&primitive, |avals, _params| {
             if avals.len() != 2 {
-                return Err(type_error("householder_product expects 2 operands"));
+                return Err(source_type_error("householder_product expects 2 operands"));
             }
             let a_cmp = avals[0]
                 .comparison()
-                .ok_or_else(|| type_error("householder_product requires shaped operands"))?;
+                .ok_or_else(|| source_type_error("householder_product requires shaped operands"))?;
             let taus_cmp = avals[1]
                 .comparison()
-                .ok_or_else(|| type_error("householder_product requires shaped operands"))?;
+                .ok_or_else(|| source_type_error("householder_product requires shaped operands"))?;
             let a_shape = &a_cmp.shape;
             if a_shape.len() < 2 {
-                return Err(type_error(format!(
+                return Err(source_type_error(format!(
                     "Input 0 to householder_product must have rank at least 2, but got shape={a_shape:?}"
                 )));
             }
             let m = a_shape[a_shape.len() - 2].clone();
             let n = a_shape[a_shape.len() - 1].clone();
             if m < n {
-                return Err(shape_error(format!(
+                return Err(source_value_error(format!(
                     "The first argument to householder_product must have at least as many rows as columns, got shape {a_shape:?}"
                 )));
             }
@@ -678,7 +679,7 @@ pub fn householder_product_p() -> &'static PrimitiveRef {
                 .cloned()
                 .unwrap_or_else(|| BigInt::from(0));
             if k > m.clone().min(n) {
-                return Err(shape_error(
+                return Err(source_value_error(
                     "The second argument to householder_product must not have more rows than the minimum of the first argument's rows and columns.",
                 ));
             }
@@ -709,24 +710,24 @@ pub fn lu_p() -> &'static PrimitiveRef {
         primitive.def_abstract_eval(Arc::new(
             |args: &[CoreIrValue], _params: &JaxprParams| {
                 if args.len() != 1 {
-                    return Err(CoreIrError::Source(type_error("lu expects exactly 1 operand")));
+                    return Err(CoreIrError::Source(source_type_error("lu expects exactly 1 operand")));
                 }
                 let aval = super::lax::value_as_aval(&args[0])?;
                 let comparison = aval.comparison().ok_or_else(|| {
-                    CoreIrError::Source(type_error("lu requires a shaped array"))
+                    CoreIrError::Source(source_type_error("lu requires a shaped array"))
                 })?;
                 if !matches!(
                     comparison.dtype,
                     DType::Float32 | DType::Float64 | DType::Complex64 | DType::Complex128
                 ) {
-                    return Err(CoreIrError::Source(type_error(format!(
+                    return Err(CoreIrError::Source(source_type_error(format!(
                         "lu does not accept dtype {:?}",
                         comparison.dtype
                     ))));
                 }
                 let shape = &comparison.shape;
                 if shape.len() < 2 {
-                    return Err(CoreIrError::Source(type_error(format!(
+                    return Err(CoreIrError::Source(source_type_error(format!(
                         "Input 0 to lu must have rank at least 2, but got shape={shape:?}"
                     ))));
                 }
@@ -765,11 +766,11 @@ pub fn triangular_solve_p() -> &'static PrimitiveRef {
         let primitive = Primitive::new("triangular_solve");
         super::lax::register_param_abstract_eval(&primitive, |avals, _params| {
             if avals.len() != 2 {
-                return Err(type_error("triangular_solve expects 2 operands"));
+                return Err(source_type_error("triangular_solve expects 2 operands"));
             }
             let cmp = avals[1]
                 .comparison()
-                .ok_or_else(|| type_error("triangular_solve requires a shaped rhs"))?;
+                .ok_or_else(|| source_type_error("triangular_solve requires a shaped rhs"))?;
             Ok(AbstractValueRef::new(ShapedArray::new(
                 cmp.shape.clone(),
                 cmp.dtype,
@@ -804,33 +805,33 @@ pub fn geqp3_p() -> &'static PrimitiveRef {
         primitive.def_abstract_eval(Arc::new(
             |args: &[CoreIrValue], _params: &JaxprParams| {
                 if args.len() != 2 {
-                    return Err(CoreIrError::Source(type_error("geqp3 expects exactly 2 operands")));
+                    return Err(CoreIrError::Source(source_type_error("geqp3 expects exactly 2 operands")));
                 }
                 let a_aval = super::lax::value_as_aval(&args[0])?;
                 let j_aval = super::lax::value_as_aval(&args[1])?;
                 let a_cmp = a_aval.comparison().ok_or_else(|| {
-                    CoreIrError::Source(type_error("geqp3 requires shaped operands"))
+                    CoreIrError::Source(source_type_error("geqp3 requires shaped operands"))
                 })?;
                 let j_cmp = j_aval.comparison().ok_or_else(|| {
-                    CoreIrError::Source(type_error("geqp3 requires shaped operands"))
+                    CoreIrError::Source(source_type_error("geqp3 requires shaped operands"))
                 })?;
                 if !matches!(
                     a_cmp.dtype,
                     DType::Float32 | DType::Float64 | DType::Complex64 | DType::Complex128
                 ) {
-                    return Err(CoreIrError::Source(type_error(format!(
+                    return Err(CoreIrError::Source(source_type_error(format!(
                         "geqp3 does not accept dtype {:?}",
                         a_cmp.dtype
                     ))));
                 }
                 if j_cmp.dtype != DType::Int32 {
-                    return Err(CoreIrError::Source(type_error(
+                    return Err(CoreIrError::Source(source_type_error(
                         "geqp3 expects int32 jpvt",
                     )));
                 }
                 let rank = a_cmp.shape.len();
                 if rank < 2 {
-                    return Err(CoreIrError::Source(type_error(format!(
+                    return Err(CoreIrError::Source(source_type_error(format!(
                         "Input 0 to geqp3 must have rank at least 2, but got shape={:?}",
                         a_cmp.shape
                     ))));
@@ -841,7 +842,7 @@ pub fn geqp3_p() -> &'static PrimitiveRef {
                 let mut expected_j = batch.to_vec();
                 expected_j.push(n.clone());
                 if j_cmp.shape != expected_j {
-                    return Err(CoreIrError::Source(shape_error(format!(
+                    return Err(CoreIrError::Source(source_value_error(format!(
                         "geqp3 jpvt shape {:?} does not match expected {:?}",
                         j_cmp.shape, expected_j
                     ))));
@@ -877,7 +878,7 @@ pub fn geqp3(
         JaxprParams::default(),
     )?;
     if outputs.len() != 3 {
-        return Err(CoreIrError::Source(shape_error(format!(
+        return Err(CoreIrError::Source(source_value_error(format!(
             "geqp3 returned {} results but three were expected",
             outputs.len()
         ))));
@@ -893,7 +894,7 @@ pub fn qr_pivoted(
     let shape = crate::_src::numpy::lax_numpy::host_shape(x)?;
     let rank = shape.len();
     if rank < 2 {
-        return Err(CoreIrError::Source(shape_error(format!(
+        return Err(CoreIrError::Source(source_value_error(format!(
             "Input 0 to qr must have rank at least 2, but got shape={shape:?}"
         ))));
     }
@@ -902,7 +903,7 @@ pub fn qr_pivoted(
         dtype,
         DType::Float32 | DType::Float64 | DType::Complex64 | DType::Complex128
     ) {
-        return Err(CoreIrError::Source(type_error(format!(
+        return Err(CoreIrError::Source(source_type_error(format!(
             "qr does not accept dtype {dtype:?}"
         ))));
     }
@@ -977,7 +978,7 @@ pub fn qr(
     let shape = crate::_src::numpy::lax_numpy::host_shape(x)?;
     let rank = shape.len();
     if rank < 2 {
-        return Err(CoreIrError::Source(shape_error(format!(
+        return Err(CoreIrError::Source(source_value_error(format!(
             "Input 0 to qr must have rank at least 2, but got shape={shape:?}"
         ))));
     }
@@ -986,7 +987,7 @@ pub fn qr(
         dtype,
         DType::Float32 | DType::Float64 | DType::Complex64 | DType::Complex128
     ) {
-        return Err(CoreIrError::Source(type_error(format!(
+        return Err(CoreIrError::Source(source_type_error(format!(
             "qr does not accept dtype {dtype:?}"
         ))));
     }
@@ -1019,7 +1020,7 @@ pub fn qr(
     }
     let outputs = qr_prim(x, false, full_matrices, false)?;
     if outputs.len() != 2 {
-        return Err(CoreIrError::Source(shape_error(format!(
+        return Err(CoreIrError::Source(source_value_error(format!(
             "qr returned {} results but two were expected",
             outputs.len()
         ))));
@@ -1038,24 +1039,24 @@ pub fn qr_p() -> &'static PrimitiveRef {
         primitive.def_abstract_eval(Arc::new(
             |args: &[CoreIrValue], params: &JaxprParams| {
                 if args.len() != 1 {
-                    return Err(CoreIrError::Source(type_error("qr expects exactly 1 operand")));
+                    return Err(CoreIrError::Source(source_type_error("qr expects exactly 1 operand")));
                 }
                 let aval = super::lax::value_as_aval(&args[0])?;
                 let comparison = aval.comparison().ok_or_else(|| {
-                    CoreIrError::Source(type_error("qr requires a shaped array"))
+                    CoreIrError::Source(source_type_error("qr requires a shaped array"))
                 })?;
                 if !matches!(
                     comparison.dtype,
                     DType::Float32 | DType::Float64 | DType::Complex64 | DType::Complex128
                 ) {
-                    return Err(CoreIrError::Source(type_error(format!(
+                    return Err(CoreIrError::Source(source_type_error(format!(
                         "qr does not accept dtype {:?}",
                         comparison.dtype
                     ))));
                 }
                 let shape = &comparison.shape;
                 if shape.len() < 2 {
-                    return Err(CoreIrError::Source(type_error(format!(
+                    return Err(CoreIrError::Source(source_type_error(format!(
                         "Input 0 to qr must have rank at least 2, but got shape={shape:?}"
                     ))));
                 }
@@ -1120,7 +1121,7 @@ pub fn lu(
         JaxprParams::default(),
     )?;
     if outputs.len() != 3 {
-        return Err(CoreIrError::Source(shape_error(format!(
+        return Err(CoreIrError::Source(source_value_error(format!(
             "lu returned {} results but three were expected",
             outputs.len()
         ))));
@@ -1242,13 +1243,7 @@ pub fn triangular_solve_full(
     )
 }
 
-fn shape_error(message: impl Into<String>) -> SourceError {
-    SourceError::new(SourceErrorClass::ValueError, message)
-}
 
-fn type_error(message: impl Into<String>) -> SourceError {
-    SourceError::new(SourceErrorClass::TypeError, message)
-}
 
 /// Source `linalg_shape_rule`'s portable rank and batch validation.
 ///
@@ -1260,7 +1255,7 @@ pub fn validate_linalg_shapes(
     supports_batching: bool,
 ) -> Result<(Vec<BigInt>, Vec<Vec<BigInt>>), SourceError> {
     if shapes.len() != ranks.len() {
-        return Err(type_error(format!(
+        return Err(source_type_error(format!(
             "{name} expected {} inputs, got {}",
             ranks.len(),
             shapes.len()
@@ -1270,12 +1265,12 @@ pub fn validate_linalg_shapes(
     let mut dims = Vec::with_capacity(shapes.len());
     for (index, (shape, rank)) in shapes.iter().zip(ranks).enumerate() {
         if shape.len() < *rank {
-            return Err(type_error(format!(
+            return Err(source_type_error(format!(
                 "Input {index} to {name} must have rank at least {rank}, but got shape={shape:?}"
             )));
         }
         if !supports_batching && shape.len() != *rank {
-            return Err(type_error(format!(
+            return Err(source_type_error(format!(
                 "Input {index} to {name} must have a rank of exactly {rank}, but got shape={shape:?}"
             )));
         }
@@ -1285,7 +1280,7 @@ pub fn validate_linalg_shapes(
     if let Some(first) = batch_ranks.first()
         && batch_ranks.iter().any(|rank| rank != first)
     {
-        return Err(type_error(format!(
+        return Err(source_type_error(format!(
             "All inputs to {name} must have the same number of batch dimensions, but got {batch_ranks:?} batch dimensions for the inputs."
         )));
     }
@@ -1302,7 +1297,7 @@ pub fn validate_linalg_shapes(
 /// Source `_cholesky_shape_rule`.
 pub fn cholesky_shape_rule(shape: &[BigInt]) -> Result<Vec<BigInt>, SourceError> {
     if shape.len() < 2 || shape[shape.len() - 2] != shape[shape.len() - 1] {
-        return Err(shape_error(format!(
+        return Err(source_value_error(format!(
             "The input to cholesky must be a square matrix. Got shape {shape:?}."
         )));
     }
@@ -1319,7 +1314,7 @@ pub fn symmetric_product_shape_rule(
         || a_shape[a_shape.len() - 1] != c_shape[c_shape.len() - 2]
         || c_shape[c_shape.len() - 2] != c_shape[c_shape.len() - 1]
     {
-        return Err(shape_error(format!(
+        return Err(source_value_error(format!(
             "symmetric_update expects a rectangular matrix of shape {a_shape:?} and a square matrix of shape {c_shape:?}."
         )));
     }
@@ -1333,7 +1328,7 @@ pub fn triangular_solve_shape_rule(
     left_side: bool,
 ) -> Result<Vec<BigInt>, SourceError> {
     if a_shape.len() < 2 || a_shape[a_shape.len() - 2] != a_shape[a_shape.len() - 1] {
-        return Err(shape_error(format!(
+        return Err(source_value_error(format!(
             "The first input to triangular_solve must be a square matrix. Got shape {a_shape:?}."
         )));
     }
@@ -1342,9 +1337,9 @@ pub fn triangular_solve_shape_rule(
     } else {
         b_shape.len().checked_sub(1)
     }
-    .ok_or_else(|| shape_error("Incompatible shapes for arguments to triangular_solve"))?;
+    .ok_or_else(|| source_value_error("Incompatible shapes for arguments to triangular_solve"))?;
     if a_shape[a_shape.len() - 1] != b_shape[common_index] {
-        return Err(shape_error(format!(
+        return Err(source_value_error(format!(
             "Incompatible shapes for arguments to triangular_solve: {a_shape:?} and {b_shape:?}."
         )));
     }
@@ -1356,13 +1351,13 @@ pub fn tridiagonal_shape_rule(
     shape: &[BigInt],
 ) -> Result<(Vec<BigInt>, Vec<BigInt>, Vec<BigInt>, Vec<BigInt>), SourceError> {
     if shape.len() < 2 || shape[shape.len() - 2] != shape[shape.len() - 1] {
-        return Err(shape_error(format!(
+        return Err(source_value_error(format!(
             "The input to tridiagonal must be a square matrix. Got shape {shape:?}."
         )));
     }
     let n = shape[shape.len() - 1].clone();
     if n == BigInt::from(0) {
-        return Err(shape_error(format!(
+        return Err(source_value_error(format!(
             "The input to tridiagonal must be a square matrix. Got shape {shape:?}."
         )));
     }
@@ -1382,12 +1377,12 @@ pub fn tridiagonal_solve_shape_rule(
     b_shape: &[BigInt],
 ) -> Result<Vec<BigInt>, SourceError> {
     if dl_shape != d_shape || dl_shape != du_shape {
-        return Err(type_error(
+        return Err(source_type_error(
             "tridiagonal_solve requires that all diagonal arguments have the same shape.",
         ));
     }
     if b_shape.len() < 1 || dl_shape != &b_shape[..b_shape.len() - 1] {
-        return Err(type_error(
+        return Err(source_type_error(
             "tridiagonal_solve requires that the leading ndim-1 dimensions of b equal the dimensions of the diagonal arguments.",
         ));
     }
@@ -1401,7 +1396,7 @@ pub fn lu_pivots_to_permutation_shape(
 ) -> Result<Vec<BigInt>, SourceError> {
     let pivots_size = pivots_shape.last().cloned().unwrap_or_default();
     if BigInt::from(permutation_size) < pivots_size {
-        return Err(shape_error(format!(
+        return Err(source_value_error(format!(
             "Output permutation size {permutation_size} has to exceed the trailing dimension of the pivots. Got pivots size {pivots_size}"
         )));
     }
@@ -1420,7 +1415,7 @@ pub fn lu_pivots_to_permutation(
     permutation_size: usize,
 ) -> Result<Vec<usize>, SourceError> {
     if permutation_size < pivots.len() {
-        return Err(shape_error(format!(
+        return Err(source_value_error(format!(
             "Output permutation size {permutation_size} has to exceed the trailing dimension of the pivots. Got pivots size {}",
             pivots.len()
         )));
@@ -1428,7 +1423,7 @@ pub fn lu_pivots_to_permutation(
     let mut permutation: Vec<usize> = (0..permutation_size).collect();
     for (index, &pivot) in pivots.iter().enumerate() {
         if pivot >= permutation_size {
-            return Err(shape_error(format!(
+            return Err(source_value_error(format!(
                 "pivot {pivot} is outside permutation size {permutation_size}"
             )));
         }
@@ -1470,7 +1465,7 @@ fn diff_dtype(provider: &dyn ad::AdProvider, value: &CoreIrValue) -> Result<DTyp
         .comparison()
         .map(|comparison| comparison.dtype)
         .ok_or_else(|| {
-            CoreIrError::Source(type_error("linalg differentiation requires shaped arrays"))
+            CoreIrError::Source(source_type_error("linalg differentiation requires shaped arrays"))
         })
 }
 
@@ -1635,7 +1630,7 @@ fn diff_transpose_last_two(
 ) -> Result<CoreIrValue, CoreIrError> {
     let rank = diff_shape(provider, x)?.len();
     if rank < 2 {
-        return Err(CoreIrError::Source(shape_error(
+        return Err(CoreIrError::Source(source_value_error(
             "matrix transpose requires at least 2 dimensions",
         )));
     }
@@ -1733,7 +1728,7 @@ fn diff_slice_last_two(
     let shape = diff_shape(provider, x)?;
     let rank = shape.len();
     if rank < 2 {
-        return Err(CoreIrError::Source(shape_error(
+        return Err(CoreIrError::Source(source_value_error(
             "matrix slice requires at least 2 dimensions",
         )));
     }
@@ -1830,7 +1825,7 @@ fn diff_matmul(
     let lhs_shape = diff_shape(provider, lhs)?;
     let rhs_shape = diff_shape(provider, rhs)?;
     if lhs_shape.len() < 2 || rhs_shape.len() < 2 {
-        return Err(CoreIrError::Source(shape_error(
+        return Err(CoreIrError::Source(source_value_error(
             "Arguments to batch_matmul must be at least 2D",
         )));
     }
@@ -1869,7 +1864,7 @@ fn diff_tri_mask(
     let row_index = diff_iota(parent, &[rows, cols], 0, provider)?;
     let col_index = diff_iota(parent, &[rows, cols], 1, provider)?;
     let offset = i32::try_from(offset)
-        .map_err(|_| CoreIrError::Source(shape_error("triangular mask offset is out of range")))?;
+        .map_err(|_| CoreIrError::Source(source_value_error("triangular mask offset is out of range")))?;
     let shifted = diff_bind(
         parent,
         super::lax::add_p(),
@@ -1888,7 +1883,7 @@ fn diff_triangular_mask(
     let shape = diff_shape(provider, x)?;
     let rank = shape.len();
     if rank < 2 {
-        return Err(CoreIrError::Source(shape_error(
+        return Err(CoreIrError::Source(source_value_error(
             "triangular mask requires at least 2 dimensions",
         )));
     }
@@ -1951,7 +1946,7 @@ fn diff_take_rows(
     let shape = diff_shape(provider, x)?;
     let rank = shape.len();
     if rank < 2 {
-        return Err(CoreIrError::Source(shape_error(
+        return Err(CoreIrError::Source(source_value_error(
             "row gather requires at least 2 dimensions",
         )));
     }
@@ -1998,7 +1993,7 @@ fn diff_take_columns(
     let shape = diff_shape(provider, x)?;
     let rank = shape.len();
     if rank < 2 {
-        return Err(CoreIrError::Source(shape_error(
+        return Err(CoreIrError::Source(source_value_error(
             "column gather requires at least 2 dimensions",
         )));
     }
@@ -2062,7 +2057,7 @@ fn diff_extract_diagonal(
     let shape = diff_shape(provider, x)?;
     let rank = shape.len();
     if rank < 2 {
-        return Err(CoreIrError::Source(shape_error(
+        return Err(CoreIrError::Source(source_value_error(
             "diagonal extraction requires at least 2 dimensions",
         )));
     }
@@ -2116,7 +2111,7 @@ fn diff_construct_diagonal(
     let shape = diff_shape(provider, s)?;
     let rank = shape.len();
     if rank < 1 {
-        return Err(CoreIrError::Source(shape_error(
+        return Err(CoreIrError::Source(source_value_error(
             "diagonal construction requires at least 1 dimension",
         )));
     }
@@ -2174,7 +2169,7 @@ fn diff_lu(
 ) -> Result<(CoreIrValue, CoreIrValue, CoreIrValue), CoreIrError> {
     let outputs = diff_bind_multi(parent, lu_p(), std::slice::from_ref(a), JaxprParams::default(), provider)?;
     if outputs.len() != 3 {
-        return Err(CoreIrError::Source(shape_error(format!(
+        return Err(CoreIrError::Source(source_value_error(format!(
             "lu returned {} results but three were expected",
             outputs.len()
         ))));
@@ -2246,7 +2241,7 @@ fn diff_param_bool(
 /// `subset_by_index` option as stored by [`eigh_with_options`]/[`svd_with_options`].
 fn diff_param_subset(params: &JaxprParams) -> Result<Option<(i64, i64)>, CoreIrError> {
     let Ok(guard) = params.read() else {
-        return Err(CoreIrError::Source(type_error(
+        return Err(CoreIrError::Source(source_type_error(
             "linalg differentiation parameters lock poisoned",
         )));
     };
@@ -2257,7 +2252,7 @@ fn diff_param_subset(params: &JaxprParams) -> Result<Option<(i64, i64)>, CoreIrE
         .downcast_ref::<Vec<i64>>()
         .filter(|range| range.len() == 2)
         .ok_or_else(|| {
-            CoreIrError::Source(type_error(
+            CoreIrError::Source(source_type_error(
                 "subset_by_index must be a pair of integers",
             ))
         })?;
@@ -2276,7 +2271,7 @@ fn lu_jvp_inner(
     let shape = diff_shape(provider, a_dot)?;
     let rank = shape.len();
     if rank < 2 {
-        return Err(CoreIrError::Source(shape_error(
+        return Err(CoreIrError::Source(source_value_error(
             "lu differentiation requires at least 2 dimensions",
         )));
     }
@@ -2347,7 +2342,7 @@ fn eigh_jvp_rule() -> ad::JvpRule {
         let a_dot = &tangents[0];
         let shape = diff_shape(provider, a)?;
         let n = *shape.last().ok_or_else(|| {
-            CoreIrError::Source(shape_error(
+            CoreIrError::Source(source_value_error(
                 "eigh differentiation requires at least 1 dimension",
             ))
         })?;
@@ -2368,7 +2363,7 @@ fn eigh_jvp_rule() -> ad::JvpRule {
             provider,
         )?;
         if outputs.len() != 2 {
-            return Err(CoreIrError::Source(shape_error(format!(
+            return Err(CoreIrError::Source(source_value_error(format!(
                 "eigh returned {} results but two were expected",
                 outputs.len()
             ))));
@@ -2434,7 +2429,7 @@ fn svd_jvp_rule() -> ad::JvpRule {
         let shape = diff_shape(provider, a)?;
         let rank = shape.len();
         if rank < 2 {
-            return Err(CoreIrError::Source(shape_error(
+            return Err(CoreIrError::Source(source_value_error(
                 "svd differentiation requires at least 2 dimensions",
             )));
         }
@@ -2463,7 +2458,7 @@ fn svd_jvp_rule() -> ad::JvpRule {
             provider,
         )?;
         if outputs.len() != 3 {
-            return Err(CoreIrError::Source(shape_error(format!(
+            return Err(CoreIrError::Source(source_value_error(format!(
                 "svd returned {} results but three were expected",
                 outputs.len()
             ))));
@@ -2772,7 +2767,7 @@ fn thin_qr_jvp(
 
     // The following correction is necessary for complex inputs.
     let n = *diff_shape(provider, r)?.last().ok_or_else(|| {
-        CoreIrError::Source(shape_error("qr differentiation requires a matrix"))
+        CoreIrError::Source(source_value_error("qr differentiation requires a matrix"))
     })?;
     let dtype = diff_dtype(provider, &qt_dx_rinv)?;
     let eye = diff_eye(parent, dtype, n, provider)?;
@@ -2844,7 +2839,7 @@ fn qr_jvp_rule() -> ad::JvpRule {
         let r = outputs[1].clone();
         let p = outputs.get(2).cloned();
         if pivoting != p.is_some() {
-            return Err(CoreIrError::Source(shape_error(format!(
+            return Err(CoreIrError::Source(source_value_error(format!(
                 "qr returned {} results for pivoting={pivoting}",
                 outputs.len()
             ))));
@@ -2853,7 +2848,7 @@ fn qr_jvp_rule() -> ad::JvpRule {
         let shape = diff_shape(provider, x)?;
         let rank = shape.len();
         if rank < 2 {
-            return Err(CoreIrError::Source(shape_error(
+            return Err(CoreIrError::Source(source_value_error(
                 "qr differentiation requires at least 2 dimensions",
             )));
         }

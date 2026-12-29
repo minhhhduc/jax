@@ -1607,29 +1607,23 @@ pub fn multivariate_normal(
         let matrix = &cov_values[cov_index * n * n..cov_index * n * n + n * n];
         let factor = match method {
             "svd" => {
-                let mat = faer::Mat::from_fn(n, n, |r, c| matrix[r * n + c]);
-                let svd = mat.thin_svd().expect("faer thin_svd converges");
-                let u = svd.U();
-                let s = svd.S().column_vector();
+                let (u, s, _) = crate::_src::linalg_adapter::thin_svd(matrix, n, n)
+                    .expect("faer thin_svd converges");
                 let mut f = vec![0.0; n * n];
                 for r in 0..n {
                     for c in 0..n {
-                        f[r * n + c] = u[(r, c)] * s[c].max(0.0).sqrt();
+                        f[r * n + c] = u[r * n + c] * s[c].max(0.0).sqrt();
                     }
                 }
                 f
             }
             "eigh" => {
-                let mat = faer::Mat::from_fn(n, n, |r, c| matrix[r * n + c]);
-                let eig = mat
-                    .self_adjoint_eigen(faer::Side::Lower)
+                let (w, v) = crate::_src::linalg_adapter::self_adjoint_eigen(matrix, n)
                     .expect("faer self_adjoint_eigen converges");
-                let v = eig.U();
-                let w = eig.S().column_vector();
                 let mut f = vec![0.0; n * n];
                 for r in 0..n {
                     for c in 0..n {
-                        f[r * n + c] = v[(r, c)] * w[c].max(0.0).sqrt();
+                        f[r * n + c] = v[r * n + c] * w[c].max(0.0).sqrt();
                     }
                 }
                 f
@@ -2021,16 +2015,15 @@ pub fn orthogonal(
     let mut out = Vec::with_capacity(batch * n * n);
     for b in 0..batch {
         let base = b * n * n;
-        let mat = faer::Mat::<f64>::from_fn(n, n, |r, c| z_vals[base + r * n + c]);
-        let qr = mat.qr();
-        let q = qr.compute_Q();
-        let r_mat = qr.R();
-        let signs: Vec<f64> = (0..n)
-            .map(|i| if r_mat[(i, i)] >= 0.0 { 1.0 } else { -1.0 })
+        let (q, r_diag) =
+            crate::_src::linalg_adapter::qr_q_and_r_diag(&z_vals[base..base + n * n], n);
+        let signs: Vec<f64> = r_diag
+            .iter()
+            .map(|&d| if d >= 0.0 { 1.0 } else { -1.0 })
             .collect();
         for row in 0..n {
             for col in 0..n {
-                out.push(q[(row, col)] * signs[col]);
+                out.push(q[row * n + col] * signs[col]);
             }
         }
     }
