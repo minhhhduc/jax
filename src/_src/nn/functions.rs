@@ -132,14 +132,6 @@ fn where_aligned(
     jnp::where_(&c, &a, &b).map_err(source_error)
 }
 
-fn clamp_exact(lo: f64, x: &CoreIrValue, hi: f64) -> Result<CoreIrValue, SourceError> {
-    let dt = value_dtype(x).map_err(source_error)?;
-    let shape = host_shape(x).map_err(source_error)?;
-    let lo_v = jnp::broadcast_to(&scalar_of(dt, lo)?, &shape).map_err(source_error)?;
-    let hi_v = jnp::broadcast_to(&scalar_of(dt, hi)?, &shape).map_err(source_error)?;
-    lax::clamp(&lo_v, x, &hi_v).map_err(source_error)
-}
-
 /// Source `log1mexp`: stable `log(1 - exp(-x))`, undefined for `x < 0`.
 pub fn log1mexp(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
     let x = promote_to_inexact(x)?;
@@ -493,13 +485,16 @@ pub fn soft_sign(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
 
 /// `jax.nn.sparse_sigmoid`: piecewise linear sigmoid clamped to `[0, 1]`.
 pub fn sparse_sigmoid(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
+    // Match `jax/_src/nn/functions.py:268`: `0.5 * jnp.clip(x + 1.0, 0.0, 2.0)`.
     let x = promote_default_inexact(x)?;
     let dt = value_dtype(&x).map_err(source_error)?;
     let half = scalar_of(dt, 0.5)?;
+    let zero = scalar_of(dt, 0.0)?;
     let one = scalar_of(dt, 1.0)?;
-    let scaled =
-        jnp::multiply(&half, &jnp::add(&x, &one).map_err(source_error)?).map_err(source_error)?;
-    clamp_exact(0.0, &scaled, 1.0)
+    let two = scalar_of(dt, 2.0)?;
+    let shifted = jnp::add(&x, &one).map_err(source_error)?;
+    let clipped = jnp::clip(&shifted, Some(&zero), Some(&two)).map_err(source_error)?;
+    jnp::multiply(&half, &clipped).map_err(source_error)
 }
 
 /// `jax.nn.hard_tanh`: clamp to `[-1, 1]`.
@@ -524,8 +519,13 @@ pub fn hard_tanh(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
 
 /// `jax.nn.relu6`: clamp to `[0, 6]`.
 pub fn relu6(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
+    // Match `jax/_src/nn/functions.py:794`: `jnp.minimum(jnp.maximum(x, 0), 6.)`.
     let x = promote_default_inexact(x)?;
-    clamp_exact(0.0, &x, 6.0)
+    let dt = value_dtype(&x).map_err(source_error)?;
+    let zero = scalar_of(dt, 0.0)?;
+    let six = scalar_of(dt, 6.0)?;
+    let lo = crate::_src::numpy::ufuncs::maximum(&x, &zero).map_err(source_error)?;
+    crate::_src::numpy::ufuncs::minimum(&lo, &six).map_err(source_error)
 }
 
 /// `jax.nn.hard_sigmoid`: `relu6(x + 3) / 6`.

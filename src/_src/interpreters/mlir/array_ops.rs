@@ -274,6 +274,97 @@ pub(super) fn lower(
                 )
             }
         }
+        "conv_general_dilated" => {
+            if invars.len() != 2 {
+                return Err(value_error("conv_general_dilated expects lhs and rhs"));
+            }
+            let (lhs, lty) = resolve_atom(&invars[0], env, body, next_ssa)?;
+            let (rhs, rty) = resolve_atom(&invars[1], env, body, next_ssa)?;
+            let lhs_spec = extract_string(eqn, "lhs_spec")?;
+            let rhs_spec = extract_string(eqn, "rhs_spec")?;
+            let out_spec = extract_string(eqn, "out_spec")?;
+            // Map spec characters (N=b, C=f, O=o, I=i, spatial chars -> 0, 1, ...) per StableHLO.
+            let spatial_chars: Vec<char> = lhs_spec
+                .chars()
+                .filter(|&c| c != 'N' && c != 'C')
+                .collect();
+            let fmt_spec = |spec: &str, is_rhs: bool| -> Result<String, CoreIrError> {
+                let mut parts = Vec::with_capacity(spec.len());
+                for ch in spec.chars() {
+                    if is_rhs && ch == 'O' {
+                        parts.push("o".to_owned());
+                    } else if is_rhs && ch == 'I' {
+                        parts.push("i".to_owned());
+                    } else if !is_rhs && ch == 'N' {
+                        parts.push("b".to_owned());
+                    } else if !is_rhs && ch == 'C' {
+                        parts.push("f".to_owned());
+                    } else if let Some(idx) = spatial_chars.iter().position(|&sc| sc == ch) {
+                        parts.push(idx.to_string());
+                    } else {
+                        return Err(value_error(format!(
+                            "unknown conv_general_dilated spec char '{ch}' in '{spec}'"
+                        )));
+                    }
+                }
+                Ok(format!("[{}]", parts.join(", ")))
+            };
+            let spatial_rank = spatial_chars.len();
+            let strides = extract_int_list(eqn, "window_strides")
+                .unwrap_or_else(|_| vec![1; spatial_rank]);
+            let lhs_dil = extract_int_list(eqn, "lhs_dilation")
+                .unwrap_or_else(|_| vec![1; spatial_rank]);
+            let rhs_dil = extract_int_list(eqn, "rhs_dilation")
+                .unwrap_or_else(|_| vec![1; spatial_rank]);
+            let pad_cfg = crate::_src::lax::lax::param_padding_config(&eqn.params(), "padding")
+                .map_err(CoreIrError::Source)?
+                .unwrap_or_default();
+            let pad_str = pad_cfg
+                .iter()
+                .map(|(lo, hi, _)| format!("[{lo}, {hi}]"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let fgc = eqn
+                .params()
+                .read()
+                .ok()
+                .and_then(|g| g.get("feature_group_count").cloned())
+                .and_then(|v| {
+                    (&*v as &dyn std::any::Any)
+                        .downcast_ref::<num_bigint::BigInt>()
+                        .and_then(|b| i64::try_from(b).ok())
+                })
+                .unwrap_or(1);
+            let join = |v: &[i64]| v.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
+            format!(
+                "    {out_name} = stablehlo.convolution({lhs}, {rhs}) dim_numbers = {}x{}->{}, window = {{stride = [{}], pad = [{pad_str}], lhs_dilate = [{}], rhs_dilate = [{}]}} {{batch_group_count = 1 : i64, feature_group_count = {fgc} : i64}} : ({lty}, {rty}) -> {out_ty}",
+                fmt_spec(&lhs_spec, false)?,
+                fmt_spec(&rhs_spec, true)?,
+                fmt_spec(&out_spec, false)?,
+                join(&strides),
+                join(&lhs_dil),
+                join(&rhs_dil),
+            )
+        }
+        "empty" => {
+            // `jax/_src/lax/lax.py:12115-12119`: `_empty_lower` emits zero scalar + broadcast_in_dim.
+            let (_, elem) = parse_tensor_type(&out_ty)?;
+            let scalar_ty = format!("tensor<{elem}>");
+            let zero_lit = if elem.starts_with("complex<") {
+                "(0.0, 0.0)"
+            } else if elem == "i1" {
+                "false"
+            } else if elem.starts_with('f') || elem.starts_with("bf") {
+                "0.0"
+            } else {
+                "0"
+            };
+            let z = format!("%v{}", *next_ssa);
+            *next_ssa += 1;
+            format!(
+                "    {z} = stablehlo.constant dense<{zero_lit}> : {scalar_ty}\n    {out_name} = stablehlo.broadcast_in_dim {z}, dims = [] : ({scalar_ty}) -> {out_ty}"
+            )
+        }
         "householder_product" => lapack::lower_householder_product_eqn(
             eqn, &invars, &outvars, env, body, next_ssa, platform, &out_name, &out_ty,
         )?,

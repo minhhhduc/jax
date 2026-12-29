@@ -785,6 +785,25 @@ pub(super) fn register_standard_ad_rules() {
             Ok((primal_out, tangent_out))
         }),
     );
+    // `jax/_src/lax/lax.py:6450-6456, 6542`: `_convert_element_type_transpose_rule`.
+    ad::register_transpose(
+        &convert_prim,
+        Arc::new(|ct, primals, _params, provider| {
+            let up = (&*primals[0] as &dyn Any)
+                .downcast_ref::<UndefinedPrimal>()
+                .ok_or_else(|| type_error("convert_element_type transpose expects UndefinedPrimal"))?;
+            let old_dtype = aval_to_shaped(&up.aval)?.dtype();
+            if ad::is_zero(&ct) {
+                return Ok(vec![None]);
+            }
+            let back_params = make_params(vec![(
+                "new_dtype",
+                Arc::new(old_dtype) as CoreIrValue,
+            )]);
+            let out = provider.eval_primitive(lax::convert_element_type_p(), &[ct], &back_params)?;
+            Ok(vec![Some(out)])
+        }),
+    );
 
     // Shape & reduction linear primitives: reduce_sum, broadcast_in_dim, reshape, transpose, squeeze
     ad::deflinear2(

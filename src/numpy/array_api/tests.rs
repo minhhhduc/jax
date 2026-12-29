@@ -1,4 +1,7 @@
 use super::*;
+use crate::_src::core::{CoreIrError, CoreIrValue};
+use crate::_src::dtypes::DType;
+use crate::Array;
 
 
     #[test]
