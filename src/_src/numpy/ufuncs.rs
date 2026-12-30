@@ -1,11 +1,11 @@
 //! Ufunc wrappers from jax/_src/numpy/ufuncs.py.
 
-use crate::_src::core::{type_error};
+use crate::_src::core::type_error;
 use std::sync::Arc;
 
 use super::lax_numpy::{
-    binary, host_shape, scalar_const, scalar_f32, scalar_f64, scalar_i32_val, scalar_i64, unary,
-    value_dtype,
+    binary, host_shape, promotion_dtype_and_weak, scalar_const, scalar_f32, scalar_f64,
+    scalar_i32_val, scalar_i64, unary, value_dtype,
 };
 use crate::_src::abstract_arrays::dtype_config;
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
@@ -95,41 +95,61 @@ fn promote_pair_numeric(
 }
 
 fn promote_to_inexact(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let dt = value_dtype(x)?;
-    let cfg = dtype_config();
-    let target = dtypes::canonicalize_dtype(&cfg, dtypes::to_inexact_dtype(dt));
-    if dt == target {
-        Ok(Arc::clone(x))
+    let (promotion_dtype, _) = promotion_dtype_and_weak(x)?;
+    let target = dtypes::to_inexact_dtype(promotion_dtype);
+    materialize_promotion(x, promotion_dtype, target)
+}
+
+/// `lax._convert_element_type(x, target)` at the jax.numpy promotion boundary.
+///
+/// `promote_dtypes*` builds `target` from the `dtype()` metadata of each
+/// argument, while `_convert_element_type` receives the original operand
+/// (`jax/_src/numpy/util.py:129-145`, `jax/_src/lax/lax.py:1908-1970`); both
+/// dtypes must already equal `target` for the conversion to be skipped.
+fn materialize_promotion(
+    value: &CoreIrValue,
+    promotion_dtype: DType,
+    target: DType,
+) -> Result<CoreIrValue, CoreIrError> {
+    if promotion_dtype == target && value_dtype(value)? == target {
+        Ok(Arc::clone(value))
     } else {
-        super::lax_numpy::astype(x, target)
+        super::lax_numpy::astype(value, target)
     }
+}
+
+/// `dtypes.lattice_result_type(x, y)` over both operands' promotion metadata.
+fn promote_pair_dtypes(
+    x: &CoreIrValue,
+    y: &CoreIrValue,
+) -> Result<(DType, DType, DType), CoreIrError> {
+    let (x_dtype, x_weak) = promotion_dtype_and_weak(x)?;
+    let (y_dtype, y_weak) = promotion_dtype_and_weak(y)?;
+    let inputs = [
+        DTypeInput::Array(ArrayDType {
+            dtype: x_dtype,
+            weak_type: x_weak,
+        }),
+        DTypeInput::Array(ArrayDType {
+            dtype: y_dtype,
+            weak_type: y_weak,
+        }),
+    ];
+    let (promoted, _) = dtypes::lattice_builtin_result_type(&dtype_config(), &inputs)
+        .map_err(|error| type_error(error.to_string()))?;
+    Ok((x_dtype, y_dtype, promoted))
 }
 
 fn promote_pair_inexact(
     x: &CoreIrValue,
     y: &CoreIrValue,
 ) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
-    let x_dt = value_dtype(x)?;
-    let y_dt = value_dtype(y)?;
-    let cfg = dtype_config();
-    let inputs = [
-        DTypeInput::Array(ArrayDType::strong(x_dt)),
-        DTypeInput::Array(ArrayDType::strong(y_dt)),
-    ];
-    let (promoted, _) = dtypes::lattice_builtin_result_type(&cfg, &inputs)
-        .map_err(|e| type_error(e.to_string()))?;
-    let target = dtypes::canonicalize_dtype(&cfg, dtypes::to_inexact_dtype(promoted));
-    let lhs = if x_dt == target {
-        Arc::clone(x)
-    } else {
-        super::lax_numpy::astype(x, target)?
-    };
-    let rhs = if y_dt == target {
-        Arc::clone(y)
-    } else {
-        super::lax_numpy::astype(y, target)?
-    };
-    Ok((lhs, rhs))
+    let (x_dtype, y_dtype, promoted) = promote_pair_dtypes(x, y)?;
+    let target = dtypes::to_inexact_dtype(promoted);
+    Ok((
+        materialize_promotion(x, x_dtype, target)?,
+        materialize_promotion(y, y_dtype, target)?,
+    ))
 }
 
 fn to_bool(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
@@ -251,46 +271,24 @@ inexact_binary_op!(
 /// dtype and handle mixed complex/real division component-wise
 /// (upstream `jax/_src/numpy/ufuncs.py:2539-2548`).
 pub fn true_divide(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let x_dt = value_dtype(x)?;
-    let y_dt = value_dtype(y)?;
-    let cfg = dtype_config();
-    let inputs = [
-        DTypeInput::Array(ArrayDType::strong(x_dt)),
-        DTypeInput::Array(ArrayDType::strong(y_dt)),
-    ];
-    let (promoted, _) = dtypes::lattice_builtin_result_type(&cfg, &inputs)
-        .map_err(|e| type_error(e.to_string()))?;
-    let target = dtypes::canonicalize_dtype(&cfg, dtypes::to_inexact_dtype(promoted));
+    let (x_dt, y_dt, promoted) = promote_pair_dtypes(x, y)?;
+    // `promote_dtypes_inexact` uses the lattice result directly; canonicalizing
+    // it would downcast pre-existing float64 arrays under `jax_enable_x64=False`.
+    let target = dtypes::to_inexact_dtype(promoted);
     if is_complex_dtype(x_dt) && !is_complex_dtype(y_dt) {
         let real_target = match target {
             DType::Complex64 => DType::Float32,
             DType::Complex128 => DType::Float64,
             dt => dt,
         };
-        let lhs = if x_dt == target {
-            Arc::clone(x)
-        } else {
-            super::lax_numpy::astype(x, target)?
-        };
-        let rhs = if y_dt == real_target {
-            Arc::clone(y)
-        } else {
-            super::lax_numpy::astype(y, real_target)?
-        };
+        let lhs = materialize_promotion(x, x_dt, target)?;
+        let rhs = materialize_promotion(y, y_dt, real_target)?;
         let re = binary(lax::div_p(), &unary(lax::real_p(), &lhs)?, &rhs)?;
         let im = binary(lax::div_p(), &unary(lax::imag_p(), &lhs)?, &rhs)?;
         return lax::complex(&re, &im);
     }
-    let lhs = if x_dt == target {
-        Arc::clone(x)
-    } else {
-        super::lax_numpy::astype(x, target)?
-    };
-    let rhs = if y_dt == target {
-        Arc::clone(y)
-    } else {
-        super::lax_numpy::astype(y, target)?
-    };
+    let lhs = materialize_promotion(x, x_dt, target)?;
+    let rhs = materialize_promotion(y, y_dt, target)?;
     binary(lax::div_p(), &lhs, &rhs)
 }
 
@@ -451,8 +449,22 @@ pub fn positive(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     Ok(x.clone())
 }
 
+/// `jnp.isfinite`: `jax/_src/numpy/ufuncs.py:3731-3738`. Real floating inputs use
+/// `lax.is_finite`; complex inputs combine the real/imag checks with `lax.bitwise_and`;
+/// every other dtype returns `lax.full_like(x, True, dtype=bool)` without touching
+/// `stablehlo.is_finite`, which has no integer/bool representation.
 pub fn isfinite(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    unary(lax::is_finite_p(), x)
+    let dtype = value_dtype(x)?;
+    if dtypes::issubdtype(dtype, dtypes::DTypeKind::RealFloating) {
+        unary(lax::is_finite_p(), x)
+    } else if dtypes::issubdtype(dtype, dtypes::DTypeKind::ComplexFloating) {
+        let re_finite = unary(lax::is_finite_p(), &unary(lax::real_p(), x)?)?;
+        let im_finite = unary(lax::is_finite_p(), &unary(lax::imag_p(), x)?)?;
+        binary(lax::and_p(), &re_finite, &im_finite)
+    } else {
+        // `lax.full_like(x, True, dtype=bool)`: broadcast the bool scalar to x's shape.
+        lax::broadcast_in_dim(&super::lax_numpy::asarray(true)?, &host_shape(x)?, &[])
+    }
 }
 
 /// `jnp.isnan`: `lax.ne(x, x)` matching `jax/_src/numpy/ufuncs.py:3909`.
