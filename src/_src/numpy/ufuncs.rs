@@ -3,7 +3,7 @@
 use crate::_src::core::{type_error};
 use std::sync::Arc;
 
-use super::lax_numpy::{binary, host_shape, shape_error, unary, value_dtype};
+use super::lax_numpy::{binary, host_shape, promotion_dtype_and_weak, shape_error, unary, value_dtype};
 use crate::_src::abstract_arrays::dtype_config;
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::{self, ArrayDType, DType, DTypeInput};
@@ -87,13 +87,30 @@ fn promote_pair_numeric(
 }
 
 fn promote_to_inexact(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let dt = value_dtype(x)?;
-    let cfg = dtype_config();
-    let target = dtypes::canonicalize_dtype(&cfg, dtypes::to_inexact_dtype(dt));
-    if dt == target {
-        Ok(Arc::clone(x))
+    // Source `promote_dtypes_inexact` builds the target from the canonicalized
+    // promotion dtype, then `_convert_element_type` compares the operand's own
+    // dtype (util.py:129-145, lax.py:1908-1961).
+    let (promotion_dt, _) = promotion_dtype_and_weak(x)?;
+    let target = dtypes::to_inexact_dtype(promotion_dt);
+    materialize_promotion(x, promotion_dt, target)
+}
+
+/// Apply `_convert_element_type(x, target)` at the jax.numpy promotion boundary.
+///
+/// Source `promote_dtypes*` computes `target` from the `dtype()` metadata of each
+/// argument, while `_convert_element_type` receives the original operand. A host
+/// ndarray's `dtype()` is canonicalized by `jax_enable_x64` (dtypes.py:1039-1070),
+/// so the metadata can differ from the stored dtype; the conversion is skipped
+/// only when both already equal `target` (lax.py:1908-1970).
+fn materialize_promotion(
+    value: &CoreIrValue,
+    promotion_dtype: DType,
+    target: DType,
+) -> Result<CoreIrValue, CoreIrError> {
+    if promotion_dtype == target && value_dtype(value)? == target {
+        Ok(Arc::clone(value))
     } else {
-        super::lax_numpy::astype(x, target)
+        super::lax_numpy::astype(value, target)
     }
 }
 
@@ -101,26 +118,26 @@ fn promote_pair_inexact(
     x: &CoreIrValue,
     y: &CoreIrValue,
 ) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
-    let x_dt = value_dtype(x)?;
-    let y_dt = value_dtype(y)?;
+    let (x_dt, x_weak) = promotion_dtype_and_weak(x)?;
+    let (y_dt, y_weak) = promotion_dtype_and_weak(y)?;
     let cfg = dtype_config();
     let inputs = [
-        DTypeInput::Array(ArrayDType::strong(x_dt)),
-        DTypeInput::Array(ArrayDType::strong(y_dt)),
+        DTypeInput::Array(ArrayDType {
+            dtype: x_dt,
+            weak_type: x_weak,
+        }),
+        DTypeInput::Array(ArrayDType {
+            dtype: y_dt,
+            weak_type: y_weak,
+        }),
     ];
     let (promoted, _) = dtypes::lattice_builtin_result_type(&cfg, &inputs)
         .map_err(|e| type_error(e.to_string()))?;
-    let target = dtypes::canonicalize_dtype(&cfg, dtypes::to_inexact_dtype(promoted));
-    let lhs = if x_dt == target {
-        Arc::clone(x)
-    } else {
-        super::lax_numpy::astype(x, target)?
-    };
-    let rhs = if y_dt == target {
-        Arc::clone(y)
-    } else {
-        super::lax_numpy::astype(y, target)?
-    };
+    // `promote_dtypes_inexact` uses the lattice result directly; canonicalizing
+    // it would downcast pre-existing float64 arrays under `jax_enable_x64=False`.
+    let target = dtypes::to_inexact_dtype(promoted);
+    let lhs = materialize_promotion(x, x_dt, target)?;
+    let rhs = materialize_promotion(y, y_dt, target)?;
     Ok((lhs, rhs))
 }
 
@@ -243,46 +260,43 @@ inexact_binary_op!(
 /// dtype and handle mixed complex/real division component-wise
 /// (upstream `jax/_src/numpy/ufuncs.py:2539-2548`).
 pub fn true_divide(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let x_dt = value_dtype(x)?;
-    let y_dt = value_dtype(y)?;
+    let (x_dt, x_weak) = promotion_dtype_and_weak(x)?;
+    let (y_dt, y_weak) = promotion_dtype_and_weak(y)?;
     let cfg = dtype_config();
     let inputs = [
-        DTypeInput::Array(ArrayDType::strong(x_dt)),
-        DTypeInput::Array(ArrayDType::strong(y_dt)),
+        DTypeInput::Array(ArrayDType {
+            dtype: x_dt,
+            weak_type: x_weak,
+        }),
+        DTypeInput::Array(ArrayDType {
+            dtype: y_dt,
+            weak_type: y_weak,
+        }),
     ];
     let (promoted, _) = dtypes::lattice_builtin_result_type(&cfg, &inputs)
         .map_err(|e| type_error(e.to_string()))?;
-    let target = dtypes::canonicalize_dtype(&cfg, dtypes::to_inexact_dtype(promoted));
+    // Source `promote_dtypes_inexact`'s result dtype is the lattice LUB, not a
+    // per-call x64 canonicalization: `_convert_element_type` respects an
+    // already-formed float64 array (ufuncs.py:2544-2549).
+    let target = dtypes::to_inexact_dtype(promoted);
     if is_complex_dtype(x_dt) && !is_complex_dtype(y_dt) {
         let real_target = match target {
             DType::Complex64 => DType::Float32,
             DType::Complex128 => DType::Float64,
             dt => dt,
         };
-        let lhs = if x_dt == target {
-            Arc::clone(x)
-        } else {
-            super::lax_numpy::astype(x, target)?
-        };
-        let rhs = if y_dt == real_target {
-            Arc::clone(y)
-        } else {
-            super::lax_numpy::astype(y, real_target)?
-        };
+        let lhs = materialize_promotion(x, x_dt, target)?;
+        let rhs = materialize_promotion(y, y_dt, real_target)?;
         let re = binary(lax::div_p(), &unary(lax::real_p(), &lhs)?, &rhs)?;
         let im = binary(lax::div_p(), &unary(lax::imag_p(), &lhs)?, &rhs)?;
         return lax::complex(&re, &im);
     }
-    let lhs = if x_dt == target {
-        Arc::clone(x)
-    } else {
-        super::lax_numpy::astype(x, target)?
-    };
-    let rhs = if y_dt == target {
-        Arc::clone(y)
-    } else {
-        super::lax_numpy::astype(y, target)?
-    };
+    // `lax._convert_element_type` compares the promotion dtype (the `dtype()`
+    // metadata that fed the lattice) with `x2.dtype`; a host float64 scalar
+    // reports a canonical float32 promotion dtype, so this is the single
+    // conversion site for `10.0 / (1.0 + x)`.
+    let lhs = materialize_promotion(x, x_dt, target)?;
+    let rhs = materialize_promotion(y, y_dt, target)?;
     binary(lax::div_p(), &lhs, &rhs)
 }
 
