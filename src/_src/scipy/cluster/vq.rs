@@ -2,7 +2,7 @@
 
 
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue};
-use crate::_src::lax::eval::host_shape;
+use crate::_src::numpy::lax_numpy::host_shape;
 
 
 

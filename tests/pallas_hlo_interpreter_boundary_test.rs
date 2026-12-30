@@ -23,17 +23,11 @@ use jax::_src::pallas::hlo_interpreter::{
 use jax::Array;
 
 const HOST_EVALUATOR: &str = "eval_primitive_host";
+const HOST_EVAL_PROVIDER: &str = "NdArrayEvalProvider";
 
-/// Files whose production code may reach the host reference evaluator, with
-/// the exact number of code lines that reference it.
-///
-/// - `src/_src/lax/eval/mod.rs`: the evaluator definition itself (port seam).
-/// - `src/_src/pallas/hlo_interpreter.rs`: the Pallas reference interpreter
-///   (`dynamic_slice`/`dynamic_update_slice` block-body interpretation).
-const HOST_EVALUATOR_CALL_SITES: &[(&str, usize)] = &[
-    ("src/_src/lax/eval/mod.rs", 1),
-    ("src/_src/pallas/hlo_interpreter.rs", 2),
-];
+/// Custom host primitive dispatch (`src/_src/lax/eval/`) has been removed (#993);
+/// zero files under `src/` may reference `eval_primitive_host` or `NdArrayEvalProvider`.
+const HOST_EVALUATOR_CALL_SITES: &[(&str, usize)] = &[];
 
 /// Public execution modules: public eager arrays, `jax.numpy`, `jax.jit`
 /// lowering, PJRT dispatch, and the StableHLO lowering helpers.
@@ -136,38 +130,29 @@ fn host_evaluator_stays_out_of_public_execution() {
     for path in &sources {
         let rel = relative_path(root, path);
         let text = source_text(path);
-        let lines = code_reference_lines(&text, HOST_EVALUATOR);
-        if lines.is_empty() {
-            continue;
-        }
-        if let Some((_, expected)) = HOST_EVALUATOR_CALL_SITES
-            .iter()
-            .find(|(file, _)| *file == rel)
-        {
-            if lines.len() != *expected {
-                problems.push(format!(
-                    "{rel}: {} code references to {HOST_EVALUATOR}, decision record pins {expected}. \
-                     Host evaluation may only grow through an explicit update of \
-                     docs/architectures/ndarray-host.md and this test.",
-                    lines.len()
-                ));
-            }
-            continue;
-        }
-        // Test-only modules appended to a source file or split into `tests.rs` may use the evaluator.
-        if rel.ends_with("/tests.rs") {
-            continue;
-        }
-        if let Some(cfg) = cfg_test_line(&text) {
-            if lines[0] >= cfg {
+        for forbidden in [HOST_EVALUATOR, HOST_EVAL_PROVIDER] {
+            let lines = code_reference_lines(&text, forbidden);
+            if lines.is_empty() {
                 continue;
             }
+            if forbidden == HOST_EVALUATOR
+                && let Some((_, expected)) = HOST_EVALUATOR_CALL_SITES
+                    .iter()
+                    .find(|(file, _)| *file == rel)
+            {
+                if lines.len() != *expected {
+                    problems.push(format!(
+                        "{rel}: {} code references to {HOST_EVALUATOR}, decision record pins {expected}.",
+                        lines.len()
+                    ));
+                }
+                continue;
+            }
+            problems.push(format!(
+                "{rel}:{}: code references removed custom host evaluator {forbidden}",
+                lines[0] + 1
+            ));
         }
-        problems.push(format!(
-            "{rel}:{}: production code references {HOST_EVALUATOR} outside the reference/\
-             interpreter layers",
-            lines[0] + 1
-        ));
     }
 
     assert!(

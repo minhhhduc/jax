@@ -50,9 +50,8 @@ use super::transforms::normalize_reductions;
         use crate::_src::api::{
             GradOptions, JaxCallable, grad, jvp, value_and_grad_with_options, vmap,
         };
-        use crate::_src::core::{CoreIrError, CoreIrValue, JaxprParams};
+        use crate::_src::core::{CoreIrError, CoreIrValue};
         use crate::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
-        use crate::_src::lax::eval::eval_primitive_host;
         use crate::_src::lax::lax;
         use std::sync::Arc;
 
@@ -68,34 +67,26 @@ use super::transforms::normalize_reductions;
 
         // 1. jvp(abs, [0.0], [1.0]) == 1.0 (not 0.0)
         let abs_fn = |args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
-            eval_primitive_host(lax::abs_p(), args, JaxprParams::default())
+            Ok(vec![lax::abs(&args[0])?])
         };
         let (_, tangents) = jvp(abs_fn, &[f32_scalar(0.0)], &[f32_scalar(1.0)]).unwrap();
         assert_eq!(to_f32(&tangents[0]), vec![1.0]);
 
         // 2. jvp(|y| 0.0^y, [2.0], [1.0]) == 0.0 and jvp(|x| x^0.0, [0.0], [1.0]) == 0.0
         let pow_zero_base = |args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
-            eval_primitive_host(
-                lax::pow_p(),
-                &[f32_scalar(0.0), Arc::clone(&args[0])],
-                JaxprParams::default(),
-            )
+            Ok(vec![lax::pow(&f32_scalar(0.0), &args[0])?])
         };
         let (_, tangents) = jvp(pow_zero_base, &[f32_scalar(2.0)], &[f32_scalar(1.0)]).unwrap();
         assert_eq!(to_f32(&tangents[0]), vec![0.0]);
         let pow_zero_exp = |args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
-            eval_primitive_host(
-                lax::pow_p(),
-                &[Arc::clone(&args[0]), f32_scalar(0.0)],
-                JaxprParams::default(),
-            )
+            Ok(vec![lax::pow(&args[0], &f32_scalar(0.0))?])
         };
         let (_, tangents) = jvp(pow_zero_exp, &[f32_scalar(0.0)], &[f32_scalar(1.0)]).unwrap();
         assert_eq!(to_f32(&tangents[0]), vec![0.0]);
 
         // 2b. clamp JVP matches lax.py:8724-8732 (strict bounds on x, min < max on lo)
         let clamp_fn = |args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
-            eval_primitive_host(lax::clamp_p(), args, JaxprParams::default())
+            Ok(vec![lax::clamp(&args[0], &args[1], &args[2])?])
         };
         let (_, t) = jvp(
             clamp_fn,
@@ -114,11 +105,7 @@ use super::transforms::normalize_reductions;
 
         // 3. grad(max(x, 0.0)) matches JAX 0.12.1 `_balanced_cmp` (0.5 at tie, 0.0 at NaN)
         let max_zero = |args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
-            eval_primitive_host(
-                lax::max_p(),
-                &[Arc::clone(&args[0]), f32_scalar(0.0)],
-                JaxprParams::default(),
-            )
+            Ok(vec![lax::max(&args[0], &f32_scalar(0.0))?])
         };
         assert_eq!(to_f32(&grad(max_zero).call1(&f32_scalar(2.0)).unwrap()), vec![1.0]);
         assert_eq!(to_f32(&grad(max_zero).call1(&f32_scalar(-2.0)).unwrap()), vec![0.0]);
@@ -139,20 +126,8 @@ use super::transforms::normalize_reductions;
         // 4. value_and_grad(has_aux=true) preserves aux and skips Zero cotangent in backward_pass3
         let with_aux = |args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
             let x = Arc::clone(&args[0]);
-            let y = eval_primitive_host(
-                lax::mul_p(),
-                &[Arc::clone(&x), Arc::clone(&x)],
-                JaxprParams::default(),
-            )?
-            .pop()
-            .unwrap();
-            let aux = eval_primitive_host(
-                lax::add_p(),
-                &[x, f32_scalar(10.0)],
-                JaxprParams::default(),
-            )?
-            .pop()
-            .unwrap();
+            let y = lax::mul(&x, &x)?;
+            let aux = lax::add(&x, &f32_scalar(10.0))?;
             Ok(vec![y, aux])
         };
         let vag = value_and_grad_with_options(with_aux, GradOptions::new().with_has_aux(true));
@@ -178,14 +153,7 @@ use super::transforms::normalize_reductions;
         assert_eq!(to_f32(&vmap(row_max).call1(&mat).unwrap()), vec![5.0, 9.0]);
 
         let row_rev = |args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
-            let params = JaxprParams::default();
-            params.write().expect("params lock").insert(
-                "dimensions".to_owned(),
-                Arc::new(crate::_src::tree_util::RustTreeTuple(vec![Arc::new(
-                    num_bigint::BigInt::from(0),
-                ) as crate::_src::tree_util::RustTreeValue])) as CoreIrValue,
-            );
-            eval_primitive_host(lax::rev_p(), args, params)
+            Ok(vec![lax::rev(&args[0], &[0])?])
         };
         assert_eq!(
             to_f32(&vmap(row_rev).call1(&mat).unwrap()),

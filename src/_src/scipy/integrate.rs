@@ -2,7 +2,7 @@
 
 
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue};
-use crate::_src::lax::eval::host_shape;
+use crate::_src::numpy::lax_numpy::host_shape;
 use crate::_src::numpy::lax_numpy::canonicalize_axis;
 use crate::numpy::NumpyOperand;
 
@@ -75,8 +75,7 @@ fn trapezoid_core(
 
     let factor = match x {
         None => {
-            let scalar = crate::_src::ndarray_host::NdArrayScalar::F64(dx);
-            let value = crate::_src::numpy::array_creation::full(&[], scalar)?;
+            let value = crate::_src::numpy::lax_numpy::scalar_f64(dx);
             crate::_src::numpy::lax_numpy::astype(&value, target)?
         }
         Some(xv) => {
@@ -108,10 +107,7 @@ fn trapezoid_core(
         &factor,
     )?;
     // Python divides by two after the spacing product: `sum(d * (y1 + y2) / 2)`.
-    let half = crate::_src::numpy::array_creation::full(
-        &[],
-        crate::_src::ndarray_host::NdArrayScalar::F64(0.5),
-    )?;
+    let half = crate::_src::numpy::lax_numpy::scalar_f64(0.5);
     let half = crate::_src::numpy::lax_numpy::astype(&half, target)?;
     let halved = crate::_src::numpy::lax_numpy::binary(
         crate::_src::lax::lax::mul_p(),

@@ -7,7 +7,6 @@ pub mod convolution;
 pub mod digamma;
 pub mod double_word;
 pub mod erf;
-pub mod eval;
 pub mod eval_jaxpr;
 pub mod exp_log;
 pub mod fft;

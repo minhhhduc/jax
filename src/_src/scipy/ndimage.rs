@@ -1,10 +1,7 @@
 //! Port of `jax/_src/scipy/ndimage.py` (`map_coordinates` for orders 0 and 1).
 
-use std::sync::Arc;
-
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::{DType, DTypeKind};
-use crate::_src::ndarray_host::NdArrayValue;
 use crate::_src::lax::lax::{
     add_p, floor_p, ge_p, lt_p, mul_p, round_p, sub_p,
 };
@@ -101,7 +98,7 @@ fn map_coordinates_nd_core(
     // Port of `jax/_src/scipy/ndimage.py::_map_coordinates`: interpolate each axis into
     // (index, weight) nodes, fix the indices for `mode`, gather every node combination from the
     // input and combine with the weight products.
-    let input_shape = crate::_src::lax::eval::host_shape(input)?;
+    let input_shape = crate::_src::numpy::lax_numpy::host_shape(input)?;
     if coordinates.len() != input_shape.len() {
         return Err(value_error(format!(
             "coordinates must be a sequence of length input.ndim, but {} != {}",
@@ -126,12 +123,12 @@ fn map_coordinates_nd_core(
     let cval_array = ndimage_constant(dtype, cval)?;
 
     // Broadcast every coordinate to the common coordinate shape, as advanced indexing does.
-    let mut coordinate_shape: Vec<usize> = Vec::new();
-    for coordinate in coordinates {
-        let shape = crate::_src::lax::eval::host_shape(coordinate)?;
-        coordinate_shape = crate::_src::ndarray_host::broadcast_shapes(&coordinate_shape, &shape)
-            .map_err(|error| value_error(error.to_string()))?;
-    }
+    let coord_shapes: Vec<Vec<usize>> = coordinates
+        .iter()
+        .map(crate::_src::numpy::lax_numpy::host_shape)
+        .collect::<Result<_, _>>()?;
+    let shape_refs: Vec<&[usize]> = coord_shapes.iter().map(Vec::as_slice).collect();
+    let coordinate_shape = crate::_src::numpy::lax_numpy::broadcast_shapes(&shape_refs)?;
     let coordinate_shape_i64: Vec<isize> =
         coordinate_shape.iter().map(|&dim| dim as isize).collect();
 
@@ -255,7 +252,7 @@ fn map_coordinates_nd_core(
 
 /// Gather one element per index vector: `input_arr[indices]` for `indices` of shape `(..., n)`.
 fn gather_nodes(input: &CoreIrValue, index_vector: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let rank = crate::_src::lax::eval::host_shape(input)?.len();
+    let rank = crate::_src::numpy::lax_numpy::host_shape(input)?.len();
     crate::_src::lax::lax::gather(
         input,
         index_vector,
@@ -335,20 +332,18 @@ fn fix_index(index: CoreIrValue, size: usize, mode: &str) -> Result<CoreIrValue,
 
 /// Rank-0 constant of `dtype`.
 fn ndimage_constant(dtype: DType, value: f64) -> Result<CoreIrValue, CoreIrError> {
-    let scalar: CoreIrValue = match dtype {
-        DType::Float64 => Arc::new(NdArrayValue::from_vec_f64(vec![value])) as CoreIrValue,
-        DType::Int64 => Arc::new(NdArrayValue::from_vec_i64(vec![value as i64])) as CoreIrValue,
-        DType::Int32 => Arc::new(NdArrayValue::from_vec_i32(vec![value as i32])) as CoreIrValue,
-        DType::Bool => Arc::new(NdArrayValue::from_vec_i32(vec![(value != 0.0) as i32]))
-            as CoreIrValue,
-        _ => Arc::new(NdArrayValue::from_vec_f32(vec![value as f32])) as CoreIrValue,
+    use crate::_src::numpy::lax_numpy::{
+        astype, scalar_f32, scalar_f64, scalar_i32_val, scalar_i64,
     };
-    let scalar = if matches!(dtype, DType::Bool) {
-        crate::_src::numpy::lax_numpy::astype(&scalar, DType::Bool)?
-    } else {
-        crate::_src::numpy::lax_numpy::astype(&scalar, dtype)?
-    };
-    crate::_src::numpy::lax_numpy::reshape(&scalar, &[])
+    match dtype {
+        DType::Float64 => Ok(scalar_f64(value)),
+        DType::Float32 => Ok(scalar_f32(value as f32)),
+        DType::Int64 => Ok(scalar_i64(value as i64)),
+        DType::Int32 => Ok(scalar_i32_val(value as i32)),
+        DType::Bool => astype(&scalar_i32_val((value != 0.0) as i32), DType::Bool),
+        DType::Complex128 => astype(&scalar_f64(value), dtype),
+        _ => astype(&scalar_f32(value as f32), dtype),
+    }
 }
 
 /// `jax.scipy.ndimage.map_coordinates` compatibility wrapper for 1-D callers.

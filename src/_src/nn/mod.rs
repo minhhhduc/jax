@@ -275,7 +275,7 @@ pub fn get_scaled_dot_general_config(
 }
 
 fn host_shape(value: &CoreIrValue) -> Result<Vec<usize>, CoreIrError> {
-    crate::_src::lax::eval::host_shape(value)
+    crate::_src::numpy::lax_numpy::host_shape(value)
 }
 
 fn fmt_shape(shape: &[usize]) -> String {

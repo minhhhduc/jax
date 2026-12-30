@@ -1,4 +1,5 @@
-//! Tests for the host-array execution provider of translated lax primitives.
+//! Tests for StableHLO/PJRT Jaxpr execution of translated lax primitives,
+//! `eval_jaxpr_p` contract, and `lax_reference` semantics.
 
 use std::sync::Arc;
 
@@ -6,17 +7,20 @@ use indexmap::IndexMap;
 use num_bigint::BigInt;
 use num_complex::Complex32;
 
+use jax::_src::api::{default_cpu_backend, device_put_default, jit_compile_jaxpr};
 use jax::_src::core::{
-    AbstractValueRef, Atom, CoreIrValue, Effects, Jaxpr, JaxprConstructionRuntime, JaxprEqnContext,
-    JaxprEqnContextProvider, JaxprParams, PrimitiveRef, ShapedArray, SourceError, Var, eval_jaxpr,
-    new_jaxpr_eqn, primitive,
+    AbstractValueRef, Atom, CoreIrError, CoreIrValue, Effects, Jaxpr, JaxprConstructionRuntime,
+    JaxprEqnContext, JaxprEqnContextProvider, JaxprParams, PrimitiveRef, ShapedArray, SourceError,
+    SourceErrorClass, Var, new_jaxpr_eqn, primitive,
 };
 use jax::_src::dtypes::DType;
-use jax::_src::ndarray_host::NdArrayValue;
-use jax::_src::lax::eval::{NdArrayEvalProvider, value_as_ndarray_host};
+use jax::_src::interpreters::mlir::lower_jaxpr_to_stablehlo;
 use jax::_src::lax::eval_jaxpr::eval_jaxpr_p;
+use jax::_src::ndarray_host::NdArrayValue;
+use jax::_src::numpy::lax_numpy::scalar_f32;
 use jax::_src::source_info_util::new_source_info;
 use jax::_src::tree_util::RustTreeTuple;
+use jax::Array;
 
 struct EmptyCtxProvider;
 
@@ -101,6 +105,30 @@ fn eval_jaxpr_call_primitive_registers_contract_and_abstract_eval() {
     assert!(items[1].downcast_ref::<Effects>().unwrap().is_empty());
 }
 
+fn eval_jaxpr_pjrt(jaxpr: &Jaxpr, args: &[CoreIrValue]) -> Vec<Array> {
+    let backend = default_cpu_backend()
+        .expect("PJRT CPU backend required (set PJRT_CPU_PLUGIN_PATH)");
+    let compiled = jit_compile_jaxpr(&backend.client, "lax_jaxpr_eval", jaxpr, &[])
+        .expect("StableHLO lowering and PJRT compilation failed");
+    let dev_args: Vec<jax::_src::array::Array> = args
+        .iter()
+        .map(|arg| {
+            let host = Array::from_core(Arc::clone(arg))
+                .expect("expected concrete array")
+                .to_host()
+                .expect("to_host failed");
+            device_put_default(&host).expect("device_put_default failed")
+        })
+        .collect();
+    let arg_refs: Vec<&jax::_src::array::Array> = dev_args.iter().collect();
+    compiled
+        .call(&arg_refs, None)
+        .expect("PJRT execution failed")
+        .into_iter()
+        .map(|arr| Array::from_core(Arc::new(arr) as CoreIrValue).expect("array handle"))
+        .collect()
+}
+
 fn run_binary(name: &str, lhs: f32, rhs: f32) -> f32 {
     let x = Var::new(aval(&[], DType::Float32));
     let y = Var::new(aval(&[], DType::Float32));
@@ -125,20 +153,8 @@ fn run_binary(name: &str, lhs: f32, rhs: f32) -> f32 {
         None,
     )
     .unwrap();
-    let args = [
-        Arc::new(NdArrayValue::from_vec_f32(vec![lhs])) as CoreIrValue,
-        Arc::new(NdArrayValue::from_vec_f32(vec![rhs])) as CoreIrValue,
-    ];
-    let mut provider = NdArrayEvalProvider;
-    let results = eval_jaxpr(&jaxpr, &[], &args, false, &mut provider).unwrap();
-    let array = value_as_ndarray_host(&results[0]).unwrap();
-    array
-        .scalar_value()
-        .map(|value| match value {
-            jax::_src::ndarray_host::NdArrayScalar::F32(value) => value,
-            other => panic!("unexpected scalar {other:?}"),
-        })
-        .unwrap()
+    let results = eval_jaxpr_pjrt(&jaxpr, &[scalar_f32(lhs), scalar_f32(rhs)]);
+    results[0].as_f32_vec().unwrap()[0]
 }
 
 fn run_unary(name: &str, value: f32) -> f32 {
@@ -165,16 +181,8 @@ fn run_unary(name: &str, value: f32) -> f32 {
     )
     .unwrap();
     let args = [Arc::new(NdArrayValue::from_vec_f32(vec![value])) as CoreIrValue];
-    let mut provider = NdArrayEvalProvider;
-    let results = eval_jaxpr(&jaxpr, &[], &args, false, &mut provider).unwrap();
-    match value_as_ndarray_host(&results[0])
-        .unwrap()
-        .scalar_value()
-        .unwrap()
-    {
-        jax::_src::ndarray_host::NdArrayScalar::F32(value) => value,
-        other => panic!("unexpected scalar {other:?}"),
-    }
+    let results = eval_jaxpr_pjrt(&jaxpr, &args);
+    results[0].as_f32_vec().unwrap()[0]
 }
 
 fn run_binary_typed(name: &str, dtype: DType, args: [CoreIrValue; 2]) -> NdArrayValue {
@@ -201,9 +209,8 @@ fn run_binary_typed(name: &str, dtype: DType, args: [CoreIrValue; 2]) -> NdArray
         None,
     )
     .unwrap();
-    let mut provider = NdArrayEvalProvider;
-    let results = eval_jaxpr(&jaxpr, &[], &args, false, &mut provider).unwrap();
-    value_as_ndarray_host(&results[0]).unwrap()
+    let results = eval_jaxpr_pjrt(&jaxpr, &args);
+    jax::device_get(&results[0]).unwrap()
 }
 
 fn run_unary_typed(name: &str, dtype: DType, arg: CoreIrValue) -> NdArrayValue {
@@ -229,9 +236,8 @@ fn run_unary_typed(name: &str, dtype: DType, arg: CoreIrValue) -> NdArrayValue {
         None,
     )
     .unwrap();
-    let mut provider = NdArrayEvalProvider;
-    let results = eval_jaxpr(&jaxpr, &[], &[arg], false, &mut provider).unwrap();
-    value_as_ndarray_host(&results[0]).unwrap()
+    let results = eval_jaxpr_pjrt(&jaxpr, &[arg]);
+    jax::device_get(&results[0]).unwrap()
 }
 
 #[test]
@@ -386,11 +392,9 @@ fn conversions_and_shape_primitives_execute() {
     )
     .unwrap();
     let args = [Arc::new(NdArrayValue::from_vec_f32(vec![1.9, 2.1])) as CoreIrValue];
-    let mut provider = NdArrayEvalProvider;
-    let results = eval_jaxpr(&jaxpr, &[], &args, false, &mut provider).unwrap();
-    let array = value_as_ndarray_host(&results[0]).unwrap();
-    assert_eq!(array.shape(), &[1, 2]);
-    assert_eq!(array.dtype(), DType::Int32);
+    let results = eval_jaxpr_pjrt(&jaxpr, &args);
+    assert_eq!(results[0].shape(), &[1, 2]);
+    assert_eq!(results[0].dtype(), DType::Int32);
 }
 
 #[test]
@@ -422,11 +426,10 @@ fn split_and_iota_execute() {
     )
     .unwrap();
     let args = [Arc::new(NdArrayValue::from_vec_f32(vec![1.0, 2.0, 3.0, 4.0])) as CoreIrValue];
-    let mut provider = NdArrayEvalProvider;
-    let results = eval_jaxpr(&jaxpr, &[], &args, false, &mut provider).unwrap();
+    let results = eval_jaxpr_pjrt(&jaxpr, &args);
     assert_eq!(results.len(), 2);
-    assert_eq!(value_as_ndarray_host(&results[0]).unwrap().shape(), &[1]);
-    assert_eq!(value_as_ndarray_host(&results[1]).unwrap().shape(), &[3]);
+    assert_eq!(results[0].shape(), &[1]);
+    assert_eq!(results[1].shape(), &[3]);
 
     let out = Var::new(aval(&[3], DType::Int32));
     let jaxpr = Jaxpr::new_normal(
@@ -453,13 +456,8 @@ fn split_and_iota_execute() {
         None,
     )
     .unwrap();
-    let mut provider = NdArrayEvalProvider;
-    let results = eval_jaxpr(&jaxpr, &[], &[], false, &mut provider).unwrap();
-    let array = value_as_ndarray_host(&results[0]).unwrap();
-    match array.storage() {
-        jax::_src::ndarray_host::NdArrayStorage::I32(values) => assert_eq!(values, &vec![0, 1, 2]),
-        other => panic!("unexpected storage {:?}", other.dtype()),
-    }
+    let results = eval_jaxpr_pjrt(&jaxpr, &[]);
+    assert_eq!(results[0].as_i32_vec().unwrap(), vec![0, 1, 2]);
 }
 
 #[test]
@@ -486,10 +484,15 @@ fn unsupported_primitives_report_provider_errors() {
         None,
     )
     .unwrap();
-    let args = [Arc::new(NdArrayValue::from_vec_f32(vec![1.0, 2.0])) as CoreIrValue];
-    let mut provider = NdArrayEvalProvider;
-    let error = eval_jaxpr(&jaxpr, &[], &args, false, &mut provider).unwrap_err();
-    assert!(error.to_string().contains("no host execution path"));
+    let error = lower_jaxpr_to_stablehlo("unsupported_reduce", &jaxpr).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            CoreIrError::Source(ref source)
+                if source.class() == SourceErrorClass::NotImplementedError
+        ),
+        "expected NotImplementedError for unlowered primitive, got {error:?}"
+    );
 }
 
 #[test]
@@ -521,23 +524,15 @@ fn group_c_regressions_select_n_rem_reduce_bitwise_and_shifts() {
         None,
     )
     .unwrap();
-    let mut provider = NdArrayEvalProvider;
-    let res = eval_jaxpr(
+    let res = eval_jaxpr_pjrt(
         &jaxpr,
-        &[],
         &[
             Arc::new(NdArrayValue::from_storage(vec![], NdArrayStorage::Bool(vec![true])).unwrap()),
             Arc::new(NdArrayValue::from_storage(vec![], NdArrayStorage::F32(vec![10.0])).unwrap()),
             Arc::new(NdArrayValue::from_storage(vec![], NdArrayStorage::F32(vec![20.0])).unwrap()),
         ],
-        false,
-        &mut provider,
-    )
-    .unwrap();
-    assert_eq!(
-        value_as_ndarray_host(&res[0]).unwrap().storage(),
-        &NdArrayStorage::F32(vec![20.0])
     );
+    assert_eq!(res[0].as_f32_vec().unwrap(), vec![20.0]);
 
     // select_n(99, 10.0, 20.0, 30.0) clamps to last case 30.0; -5 clamps to 10.0.
     let wi = Var::new(aval(&[], DType::Int32));
@@ -566,24 +561,16 @@ fn group_c_regressions_select_n_rem_reduce_bitwise_and_shifts() {
     )
     .unwrap();
     for (idx, expected) in [(-5_i32, 10.0_f32), (1, 20.0), (99, 30.0)] {
-        let res = eval_jaxpr(
+        let res = eval_jaxpr_pjrt(
             &jaxpr_i,
-            &[],
             &[
                 Arc::new(NdArrayValue::from_storage(vec![], NdArrayStorage::I32(vec![idx])).unwrap()),
                 Arc::new(NdArrayValue::from_storage(vec![], NdArrayStorage::F32(vec![10.0])).unwrap()),
                 Arc::new(NdArrayValue::from_storage(vec![], NdArrayStorage::F32(vec![20.0])).unwrap()),
                 Arc::new(NdArrayValue::from_storage(vec![], NdArrayStorage::F32(vec![30.0])).unwrap()),
             ],
-            false,
-            &mut provider,
-        )
-        .unwrap();
-        assert_eq!(
-            value_as_ndarray_host(&res[0]).unwrap().storage(),
-            &NdArrayStorage::F32(vec![expected]),
-            "idx={idx}"
         );
+        assert_eq!(res[0].as_f32_vec().unwrap(), vec![expected], "idx={idx}");
     }
 
     // lax.rem(-7, 3) == -1 (truncated C/XLA remainder).
@@ -621,19 +608,11 @@ fn group_c_regressions_select_n_rem_reduce_bitwise_and_shifts() {
             None,
         )
         .unwrap();
-        let mut provider = NdArrayEvalProvider;
-        let res = eval_jaxpr(
+        let res = eval_jaxpr_pjrt(
             &jaxpr,
-            &[],
             &[Arc::new(NdArrayValue::from_vec_i32(vals))],
-            false,
-            &mut provider,
-        )
-        .unwrap();
-        match value_as_ndarray_host(&res[0]).unwrap().storage() {
-            NdArrayStorage::I32(v) => v.clone(),
-            other => panic!("unexpected {other:?}"),
-        }
+        );
+        res[0].as_i32_vec().unwrap()
     };
     assert_eq!(run_red("reduce_and", vec![3, 7]), vec![3]);
     assert_eq!(run_red("reduce_xor", vec![3, 5]), vec![6]);

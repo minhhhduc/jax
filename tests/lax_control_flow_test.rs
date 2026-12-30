@@ -1,4 +1,4 @@
-//! `lax.cond` and `lax.while_loop` over the host execution provider.
+//! `lax.cond`, `lax.while_loop`, and `lax.reduce_window` via StableHLO/PJRT.
 
 use std::sync::Arc;
 
@@ -181,13 +181,19 @@ fn control_flow_runs_inside_a_larger_jaxpr() {
         None,
     )
     .unwrap();
-    let args = [
-        Arc::new(NdArrayValue::from_vec_i32(vec![1])) as CoreIrValue,
-        scalar_input(3.0),
-    ];
-    let mut provider = jax::_src::lax::eval::NdArrayEvalProvider;
-    let results = jax::_src::core::eval_jaxpr(&jaxpr, &[], &args, false, &mut provider).unwrap();
-    assert_eq!(scalar_output(&results[0]), 3.0);
+    let backend = jax::_src::api::default_cpu_backend().unwrap();
+    let compiled =
+        jax::_src::api::jit_compile_jaxpr(&backend.client, "cond_in_jaxpr", &jaxpr, &[]).unwrap();
+    let idx_dev = jax::_src::api::device_put_default(
+        &jax::numpy::array(1_i32).to_host().unwrap(),
+    )
+    .unwrap();
+    let x_dev = jax::_src::api::device_put_default(
+        &jax::numpy::array(3.0_f32).to_host().unwrap(),
+    )
+    .unwrap();
+    let results = compiled.call(&[&idx_dev, &x_dev], None).unwrap();
+    assert_eq!(results[0].as_f32_vec().unwrap(), vec![3.0]);
 }
 
 fn reducer_jaxpr(name: &str) -> Jaxpr {

@@ -13,7 +13,6 @@ use crate::_src::core::{
 use crate::_src::dtypes::DType;
 use crate::_src::ndarray_host::{NdArrayValue, NdArrayScalar};
 use crate::_src::lax::convolution as core_conv;
-use crate::_src::lax::eval as core_eval;
 use crate::_src::lax::fft as core_fft;
 use crate::_src::lax::lax as core_lax;
 use crate::_src::lax::other as core_other;

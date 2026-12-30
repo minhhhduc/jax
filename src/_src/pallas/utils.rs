@@ -348,16 +348,31 @@ fn literal_is_one(atom: &crate::_src::core::Atom) -> bool {
         return false;
     };
     let value = literal.val();
-    crate::_src::lax::eval::value_as_ndarray_host(&value)
-        .ok()
-        .and_then(|array| array.scalar_value().ok())
-        .is_some_and(|scalar| match scalar {
-            crate::_src::ndarray_host::NdArrayScalar::I64(value) => value == 1,
-            crate::_src::ndarray_host::NdArrayScalar::U64(value) => value == 1,
-            crate::_src::ndarray_host::NdArrayScalar::F32(value) => value == 1.0,
-            crate::_src::ndarray_host::NdArrayScalar::F64(value) => value == 1.0,
-            _ => false,
-        })
+    if let Some(v) = value.downcast_ref::<crate::_src::literals::TypedInt>() {
+        return *v.value() == num_bigint::BigInt::from(1);
+    }
+    if let Some(v) = value.downcast_ref::<crate::_src::literals::TypedFloat>() {
+        return v.value() == 1.0;
+    }
+    if let Some(&v) = value.downcast_ref::<i64>() {
+        return v == 1;
+    }
+    if let Some(&v) = value.downcast_ref::<i32>() {
+        return v == 1;
+    }
+    if let Some(v) = value.downcast_ref::<num_bigint::BigInt>() {
+        return *v == num_bigint::BigInt::from(1);
+    }
+    crate::Array::from_core(value).is_ok_and(|arr| {
+        arr.size() == 1
+            && match arr.dtype() {
+                crate::_src::dtypes::DType::Int32 => arr.as_i32_vec().ok() == Some(vec![1]),
+                crate::_src::dtypes::DType::Int64 => arr.as_i64_vec().ok() == Some(vec![1]),
+                crate::_src::dtypes::DType::Float32 => arr.as_f32_vec().ok() == Some(vec![1.0]),
+                crate::_src::dtypes::DType::Float64 => arr.as_f64_vec().ok() == Some(vec![1.0]),
+                _ => false,
+            }
+    })
 }
 
 fn primitive_is(jaxpr: &crate::_src::core::JaxprEqn, name: &str) -> bool {

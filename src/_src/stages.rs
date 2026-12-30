@@ -348,7 +348,7 @@ impl Compiled {
             let mut out = Vec::with_capacity(buffers.len());
             for (buffer, aval) in buffers.into_iter().zip(&self.out_avals) {
                 if let Some(cmp) = aval.comparison()
-                    && let Ok(shape) = crate::_src::lax::eval::aval_shape(aval)
+                    && let Ok(shape) = crate::_src::core::aval_shape(aval)
                 {
                     out.push(Array::from_buffer_with_spec(buffer, shape, cmp.dtype));
                 } else {

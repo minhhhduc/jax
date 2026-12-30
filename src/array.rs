@@ -78,7 +78,7 @@ impl Array {
         }
     }
 
-    pub(crate) fn from_core(value: CoreIrValue) -> Result<Self, CoreIrError> {
+    pub fn from_core(value: CoreIrValue) -> Result<Self, CoreIrError> {
         if let Some(host) = value.downcast_ref::<NdArrayValue>() {
             return Ok(Self::from_host(host.clone()));
         }
@@ -105,7 +105,7 @@ impl Array {
                 "expected a shaped abstract value",
             )
         })?;
-        let shape = crate::_src::lax::eval::aval_shape(&aval)?;
+        let shape = crate::_src::core::aval_shape(&aval)?;
         Ok(Self {
             storage: Storage::Traced(value),
             shape,

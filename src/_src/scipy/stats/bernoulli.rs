@@ -1,74 +1,9 @@
 //! `jax._src.scipy.stats.bernoulli`.
 
-use crate::_src::core::{type_error};
-use std::any::Any;
-use std::sync::Arc;
-
-use crate::_src::abstract_arrays::dtype_config;
-use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
-use crate::_src::dtypes::{self, ArrayDType, DType, DTypeInput, WeakScalar};
-use crate::_src::ndarray_host::{NdArrayValue, NdArrayScalar};
+use crate::_src::core::{CoreIrError, CoreIrValue};
+use crate::_src::scipy::stats::{promote_args_inexact, typed_scalar};
 use crate::numpy::lax_numpy as jnp;
 use crate::scipy::special;
-
-fn source_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
-}
-
-
-fn promoted_dtype(values: &[&CoreIrValue]) -> Result<DType, CoreIrError> {
-    let dtypes = values
-        .iter()
-        .map(|value| {
-            if (&***value as &dyn Any).downcast_ref::<i64>().is_some() {
-                Ok(DTypeInput::Weak(WeakScalar::Int))
-            } else {
-                Ok(DTypeInput::Array(ArrayDType::strong(
-                    crate::_src::numpy::lax_numpy::value_dtype(value)?,
-                )))
-            }
-        })
-        .collect::<Result<Vec<_>, CoreIrError>>()?;
-    let config = dtype_config();
-    let (dtype, _) = dtypes::lattice_builtin_result_type(&config, &dtypes)
-        .map_err(|error| type_error(error.to_string()))?;
-    Ok(dtypes::canonicalize_dtype(
-        &config,
-        dtypes::to_inexact_dtype(dtype),
-    ))
-}
-
-fn promote_args_inexact(
-    _name: &str,
-    values: &[&CoreIrValue],
-) -> Result<Vec<CoreIrValue>, CoreIrError> {
-    let dtype = promoted_dtype(values)?;
-    values
-        .iter()
-        .map(|value| {
-            if let Some(integer) = (&***value as &dyn Any).downcast_ref::<i64>() {
-                let array = NdArrayValue::scalar(NdArrayScalar::I64(*integer))
-                    .map_err(|error| source_error(error.to_string()))?
-                    .cast(dtype)
-                    .map_err(|error| source_error(error.to_string()))?;
-                Ok(Arc::new(array) as CoreIrValue)
-            } else {
-                jnp::astype(value, dtype)
-            }
-        })
-        .collect()
-}
-
-fn scalar(value: f32) -> Result<CoreIrValue, CoreIrError> {
-    Ok(Arc::new(
-        NdArrayValue::scalar(NdArrayScalar::F32(value))
-            .map_err(|error| source_error(error.to_string()))?,
-    ) as CoreIrValue)
-}
-
-fn typed(value: f32, dtype: DType) -> Result<CoreIrValue, CoreIrError> {
-    jnp::astype(&scalar(value)?, dtype)
-}
 
 crate::scipy::stats::wrap_stats_ops! {
     /// `bernoulli.logpmf`.
@@ -86,10 +21,10 @@ fn logpmf_core(
     p: &CoreIrValue,
     loc: &CoreIrValue,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let promoted = promote_args_inexact("bernoulli.logpmf", &[k, p, loc])?;
-    let dtype = promoted_dtype(&[&promoted[0], &promoted[1], &promoted[2]])?;
-    let zero = typed(0.0, dtype)?;
-    let one = typed(1.0, dtype)?;
+    let promoted = promote_args_inexact(&[k, p, loc])?;
+    let dtype = crate::_src::numpy::lax_numpy::value_dtype(&promoted[0])?;
+    let zero = typed_scalar(0.0, dtype)?;
+    let one = typed_scalar(1.0, dtype)?;
     let x = jnp::subtract(&promoted[0], &promoted[2])?;
     let log_probs = jnp::add(
         &special::xlogy(&x, &promoted[1])?,
@@ -99,7 +34,7 @@ fn logpmf_core(
         &jnp::logical_or(&jnp::less(&x, &zero)?, &jnp::greater(&x, &one)?)?,
         &jnp::not_equal(&jnp::remainder(&x, &one)?, &zero)?,
     )?;
-    let neg_inf = typed(f32::NEG_INFINITY, dtype)?;
+    let neg_inf = typed_scalar(f64::NEG_INFINITY, dtype)?;
     jnp::where_(&condition, &neg_inf, &log_probs)
 }
 
@@ -112,11 +47,11 @@ fn pmf_core(
 }
 
 fn cdf_core(k: &CoreIrValue, p: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let promoted = promote_args_inexact("bernoulli.cdf", &[k, p])?;
-    let dtype = promoted_dtype(&[&promoted[0], &promoted[1]])?;
-    let zero = typed(0.0, dtype)?;
-    let one = typed(1.0, dtype)?;
-    let nan = typed(f32::NAN, dtype)?;
+    let promoted = promote_args_inexact(&[k, p])?;
+    let dtype = crate::_src::numpy::lax_numpy::value_dtype(&promoted[0])?;
+    let zero = typed_scalar(0.0, dtype)?;
+    let one = typed_scalar(1.0, dtype)?;
+    let nan = typed_scalar(f64::NAN, dtype)?;
     let nan_cond = jnp::logical_or(
         &jnp::logical_or(&jnp::isnan(&promoted[0])?, &jnp::isnan(&promoted[1])?)?,
         &jnp::logical_or(
@@ -135,19 +70,19 @@ fn cdf_core(k: &CoreIrValue, p: &CoreIrValue) -> Result<CoreIrValue, CoreIrError
     ];
     let vals = vec![
         nan,
-        typed(0.0, dtype)?,
+        typed_scalar(0.0, dtype)?,
         jnp::subtract(&one, &promoted[1])?,
-        typed(1.0, dtype)?,
+        typed_scalar(1.0, dtype)?,
     ];
     jnp::select(&conds, &vals, &zero)
 }
 
 fn ppf_core(q: &CoreIrValue, p: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let promoted = promote_args_inexact("bernoulli.ppf", &[q, p])?;
-    let dtype = promoted_dtype(&[&promoted[0], &promoted[1]])?;
-    let nan = typed(f32::NAN, dtype)?;
-    let one = typed(1.0, dtype)?;
-    let zero = typed(0.0, dtype)?;
+    let promoted = promote_args_inexact(&[q, p])?;
+    let dtype = crate::_src::numpy::lax_numpy::value_dtype(&promoted[0])?;
+    let nan = typed_scalar(f64::NAN, dtype)?;
+    let one = typed_scalar(1.0, dtype)?;
+    let zero = typed_scalar(0.0, dtype)?;
     let condition = jnp::logical_or(
         &jnp::logical_or(
             &jnp::logical_or(&jnp::isnan(&promoted[0])?, &jnp::isnan(&promoted[1])?)?,

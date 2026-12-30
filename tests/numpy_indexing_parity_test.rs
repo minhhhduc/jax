@@ -3,9 +3,9 @@ use jax::_src::{
     core::{CoreIrError, CoreIrValue, SourceErrorClass},
     dtypes::DType,
     ndarray_host::{NdArrayValue, NdArrayScalar, NdArrayStorage as S},
-    lax::eval::value_as_ndarray_host,
     numpy::{array_creation as create, indexing as ix, lax_numpy as np},
 };
+use jax::Array;
 use std::sync::Arc;
 type Output = Result<CoreIrValue, CoreIrError>;
 fn ints(v: &[i32]) -> CoreIrValue {
@@ -16,7 +16,7 @@ fn matrix() -> CoreIrValue {
 }
 #[track_caller]
 fn check(out: Output, shape: &[usize], expected: S) {
-    let h = value_as_ndarray_host(&out.unwrap()).unwrap();
+    let h = Array::from_core(out.unwrap()).unwrap().to_host().unwrap();
     assert_eq!(h.shape(), shape);
     assert_eq!(h.storage(), &expected);
 }
@@ -52,7 +52,7 @@ macro_rules! creation {
                     create::ones(shape, dtype),
                     create::ones_like(&x, None),
                 ] {
-                    let a = value_as_ndarray_host(&y.unwrap()).unwrap();
+                    let a = Array::from_core(y.unwrap()).unwrap().to_host().unwrap();
                     assert_eq!(a.shape(), shape);
                     assert_eq!(a.dtype(), dtype);
                 }
@@ -138,7 +138,7 @@ fn geomspace_negative_interval() {
 #[test]
 fn geomspace_opposite_signs_real_domain() {
     let x = create::geomspace(1., -1., 3, true, DType::Float32).unwrap();
-    let h = value_as_ndarray_host(&x).unwrap();
+    let h = Array::from_core(x).unwrap().to_host().unwrap();
     let S::F32(v) = h.storage() else {
         panic!("expected float32")
     };

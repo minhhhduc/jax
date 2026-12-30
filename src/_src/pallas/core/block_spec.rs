@@ -460,16 +460,32 @@ impl BlockMapping {
                 return false;
             };
             let value = literal.val();
-            let zero = crate::_src::lax::eval::value_as_ndarray_host(&value)
-                .ok()
-                .and_then(|array| array.scalar_value().ok())
-                .is_some_and(|scalar| match scalar {
-                    crate::_src::ndarray_host::NdArrayScalar::I64(value) => value == 0,
-                    crate::_src::ndarray_host::NdArrayScalar::U64(value) => value == 0,
-                    crate::_src::ndarray_host::NdArrayScalar::F32(value) => value == 0.0,
-                    crate::_src::ndarray_host::NdArrayScalar::F64(value) => value == 0.0,
-                    _ => false,
-                });
+            let zero = if let Some(v) = value.downcast_ref::<crate::_src::literals::TypedInt>() {
+                *v.value() == num_bigint::BigInt::from(0)
+            } else if let Some(v) = value.downcast_ref::<crate::_src::literals::TypedFloat>() {
+                v.value() == 0.0
+            } else if let Some(&v) = value.downcast_ref::<i64>() {
+                v == 0
+            } else if let Some(&v) = value.downcast_ref::<i32>() {
+                v == 0
+            } else if let Some(v) = value.downcast_ref::<num_bigint::BigInt>() {
+                *v == num_bigint::BigInt::from(0)
+            } else if let Ok(arr) = crate::Array::from_core(value) {
+                arr.size() == 1
+                    && match arr.dtype() {
+                        crate::_src::dtypes::DType::Int32 => arr.as_i32_vec().ok() == Some(vec![0]),
+                        crate::_src::dtypes::DType::Int64 => arr.as_i64_vec().ok() == Some(vec![0]),
+                        crate::_src::dtypes::DType::Float32 => {
+                            arr.as_f32_vec().ok() == Some(vec![0.0])
+                        }
+                        crate::_src::dtypes::DType::Float64 => {
+                            arr.as_f64_vec().ok() == Some(vec![0.0])
+                        }
+                        _ => false,
+                    }
+            } else {
+                false
+            };
             if !zero {
                 return false;
             }

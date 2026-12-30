@@ -26,7 +26,7 @@ pub fn take(
         Some(_) => x.clone(),
         None => ravel(x)?,
     };
-    let in_shape = crate::_src::lax::eval::host_shape(&source)?;
+    let in_shape = crate::_src::numpy::lax_numpy::host_shape(&source)?;
     let rank = in_shape.len();
     let axis_index = match axis {
         Some(axis) => canonicalize_axis(axis, rank)?,
@@ -130,7 +130,7 @@ fn take_fill_scalar(dtype: DType) -> Result<CoreIrValue, CoreIrError> {
 /// `invert_permutation` (Python's `jnp.empty_like(i).at[i].set(jnp.arange(i.size, i.dtype))`).
 /// Duplicate or out-of-range entries are scattered as-is (clip / last write wins).
 pub fn invert_permutation(indices: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let shape = crate::_src::lax::eval::host_shape(indices)?;
+    let shape = crate::_src::numpy::lax_numpy::host_shape(indices)?;
     let size = shape.iter().product::<usize>();
     let dtype = super::lax_numpy::value_dtype(indices)?;
     let zeros = super::lax_numpy::binary(
@@ -306,7 +306,7 @@ pub fn nonzero(
     // Python's `nonzero(a, size=...)`: sort the flat indices of the non-zero entries (zeros map
     // to the sentinel `n`, which sorts last), keep the first `size`, then unravel each index.
     // Composed from primitives so the sized form traces and runs on device.
-    let shape = crate::_src::lax::eval::host_shape(a)?;
+    let shape = crate::_src::numpy::lax_numpy::host_shape(a)?;
     let rank = shape.len();
     if rank == 0 {
         return Err(value_error(
@@ -488,7 +488,7 @@ pub fn roll(
     shifts: &[isize],
     axes: Option<&[isize]>,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let orig_shape = crate::_src::lax::eval::host_shape(a)?;
+    let orig_shape = crate::_src::numpy::lax_numpy::host_shape(a)?;
     if orig_shape.is_empty() || orig_shape.contains(&0) {
         return Ok(a.clone());
     }
@@ -520,7 +520,7 @@ pub fn roll(
         }
     };
     for (axis, shift) in ops {
-        let shape = crate::_src::lax::eval::host_shape(&current)?;
+        let shape = crate::_src::numpy::lax_numpy::host_shape(&current)?;
         let length = shape[axis];
         if length <= 1 {
             continue;

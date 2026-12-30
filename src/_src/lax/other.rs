@@ -29,7 +29,7 @@ fn dtype_of(value: &CoreIrValue) -> Result<DType, CoreIrError> {
 }
 
 fn shape_of(value: &CoreIrValue) -> Result<Vec<usize>, CoreIrError> {
-    super::eval::host_shape(value)
+    crate::_src::numpy::lax_numpy::host_shape(value)
 }
 
 fn canonicalize_axis(axis: isize, rank: usize) -> Result<usize, CoreIrError> {

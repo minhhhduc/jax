@@ -361,7 +361,7 @@ pub fn get_einshape_transforms(
 }
 
 fn host_shape(value: &crate::_src::core::CoreIrValue) -> Result<Vec<usize>, CoreIrError> {
-    crate::_src::lax::eval::host_shape(value)
+    crate::_src::numpy::lax_numpy::host_shape(value)
 }
 
 /// Source `_einshape`: reshape and transpose according to the equation.

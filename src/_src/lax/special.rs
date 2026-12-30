@@ -5,7 +5,8 @@ use std::sync::Arc;
 use crate::_src::api::trace_to_jaxpr;
 use crate::_src::core::{CoreIrError, CoreIrValue, ShapedArray, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
-use crate::_src::lax::{eval::host_shape, lax};
+use crate::_src::lax::lax;
+use crate::_src::numpy::lax_numpy::host_shape;
 use crate::_src::ndarray_host::{host_error, is_complex_dtype, NdArrayStorage, NdArrayValue};
 use crate::_src::numpy::lax_numpy as jnp;
 

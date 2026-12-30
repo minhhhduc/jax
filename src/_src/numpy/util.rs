@@ -23,19 +23,7 @@ pub fn shape_size(shape: &[usize]) -> usize {
 
 /// Computes a NumPy-compatible broadcast shape for a sequence of shapes.
 pub fn broadcast_shapes(shapes: &[&[usize]]) -> Result<Vec<usize>, CoreIrError> {
-    let Some(first) = shapes.first() else {
-        return Ok(Vec::new());
-    };
-    let mut result = first.to_vec();
-    for shape in &shapes[1..] {
-        result = crate::_src::ndarray_host::broadcast_shapes(&result, shape).map_err(|error| {
-            CoreIrError::Source(SourceError::new(
-                SourceErrorClass::ValueError,
-                error.to_string(),
-            ))
-        })?;
-    }
-    Ok(result)
+    crate::_src::numpy::lax_numpy::broadcast_shapes(shapes)
 }
 
 /// Computes a shape size without allowing `usize` overflow.

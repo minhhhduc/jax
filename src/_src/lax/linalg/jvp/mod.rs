@@ -23,7 +23,7 @@ fn diff_shape(
     value: &CoreIrValue,
 ) -> Result<Vec<usize>, CoreIrError> {
     let aval = ad::typeof_core(provider, value)?;
-    crate::_src::lax::eval::aval_shape(&aval)
+    crate::_src::core::aval_shape(&aval)
 }
 
 fn diff_dtype(provider: &dyn ad::AdProvider, value: &CoreIrValue) -> Result<DType, CoreIrError> {

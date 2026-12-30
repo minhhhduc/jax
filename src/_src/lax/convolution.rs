@@ -243,7 +243,7 @@ pub fn spec_roles(permutation: &[usize], batch: char, feature: char) -> String {
 }
 
 fn shape_of(value: &CoreIrValue) -> Result<Vec<usize>, CoreIrError> {
-    super::eval::host_shape(value)
+    crate::_src::numpy::lax_numpy::host_shape(value)
 }
 
 /// Source `conv_general_dilated`: resolve the dimension numbers and padding,

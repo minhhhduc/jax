@@ -369,7 +369,7 @@ pub(super) fn call_jit<C: JaxCallable>(
                     let cmp = aval.comparison().ok_or_else(|| {
                         runtime_error("jit output must be a shaped abstract value")
                     })?;
-                    let shape = crate::_src::lax::eval::aval_shape(&aval)?;
+                    let shape = crate::_src::core::aval_shape(&aval)?;
                     Ok((shape, cmp.dtype))
                 })
                 .collect::<Result<Vec<_>, CoreIrError>>()?;
@@ -379,8 +379,12 @@ pub(super) fn call_jit<C: JaxCallable>(
                     let value = constants.get(i).ok_or_else(|| {
                         runtime_error(format!("missing const value for index {i}"))
                     })?;
-                    let host = crate::_src::lax::eval::value_as_ndarray_host(value)?;
-                    core::device_put(&client, &device, &host)
+                    let arr = Array::from_core(Arc::clone(value))?;
+                    if let Some(native) = arr.as_native() && native.is_on_device() {
+                        Ok(native.clone())
+                    } else {
+                        core::device_put(&client, &device, &arr.to_host()?)
+                    }
                 })
                 .collect::<Result<Vec<_>, CoreIrError>>()?;
             let entry = Rc::new(CachedExecutable {

@@ -19,7 +19,6 @@ use jax::_src::core::{CoreIrError, CoreIrValue, ShapedArray};
 use jax::_src::dtypes::DType;
 use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use jax::_src::interpreters::mlir::lower_jaxpr_to_stablehlo;
-use jax::_src::lax::eval::value_as_ndarray_host;
 use jax::numpy::{add, multiply};
 use num_bigint::BigInt;
 
@@ -37,11 +36,10 @@ fn host_f32(dims: &[usize], data: Vec<f32>) -> CoreIrValue {
 }
 
 fn f32_values(val: &CoreIrValue) -> Vec<f32> {
-    let arr = value_as_ndarray_host(val).unwrap();
-    match arr.storage() {
-        NdArrayStorage::F32(v) => v.clone(),
-        other => panic!("expected F32 storage, got {other:?}"),
-    }
+    jax::Array::from_core(val.clone())
+        .unwrap()
+        .as_f32_vec()
+        .unwrap()
 }
 
 fn assert_close(actual: &[f32], expected: &[f32]) {

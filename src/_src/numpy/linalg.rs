@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use crate::_src::abstract_arrays::dtype_config;
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue};
-use crate::_src::dtypes::DType;
+use crate::_src::dtypes::{DType, DTypeKind, issubdtype};
 use crate::scipy::linalg as scipy_linalg;
 
 
@@ -24,8 +24,6 @@ fn py_shape(shape: &[usize]) -> String {
         }
     }
 }
-
-use crate::_src::ndarray_host::is_complex_dtype;
 
 pub(crate) fn promote_inexact(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     // Dtype-driven so it works for host values, native buffers and tracers; promotion follows
@@ -582,7 +580,7 @@ pub fn slogdet(a: &CoreIrValue) -> Result<(CoreIrValue, CoreIrValue), CoreIrErro
     }
     let promoted = promote_inexact(a)?;
     let dtype = crate::_src::numpy::lax_numpy::value_dtype(&promoted)?;
-    let complex = is_complex_dtype(dtype);
+    let complex = issubdtype(dtype, DTypeKind::ComplexFloating);
     let real_dtype = real_norm_dtype(dtype);
     let n = shape[shape.len() - 1];
     let batch_shape = &shape[..shape.len() - 2];
@@ -652,7 +650,7 @@ pub fn trace(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
 pub fn diagonal(a: &CoreIrValue, offset: isize) -> Result<CoreIrValue, CoreIrError> {
     // Python's `diagonal` is a gather over the last two axes, so the result keeps the input dtype
     // (this used to return a host buffer, which also broke int/bool dtypes through `diag`).
-    let shape = crate::_src::lax::eval::host_shape(a)?;
+    let shape = crate::_src::numpy::lax_numpy::host_shape(a)?;
     let rank = shape.len();
     if rank < 2 {
         return Err(value_error(format!(
@@ -1157,7 +1155,7 @@ pub fn cond(x: &CoreIrValue, p: Option<&str>) -> Result<CoreIrValue, CoreIrError
     };
     // Convert NaNs to infs where the original array has no NaNs.
     let r_is_nan = crate::_src::numpy::ufuncs::isnan(&r)?;
-    let x_nan = if is_complex_dtype(dtype) {
+    let x_nan = if issubdtype(dtype, DTypeKind::ComplexFloating) {
         let re = crate::_src::numpy::ufuncs::real(x)?;
         let im = crate::_src::numpy::ufuncs::imag(x)?;
         crate::_src::numpy::ufuncs::logical_or(

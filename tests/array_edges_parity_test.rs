@@ -1,7 +1,7 @@
 //! JAX 0.12.1 indexing, packing and array manipulation edge cases.
 use jax::_src::core::{CoreIrError, CoreIrValue, SourceErrorClass};
 use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
-use jax::_src::lax::eval::value_as_ndarray_host;
+use jax::Array;
 use jax::numpy::lax_numpy as np;
 use std::sync::Arc;
 
@@ -17,7 +17,7 @@ fn floats(v: &[f32]) -> CoreIrValue {
 
 #[track_caller]
 fn array(result: Result<CoreIrValue, CoreIrError>) -> NdArrayValue {
-    value_as_ndarray_host(&result.unwrap()).unwrap()
+    Array::from_core(result.unwrap()).unwrap().to_host().unwrap()
 }
 
 #[track_caller]
@@ -53,11 +53,11 @@ fn digitize_requires_vector_bins() {
 fn unravel_negative_and_out_of_range_indices() {
     let coords = np::unravel_index(&ints(&[-7, -6, -1, 0, 5, 6, 7]), &[2, 3]).unwrap();
     assert_eq!(
-        value_as_ndarray_host(&coords[0]).unwrap().storage(),
+        Array::from_core(coords[0].clone()).unwrap().to_host().unwrap().storage(),
         &NdArrayStorage::I32(vec![0, 0, 1, 0, 1, 1, 1])
     );
     assert_eq!(
-        value_as_ndarray_host(&coords[1]).unwrap().storage(),
+        Array::from_core(coords[1].clone()).unwrap().to_host().unwrap().storage(),
         &NdArrayStorage::I32(vec![0, 0, 2, 0, 2, 2, 2])
     );
 }
@@ -310,7 +310,7 @@ fn conjugate_gradient_scales_relative_tolerance_with_small_rhs() {
     let (x, info) = jax::scipy::sparse::linalg::cg(&a, &floats(&[1e-7]), 1e-5, 0., None).unwrap();
     assert!(info.is_none());
     assert_eq!(
-        value_as_ndarray_host(&x).unwrap().storage(),
+        Array::from_core(x).unwrap().to_host().unwrap().storage(),
         &NdArrayStorage::F32(vec![5e-8])
     );
 }
@@ -321,7 +321,7 @@ fn conjugate_gradient_uses_larger_of_relative_and_absolute_tolerance() {
     let (x, _) = jax::scipy::sparse::linalg::cg(&a, &floats(&[1., 1.]), 0.5, 0.01, None).unwrap();
     // The first step has relative residual 1/3, already below 0.5.
     assert_eq!(
-        value_as_ndarray_host(&x).unwrap().storage(),
+        Array::from_core(x).unwrap().to_host().unwrap().storage(),
         &NdArrayStorage::F32(vec![2. / 3.; 2])
     );
 }
@@ -385,7 +385,7 @@ fn interp_repeated_final_knot_is_right_continuous() {
 fn histogram_inexact_weights_and_inclusive_right_endpoint() {
     let (counts, _) = np::histogram(&ints(&[-1, 0, 1, 2, 3]), 2, Some((0., 2.))).unwrap();
     assert_eq!(
-        value_as_ndarray_host(&counts).unwrap().storage(),
+        Array::from_core(counts).unwrap().to_host().unwrap().storage(),
         &NdArrayStorage::F32(vec![1., 2.])
     );
 }
@@ -393,7 +393,7 @@ fn histogram_inexact_weights_and_inclusive_right_endpoint() {
 fn histogram_nan_outside_finite_range_is_dropped() {
     let (counts, _) = np::histogram(&floats(&[f32::NAN, 0.5]), 2, Some((0., 1.))).unwrap();
     assert_eq!(
-        value_as_ndarray_host(&counts).unwrap().storage(),
+        Array::from_core(counts).unwrap().to_host().unwrap().storage(),
         &NdArrayStorage::F32(vec![0., 1.])
     );
 }

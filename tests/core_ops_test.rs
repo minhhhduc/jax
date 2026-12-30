@@ -7,7 +7,6 @@ use jax::_src::dtypes::DType;
 use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use jax::_src::interpreters::mlir::lower_jaxpr_to_stablehlo;
 use jax::_src::interpreters::partial_eval::DynamicJaxprTracer;
-use jax::_src::lax::eval::value_as_ndarray_host;
 use jax::numpy as jnp;
 use num_bigint::BigInt;
 
@@ -32,27 +31,24 @@ fn host_i64(dims: &[usize], data: Vec<i64>) -> NdArrayValue {
 }
 
 fn f32_values(val: &CoreIrValue) -> Vec<f32> {
-    let arr = value_as_ndarray_host(val).unwrap();
-    match arr.storage() {
-        NdArrayStorage::F32(v) => v.clone(),
-        other => panic!("expected F32 storage, got {other:?}"),
-    }
+    jax::Array::from_core(val.clone())
+        .unwrap()
+        .as_f32_vec()
+        .unwrap()
 }
 
 fn f64_values(val: &CoreIrValue) -> Vec<f64> {
-    let arr = value_as_ndarray_host(val).unwrap();
-    match arr.storage() {
-        NdArrayStorage::F64(v) => v.clone(),
-        other => panic!("expected F64 storage, got {other:?}"),
-    }
+    jax::Array::from_core(val.clone())
+        .unwrap()
+        .as_f64_vec()
+        .unwrap()
 }
 
 fn i64_values(val: &CoreIrValue) -> Vec<i64> {
-    let arr = value_as_ndarray_host(val).unwrap();
-    match arr.storage() {
-        NdArrayStorage::I64(v) => v.clone(),
-        other => panic!("expected I64 storage, got {other:?}"),
-    }
+    jax::Array::from_core(val.clone())
+        .unwrap()
+        .as_i64_vec()
+        .unwrap()
 }
 
 fn prim_names(jaxpr: &jax::_src::core::Jaxpr) -> Vec<String> {

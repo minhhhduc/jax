@@ -3,9 +3,9 @@
 use jax::_src::{
     core::{CoreIrError, CoreIrValue, SourceErrorClass::*},
     ndarray_host::{NdArrayValue, NdArrayStorage as S},
-    lax::eval::value_as_ndarray_host,
     numpy::{lax_numpy as np, ufuncs as u},
 };
+use jax::Array;
 use num_complex::Complex32 as C;
 use std::sync::Arc;
 type Output = Result<CoreIrValue, CoreIrError>;
@@ -16,7 +16,7 @@ fn complex() -> CoreIrValue {
     Arc::new(NdArrayValue::from_vec_c64(vec![C::new(1.5, -2.5)]))
 }
 fn values(y: Output) -> S {
-    value_as_ndarray_host(&y.unwrap()).unwrap().storage().clone()
+    Array::from_core(y.unwrap()).unwrap().to_host().unwrap().storage().clone()
 }
 macro_rules! unary{
  ($($op:ident => $y:expr),+ $(,)?)=>{$(
@@ -55,7 +55,7 @@ macro_rules! binary{
  #[test]fn $op(){
  let x=np::array_from_i32(&[-2,0,3],&[3,1]).unwrap();
  let y=np::array_from_i32(&[1,2],&[2]).unwrap();
- let out=value_as_ndarray_host(&u::$op(&x,&y).unwrap()).unwrap();
+ let out=Array::from_core(u::$op(&x,&y).unwrap()).unwrap().to_host().unwrap();
  assert_eq!(out.shape(),&[3,2]);
  assert_eq!(out.storage(),&$y);
  }

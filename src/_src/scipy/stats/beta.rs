@@ -1,27 +1,9 @@
 //! `jax._src.scipy.stats.beta`.
 
-use std::sync::Arc;
-
-use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
-use crate::_src::ndarray_host::{NdArrayValue, NdArrayScalar};
-use crate::_src::scipy::stats::promote_args_inexact;
+use crate::_src::core::{CoreIrError, CoreIrValue};
+use crate::_src::scipy::stats::{promote_args_inexact, typed_scalar};
 use crate::numpy::lax_numpy as jnp;
 use crate::scipy::special;
-
-fn scalar(value: f32) -> Result<CoreIrValue, CoreIrError> {
-    Ok(
-        Arc::new(NdArrayValue::scalar(NdArrayScalar::F32(value)).map_err(|error| {
-            CoreIrError::Source(SourceError::new(
-                SourceErrorClass::ValueError,
-                error.to_string(),
-            ))
-        })?) as CoreIrValue,
-    )
-}
-
-fn typed(value: f32, dtype: crate::_src::dtypes::DType) -> Result<CoreIrValue, CoreIrError> {
-    jnp::astype(&scalar(value)?, dtype)
-}
 
 fn scaled_unit(
     x: &CoreIrValue,
@@ -60,8 +42,8 @@ fn logpdf_core(
     let loc = &promoted[3];
     let scale = &promoted[4];
     let dtype = crate::_src::numpy::lax_numpy::value_dtype(x)?;
-    let zero = typed(0.0, dtype)?;
-    let one = typed(1.0, dtype)?;
+    let zero = typed_scalar(0.0, dtype)?;
+    let one = typed_scalar(1.0, dtype)?;
     let shape_term = jnp::negative(&special::betaln(a, b)?)?;
     let y = scaled_unit(x, loc, scale)?;
     let log_linear_term = jnp::add(
@@ -71,13 +53,13 @@ fn logpdf_core(
     let log_probs = jnp::subtract(&jnp::add(&shape_term, &log_linear_term)?, &jnp::log(scale)?)?;
     let upper = jnp::add(loc, scale)?;
     let outside = jnp::logical_or(&jnp::greater(x, &upper)?, &jnp::less(x, loc)?)?;
-    let neg_inf = typed(f32::NEG_INFINITY, dtype)?;
+    let neg_inf = typed_scalar(f64::NEG_INFINITY, dtype)?;
     let result = jnp::where_(&outside, &neg_inf, &log_probs)?;
     let invalid_constants = jnp::logical_or(
         &jnp::logical_or(&jnp::less_equal(a, &zero)?, &jnp::less_equal(b, &zero)?)?,
         &jnp::less_equal(scale, &zero)?,
     )?;
-    let nan = typed(f32::NAN, dtype)?;
+    let nan = typed_scalar(f64::NAN, dtype)?;
     jnp::where_(&invalid_constants, &nan, &result)
 }
 
@@ -106,7 +88,11 @@ fn cdf_core(
     let scale = &promoted[4];
     let dtype = crate::_src::numpy::lax_numpy::value_dtype(x)?;
     let y = scaled_unit(x, loc, scale)?;
-    let clamped = jnp::clip(&y, Some(&typed(0.0, dtype)?), Some(&typed(1.0, dtype)?))?;
+    let clamped = jnp::clip(
+        &y,
+        Some(&typed_scalar(0.0, dtype)?),
+        Some(&typed_scalar(1.0, dtype)?),
+    )?;
     special::betainc(a, b, &clamped)
 }
 
@@ -135,8 +121,12 @@ fn sf_core(
     let scale = &promoted[4];
     let dtype = crate::_src::numpy::lax_numpy::value_dtype(x)?;
     let y = scaled_unit(x, loc, scale)?;
-    let clamped = jnp::clip(&y, Some(&typed(0.0, dtype)?), Some(&typed(1.0, dtype)?))?;
-    let complement = jnp::subtract(&typed(1.0, dtype)?, &clamped)?;
+    let clamped = jnp::clip(
+        &y,
+        Some(&typed_scalar(0.0, dtype)?),
+        Some(&typed_scalar(1.0, dtype)?),
+    )?;
+    let complement = jnp::subtract(&typed_scalar(1.0, dtype)?, &clamped)?;
     special::betainc(b, a, &complement)
 }
 

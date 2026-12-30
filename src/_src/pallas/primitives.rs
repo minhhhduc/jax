@@ -444,9 +444,9 @@ pub fn dot(
     precision: Option<&crate::_src::lax::lax::PrecisionLike>,
 ) -> Result<CoreIrValue, CoreIrError> {
     let a_dtype = host_dtype(a)?;
-    let a_shape = crate::_src::lax::eval::host_shape(a)?;
+    let a_shape = crate::_src::numpy::lax_numpy::host_shape(a)?;
     let b_dtype = host_dtype(b)?;
-    let b_shape = crate::_src::lax::eval::host_shape(b)?;
+    let b_shape = crate::_src::numpy::lax_numpy::host_shape(b)?;
     if a_shape.len() != 2 || b_shape.len() != 2 {
         return Err(value_error("`a` and `b` must be 2D arrays."));
     }

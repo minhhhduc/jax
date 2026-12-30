@@ -1,13 +1,7 @@
 //! Port of `jax/_src/scipy/stats/_core.py` (`mode`, `rankdata`, `sem`).
 
-use crate::_src::core::{shape_error};
-use std::sync::Arc;
-
-use crate::_src::ndarray_host::NdArrayValue;
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
-use crate::_src::dtypes::DType;
-
-use crate::_src::scipy::stats::promote_args_inexact;
+use crate::_src::scipy::stats::{promote_args_inexact, typed_scalar};
 
 
 fn not_implemented(message: impl Into<String>) -> CoreIrError {
@@ -85,7 +79,7 @@ fn rankdata_core(
     let out_dtype = crate::_src::dtypes::default_float_dtype(
         &crate::_src::abstract_arrays::dtype_config(),
     );
-    let shape = crate::_src::lax::eval::host_shape(a)?;
+    let shape = crate::_src::numpy::lax_numpy::shape(a)?;
     let rank = shape.len();
     let axis = match axis {
         Some(raw_axis) => canonical_axis(raw_axis, rank)?,
@@ -129,7 +123,7 @@ fn rankdata_lanes(
 ) -> Result<CoreIrValue, CoreIrError> {
     use crate::_src::lax::lax;
     use crate::_src::numpy::lax_numpy as jnp;
-    let shape = crate::_src::lax::eval::host_shape(lanes)?;
+    let shape = crate::_src::numpy::lax_numpy::shape(lanes)?;
     if shape.len() != 2 {
         return Err(value_error("rankdata lanes must be 2-D"));
     }
@@ -163,7 +157,7 @@ fn rankdata_lanes(
         )?,
     )?;
     let inverse = crate::_src::numpy::reductions::sum(&weighted, Some(&[1]), false)?;
-    let one_int = lane_scalar(1.0, int_dtype)?;
+    let one_int = typed_scalar(1.0, int_dtype)?;
     let ordinal = jnp::astype(
         &crate::_src::numpy::ufuncs::add(&inverse, &one_int)?,
         out_dtype,
@@ -175,14 +169,7 @@ fn rankdata_lanes(
     let head = lax::slice(&sorted, &[0, 1], &[batch, length], None)?;
     let tail = lax::slice(&sorted, &[0, 0], &[batch, length - 1], None)?;
     let differs = jnp::binary(lax::ne_p(), &head, &tail)?;
-    let truth = jnp::broadcast_to(
-        &(std::sync::Arc::new(
-            NdArrayValue::from_vec_bool(vec![true])
-                .reshape(&[1, 1])
-                .map_err(|error| shape_error(error.to_string()))?,
-        ) as CoreIrValue),
-        &[batch, 1],
-    )?;
+    let truth = jnp::broadcast_to(&jnp::asarray(true)?, &[batch, 1])?;
     let observed = lax::concatenate(&[truth, differs], 1)?;
     let group = crate::_src::numpy::reductions::cumsum(&observed, Some(1), None)?;
     let group_dtype = crate::_src::numpy::lax_numpy::value_dtype(&group)?;
@@ -209,7 +196,7 @@ fn rankdata_lanes(
     // group starts (`end`, padded with `n` when the group is the last one). Each group is a
     // contiguous run in the sorted lane, so the start is the minimum matching position.
     let length_scalar = jnp::broadcast_to(
-        &lane_scalar(length as f64, int_dtype)?,
+        &typed_scalar(length as f64, int_dtype)?,
         &[batch, length, length],
     )?;
     let dense_cube = jnp::broadcast_to(
@@ -240,8 +227,8 @@ fn rankdata_lanes(
         _ => {
             let upper = jnp::astype(&end, out_dtype)?;
             let lower = jnp::astype(&start, out_dtype)?;
-            let one_float = lane_scalar(1.0, out_dtype)?;
-            let half = lane_scalar(0.5, out_dtype)?;
+            let one_float = typed_scalar(1.0, out_dtype)?;
+            let half = typed_scalar(0.5, out_dtype)?;
             crate::_src::numpy::ufuncs::multiply(
                 &half,
                 &crate::_src::numpy::ufuncs::add(
@@ -255,22 +242,8 @@ fn rankdata_lanes(
     let missing = crate::_src::numpy::ufuncs::isnan(lanes)?;
     let any_missing = crate::_src::numpy::reductions::any(&missing, Some(&[1]), true)?;
     let any_missing = jnp::broadcast_to(&any_missing, &[batch, length])?;
-    let nan_fill = jnp::broadcast_to(&lane_scalar(f64::NAN, out_dtype)?, &[batch, length])?;
+    let nan_fill = jnp::broadcast_to(&typed_scalar(f64::NAN, out_dtype)?, &[batch, length])?;
     jnp::where_(&any_missing, &nan_fill, &ranked)
-}
-
-/// Rank-0 constant of `dtype` used by the ranking formulas.
-fn lane_scalar(value: f64, dtype: crate::_src::dtypes::DType) -> Result<CoreIrValue, CoreIrError> {
-    use crate::_src::ndarray_host::NdArrayStorage;
-    let storage = match dtype {
-        crate::_src::dtypes::DType::Float64 => NdArrayStorage::F64(vec![value]),
-        crate::_src::dtypes::DType::Int64 => NdArrayStorage::I64(vec![value as i64]),
-        crate::_src::dtypes::DType::Int32 => NdArrayStorage::I32(vec![value as i32]),
-        _ => NdArrayStorage::F32(vec![value as f32]),
-    };
-    let array = NdArrayValue::from_storage(Vec::new(), storage)
-        .map_err(|error| shape_error(error.to_string()))?;
-    Ok(std::sync::Arc::new(array) as CoreIrValue)
 }
 
 #[doc(hidden)]
@@ -346,7 +319,7 @@ fn mode_core(
     use crate::_src::lax::lax;
     check_nan_policy("mode", nan_policy)?;
     let x = jnp::atleast_1d(a)?;
-    let shape = crate::_src::lax::eval::host_shape(&x)?;
+    let shape = jnp::shape(&x)?;
     let rank = shape.len();
     let default_float = crate::_src::dtypes::default_float_dtype(
         &crate::_src::abstract_arrays::dtype_config(),
@@ -395,12 +368,12 @@ fn mode_core(
             )
         }
     };
-    let batch = crate::_src::lax::eval::host_shape(&lanes)?[0];
+    let batch = jnp::shape(&lanes)?[0];
     let input_dtype = crate::_src::numpy::lax_numpy::value_dtype(&lanes)?;
     let (mode_vals, count_vals) = if length == 0 {
         // Python: `(nan, 0)` in the default float dtype for an empty lane.
-        let nan = jnp::broadcast_to(&lane_scalar(f64::NAN, default_float)?, &[batch])?;
-        let zero = jnp::broadcast_to(&lane_scalar(0.0, default_float)?, &[batch])?;
+        let nan = jnp::broadcast_to(&typed_scalar(f64::NAN, default_float)?, &[batch])?;
+        let zero = jnp::broadcast_to(&typed_scalar(0.0, default_float)?, &[batch])?;
         (nan, zero)
     } else {
         mode_lanes(&lanes, batch, length, input_dtype)?
@@ -447,14 +420,7 @@ fn mode_lanes(
         equal
     };
     let differs = crate::_src::numpy::ufuncs::logical_not(&same)?;
-    let truth = jnp::broadcast_to(
-        &(std::sync::Arc::new(
-            NdArrayValue::from_vec_bool(vec![true])
-                .reshape(&[1, 1])
-                .map_err(|error| shape_error(error.to_string()))?,
-        ) as CoreIrValue),
-        &[batch, 1],
-    )?;
+    let truth = jnp::broadcast_to(&jnp::asarray(true)?, &[batch, 1])?;
     let run_start = lax::concatenate(&[truth, differs], 1)?;
     let group = crate::_src::numpy::reductions::cumsum(&run_start, Some(1), None)?;
     let group_dtype = crate::_src::numpy::lax_numpy::value_dtype(&group)?;
@@ -481,7 +447,8 @@ fn mode_lanes(
         &jnp::reshape(&lax::iota(group_dtype, &[length], 0)?, &[1, length as isize])?,
         &[batch, length],
     )?;
-    let length_scalar = jnp::broadcast_to(&lane_scalar(length as f64, group_dtype)?, &[batch, length])?;
+    let length_scalar =
+        jnp::broadcast_to(&typed_scalar(length as f64, group_dtype)?, &[batch, length])?;
     let masked = jnp::where_(&is_max, &positions, &length_scalar)?;
     let first = crate::_src::numpy::reductions::min(&masked, Some(&[1]), false)?;
     // `sorted[b, first[b]]` as a two-coordinate gather (lane, position).
@@ -522,22 +489,22 @@ fn sem_core(
     let dtype = crate::_src::numpy::lax_numpy::value_dtype(b)?;
     let axes = axis.map(|value| vec![value]);
     let (denominator, deviations) = if nan_policy == "propagate" {
-        let shape = crate::_src::lax::eval::host_shape(b)?;
+        let shape = crate::_src::numpy::lax_numpy::shape(b)?;
         let size = match axis {
             None => shape.iter().product::<usize>(),
             Some(value) => {
                 shape[crate::_src::numpy::lax_numpy::canonicalize_axis(value, shape.len())?]
             }
         };
-        let size_scalar = stat_constant(dtype, size as f64)?;
+        let size_scalar = typed_scalar(size as f64, dtype)?;
         (
             crate::_src::numpy::lax_numpy::unary(crate::_src::lax::lax::sqrt_p(), &size_scalar)?,
             crate::_src::numpy::reductions::std(b, axes.as_deref(), ddof, keepdims)?,
         )
     } else {
         let missing = crate::_src::numpy::ufuncs::isnan(b)?;
-        let zero = stat_constant(dtype, 0.0)?;
-        let one = stat_constant(dtype, 1.0)?;
+        let zero = typed_scalar(0.0, dtype)?;
+        let one = typed_scalar(1.0, dtype)?;
         let present = crate::_src::lax::lax::select(&missing, &zero, &one)?;
         let count =
             crate::_src::numpy::reductions::sum(&present, axes.as_deref(), keepdims)?;
@@ -550,19 +517,6 @@ fn sem_core(
         )
     };
     crate::_src::numpy::lax_numpy::binary(crate::_src::lax::lax::div_p(), &deviations, &denominator)
-}
-
-/// Scalar constant of `dtype` used by the statistical formulas.
-fn stat_constant(dtype: DType, value: f64) -> Result<CoreIrValue, CoreIrError> {
-    // Rank-0 so the division keeps Python's scalar result for `axis=None`.
-    let scalar = if matches!(dtype, DType::Float64) {
-        NdArrayValue::from_vec_f64(vec![value])
-    } else {
-        NdArrayValue::from_vec_f32(vec![value as f32])
-    }
-    .reshape(&[])
-    .map_err(|error| shape_error(error.to_string()))?;
-    Ok(Arc::new(scalar) as CoreIrValue)
 }
 
 

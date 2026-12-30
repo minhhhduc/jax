@@ -950,6 +950,178 @@ fn emit_eqn(
         return Ok(());
     }
 
+    // Source `jax/_src/lax/lax.py:9156-9168` (`_split_lower`): one `stablehlo.slice` per output.
+    if name == "split" {
+        if invars.len() != 1 {
+            return Err(value_error("split expects 1 operand"));
+        }
+        let (arg, aty) = resolve_atom(&invars[0], env, body, next_ssa)?;
+        let (in_dims, _) = parse_tensor_type(&aty)?;
+        let sizes = extract_int_list(eqn, "sizes")?;
+        let axis_raw = extract_int(eqn, "axis")?;
+        let rank = in_dims.len() as i64;
+        if axis_raw < 0 || axis_raw >= rank {
+            return Err(value_error(format!(
+                "split axis {axis_raw} out of bounds for rank {rank}"
+            )));
+        }
+        if outvars.len() != sizes.len() {
+            return Err(value_error(format!(
+                "split output count {} does not match sizes length {}",
+                outvars.len(),
+                sizes.len()
+            )));
+        }
+        let axis = axis_raw as usize;
+        let mut offset = 0_i64;
+        for (var, size) in outvars.into_iter().zip(sizes) {
+            if size < 0 {
+                return Err(value_error(format!(
+                    "split sizes must be non-negative, got {size}"
+                )));
+            }
+            let out_name = format!("%v{}", *next_ssa);
+            *next_ssa += 1;
+            let out_ty = aval_to_ir_type(&var.aval())?;
+            let limit = offset + size;
+            let spec = in_dims
+                .iter()
+                .enumerate()
+                .map(|(d, &dim)| {
+                    if d == axis {
+                        format!("{offset}:{limit}:1")
+                    } else {
+                        format!("0:{dim}:1")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            body.push(format!(
+                "    {out_name} = stablehlo.slice {arg} [{spec}] : ({aty}) -> {out_ty}"
+            ));
+            env.push((var, out_name));
+            offset = limit;
+        }
+        if offset != in_dims[axis] {
+            return Err(value_error(format!(
+                "split sizes sum ({offset}) does not match dimension size {}",
+                in_dims[axis]
+            )));
+        }
+        return Ok(());
+    }
+
+    // Source `jax/_src/ad_checkpoint.py:821-851` (`_remat_lowering`): inline sub-jaxpr,
+    // inserting one `stablehlo.optimization_barrier` over marked inputs when differentiated.
+    if matches!(name.as_str(), "remat" | "remat2") {
+        let jaxpr = eqn
+            .params()
+            .read()
+            .expect("JaxprParams lock poisoned")
+            .get("jaxpr")
+            .and_then(|v| (&**v as &dyn Any).downcast_ref::<Jaxpr>().cloned())
+            .ok_or_else(|| value_error("remat requires a jaxpr parameter"))?;
+        let mut operands: Vec<(String, String)> = invars
+            .iter()
+            .map(|atom| resolve_atom(atom, env, body, next_ssa))
+            .collect::<Result<_, _>>()?;
+        let differentiated = extract_bool(eqn, "differentiated", false)?;
+        if differentiated {
+            let flags: Vec<bool> = {
+                let params = eqn.params();
+                let guard = params.read().expect("params lock poisoned");
+                match guard.get("prevent_cse") {
+                    Some(v) if v.downcast_ref::<bool>().is_some() => {
+                        vec![*v.downcast_ref::<bool>().unwrap(); operands.len()]
+                    }
+                    Some(v)
+                        if v.downcast_ref::<crate::_src::tree_util::RustTreeTuple>()
+                            .is_some() =>
+                    {
+                        let tuple = &v
+                            .downcast_ref::<crate::_src::tree_util::RustTreeTuple>()
+                            .unwrap()
+                            .0;
+                        if tuple.len() != operands.len() {
+                            return Err(value_error(format!(
+                                "remat prevent_cse tuple length {} does not match operand count {}",
+                                tuple.len(),
+                                operands.len()
+                            )));
+                        }
+                        tuple
+                            .iter()
+                            .map(|item| {
+                                item.downcast_ref::<bool>().copied().ok_or_else(|| {
+                                    value_error("remat prevent_cse elements must be booleans")
+                                })
+                            })
+                            .collect::<Result<Vec<_>, _>>()?
+                    }
+                    None => vec![true; operands.len()],
+                    Some(_) => {
+                        return Err(value_error(
+                            "remat prevent_cse must be a bool or tuple of bools",
+                        ));
+                    }
+                }
+            };
+            let barrier_indices: Vec<usize> = flags
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, &flag)| flag.then_some(idx))
+                .collect();
+            if barrier_indices.len() == 1 {
+                let idx = barrier_indices[0];
+                let barrier = format!("%v{}", *next_ssa);
+                *next_ssa += 1;
+                body.push(format!(
+                    "    {barrier} = stablehlo.optimization_barrier {} : {}",
+                    operands[idx].0, operands[idx].1
+                ));
+                operands[idx].0 = barrier;
+            } else if barrier_indices.len() > 1 {
+                let barrier_names: Vec<String> = barrier_indices
+                    .iter()
+                    .map(|_| {
+                        let name = format!("%v{}", *next_ssa);
+                        *next_ssa += 1;
+                        name
+                    })
+                    .collect();
+                let in_names: Vec<&str> = barrier_indices
+                    .iter()
+                    .map(|&idx| operands[idx].0.as_str())
+                    .collect();
+                let in_tys: Vec<&str> = barrier_indices
+                    .iter()
+                    .map(|&idx| operands[idx].1.as_str())
+                    .collect();
+                let tys_str = in_tys.join(", ");
+                body.push(format!(
+                    "    {} = \"stablehlo.optimization_barrier\"({}) : ({tys_str}) -> ({tys_str})",
+                    barrier_names.join(", "),
+                    in_names.join(", ")
+                ));
+                for (idx, name) in barrier_indices.into_iter().zip(barrier_names) {
+                    operands[idx].0 = name;
+                }
+            }
+        }
+        let returns = lower_region(&jaxpr, &operands, &[], body, next_ssa, platform)?;
+        if returns.len() != outvars.len() {
+            return Err(value_error(format!(
+                "remat jaxpr returned {} outputs but equation expects {}",
+                returns.len(),
+                outvars.len()
+            )));
+        }
+        for (var, (ret_name, _)) in outvars.into_iter().zip(returns) {
+            env.push((var, ret_name));
+        }
+        return Ok(());
+    }
+
     if matches!(name.as_str(), "cond" | "while") {
         return conditionals::lower_cond_or_while(
             eqn, &name, &invars, &outvars, env, body, next_ssa, platform,

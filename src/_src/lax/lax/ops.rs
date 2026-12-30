@@ -936,7 +936,7 @@ fn dimension_numbers_value(dims: &DotDimensionNumbers) -> crate::_src::core::Cor
 fn host_aval(
     value: &crate::_src::core::CoreIrValue,
 ) -> Result<AbstractValueRef, crate::_src::core::CoreIrError> {
-    let shape = crate::_src::lax::eval::host_shape(value)?;
+    let shape = crate::_src::numpy::lax_numpy::host_shape(value)?;
     let dtype = crate::_src::numpy::lax_numpy::value_dtype(value)?;
     Ok(AbstractValueRef::new(crate::_src::core::ShapedArray::new(
         shape.iter().map(|dim| BigInt::from(*dim)).collect(),
@@ -973,8 +973,8 @@ pub fn dot(
     let dims = match dimension_numbers {
         Some(dims) => dims.clone(),
         None => {
-            let lhs_rank = crate::_src::lax::eval::host_shape(lhs)?;
-            let rhs_rank = crate::_src::lax::eval::host_shape(rhs)?;
+            let lhs_rank = crate::_src::numpy::lax_numpy::host_shape(lhs)?;
+            let rhs_rank = crate::_src::numpy::lax_numpy::host_shape(rhs)?;
             if !(1..=2).contains(&lhs_rank.len())
                 || !(1..=2).contains(&rhs_rank.len())
                 || lhs_rank[lhs_rank.len() - 1] != rhs_rank[0]

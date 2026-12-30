@@ -105,7 +105,7 @@ fn jaxpr_output_specs(jaxpr: &Jaxpr) -> Result<Vec<(Vec<usize>, DType)>, CoreIrE
             let cmp = aval
                 .comparison()
                 .ok_or_else(|| runtime_error("jit output must be a shaped abstract value"))?;
-            let shape = crate::_src::lax::eval::aval_shape(&aval)?;
+            let shape = crate::_src::core::aval_shape(&aval)?;
             Ok((shape, cmp.dtype))
         })
         .collect()
@@ -140,8 +140,8 @@ where
         true,
         debug_info,
         None,
-        &HostPartialEvalValueProvider,
-        &HostPartialEvalRuntime,
+        &ApiPartialEvalValueProvider,
+        &ApiPartialEvalRuntime,
     )
     .map_err(jaxpr_err_to_core)?;
     let jaxpr = if consts.is_empty() {
@@ -736,7 +736,7 @@ fn primitive_body(args: &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError>
             .clone()
             .ok_or_else(|| runtime_error("no primitive staged for tracing"))
     })?;
-    crate::_src::lax::eval::trace_primitive(&primitive, args, params)?.ok_or_else(|| {
+    trace_primitive(&primitive, args, params)?.ok_or_else(|| {
         let name = primitive.name().unwrap_or_else(|_| "<unknown>".to_owned());
         let kinds: Vec<&str> = args
             .iter()

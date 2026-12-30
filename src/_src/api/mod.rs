@@ -50,9 +50,6 @@ use crate::_src::interpreters::partial_eval::{
     self, DceProvider, DynamicJaxprTrace, DynamicJaxprTracer, PartialEvalRuntime,
     PartialEvalValueProvider, trace_to_jaxpr_dynamic,
 };
-use crate::_src::lax::eval::{
-    HostPartialEvalRuntime, HostPartialEvalValueProvider,
-};
 use crate::_src::lax::lax::{self, DotDimensionNumbers};
 use crate::_src::linear_util::{DebugInfo, ResultPaths};
 use crate::_src::source_info_util::{NameStack, SourceInfo, new_source_info};
@@ -765,3 +762,4 @@ mod ad_rules;
 mod batch_rules;
 mod providers;
 use self::providers::*;
+pub(crate) use self::providers::trace_primitive;

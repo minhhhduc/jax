@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 
 use jax::_src::core::{CoreIrError, CoreIrValue};
 use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
-use jax::_src::lax::eval::value_as_ndarray_host;
+use jax::Array;
 use jax::_src::numpy::{einsum, tensor_contractions as tc, ufuncs, window_functions as win};
 use jax::_src::random::threefry2x32::threefry_2x32;
 use jax::numpy::lax_numpy as jnp;
@@ -301,7 +301,7 @@ fn eval_op(op: &str, inputs: &[Value], params: Option<&Value>) -> Result<NdArray
 
         other => panic!("unhandled op in part2 test: {other}"),
     };
-    value_as_ndarray_host(&res)
+    Array::from_core(res).and_then(|a| a.to_host())
 }
 
 fn check_group(group: &[&str], tol_f64: f64) {

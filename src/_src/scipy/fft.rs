@@ -5,19 +5,16 @@
 //! traces, compiles through StableHLO, and rounds like the Python path. Type 2 is the only
 //! type JAX implements, matching the source's `NotImplementedError`.
 
-use std::sync::Arc;
-
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
-use crate::_src::ndarray_host::NdArrayValue;
-use crate::_src::lax::eval::host_shape;
 use crate::_src::lax::fft::{fft as fft_prim, FftType};
 use crate::_src::lax::lax::{
     complex, concatenate, cos_p, div_p, eq_p, iota, mul_p, neg_p, select, sin_p, slice, sqrt_p,
     sub_p, transpose,
 };
 use crate::_src::numpy::lax_numpy::{
-    astype, binary, broadcast_to, canonicalize_axis, expand_dims, reshape, unary, value_dtype,
+    astype, binary, broadcast_to, canonicalize_axis, expand_dims, host_shape, reshape, scalar_f32,
+    scalar_f64, unary, value_dtype,
 };
 use crate::_src::numpy::ufuncs::{imag, real};
 use crate::numpy::NumpyOperand;
@@ -48,11 +45,11 @@ fn real_dtype(dtype: DType) -> DType {
 
 /// A constant array of `value` with `shape` (Python array literals such as `2`).
 fn constant(dtype: DType, value: f64, shape: &[usize]) -> Result<CoreIrValue, CoreIrError> {
-    let scalar: CoreIrValue = match real_dtype(dtype) {
-        DType::Float64 => Arc::new(NdArrayValue::from_vec_f64(vec![value])) as CoreIrValue,
-        _ => Arc::new(NdArrayValue::from_vec_f32(vec![value as f32])) as CoreIrValue,
+    let scalar = match real_dtype(dtype) {
+        DType::Float64 => scalar_f64(value),
+        _ => scalar_f32(value as f32),
     };
-    broadcast_to(&astype(&scalar, real_dtype(dtype))?, shape)
+    broadcast_to(&scalar, shape)
 }
 
 /// A zero array of `shape` in `dtype`; `v - v` folds on any backend.

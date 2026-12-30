@@ -1094,11 +1094,8 @@ pub fn ravel_multi_index(multi_index: &[CoreIrValue], dims: &[usize]) -> Result<
     } else {
         lax::reduce_or(&any_oob, &all_axes)?
     };
-    if let Ok(arr) = crate::_src::lax::eval::value_as_ndarray_host(&reduced) {
-        if matches!(arr.storage(), crate::_src::ndarray_host::NdArrayStorage::Bool(v) if v.first() == Some(&true))
-        {
-            return Err(shape_error("invalid entry in coordinates array"));
-        }
+    if crate::Array::from_core(reduced)?.as_bool_vec()?.first() == Some(&true) {
+        return Err(shape_error("invalid entry in coordinates array"));
     }
     Ok(flat)
 }

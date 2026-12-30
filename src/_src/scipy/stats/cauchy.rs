@@ -1,26 +1,8 @@
 //! `jax._src.scipy.stats.cauchy` (density and CDF family).
 
-use std::sync::Arc;
-
-use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
-use crate::_src::ndarray_host::{NdArrayValue, NdArrayScalar};
-use crate::_src::scipy::stats::promote_args_inexact;
+use crate::_src::core::{CoreIrError, CoreIrValue};
+use crate::_src::scipy::stats::{promote_args_inexact, typed_scalar};
 use crate::numpy::lax_numpy as jnp;
-
-fn scalar(value: f32) -> Result<CoreIrValue, CoreIrError> {
-    Ok(
-        Arc::new(NdArrayValue::scalar(NdArrayScalar::F32(value)).map_err(|error| {
-            CoreIrError::Source(SourceError::new(
-                SourceErrorClass::ValueError,
-                error.to_string(),
-            ))
-        })?) as CoreIrValue,
-    )
-}
-
-fn typed(value: f32, dtype: crate::_src::dtypes::DType) -> Result<CoreIrValue, CoreIrError> {
-    jnp::astype(&scalar(value)?, dtype)
-}
 
 fn scaled(
     x: &CoreIrValue,
@@ -57,7 +39,10 @@ fn logpdf_core(
     let promoted = promote_args_inexact(&[x, loc, scale])?;
     let dtype = crate::_src::numpy::lax_numpy::value_dtype(&promoted[0])?;
     let y = scaled(&promoted[0], &promoted[1], &promoted[2])?;
-    let normalize_term = jnp::log(&jnp::multiply(&typed(std::f32::consts::PI, dtype)?, scale)?)?;
+    let normalize_term = jnp::log(&jnp::multiply(
+        &typed_scalar(std::f64::consts::PI, dtype)?,
+        &promoted[2],
+    )?)?;
     jnp::negative(&jnp::add(
         &normalize_term,
         &jnp::log1p(&jnp::multiply(&y, &y)?)?,
@@ -80,8 +65,8 @@ fn cdf_core(
     let promoted = promote_args_inexact(&[x, loc, scale])?;
     let dtype = crate::_src::numpy::lax_numpy::value_dtype(&promoted[0])?;
     let y = scaled(&promoted[0], &promoted[1], &promoted[2])?;
-    let half = typed(0.5, dtype)?;
-    let inv_pi = typed(1.0 / std::f32::consts::PI, dtype)?;
+    let half = typed_scalar(0.5, dtype)?;
+    let inv_pi = typed_scalar(1.0 / std::f64::consts::PI, dtype)?;
     jnp::add(&half, &jnp::multiply(&inv_pi, &jnp::arctan(&y)?)?)
 }
 
@@ -136,10 +121,10 @@ fn ppf_core(
 ) -> Result<CoreIrValue, CoreIrError> {
     let promoted = promote_args_inexact(&[q, loc, scale])?;
     let dtype = crate::_src::numpy::lax_numpy::value_dtype(&promoted[0])?;
-    let zero = typed(0.0, dtype)?;
-    let one = typed(1.0, dtype)?;
-    let half = typed(0.5, dtype)?;
-    let pi = typed(std::f32::consts::PI, dtype)?;
+    let zero = typed_scalar(0.0, dtype)?;
+    let one = typed_scalar(1.0, dtype)?;
+    let half = typed_scalar(0.5, dtype)?;
+    let pi = typed_scalar(std::f64::consts::PI, dtype)?;
     let upper = jnp::greater(&promoted[0], &half)?;
     let is_mid = jnp::equal(&promoted[0], &half)?;
     let arg = jnp::where_(
@@ -162,7 +147,7 @@ fn ppf_core(
         &jnp::less(&promoted[0], &zero)?,
         &jnp::greater(&promoted[0], &one)?,
     )?;
-    let nan = typed(f32::NAN, dtype)?;
+    let nan = typed_scalar(f64::NAN, dtype)?;
     jnp::where_(
         &invalid,
         &nan,

@@ -5,12 +5,7 @@
 use std::sync::Arc;
 
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
-use crate::_src::ndarray_host::{host_error, NdArrayValue};
 use crate::numpy::NumpyOperand;
-
-fn wrap(array: NdArrayValue) -> CoreIrValue {
-    Arc::new(array) as CoreIrValue
-}
 
 /// `jax.scipy.special.gammaln` (`chlo.lgamma`, `jax/_src/scipy/special.py:61`).
 fn gammaln_core(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
@@ -43,15 +38,12 @@ fn promote_inexact_core(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     }
 }
 
-fn scalar_like_dtype(dtype: crate::_src::dtypes::DType, value: f64) -> Result<CoreIrValue, CoreIrError> {
+fn scalar_like_dtype(dtype: crate::_src::dtypes::DType, value: f64) -> CoreIrValue {
     use crate::_src::dtypes::DType;
-    use crate::_src::ndarray_host::NdArrayStorage;
-    let storage = match dtype {
-        DType::Float64 => NdArrayStorage::F64(vec![value]),
-        _ => NdArrayStorage::F32(vec![value as f32]),
-    };
-    let arr = NdArrayValue::from_storage(vec![], storage).map_err(host_error)?;
-    Ok(wrap(arr))
+    match dtype {
+        DType::Float64 => crate::_src::numpy::lax_numpy::scalar_f64(value),
+        _ => crate::_src::numpy::lax_numpy::scalar_f32(value as f32),
+    }
 }
 
 fn unary_prim(
@@ -72,13 +64,14 @@ pub fn expit<X: NumpyOperand + ?Sized>(x: &X) -> X::Output {
 
 /// `jax.scipy.special.logit` (matching `jax/_src/scipy/special.py:1539-1586`).
 fn logit_core(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    use crate::_src::lax::{eval::host_shape, lax};
+    use crate::_src::lax::lax;
+    use crate::_src::numpy::lax_numpy::host_shape;
     use crate::_src::numpy::lax_numpy as jnp;
     let x = promote_inexact_core(x)?;
     let dt = jnp::value_dtype(&x)?;
     let shape = host_shape(&x)?;
     let scalar_bcast = |v: f64| -> Result<CoreIrValue, CoreIrError> {
-        let s = scalar_like_dtype(dt, v)?;
+        let s = scalar_like_dtype(dt, v);
         if shape.is_empty() {
             Ok(s)
         } else {
@@ -183,18 +176,14 @@ pub fn betaln<A: NumpyOperand + ?Sized, B: NumpyOperand + ?Sized>(a: &A, b: &B) 
 }
 
 fn is_complex_dtype(dtype: crate::_src::dtypes::DType) -> bool {
-    matches!(
-        dtype,
-        crate::_src::dtypes::DType::Complex32
-            | crate::_src::dtypes::DType::Complex64
-            | crate::_src::dtypes::DType::Complex128
-    )
+    crate::_src::dtypes::issubdtype(dtype, crate::_src::dtypes::DTypeKind::ComplexFloating)
 }
 
 /// `jax.scipy.special.gammasgn` via `lax` primitives (`jax/_src/scipy/special.py:91-133`).
 pub(crate) fn gammasgn_core(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     use crate::_src::dtypes::DType;
-    use crate::_src::lax::{eval::host_shape, lax};
+    use crate::_src::lax::lax;
+    use crate::_src::numpy::lax_numpy::host_shape;
     use crate::_src::numpy::lax_numpy as jnp;
     let dt = jnp::value_dtype(x)?;
     if is_complex_dtype(dt) {
@@ -207,7 +196,7 @@ pub(crate) fn gammasgn_core(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError>
     let dt = jnp::value_dtype(&x)?;
     let shape = host_shape(&x)?;
     let bcast = |v: f64| -> Result<CoreIrValue, CoreIrError> {
-        let s = scalar_like_dtype(dt, v)?;
+        let s = scalar_like_dtype(dt, v);
         if shape.is_empty() {
             Ok(s)
         } else {
@@ -224,12 +213,10 @@ pub(crate) fn gammasgn_core(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError>
     let two = bcast(2.0)?;
     let nan = bcast(f64::NAN)?;
     let zero_i = {
-        use crate::_src::ndarray_host::NdArrayStorage;
-        let storage = match int_dt {
-            DType::Int64 => NdArrayStorage::I64(vec![0]),
-            _ => NdArrayStorage::I32(vec![0]),
+        let s = match int_dt {
+            DType::Int64 => jnp::scalar_i64(0),
+            _ => jnp::scalar_i32_val(0),
         };
-        let s = wrap(NdArrayValue::from_storage(vec![], storage).map_err(host_error)?);
         if shape.is_empty() {
             s
         } else {
@@ -261,7 +248,8 @@ pub(crate) fn gammasgn_core(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError>
 
 /// `jax.scipy.special.beta` for real operands (`gammasgn(a)*gammasgn(b)*gammasgn(a+b)*exp(betaln(a, b))`).
 fn beta_core(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    use crate::_src::lax::{eval::host_shape, lax};
+    use crate::_src::lax::lax;
+    use crate::_src::numpy::lax_numpy::host_shape;
     use crate::_src::numpy::lax_numpy as jnp;
     let dt_a = jnp::value_dtype(a)?;
     let dt_b = jnp::value_dtype(b)?;
@@ -315,16 +303,11 @@ pub fn bessel_i1e<X: NumpyOperand + ?Sized>(x: &X) -> X::Output {
 // xlogy / xlog1py / factorial / comb / entr
 // ---------------------------------------------------------------------------
 
-use crate::_src::ndarray_host::NdArrayScalar as Scalar;
 use crate::numpy::lax_numpy as jnp;
-
-fn f32_scalar(value: f32) -> Result<CoreIrValue, CoreIrError> {
-    Ok(Arc::new(NdArrayValue::scalar(Scalar::F32(value)).map_err(host_error)?) as CoreIrValue)
-}
 
 fn const_like(x: &CoreIrValue, value: f32) -> Result<CoreIrValue, CoreIrError> {
     let dtype = crate::_src::numpy::lax_numpy::value_dtype(x)?;
-    jnp::astype(&f32_scalar(value)?, dtype)
+    jnp::astype(&crate::_src::numpy::lax_numpy::scalar_f32(value), dtype)
 }
 
 fn nan_like(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
@@ -594,18 +577,17 @@ pub fn native_boundary(operation: &'static str) -> CoreIrError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::_src::lax::eval::value_as_ndarray_host;
+    use crate::_src::dtypes::DType;
+    use crate::_src::lax::lax;
+    use crate::_src::numpy::lax_numpy::{array_from_f32, array_from_f64, array_from_i64};
+    use crate::Array;
 
     #[test]
     fn entr_and_xlogy_f64_propagate_nan() {
-        let x = Arc::new(NdArrayValue::from_vec_f64(vec![f64::NAN, 0.0])) as CoreIrValue;
+        let x = array_from_f64(&[f64::NAN, 0.0], &[2]).unwrap();
         let out = entr(&x).unwrap();
         // With default x64 disabled, JAX 0.12.1 canonicalizes float64 input to float32.
-        let crate::_src::ndarray_host::NdArrayStorage::F32(vals) =
-            value_as_ndarray_host(&out).unwrap().storage().clone()
-        else {
-            panic!("expected f32");
-        };
+        let vals = Array::from_core(out).unwrap().as_f32_vec().unwrap();
         assert!(vals[0].is_nan());
         assert_eq!(vals[1], 0.0);
         assert!(xlogy_f64(0.0, f64::NAN).is_nan());
@@ -614,15 +596,11 @@ mod tests {
 
     #[test]
     fn betainc_gammainc_gammaincc_domain_boundaries_match_jax() {
-        let a = Arc::new(NdArrayValue::from_vec_f64(vec![0.0, 0.0, 1.0, 1.0, 0.0, -1.0])) as CoreIrValue;
-        let b = Arc::new(NdArrayValue::from_vec_f64(vec![0.0, 1.0, 0.0, 0.0, 1.0, 1.0])) as CoreIrValue;
-        let x = Arc::new(NdArrayValue::from_vec_f64(vec![0.0, 0.0, 0.0, 1.0, 0.5, 0.5])) as CoreIrValue;
+        let a = array_from_f64(&[0.0, 0.0, 1.0, 1.0, 0.0, -1.0], &[6]).unwrap();
+        let b = array_from_f64(&[0.0, 1.0, 0.0, 0.0, 1.0, 1.0], &[6]).unwrap();
+        let x = array_from_f64(&[0.0, 0.0, 0.0, 1.0, 0.5, 0.5], &[6]).unwrap();
         let out = betainc(&a, &b, &x).unwrap();
-        let crate::_src::ndarray_host::NdArrayStorage::F64(vals) =
-            value_as_ndarray_host(&out).unwrap().storage().clone()
-        else {
-            panic!("expected f64");
-        };
+        let vals = Array::from_core(out).unwrap().as_f64_vec().unwrap();
         assert!(vals[0].is_nan());
         assert_eq!(vals[1], 0.0);
         assert_eq!(vals[2], 0.0);
@@ -630,22 +608,12 @@ mod tests {
         assert_eq!(vals[4], 1.0);
         assert!(vals[5].is_nan());
 
-        let ga = Arc::new(NdArrayValue::from_vec_f64(vec![0.0, 0.0, 0.0, 1.0, f64::INFINITY, -1.0]))
-            as CoreIrValue;
-        let gx = Arc::new(NdArrayValue::from_vec_f64(vec![0.0, 0.5, 1.0, 0.0, 1.0, 1.0]))
-            as CoreIrValue;
+        let ga = array_from_f64(&[0.0, 0.0, 0.0, 1.0, f64::INFINITY, -1.0], &[6]).unwrap();
+        let gx = array_from_f64(&[0.0, 0.5, 1.0, 0.0, 1.0, 1.0], &[6]).unwrap();
         let inc = gammainc(&ga, &gx).unwrap();
         let incc = gammaincc(&ga, &gx).unwrap();
-        let crate::_src::ndarray_host::NdArrayStorage::F64(inc_v) =
-            value_as_ndarray_host(&inc).unwrap().storage().clone()
-        else {
-            panic!("expected f64");
-        };
-        let crate::_src::ndarray_host::NdArrayStorage::F64(incc_v) =
-            value_as_ndarray_host(&incc).unwrap().storage().clone()
-        else {
-            panic!("expected f64");
-        };
+        let inc_v = Array::from_core(inc).unwrap().as_f64_vec().unwrap();
+        let incc_v = Array::from_core(incc).unwrap().as_f64_vec().unwrap();
         assert!(inc_v[0].is_nan());
         assert!(inc_v[1].is_nan());
         assert_eq!(inc_v[2], 1.0);
@@ -663,58 +631,40 @@ mod tests {
 
     #[test]
     fn gamma_supports_complex_and_int64_promotion() {
-        use num_complex::{Complex32, Complex64};
-
-        let c128 = Arc::new(NdArrayValue::from_vec_c128(vec![
-            Complex64::new(0.0, 0.0),
-            Complex64::new(-2.0, 0.0),
-            Complex64::new(0.25, 0.0),
-            Complex64::new(0.5, 1.0),
-            Complex64::new(-1.5, 2.0),
-        ])) as CoreIrValue;
+        let c128_re = array_from_f64(&[0.0, -2.0, 0.25, 0.5, -1.5], &[5]).unwrap();
+        let c128_im = array_from_f64(&[0.0, 0.0, 0.0, 1.0, 2.0], &[5]).unwrap();
+        let c128 = lax::complex(&c128_re, &c128_im).unwrap();
         let out = gamma(&c128).unwrap();
-        let crate::_src::ndarray_host::NdArrayStorage::C128(vals) =
-            value_as_ndarray_host(&out).unwrap().storage().clone()
-        else {
-            panic!("expected c128");
-        };
-        assert!(vals[0].re.is_nan() && vals[0].im.is_nan());
-        assert!(vals[1].re.is_nan() && vals[1].im.is_nan());
-        assert!((vals[2].re - 3.6256099082219064).abs() < 1e-12 && vals[2].im.abs() < 1e-12);
+        assert_eq!(Array::from_core(out.clone()).unwrap().dtype(), DType::Complex128);
+        let vals_re = Array::from_core(lax::real(&out).unwrap()).unwrap().as_f64_vec().unwrap();
+        let vals_im = Array::from_core(lax::imag(&out).unwrap()).unwrap().as_f64_vec().unwrap();
+        assert!(vals_re[0].is_nan() && vals_im[0].is_nan());
+        assert!(vals_re[1].is_nan() && vals_im[1].is_nan());
+        assert!((vals_re[2] - 3.6256099082219064).abs() < 1e-12 && vals_im[2].abs() < 1e-12);
         assert!(
-            (vals[3].re - 0.30069461726065616).abs() < 1e-12
-                && (vals[3].im - (-0.42496787943312353)).abs() < 1e-12
+            (vals_re[3] - 0.30069461726065616).abs() < 1e-12
+                && (vals_im[3] - (-0.42496787943312353)).abs() < 1e-12
         );
         assert!(
-            (vals[4].re - (-0.0018843965411520854)).abs() < 1e-12
-                && (vals[4].im - 0.02093272198692182).abs() < 1e-12
+            (vals_re[4] - (-0.0018843965411520854)).abs() < 1e-12
+                && (vals_im[4] - 0.02093272198692182).abs() < 1e-12
         );
 
-        let c64 = Arc::new(NdArrayValue::from_vec_c64(vec![
-            Complex32::new(0.5, 1.0),
-            Complex32::new(0.0, 0.0),
-        ])) as CoreIrValue;
+        let c64_re = array_from_f32(&[0.5, 0.0], &[2]).unwrap();
+        let c64_im = array_from_f32(&[1.0, 0.0], &[2]).unwrap();
+        let c64 = lax::complex(&c64_re, &c64_im).unwrap();
         let out64 = gamma(&c64).unwrap();
-        let crate::_src::ndarray_host::NdArrayStorage::C64(vals64) =
-            value_as_ndarray_host(&out64).unwrap().storage().clone()
-        else {
-            panic!("expected c64");
-        };
+        assert_eq!(Array::from_core(out64.clone()).unwrap().dtype(), DType::Complex64);
+        let vals64_re = Array::from_core(lax::real(&out64).unwrap()).unwrap().as_f32_vec().unwrap();
+        let vals64_im = Array::from_core(lax::imag(&out64).unwrap()).unwrap().as_f32_vec().unwrap();
         assert!(
-            (vals64[0].re - 0.3006947).abs() < 1e-6 && (vals64[0].im - (-0.42496786)).abs() < 1e-6
+            (vals64_re[0] - 0.3006947).abs() < 1e-6 && (vals64_im[0] - (-0.42496786)).abs() < 1e-6
         );
-        assert!(vals64[1].re.is_nan() && vals64[1].im.is_nan());
+        assert!(vals64_re[1].is_nan() && vals64_im[1].is_nan());
 
-        let i64_in = Arc::new(NdArrayValue::from_storage(
-            vec![2],
-            crate::_src::ndarray_host::NdArrayStorage::I64(vec![0, 5]),
-        ).unwrap()) as CoreIrValue;
+        let i64_in = array_from_i64(&[0, 5], &[2]).unwrap();
         let i64_out = gamma(&i64_in).unwrap();
-        let crate::_src::ndarray_host::NdArrayStorage::F64(i64_vals) =
-            value_as_ndarray_host(&i64_out).unwrap().storage().clone()
-        else {
-            panic!("expected f64");
-        };
+        let i64_vals = Array::from_core(i64_out).unwrap().as_f64_vec().unwrap();
         assert!(i64_vals[0].is_infinite() && i64_vals[0].is_sign_positive());
         assert!((i64_vals[1] - 24.0).abs() < 1e-12);
     }

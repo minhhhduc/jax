@@ -591,13 +591,8 @@ pub fn choose(a: &CoreIrValue, choices: &[CoreIrValue]) -> Result<CoreIrValue, C
         &lax::bitwise_or(&lax::lt(&a_flat, &zero_i)?, &lax::ge(&a_flat, &limit_i)?)?,
         &[0],
     )?;
-    if let Ok(arr) = crate::_src::lax::eval::value_as_ndarray_host(&oob) {
-        if matches!(
-            arr.storage(),
-            crate::_src::ndarray_host::NdArrayStorage::Bool(v) if v.first() == Some(&true)
-        ) {
-            return Err(shape_error("invalid entry in choice array"));
-        }
+    if crate::Array::from_core(oob)?.as_bool_vec()?.first() == Some(&true) {
+        return Err(shape_error("invalid entry in choice array"));
     }
     let mut stacked_rows = Vec::with_capacity(k);
     for (c, s) in choices.iter().zip(shapes[1..].iter()) {

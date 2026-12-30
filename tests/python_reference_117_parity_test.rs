@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use jax::_src::core::CoreIrValue;
 use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
-use jax::_src::lax::eval::value_as_ndarray_host;
 use jax::_src::nn::functions as nn;
 use jax::_src::numpy::{linalg as nla, reductions as red, setops, sorting};
 use jax::numpy::fft;
@@ -76,7 +75,7 @@ fn check(
             return;
         }
     };
-    let actual = match value_as_ndarray_host(&actual_val) {
+    let actual = match jax::Array::from_core(actual_val).and_then(|a| a.to_host()) {
         Ok(h) => h,
         Err(e) => {
             errors.push(format!("{label}: not NdArrayValue ({e})"));

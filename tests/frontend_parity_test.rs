@@ -6,7 +6,7 @@ use jax::_src::api::{self, GradOptions, JitOptions};
 use jax::_src::core::{CoreIrError, CoreIrValue, ShapedArray, SourceErrorClass};
 use jax::_src::dtypes::DType;
 use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
-use jax::_src::lax::eval::value_as_ndarray_host;
+use jax::Array;
 use jax::experimental::array_serialization::tensorstore_impl::LimitInFlightBytes;
 use jax::numpy::lax_numpy as jnp;
 use jax::scipy::linalg;
@@ -26,7 +26,7 @@ fn ints(values: &[i32]) -> CoreIrValue {
 }
 
 fn host(x: &CoreIrValue) -> NdArrayValue {
-    value_as_ndarray_host(x).unwrap()
+    Array::from_core(x.clone()).unwrap().to_host().unwrap()
 }
 
 fn complex(re: f32, im: f32) -> CoreIrValue {

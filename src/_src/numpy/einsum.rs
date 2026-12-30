@@ -102,25 +102,27 @@ pub fn einsum(
     operands: &[(&[usize], &[f64])],
 ) -> Result<(Vec<usize>, Vec<f64>), CoreIrError> {
     use crate::_src::core::CoreIrValue;
-    use crate::_src::ndarray_host::{num_to_f64, storage_to_nums, NdArrayStorage, NdArrayValue};
-    use std::sync::Arc;
+    use crate::_src::dtypes::DType;
 
     if operands.is_empty() {
         return Err(value_error("einsum requires at least one operand"));
     }
     let mut core_ops: Vec<CoreIrValue> = Vec::with_capacity(operands.len());
     for &(shape, data) in operands {
-        let arr = NdArrayValue::from_storage(shape.to_vec(), NdArrayStorage::F64(data.to_vec()))
-            .map_err(|e| value_error(format!("invalid operand shape {shape:?}: {e}")))?;
-        core_ops.push(Arc::new(arr) as CoreIrValue);
+        core_ops.push(crate::_src::numpy::lax_numpy::array_from_f64(data, shape)?);
     }
     let out = einsum_values(subscripts, &core_ops)?;
-    let host = crate::_src::lax::eval::value_as_ndarray_host(&out)?;
-    let out_shape = host.shape().to_vec();
-    let out_data = storage_to_nums(host.storage())
-        .into_iter()
-        .map(num_to_f64)
-        .collect();
+    let arr = crate::Array::from_core(out)?;
+    let out_shape = arr.shape().to_vec();
+    let out_data = match arr.dtype() {
+        DType::Float64 => arr.as_f64_vec()?,
+        DType::Float32 => arr.as_f32_vec()?.into_iter().map(f64::from).collect(),
+        other => {
+            return Err(value_error(format!(
+                "einsum expected floating-point output, got {other}"
+            )));
+        }
+    };
     Ok((out_shape, out_data))
 }
 
@@ -133,7 +135,8 @@ pub fn einsum_values(
     use crate::_src::dtypes::{
         canonicalize_dtype, lattice_builtin_result_type, ArrayDType, DType, DTypeInput,
     };
-    use crate::_src::lax::{eval::host_shape, lax};
+    use crate::_src::lax::lax;
+    use crate::_src::numpy::lax_numpy::host_shape;
     use crate::_src::numpy::{lax_numpy, ufuncs};
 
     if operands.is_empty() {

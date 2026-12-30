@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use jax::_src::core::{CoreIrError, CoreIrValue};
 use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
-use jax::_src::lax::eval::value_as_ndarray_host;
+use jax::Array;
 use jax::_src::lax::lax;
 use jax::_src::nn::functions as nn;
 use jax::_src::numpy::{linalg as nla, reductions as red, setops, sorting};
@@ -659,7 +659,9 @@ fn run_group(group_name: &str, ops: &[&str]) {
         let params = case.get("params").unwrap_or(&Value::Null);
         let label = format!("{op}#{idx} shape={:?}", expected.shape());
 
-        match eval_op(op, &inputs, params).and_then(|v| value_as_ndarray_host(&v).map_err(err_str)) {
+        match eval_op(op, &inputs, params)
+            .and_then(|v| Array::from_core(v).and_then(|a| a.to_host()).map_err(err_str))
+        {
             Ok(actual) => {
                 record_dump_ok(idx, op, &actual);
                 match check_host_eq(&actual, &expected, tol) {

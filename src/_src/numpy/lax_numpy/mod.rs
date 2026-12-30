@@ -10,7 +10,8 @@ use crate::_src::core::{
 use crate::_src::dtypes::DType;
 use crate::_src::ndarray_host::{NdArrayValue, NdArrayScalar};
 use crate::_src::interpreters::partial_eval::DynamicJaxprTracer;
-use crate::_src::lax::eval::{aval_shape, trace_primitive};
+use crate::_src::api::trace_primitive;
+use crate::_src::core::aval_shape;
 use crate::_src::lax::lax;
 use crate::_src::tree_util::{RustTreeTuple, RustTreeValue};
 use num_bigint::BigInt;

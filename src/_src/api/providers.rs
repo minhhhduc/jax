@@ -126,6 +126,125 @@ impl JaxprEqnContextProvider for EmptyEqnContextProvider {
     }
 }
 
+/// Value provider for dynamic tracing over [`DynamicJaxprTracer`] and concrete
+/// array values.
+pub(super) struct ApiPartialEvalValueProvider;
+
+impl PartialEvalValueProvider for ApiPartialEvalValueProvider {
+    fn typeof_val(&self, val: &CoreIrValue) -> Result<AbstractValueRef, CoreIrError> {
+        if let Some(tracer) = val.downcast_ref::<DynamicJaxprTracer>() {
+            return Ok(tracer.aval());
+        }
+        if let Some(array) = val.downcast_ref::<Array>() {
+            return Ok(array.aval());
+        }
+        Ok(AbstractValueRef::new(shaped_array_of_value(val)?))
+    }
+
+    fn valid_jaxtype(&self, val: &CoreIrValue) -> bool {
+        val.downcast_ref::<DynamicJaxprTracer>().is_some()
+            || val.downcast_ref::<Array>().is_some()
+            || shaped_array_of_value(val).is_ok()
+    }
+
+    fn is_literalable(&self, _val: &CoreIrValue) -> bool {
+        false
+    }
+}
+
+/// Ambient runtime used when staging primitives into a [`DynamicJaxprTrace`].
+pub(super) struct ApiPartialEvalRuntime;
+
+impl JaxprConstructionRuntime for ApiPartialEvalRuntime {
+    fn enable_checks(&self) -> bool {
+        false
+    }
+}
+
+impl PartialEvalRuntime for ApiPartialEvalRuntime {
+    fn current_jaxpr_eqn_context(&self) -> Result<JaxprEqnContext, SourceError> {
+        JaxprEqnContext::new(&EmptyEqnContextProvider)
+    }
+}
+
+fn find_dynamic_trace(
+    args: &[CoreIrValue],
+) -> Result<Option<TraceRef<DynamicJaxprTrace>>, CoreIrError> {
+    let mut found: Option<TraceRef<DynamicJaxprTrace>> = None;
+    for arg in args {
+        let Some(tracer) = arg.downcast_ref::<DynamicJaxprTracer>() else {
+            continue;
+        };
+        let trace = tracer.trace().clone();
+        if !trace.is_valid() {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::ValueError,
+                "Encountered a tracer from an invalidated DynamicJaxprTrace",
+            )));
+        }
+        match &found {
+            None => found = Some(trace),
+            Some(existing) if existing.same_identity(&trace) => {}
+            Some(existing) => {
+                // Prefer the inner trace when one trace has the other as an ancestor.
+                if trace.owner().parent_trace().is_some()
+                    && existing.owner().parent_trace().is_none()
+                {
+                    found = Some(trace);
+                }
+            }
+        }
+    }
+    if found.is_none() {
+        found = partial_eval::current_active_dynamic_trace();
+    }
+    Ok(found)
+}
+
+/// Stage a primitive into the active [`DynamicJaxprTrace`] if any operand is
+/// traced (or a dynamic trace is active). Returns `None` for concrete operands;
+/// callers must route those through StableHLO/PJRT.
+pub(crate) fn trace_primitive(
+    primitive: &PrimitiveRef,
+    args: &[CoreIrValue],
+    params: JaxprParams,
+) -> Result<Option<Vec<CoreIrValue>>, CoreIrError> {
+    let Some(trace) = find_dynamic_trace(args)? else {
+        return Ok(None);
+    };
+    let prim = primitive
+        .as_primitive()
+        .ok_or_else(|| type_error("dynamic tracing requires a concrete Primitive"))?;
+    let inputs = args
+        .iter()
+        .map(|arg| {
+            if let Some(tracer) = arg.downcast_ref::<DynamicJaxprTracer>() {
+                partial_eval::DynamicJaxprValue::Tracer(tracer.clone())
+            } else {
+                partial_eval::DynamicJaxprValue::Known(Arc::clone(arg))
+            }
+        })
+        .collect();
+    let out = partial_eval::dynamic_default_process_primitive(
+        &trace,
+        &prim,
+        inputs,
+        params,
+        None,
+        &ApiPartialEvalValueProvider,
+        &ApiPartialEvalRuntime,
+    )?;
+    Ok(Some(match out {
+        partial_eval::DynamicPrimitiveEvalOutput::Single(tracer) => {
+            vec![Arc::new(tracer) as CoreIrValue]
+        }
+        partial_eval::DynamicPrimitiveEvalOutput::Multiple(tracers) => tracers
+            .into_iter()
+            .map(|tracer| Arc::new(tracer) as CoreIrValue)
+            .collect(),
+    }))
+}
+
 pub(super) struct ApiJaxprEvalBridge;
 
 impl JaxprEvalProvider for ApiJaxprEvalBridge {
@@ -239,8 +358,8 @@ fn try_stage_host_broadcast(
         inputs,
         params.clone(),
         None,
-        &HostPartialEvalValueProvider,
-        &HostPartialEvalRuntime,
+        &ApiPartialEvalValueProvider,
+        &ApiPartialEvalRuntime,
     )? {
         partial_eval::DynamicPrimitiveEvalOutput::Single(tracer) => {
             vec![Arc::new(tracer) as CoreIrValue]
@@ -262,7 +381,7 @@ impl AdUtilProvider for ApiAdProvider {
     }
 
     fn valid_jaxtype(&self, val: &CoreIrValue) -> bool {
-        HostPartialEvalValueProvider.valid_jaxtype(val)
+        ApiPartialEvalValueProvider.valid_jaxtype(val)
     }
 
     fn bind_add_jaxvals(
@@ -285,7 +404,7 @@ impl PartialEvalValueProvider for ApiAdProvider {
     }
 
     fn valid_jaxtype(&self, val: &CoreIrValue) -> bool {
-        HostPartialEvalValueProvider.valid_jaxtype(val)
+        ApiPartialEvalValueProvider.valid_jaxtype(val)
     }
 
     fn is_literalable(&self, _val: &CoreIrValue) -> bool {
@@ -372,7 +491,7 @@ pub(super) struct ApiBatchProvider;
 
 impl BatchProvider for ApiBatchProvider {
     fn typeof_val(&self, val: &CoreIrValue) -> Result<AbstractValueRef, CoreIrError> {
-        HostPartialEvalValueProvider.typeof_val(val)
+        ApiPartialEvalValueProvider.typeof_val(val)
     }
 
     fn aval_shape(&self, aval: &AbstractValueRef) -> Result<Vec<usize>, CoreIrError> {
@@ -380,7 +499,7 @@ impl BatchProvider for ApiBatchProvider {
     }
 
     fn valid_jaxtype(&self, val: &CoreIrValue) -> bool {
-        HostPartialEvalValueProvider.valid_jaxtype(val)
+        ApiPartialEvalValueProvider.valid_jaxtype(val)
     }
 
     fn is_literalable(&self, _val: &CoreIrValue) -> bool {

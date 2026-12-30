@@ -1,31 +1,13 @@
 //! `jax._src.scipy.stats.multinomial` (logpmf and pmf).
 
-use std::sync::Arc;
-
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DTypeKind;
-use crate::_src::ndarray_host::{NdArrayValue, NdArrayScalar};
-use crate::_src::scipy::stats::promote_args_inexact;
+use crate::_src::scipy::stats::{promote_args_inexact, typed_scalar};
 use crate::numpy::lax_numpy as jnp;
 use crate::scipy::special;
 
-fn scalar(value: f32) -> Result<CoreIrValue, CoreIrError> {
-    Ok(
-        Arc::new(NdArrayValue::scalar(NdArrayScalar::F32(value)).map_err(|error| {
-            CoreIrError::Source(SourceError::new(
-                SourceErrorClass::ValueError,
-                error.to_string(),
-            ))
-        })?) as CoreIrValue,
-    )
-}
-
-fn typed(value: f32, dtype: crate::_src::dtypes::DType) -> Result<CoreIrValue, CoreIrError> {
-    jnp::astype(&scalar(value)?, dtype)
-}
-
 fn dtype_of(x: &CoreIrValue) -> Result<crate::_src::dtypes::DType, CoreIrError> {
-    Ok(crate::_src::numpy::lax_numpy::value_dtype(x)?)
+    crate::_src::numpy::lax_numpy::value_dtype(x)
 }
 
 crate::scipy::stats::wrap_stats_ops! {
@@ -61,7 +43,7 @@ fn logpmf_core(
     let p = promote_args_inexact(&[p])?;
     let p = &p[0];
     let dtype = dtype_of(p)?;
-    let rank = crate::_src::lax::eval::host_shape(x)?.len();
+    let rank = jnp::ndim(x)?;
     if rank == 0 {
         return Err(CoreIrError::Source(SourceError::new(
             SourceErrorClass::ValueError,
@@ -72,7 +54,7 @@ fn logpmf_core(
     let support = jnp::equal(&jnp::sum(x, Some(&[last_axis]), false)?, n)?;
     let x = jnp::astype(x, dtype)?;
     let n = jnp::astype(n, dtype)?;
-    let one = typed(1.0, dtype)?;
+    let one = typed_scalar(1.0, dtype)?;
     let logprobs = jnp::add(
         &special::gammaln(&jnp::add(&n, &one)?)?,
         &jnp::sum(
@@ -84,7 +66,7 @@ fn logpmf_core(
             false,
         )?,
     )?;
-    jnp::where_(&support, &logprobs, &typed(f32::NEG_INFINITY, dtype)?)
+    jnp::where_(&support, &logprobs, &typed_scalar(f64::NEG_INFINITY, dtype)?)
 }
 
 fn pmf_core(x: &CoreIrValue, n: &CoreIrValue, p: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {

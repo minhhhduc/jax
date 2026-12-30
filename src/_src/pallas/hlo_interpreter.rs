@@ -128,8 +128,9 @@ pub fn logical_aval_to_interpret_mode_aval(
     )))
 }
 
-/// Source `_dynamic_slice`: dynamic slice then squeeze the scalar index
-/// dimensions.
+/// Source `_dynamic_slice` (`jax/_src/pallas/hlo_interpreter.py:88-96`):
+/// cast start indices to `int32`, bind `dynamic_slice_p`, then squeeze the
+/// scalar index dimensions.
 pub fn dynamic_slice(
     start_idx: &[CoreIrValue],
     block_shape: &[usize],
@@ -138,20 +139,24 @@ pub fn dynamic_slice(
 ) -> Result<CoreIrValue, CoreIrError> {
     let mut args = Vec::with_capacity(1 + start_idx.len());
     args.push(value.clone());
-    args.extend(start_idx.iter().cloned());
+    for idx in start_idx {
+        let idx = if crate::_src::numpy::lax_numpy::value_dtype(idx)? == DType::Int32 {
+            idx.clone()
+        } else {
+            crate::_src::numpy::lax_numpy::astype(idx, DType::Int32)?
+        };
+        args.push(idx);
+    }
     let params: JaxprParams = Arc::new(RwLock::new(
         [("slice_sizes".to_owned(), crate::_src::lax::lax::usizes(block_shape))]
             .into_iter()
             .collect(),
     ));
-    let out = crate::_src::lax::eval::eval_primitive_host(
+    let out = crate::_src::numpy::lax_numpy::apply(
         crate::_src::lax::lax::dynamic_slice_p(),
         &args,
         params,
-    )?
-    .into_iter()
-    .next()
-    .ok_or_else(|| value_error("dynamic_slice produced no result"))?;
+    )?;
     let squeeze_dims: Vec<usize> = is_squeeze
         .iter()
         .enumerate()
@@ -164,8 +169,9 @@ pub fn dynamic_slice(
     }
 }
 
-/// Source `_dynamic_update_slice`: broadcast the update to the block shape
-/// (over non-squeezed dims) then update.
+/// Source `_dynamic_update_slice` (`jax/_src/pallas/hlo_interpreter.py:99-105`):
+/// cast start indices to `int32`, broadcast the update to the block shape (over
+/// non-squeezed dims), then bind `dynamic_update_slice_p`.
 pub fn dynamic_update_slice(
     start_idx: &[CoreIrValue],
     block_shape: &[usize],
@@ -173,24 +179,30 @@ pub fn dynamic_update_slice(
     update: &CoreIrValue,
     is_squeeze: &[bool],
 ) -> Result<CoreIrValue, CoreIrError> {
+    let mut cast_idx = Vec::with_capacity(start_idx.len());
+    for idx in start_idx {
+        let idx = if crate::_src::numpy::lax_numpy::value_dtype(idx)? == DType::Int32 {
+            idx.clone()
+        } else {
+            crate::_src::numpy::lax_numpy::astype(idx, DType::Int32)?
+        };
+        cast_idx.push(idx);
+    }
     let broadcast_dims: Vec<usize> = is_squeeze
         .iter()
         .enumerate()
         .filter_map(|(index, &squeeze)| if !squeeze { Some(index) } else { None })
         .collect();
     let update = crate::_src::lax::lax::broadcast_in_dim(update, block_shape, &broadcast_dims)?;
-    let mut args = Vec::with_capacity(2 + start_idx.len());
+    let mut args = Vec::with_capacity(2 + cast_idx.len());
     args.push(value.clone());
     args.push(update);
-    args.extend(start_idx.iter().cloned());
-    crate::_src::lax::eval::eval_primitive_host(
+    args.extend(cast_idx);
+    crate::_src::numpy::lax_numpy::apply(
         crate::_src::lax::lax::dynamic_update_slice_p(),
         &args,
         JaxprParams::default(),
-    )?
-    .into_iter()
-    .next()
-    .ok_or_else(|| value_error("dynamic_update_slice produced no result"))
+    )
 }
 
 /// Source `_get_next_indices`: increment the grid index with carry, wrapping to
@@ -213,7 +225,7 @@ pub fn pad_to_block_dimension(
     value: &CoreIrValue,
     block_shape: &[usize],
 ) -> Result<CoreIrValue, CoreIrError> {
-    let shape = crate::_src::lax::eval::host_shape(value)?;
+    let shape = crate::_src::numpy::lax_numpy::host_shape(value)?;
     if shape.len() != block_shape.len() {
         return Err(value_error(
             "value rank must match the block shape rank",

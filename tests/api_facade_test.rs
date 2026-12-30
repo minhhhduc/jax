@@ -1,11 +1,9 @@
 use jax::_src::core::{CoreIrError, CoreIrValue, ShapedArray};
 use jax::_src::dtypes::DType;
-use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
-use jax::_src::lax::eval::value_as_ndarray_host;
 use jax::numpy as jnp;
 use jax::{
     Array, GradOptions, JaxCallable, JitOptions, RematOptions, VmapOptions, block_until_ready,
-    checkpoint, clear_caches, custom_jvp, custom_vjp, device_put_default, disable_jit, eval_shape,
+    checkpoint, clear_caches, custom_jvp, custom_vjp, disable_jit, eval_shape,
     grad, grad_with_options, jit, jit_with_options, jvp, make_jaxpr, remat, remat_with_options,
     value_and_grad, value_and_grad_with_options, vjp, vmap, vmap_with_options,
 };
@@ -20,11 +18,10 @@ fn shaped(dims: &[usize], dtype: DType) -> ShapedArray {
 }
 
 fn f32_vec(val: &CoreIrValue) -> Vec<f32> {
-    let arr = value_as_ndarray_host(val).expect("NdArrayValue");
-    match arr.storage() {
-        NdArrayStorage::F32(v) => v.clone(),
-        other => panic!("expected F32, got {other:?}"),
-    }
+    Array::from_core(val.clone())
+        .expect("array value")
+        .as_f32_vec()
+        .expect("F32 array")
 }
 
 fn assert_close(actual: &[f32], expected: &[f32], tol: f32) {
@@ -50,27 +47,22 @@ fn array_ergonomics_and_numpy_constructors() {
     assert_eq!(f32_vec(&a1), vec![1.0, 2.0, 3.0, 4.0]);
 
     let m = jnp::asarray_with_shape([1.0_f32, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3]).unwrap();
-    let m_host = value_as_ndarray_host(&m).unwrap();
-    assert_eq!(m_host.shape(), &[2, 3]);
+    assert_eq!(Array::from_core(m.clone()).unwrap().shape(), &[2, 3]);
     assert_eq!(f32_vec(&m), vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
 
     let s = jnp::scalar_f32(7.0);
-    let s_host = value_as_ndarray_host(&s).unwrap();
-    assert!(s_host.shape().is_empty());
+    assert!(Array::from_core(s.clone()).unwrap().shape().is_empty());
     assert_eq!(f32_vec(&s), vec![7.0]);
 
-    let arr = Array::from_host(NdArrayValue::from_vec_f32(vec![10.0, 20.0, 30.0]));
+    let arr = Array::from_core(jnp::array_from_f32(&[10.0, 20.0, 30.0], &[3]).unwrap()).unwrap();
     arr.block_until_ready().unwrap();
     block_until_ready(&arr).unwrap();
     assert_eq!(arr.as_f32_vec().unwrap(), vec![10.0, 20.0, 30.0]);
-    assert_eq!(
-        arr.to_host().unwrap().storage(),
-        &NdArrayStorage::F32(vec![10.0, 20.0, 30.0])
-    );
+    assert_eq!(arr.shape(), &[3]);
+    assert_eq!(arr.dtype(), DType::Float32);
 
-    let int_arr = Array::from_host(
-        NdArrayValue::from_storage(vec![2], NdArrayStorage::I32(vec![1, 2])).unwrap(),
-    );
+    let int_arr = Array::from_core(jnp::array_from_i32(&[1, 2], &[2]).unwrap()).unwrap();
+    assert_eq!(int_arr.as_i32_vec().unwrap(), vec![1, 2]);
     assert!(int_arr.as_f32_vec().is_err());
 }
 
@@ -229,8 +221,7 @@ fn vmap_batching_broadcast_and_composition_with_grad() {
     let per_example = vmap(grad(sum_cube));
     let batch = jnp::array_from_f32(&[1.0, 2.0, 3.0, 4.0], &[2, 2]).unwrap();
     let grads = per_example.call1(&batch).unwrap();
-    let grads_host = value_as_ndarray_host(&grads).unwrap();
-    assert_eq!(grads_host.shape(), &[2, 2]);
+    assert_eq!(Array::from_core(grads.clone()).unwrap().shape(), &[2, 2]);
     assert_close(&f32_vec(&grads), &[3.0, 12.0, 27.0, 48.0], 1e-4);
 }
 
@@ -288,9 +279,16 @@ fn jit_compositions_lower_to_stablehlo_and_respect_zero_fake_backend() {
     if std::env::var_os(jax::PJRT_CPU_PLUGIN_PATH_ENV).is_none()
         && std::env::var_os(jax::_src::xla_bridge::PJRT_PLUGIN_PATH_ENV).is_none()
     {
-        let arr = Array::from_host(NdArrayValue::from_vec_f32(vec![1.0, 2.0]));
+        let arr = Array::from_core(jnp::array_from_f32(&[1.0, 2.0], &[2]).unwrap()).unwrap();
         assert!(j.call1(&arr).is_err());
-        assert!(device_put_default(&NdArrayValue::from_vec_f32(vec![1.0])).is_err());
+        assert!(jax::default_cpu_backend().is_err());
+
+        // Direct facade validation: `device_put_default` hands the host value to
+        // the same missing native plugin instead of a host fallback.
+        let single = jnp::array([1.0_f32]);
+        assert_eq!(single.dtype(), DType::Float32);
+        assert_eq!(single.as_f32_vec().unwrap(), vec![1.0]);
+        assert!(jax::device_put_default(&single.to_host().unwrap()).is_err());
     }
 }
 
@@ -372,8 +370,8 @@ fn optional_live_pjrt_cpu_jit_cache_and_compositions() {
     let j = jit(f);
     assert_eq!(j.cache_size(), 0);
 
-    let a = device_put_default(&NdArrayValue::from_vec_f32(vec![1.0, 2.0, 3.0, 4.0])).unwrap();
-    let b = device_put_default(&NdArrayValue::from_vec_f32(vec![10.0, 20.0, 30.0, 40.0])).unwrap();
+    let a = Array::from_core(jnp::array_from_f32(&[1.0, 2.0, 3.0, 4.0], &[4]).unwrap()).unwrap();
+    let b = Array::from_core(jnp::array_from_f32(&[10.0, 20.0, 30.0, 40.0], &[4]).unwrap()).unwrap();
     let out1 = j.call2(&a, &b).unwrap();
     out1.block_until_ready().unwrap();
     assert_close(&out1.as_f32_vec().unwrap(), &[11.0, 44.0, 99.0, 176.0], 1e-4);
@@ -385,8 +383,8 @@ fn optional_live_pjrt_cpu_jit_cache_and_compositions() {
     assert_eq!(j.cache_size(), 1);
 
     // Different shape compiles a second cached executable
-    let a2 = device_put_default(&NdArrayValue::from_vec_f32(vec![2.0, 3.0])).unwrap();
-    let b2 = device_put_default(&NdArrayValue::from_vec_f32(vec![4.0, 5.0])).unwrap();
+    let a2 = Array::from_core(jnp::array_from_f32(&[2.0, 3.0], &[2]).unwrap()).unwrap();
+    let b2 = Array::from_core(jnp::array_from_f32(&[4.0, 5.0], &[2]).unwrap()).unwrap();
     let out3 = j.call2(&a2, &b2).unwrap();
     assert_close(&out3.as_f32_vec().unwrap(), &[12.0, 24.0], 1e-4);
     assert_eq!(j.cache_size(), 2);
@@ -401,12 +399,9 @@ fn optional_live_pjrt_cpu_jit_cache_and_compositions() {
         Ok(vec![jax::lax::reduce_sum(&sq, &[0])?])
     };
     let jvg = jit(vmap(grad(sum_sq)));
-    let batch_host = NdArrayValue::from_storage(
-        vec![2, 3],
-        NdArrayStorage::F32(vec![1.0, -2.0, 3.0, 4.0, -5.0, 6.0]),
-    )
-    .unwrap();
-    let batch_dev = device_put_default(&batch_host).unwrap();
+    let batch_dev =
+        Array::from_core(jnp::array_from_f32(&[1.0, -2.0, 3.0, 4.0, -5.0, 6.0], &[2, 3]).unwrap())
+            .unwrap();
     let grad_out = jvg.call1(&batch_dev).unwrap();
     grad_out.block_until_ready().unwrap();
     assert_eq!(grad_out.shape(), &[2, 3]);
@@ -421,7 +416,7 @@ fn optional_live_pjrt_cpu_jit_cache_and_compositions() {
         Ok(vec![jnp::multiply(&args[0], &args[0])?])
     };
     let jvg_sq = jit(vmap(grad(square)));
-    let vec_dev = device_put_default(&NdArrayValue::from_vec_f32(vec![1.5, -2.0, 3.0, 4.5])).unwrap();
+    let vec_dev = Array::from_core(jnp::array_from_f32(&[1.5, -2.0, 3.0, 4.5], &[4]).unwrap()).unwrap();
     let sq_grad_out = jvg_sq.call1(&vec_dev).unwrap();
     sq_grad_out.block_until_ready().unwrap();
     assert_eq!(sq_grad_out.shape(), &[4]);
@@ -568,10 +563,10 @@ fn numpy_ndarray_ufunc_nn_and_array_readout_wrappers() {
     );
 
     // Exhaustive check: remaining Array readout helpers & error checks
-    let f64_arr = Array::from_host(NdArrayValue::from_storage(vec![2], NdArrayStorage::F64(vec![1.25, -2.5])).unwrap());
+    let f64_arr = Array::from_core(jnp::array_from_f64(&[1.25, -2.5], &[2]).unwrap()).unwrap();
     assert_eq!(f64_arr.as_f64_vec().unwrap(), vec![1.25, -2.5]);
     assert!(f64_arr.as_i64_vec().is_err());
-    let i64_arr = Array::from_host(NdArrayValue::from_storage(vec![2], NdArrayStorage::I64(vec![7, -9])).unwrap());
+    let i64_arr = Array::from_core(jnp::array_from_i64(&[7, -9], &[2]).unwrap()).unwrap();
     assert_eq!(i64_arr.as_i64_vec().unwrap(), vec![7, -9]);
     assert!(i64_arr.as_f64_vec().is_err());
 
@@ -832,12 +827,8 @@ fn wrapped_numpy_linalg_fft_random_scipy_and_nn_values() {
     assert_close(&jax::scipy::linalg::inv(&spd).as_f32_vec().unwrap(), &[0.25, 0.0, 0.0, 1.0 / 9.0], 1e-4);
     assert_close(&jax::scipy::linalg::solve(&spd, &jnp::array([8.0_f32, 18.0]), false).as_f32_vec().unwrap(), &[2.0, 2.0], 1e-4);
     assert_close(&jax::scipy::linalg::expm(&jnp::array([[0.0_f32, 0.0], [0.0, 0.0]])).as_f32_vec().unwrap(), &[1.0, 0.0, 0.0, 1.0], 1e-5);
-    let sm = jax::scipy::linalg::sqrtm(&spd).to_host().unwrap();
-    match sm.storage() {
-        NdArrayStorage::C64(v) => {
-            assert_close(&v.iter().map(|c| c.re).collect::<Vec<_>>(), &[2.0, 0.0, 0.0, 3.0], 1e-4);
-            assert_close(&v.iter().map(|c| c.im).collect::<Vec<_>>(), &[0.0, 0.0, 0.0, 0.0], 1e-4);
-        }
-        other => panic!("expected C64 sqrtm output, got {other:?}"),
-    }
+    let sm = jax::scipy::linalg::sqrtm(&spd);
+    assert_eq!(sm.dtype(), DType::Complex64);
+    assert_close(&jnp::real(&sm).as_f32_vec().unwrap(), &[2.0, 0.0, 0.0, 3.0], 1e-4);
+    assert_close(&jnp::imag(&sm).as_f32_vec().unwrap(), &[0.0, 0.0, 0.0, 0.0], 1e-4);
 }

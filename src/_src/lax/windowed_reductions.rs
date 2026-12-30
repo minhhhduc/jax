@@ -21,13 +21,12 @@ use crate::_src::interpreters::ad;
 use crate::_src::interpreters::batching::{self, BatchDim};
 
 use super::convolution::{PaddingSpec, conv_vjp_lhs_padding};
-use super::eval::value_as_ndarray_host;
 use super::lax;
 
 
 
 fn shape_of(value: &CoreIrValue) -> Result<Vec<usize>, CoreIrError> {
-    super::eval::host_shape(value)
+    crate::_src::numpy::lax_numpy::host_shape(value)
 }
 
 fn dtype_of(value: &CoreIrValue) -> Result<DType, CoreIrError> {
@@ -473,20 +472,64 @@ fn identity_scalar(dtype: DType, maximum: bool) -> Result<CoreIrValue, CoreIrErr
 }
 
 fn is_identity_value(value: &CoreIrValue, maximum: bool) -> Result<bool, CoreIrError> {
-    let array = value_as_ndarray_host(value)?;
-    let expected = value_as_ndarray_host(&identity_scalar(array.dtype(), maximum)?)?;
-    Ok(array.array_equal(&expected))
+    let arr = crate::Array::from_core(Arc::clone(value))?;
+    if arr.as_native().is_none() || !arr.shape().is_empty() {
+        return Ok(false);
+    }
+    match arr.dtype() {
+        DType::Float32 => {
+            let expected = if maximum { f32::NEG_INFINITY } else { f32::INFINITY };
+            Ok(arr.as_f32_vec()?.first() == Some(&expected))
+        }
+        DType::Float64 => {
+            let expected = if maximum { f64::NEG_INFINITY } else { f64::INFINITY };
+            Ok(arr.as_f64_vec()?.first() == Some(&expected))
+        }
+        DType::Int32 => {
+            let expected = if maximum { i32::MIN } else { i32::MAX };
+            Ok(arr.as_i32_vec()?.first() == Some(&expected))
+        }
+        DType::Int64 => {
+            let expected = if maximum { i64::MIN } else { i64::MAX };
+            Ok(arr.as_i64_vec()?.first() == Some(&expected))
+        }
+        DType::Bool => Ok(arr.as_bool_vec()?.first() == Some(&!maximum)),
+        DType::Int8
+        | DType::Int16
+        | DType::Uint8
+        | DType::Uint16
+        | DType::Uint32
+        | DType::Uint64 => {
+            let expected = crate::Array::from_core(identity_scalar(arr.dtype(), maximum)?)?;
+            Ok(arr.to_host()?.array_equal(&expected.to_host()?))
+        }
+        dtype => Err(value_error(format!(
+            "Unsupported dtype for {}: {}",
+            if maximum { "max" } else { "min" },
+            super::utils::dtype_to_string(dtype)
+        ))),
+    }
 }
 
 fn is_zero_value(value: &CoreIrValue) -> Result<bool, CoreIrError> {
-    let array = value_as_ndarray_host(value)?;
-    let zero = NdArrayValue::zeros(Vec::new(), array.dtype()).map_err(|error| {
-        CoreIrError::Source(SourceError::new(
-            SourceErrorClass::ValueError,
-            error.to_string(),
-        ))
-    })?;
-    Ok(array.array_equal(&zero))
+    let arr = crate::Array::from_core(Arc::clone(value))?;
+    if arr.as_native().is_none() || !arr.shape().is_empty() {
+        return Ok(false);
+    }
+    match arr.dtype() {
+        DType::Float32 => Ok(arr.as_f32_vec()?.first() == Some(&0.0)),
+        DType::Float64 => Ok(arr.as_f64_vec()?.first() == Some(&0.0)),
+        DType::Int32 => Ok(arr.as_i32_vec()?.first() == Some(&0)),
+        DType::Int64 => Ok(arr.as_i64_vec()?.first() == Some(&0)),
+        DType::Bool => Ok(arr.as_bool_vec()?.first() == Some(&false)),
+        dtype => {
+            let zero = crate::Array::from_core(crate::_src::numpy::array_creation::zeros(
+                &[],
+                dtype,
+            )?)?;
+            Ok(arr.to_host()?.array_equal(&zero.to_host()?))
+        }
+    }
 }
 
 fn padding_param_value(padding: &[(isize, isize)]) -> CoreIrValue {
@@ -703,7 +746,7 @@ pub fn reduce_window(
         .unwrap_or_else(|| vec![1; rank]);
 
     let monoid = if operands.len() == 1
-        && super::eval::host_shape(&init_values[0])
+        && crate::_src::numpy::lax_numpy::host_shape(&init_values[0])
             .map(|shape| shape.is_empty())
             .unwrap_or(false)
     {

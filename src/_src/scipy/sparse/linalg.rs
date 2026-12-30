@@ -144,8 +144,8 @@ fn cg_core(
     // stops on `gamma <= atol2` or `k == maxiter`.
     use crate::_src::lax::lax;
     use crate::_src::numpy::lax_numpy as jnp;
-    let matrix_shape = crate::_src::lax::eval::host_shape(a)?;
-    let rhs_shape = crate::_src::lax::eval::host_shape(b)?;
+    let matrix_shape = crate::_src::numpy::lax_numpy::host_shape(a)?;
+    let rhs_shape = crate::_src::numpy::lax_numpy::host_shape(b)?;
     if matrix_shape.len() != 2 || matrix_shape[0] != matrix_shape[1] {
         return Err(value_error("cg requires a square matrix operator"));
     }
@@ -330,8 +330,8 @@ fn bicgstab_core(
     // a `lax.while_loop`; breakdowns are signalled with the source's k = -10 / -11 sentinels.
     use crate::_src::lax::lax;
     use crate::_src::numpy::lax_numpy as jnp;
-    let matrix_shape = crate::_src::lax::eval::host_shape(a)?;
-    let rhs_shape = crate::_src::lax::eval::host_shape(b)?;
+    let matrix_shape = crate::_src::numpy::lax_numpy::host_shape(a)?;
+    let rhs_shape = crate::_src::numpy::lax_numpy::host_shape(b)?;
     if matrix_shape.len() != 2 || matrix_shape[0] != matrix_shape[1] {
         return Err(value_error("bicgstab requires a square matrix operator"));
     }
@@ -643,8 +643,8 @@ fn gmres_core(
 ) -> Result<(CoreIrValue, Option<CoreIrValue>), CoreIrError> {
     use crate::_src::lax::lax;
     use crate::_src::numpy::lax_numpy as jnp;
-    let matrix_shape = crate::_src::lax::eval::host_shape(a)?;
-    let rhs_shape = crate::_src::lax::eval::host_shape(b)?;
+    let matrix_shape = crate::_src::numpy::lax_numpy::host_shape(a)?;
+    let rhs_shape = crate::_src::numpy::lax_numpy::host_shape(b)?;
     if matrix_shape.len() != 2 || matrix_shape[0] != matrix_shape[1] {
         return Err(value_error("gmres requires a square matrix operator"));
     }
@@ -881,7 +881,7 @@ pub fn gmres_with_options<
     A::finish_solve((|| {
         let a_core = a.core_value()?;
         let b_core = b.core_value()?;
-        let n = crate::_src::lax::eval::host_shape(&b_core)?
+        let n = crate::_src::numpy::lax_numpy::host_shape(&b_core)?
             .iter()
             .product();
         let restart = options.restart_for(n)?;

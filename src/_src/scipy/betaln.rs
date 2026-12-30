@@ -6,19 +6,15 @@
 use std::sync::Arc;
 
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
-use crate::_src::dtypes::DType;
-use crate::_src::lax::{eval::host_shape, lax};
-use crate::_src::ndarray_host::{NdArrayStorage, NdArrayValue};
-use crate::_src::numpy::lax_numpy as jnp;
-
-use crate::_src::ndarray_host::host_error;
+use crate::_src::dtypes::{DType, DTypeKind, issubdtype};
+use crate::_src::lax::lax;
+use crate::_src::numpy::lax_numpy::{self as jnp, host_shape};
 
 fn scalar_like(dtype: DType, shape: &[usize], value: f64) -> Result<CoreIrValue, CoreIrError> {
-    let storage = match dtype {
-        DType::Float64 => NdArrayStorage::F64(vec![value]),
-        _ => NdArrayStorage::F32(vec![value as f32]),
+    let s = match dtype {
+        DType::Float64 => jnp::scalar_f64(value),
+        _ => jnp::scalar_f32(value as f32),
     };
-    let s = Arc::new(NdArrayValue::from_storage(vec![], storage).map_err(host_error)?) as CoreIrValue;
     if shape.is_empty() {
         Ok(s)
     } else {
@@ -40,8 +36,8 @@ fn broadcast_to(value: &CoreIrValue, target: &[usize]) -> Result<CoreIrValue, Co
 pub fn betaln(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let dt_a = jnp::value_dtype(a)?;
     let dt_b = jnp::value_dtype(b)?;
-    if matches!(dt_a, DType::Complex32 | DType::Complex64 | DType::Complex128)
-        || matches!(dt_b, DType::Complex32 | DType::Complex64 | DType::Complex128)
+    if issubdtype(dt_a, DTypeKind::ComplexFloating)
+        || issubdtype(dt_b, DTypeKind::ComplexFloating)
     {
         return Err(CoreIrError::Source(SourceError::new(
             SourceErrorClass::ValueError,

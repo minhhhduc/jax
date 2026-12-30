@@ -24,7 +24,7 @@ use super::lax::{self, DotDimensionNumbers};
 
 
 fn source_shape(value: &CoreIrValue) -> Result<Vec<usize>, CoreIrError> {
-    super::eval::host_shape(value)
+    crate::_src::numpy::lax_numpy::host_shape(value)
 }
 
 /// Source `_validate_operand_scale`.
