@@ -141,8 +141,10 @@ fn searchsorted_sorter_contract_rejects_invalid_indices() {
     let wrong_shape: CoreIrValue = Arc::new(NdArrayValue::from_vec_i32(vec![0, 1]));
     assert!(numpy::searchsorted(&sorted, &query, "left", Some(&wrong_shape)).is_err());
 
-    let negative: CoreIrValue = Arc::new(NdArrayValue::from_vec_i32(vec![-1, 0, 1]));
-    assert!(numpy::searchsorted(&sorted, &query, "left", Some(&negative)).is_err());
+    // Upstream `jax/_src/numpy/lax_numpy.py:9535` computes `a = a[sorter]`: negative indices wrap.
+    let wrapped_sorter: CoreIrValue = Arc::new(NdArrayValue::from_vec_i32(vec![-3, -2, -1]));
+    let wrapped = numpy::searchsorted(&sorted, &query, "left", Some(&wrapped_sorter)).unwrap();
+    assert_eq!(i32_data(&wrapped), vec![2]);
 
     let non_integer: CoreIrValue = Arc::new(NdArrayValue::from_vec_f32(vec![0.0, 1.0, 2.0]));
     assert!(numpy::searchsorted(&sorted, &query, "left", Some(&non_integer)).is_err());

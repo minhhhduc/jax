@@ -175,32 +175,146 @@ pub fn signbit(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     }
 }
 
-/// `jnp.sinc`: normalized sinc function `sin(pi * x) / (pi * x)` with `sinc(0) = 1`.
+/// `jnp.sinc`: normalized sinc function `sin(pi * x) / (pi * x)` with `sinc(0) = 1`
+/// (upstream `jax/_src/numpy/ufuncs.py:4045-4223`: exact additive range reduction + Taylor series).
 pub fn sinc(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    use crate::_src::lax::lax;
+    use crate::_src::lax::lax::{self, RoundingMethod};
     let shape = host_shape(x)?;
-    let xf = if value_dtype(x)? == DType::Float32 {
+    let orig_dt = value_dtype(x)?;
+    let stop_grad = |v: &CoreIrValue| -> Result<CoreIrValue, CoreIrError> {
+        apply(
+            crate::_src::ad_util::stop_gradient_prim(),
+            std::slice::from_ref(v),
+            JaxprParams::default(),
+        )
+    };
+    if matches!(orig_dt, DType::Complex64 | DType::Complex128) {
+        let real_dt = if orig_dt == DType::Complex128 {
+            DType::Float64
+        } else {
+            DType::Float32
+        };
+        let real_c = |v: f64| -> Result<CoreIrValue, CoreIrError> {
+            let s = if real_dt == DType::Float64 {
+                array_creation::full(&[], crate::_src::ndarray_host::NdArrayScalar::F64(v))?
+            } else {
+                array_creation::full(&[], crate::_src::ndarray_host::NdArrayScalar::F32(v as f32))?
+            };
+            if shape.is_empty() {
+                Ok(s)
+            } else {
+                lax::broadcast_in_dim(&s, &shape, &[])
+            }
+        };
+        let cplx_c = |v: f64| -> Result<CoreIrValue, CoreIrError> {
+            lax::complex(&real_c(v)?, &real_c(0.0)?)
+        };
+        let re = lax::real(x)?;
+        let im = lax::imag(x)?;
+        let eq_inf = lax::bitwise_and(
+            &lax::eq(&lax::abs(&re)?, &real_c(f64::INFINITY)?)?,
+            &lax::is_finite(&im)?,
+        )?;
+        let pi_x = lax::mul(&cplx_c(std::f64::consts::PI)?, x)?;
+        let safe_pi_x = where_(&eq_inf, &cplx_c(1.0)?, &pi_x)?;
+        let abs_u = lax::abs(&safe_pi_x)?;
+        let use_series = lax::lt(&abs_u, &real_c(1.0)?)?;
+        let u_series = where_(&use_series, &safe_pi_x, &cplx_c(0.0)?)?;
+        let u_direct = where_(&use_series, &cplx_c(1.0)?, &safe_pi_x)?;
+        let eps = if orig_dt == DType::Complex128 {
+            f64::EPSILON
+        } else {
+            f64::from(f32::EPSILON)
+        };
+        let mut coeffs = Vec::new();
+        let mut fact = 1.0_f64;
+        for k in 0..100 {
+            if k > 0 {
+                fact *= ((2 * k) * (2 * k + 1)) as f64;
+            }
+            let mag = 1.0 / fact;
+            coeffs.push(if k % 2 == 0 { mag } else { -mag });
+            if mag <= eps {
+                break;
+            }
+        }
+        let u_sq = lax::mul(&u_series, &u_series)?;
+        let mut series = cplx_c(*coeffs.last().unwrap())?;
+        for &c in coeffs[..coeffs.len() - 1].iter().rev() {
+            series = lax::add(&lax::mul(&series, &u_sq)?, &cplx_c(c)?)?;
+        }
+        let direct = lax::div(&lax::sin(&u_direct)?, &u_direct)?;
+        let result = where_(&use_series, &series, &direct)?;
+        return where_(&eq_inf, &cplx_c(0.0)?, &result);
+    }
+
+    let (promoted_dt, work_dt) = match orig_dt {
+        DType::Float64 => (DType::Float64, DType::Float64),
+        DType::Float32 => (DType::Float32, DType::Float32),
+        DType::Float16 | DType::Bfloat16 => (orig_dt, DType::Float32),
+        _ => (DType::Float32, DType::Float32),
+    };
+    let xf = if orig_dt == work_dt {
         std::sync::Arc::clone(x)
     } else {
-        astype(x, DType::Float32)?
+        astype(x, work_dt)?
     };
-    let f32_b = |v: f32| -> Result<CoreIrValue, CoreIrError> {
-        let s = array_creation::full(&[], crate::_src::ndarray_host::NdArrayScalar::F32(v))?;
+    let f_b = |v: f64| -> Result<CoreIrValue, CoreIrError> {
+        let s = if work_dt == DType::Float64 {
+            array_creation::full(&[], crate::_src::ndarray_host::NdArrayScalar::F64(v))?
+        } else {
+            array_creation::full(&[], crate::_src::ndarray_host::NdArrayScalar::F32(v as f32))?
+        };
         if shape.is_empty() {
             Ok(s)
         } else {
             lax::broadcast_in_dim(&s, &shape, &[])
         }
     };
-    let pi = f32_b(std::f32::consts::PI)?;
-    let one = f32_b(1.0)?;
-    let zero = f32_b(0.0)?;
-    let is_zero = lax::eq(&xf, &zero)?;
-    let is_int = lax::bitwise_and(&lax::is_finite(&xf)?, &lax::eq(&xf, &lax::floor(&xf)?)?)?;
-    let safe_x = where_(&is_zero, &one, &xf)?;
-    let pix = lax::mul(&pi, &safe_x)?;
-    let ratio = lax::div(&lax::sin(&pix)?, &pix)?;
-    where_(&is_zero, &one, &where_(&is_int, &zero, &ratio)?)
+    let zero = f_b(0.0)?;
+    let one = f_b(1.0)?;
+    let half = f_b(0.5)?;
+    let two = f_b(2.0)?;
+    let inf = f_b(f64::INFINITY)?;
+    let n = stop_grad(&lax::round_with_method(&xf, RoundingMethod::ToNearestEven)?)?;
+    let is_inf = lax::eq(&lax::abs(&xf)?, &inf)?;
+    let r = where_(&is_inf, &zero, &lax::sub(&xf, &n)?)?;
+    let t = lax::mul(&r, &r)?;
+    // Taylor coefficients c_k = (-1)^k * pi^(2k) / (2k+1)! for k = 1..=K (K=11 f64, K=6 f32).
+    let degree = if work_dt == DType::Float64 { 11 } else { 6 };
+    let mut coeffs = Vec::with_capacity(degree);
+    let mut fact = 1.0_f64;
+    let pi2 = std::f64::consts::PI * std::f64::consts::PI;
+    let mut pi_pow = 1.0_f64;
+    for k in 1..=degree {
+        fact *= ((2 * k) * (2 * k + 1)) as f64;
+        pi_pow *= pi2;
+        let sign = if k % 2 == 1 { -1.0 } else { 1.0 };
+        coeffs.push(sign * pi_pow / fact);
+    }
+    let mut q = f_b(*coeffs.last().unwrap())?;
+    for &c in coeffs[..coeffs.len() - 1].iter().rev() {
+        q = lax::add(&lax::mul(&q, &t)?, &f_b(c)?)?;
+    }
+    let tq = lax::mul(&t, &q)?;
+    let sinc_sin = lax::add(&one, &tq)?;
+    let num = lax::add(&r, &lax::mul(&r, &tq)?)?;
+    let half_n_rounded = lax::round_with_method(&lax::mul(&half, &n)?, RoundingMethod::ToNearestEven)?;
+    let is_odd = lax::ne(&lax::mul(&two, &half_n_rounded)?, &n)?;
+    let eq_n_zero = lax::eq(&n, &zero)?;
+    let denom = where_(&is_odd, &lax::neg(&xf)?, &where_(&eq_n_zero, &one, &xf)?)?;
+    let signed_scaled = lax::div(&num, &denom)?;
+    let signed_scaled = where_(
+        &lax::eq(&r, &zero)?,
+        &lax::sub(&signed_scaled, &stop_grad(&signed_scaled)?)?,
+        &signed_scaled,
+    )?;
+    let result = where_(&eq_n_zero, &sinc_sin, &signed_scaled)?;
+    if promoted_dt != work_dt {
+        astype(&result, promoted_dt)
+    } else {
+        Ok(result)
+    }
 }
 
 /// `jnp.heaviside`: Heaviside step function `0` for `x1 < 0`, `x2` for `x1 == 0`, `1` for `x1 > 0`.
@@ -480,7 +594,8 @@ pub fn tril_indices(
     Ok((r, c))
 }
 
-/// `jnp.digitize`: return the indices of the bins to which each value in `x` belongs.
+/// `jnp.digitize`: return the indices of the bins to which each value in `x` belongs
+/// (upstream `jax/_src/numpy/lax_numpy.py:9585-9602`).
 pub fn digitize(
     x: &CoreIrValue,
     bins: &CoreIrValue,
@@ -493,35 +608,35 @@ pub fn digitize(
     }
     let x_shape = host_shape(x)?;
     let n_bins = b_shape[0];
-    let n_x: usize = x_shape.iter().product();
-    if n_bins == 0 || n_x == 0 {
+    if n_bins == 0 {
         return array_creation::zeros(&x_shape, DType::Int32);
     }
-    let x_flat = ravel(x)?;
-    let (x_p, b_p) = promote_binary_args(&x_flat, bins)?;
-    let x_b = lax::broadcast_in_dim(&x_p, &[n_x, n_bins], &[0])?;
-    let b_b = lax::broadcast_in_dim(&b_p, &[n_x, n_bins], &[1])?;
-    let inc_cmp = if right {
-        lax::gt(&x_b, &b_b)?
+    let side = if !right { "right" } else { "left" };
+    let inc = crate::_src::numpy::sorting::searchsorted(bins, x, side, None)?;
+    if n_bins == 1 {
+        return Ok(inc);
+    }
+    let bins_rev = indexing::flip(bins, Some(&[0]))?;
+    let dec_ss = crate::_src::numpy::sorting::searchsorted(&bins_rev, x, side, None)?;
+    let n_s = lax::convert_element_type(
+        &array_creation::full(&[], crate::_src::ndarray_host::NdArrayScalar::I64(n_bins as i64))?,
+        DType::Int32,
+    )?;
+    let n_b = if x_shape.is_empty() {
+        n_s
     } else {
-        lax::ge(&x_b, &b_b)?
+        lax::broadcast_in_dim(&n_s, &x_shape, &[])?
     };
-    let cmp = if n_bins > 1 {
-        let dec_cmp = if right {
-            lax::le(&x_b, &b_b)?
-        } else {
-            lax::lt(&x_b, &b_b)?
-        };
-        let b0 = reshape(&lax::slice(&b_p, &[0], &[1], None)?, &[])?;
-        let blast = reshape(&lax::slice(&b_p, &[n_bins - 1], &[n_bins], None)?, &[])?;
-        let dec = lax::broadcast_in_dim(&lax::gt(&b0, &blast)?, &[n_x, n_bins], &[])?;
-        where_(&dec, &dec_cmp, &inc_cmp)?
+    let dec = lax::sub(&n_b, &dec_ss)?;
+    let b0 = reshape(&lax::slice(bins, &[0], &[1], None)?, &[])?;
+    let blast = reshape(&lax::slice(bins, &[n_bins - 1], &[n_bins], None)?, &[])?;
+    let is_inc = lax::ge(&blast, &b0)?;
+    let is_inc_b = if x_shape.is_empty() {
+        is_inc
     } else {
-        inc_cmp
+        lax::broadcast_in_dim(&is_inc, &x_shape, &[])?
     };
-    let counts = lax::reduce_sum(&astype(&cmp, DType::Int32)?, &[1])?;
-    let out_dims: Vec<isize> = x_shape.iter().map(|&d| d as isize).collect();
-    reshape(&counts, &out_dims)
+    where_(&is_inc_b, &inc, &dec)
 }
 
 /// `jnp.interp`: one-dimensional linear interpolation.
@@ -957,31 +1072,32 @@ pub fn ravel_multi_index(multi_index: &[CoreIrValue], dims: &[usize]) -> Result<
             lax::broadcast_in_dim(&s, &out_shape, &[])
         }
     };
+    if multi_index.iter().any(is_dynamic_tracer) {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ConcretizationTypeError,
+            "The error occurred because ravel_multi_index was jit-compiled with mode='raise'. Use mode='wrap' or mode='clip' instead.",
+        )));
+    }
     let zero = i32_out(0)?;
     let mut flat = std::sync::Arc::clone(&zero);
     let mut any_oob = array_creation::full(&out_shape, crate::_src::ndarray_host::NdArrayScalar::Bool(false))?;
-    let concrete = !multi_index.iter().any(is_dynamic_tracer);
     for (coord, &dim) in multi_index.iter().zip(dims.iter()) {
         let c = astype(&broadcast_to(coord, &out_shape)?, DType::Int32)?;
         let d_v = i32_out(dim as i32)?;
-        if concrete {
-            let oob = lax::bitwise_or(&lax::lt(&c, &zero)?, &lax::ge(&c, &d_v)?)?;
-            any_oob = lax::bitwise_or(&any_oob, &oob)?;
-        }
+        let oob = lax::bitwise_or(&lax::lt(&c, &zero)?, &lax::ge(&c, &d_v)?)?;
+        any_oob = lax::bitwise_or(&any_oob, &oob)?;
         flat = lax::add(&lax::mul(&flat, &d_v)?, &c)?;
     }
-    if concrete {
-        let all_axes: Vec<usize> = (0..out_shape.len()).collect();
-        let reduced = if all_axes.is_empty() {
-            any_oob
-        } else {
-            lax::reduce_or(&any_oob, &all_axes)?
-        };
-        if let Ok(arr) = crate::_src::lax::eval::value_as_ndarray_host(&reduced) {
-            if matches!(arr.storage(), crate::_src::ndarray_host::NdArrayStorage::Bool(v) if v.first() == Some(&true))
-            {
-                return Err(shape_error("invalid entry in coordinates array"));
-            }
+    let all_axes: Vec<usize> = (0..out_shape.len()).collect();
+    let reduced = if all_axes.is_empty() {
+        any_oob
+    } else {
+        lax::reduce_or(&any_oob, &all_axes)?
+    };
+    if let Ok(arr) = crate::_src::lax::eval::value_as_ndarray_host(&reduced) {
+        if matches!(arr.storage(), crate::_src::ndarray_host::NdArrayStorage::Bool(v) if v.first() == Some(&true))
+        {
+            return Err(shape_error("invalid entry in coordinates array"));
         }
     }
     Ok(flat)

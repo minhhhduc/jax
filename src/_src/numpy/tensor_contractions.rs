@@ -4,7 +4,7 @@ use crate::_src::core::{type_error};
 use std::sync::Arc;
 
 use super::lax_numpy::{
-    apply, host_shape, int_tuple, is_dynamic_tracer, parameter, params, reshape, shape_error,
+    apply, host_shape, int_tuple, parameter, params, reshape, shape_error,
 };
 use super::ufuncs::multiply;
 use crate::_src::core::{CoreIrError, CoreIrValue};
@@ -188,21 +188,6 @@ fn matmul_with_precision(
     if !y_is_1d {
         final_shape.push(n);
     }
-    if k == 0 && !is_dynamic_tracer(x) && !is_dynamic_tracer(y) {
-        let cfg = crate::_src::abstract_arrays::dtype_config();
-        let inputs = [
-            crate::_src::dtypes::DTypeInput::Array(crate::_src::dtypes::ArrayDType::strong(
-                super::lax_numpy::value_dtype(x)?,
-            )),
-            crate::_src::dtypes::DTypeInput::Array(crate::_src::dtypes::ArrayDType::strong(
-                super::lax_numpy::value_dtype(y)?,
-            )),
-        ];
-        let (dt, _) = crate::_src::dtypes::lattice_builtin_result_type(&cfg, &inputs)
-            .map_err(|e| type_error(e.to_string()))?;
-        let dt = crate::_src::dtypes::canonicalize_dtype(&cfg, dt);
-        return super::array_creation::zeros(&final_shape, dt);
-    }
     let x_r = if x_is_1d {
         let s: Vec<isize> = x_promoted.iter().map(|&d| d as isize).collect();
         reshape(x, &s)?
@@ -259,20 +244,6 @@ pub fn vdot(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrError
     let af = super::lax_numpy::ravel(a)?;
     let af = super::ufuncs::conj(&af)?;
     let bf = super::lax_numpy::ravel(b)?;
-    if !is_dynamic_tracer(&af) && !is_dynamic_tracer(&bf) {
-        let dtype_a = super::lax_numpy::value_dtype(&af)?;
-        let dtype_b = super::lax_numpy::value_dtype(&bf)?;
-        if matches!(
-            dtype_a,
-            crate::_src::dtypes::DType::Complex64 | crate::_src::dtypes::DType::Complex128
-        ) || matches!(
-            dtype_b,
-            crate::_src::dtypes::DType::Complex64 | crate::_src::dtypes::DType::Complex128
-        ) {
-            let prod = multiply(&af, &bf)?;
-            return super::reductions::sum(&prod, None, false);
-        }
-    }
     dot(&af, &bf)
 }
 
@@ -377,20 +348,6 @@ pub fn vecdot(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrErr
         super::lax_numpy::broadcast_to(b, &b_target)?
     };
     let batch_dims: Vec<usize> = (0..batch_rank).collect();
-    if !is_dynamic_tracer(&a_b) && !is_dynamic_tracer(&b_b) {
-        let dtype_a = super::lax_numpy::value_dtype(&a_b)?;
-        let dtype_b = super::lax_numpy::value_dtype(&b_b)?;
-        if matches!(
-            dtype_a,
-            crate::_src::dtypes::DType::Complex64 | crate::_src::dtypes::DType::Complex128
-        ) || matches!(
-            dtype_b,
-            crate::_src::dtypes::DType::Complex64 | crate::_src::dtypes::DType::Complex128
-        ) {
-            let prod = multiply(&a_b, &b_b)?;
-            return super::reductions::sum(&prod, Some(&[-1]), false);
-        }
-    }
     bind_dot_general(
         &a_b,
         &b_b,
