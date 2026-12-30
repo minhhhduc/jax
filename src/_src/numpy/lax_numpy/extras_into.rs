@@ -31,77 +31,75 @@ pub fn nanargmin(a: &CoreIrValue) -> Result<isize, CoreIrError> {
     Ok(best.map(|(i, _)| i as isize).unwrap_or(-1))
 }
 
-/// `jnp.gradient`: return the gradient of a 1-D array using second-order accurate central differences.
+/// `jnp.gradient`: return the gradient of a 1-D array using second-order accurate central differences
+/// (upstream `jax/_src/numpy/lax_numpy.py:1777-1910`).
 pub fn gradient(f: &CoreIrValue, spacing: f64) -> Result<CoreIrValue, CoreIrError> {
+    let dt = super::array_ops::promote_with_weak_float("gradient", &[value_dtype(f)?])?;
     let n: usize = host_shape(f)?.iter().product();
     if n < 2 {
         return Err(shape_error(
             "Shape of array too small to calculate a numerical gradient, at least 2 elements are required.",
         ));
     }
-    let fv = astype(&ravel(f)?, DType::Float32)?;
-    let s = |v: f32, len: usize| -> Result<CoreIrValue, CoreIrError> {
-        let sc = std::sync::Arc::new(
-            NdArrayValue::from_storage(vec![], crate::_src::ndarray_host::NdArrayStorage::F32(vec![v]))
-                .map_err(|e| shape_error(e.to_string()))?,
-        ) as CoreIrValue;
-        lax::broadcast_in_dim(&sc, &[len], &[])
+    let fv = super::array_ops::cast_if_needed(&ravel(f)?, dt)?;
+    let s = |v: f64, len: usize| -> Result<CoreIrValue, CoreIrError> {
+        super::array_ops::scalar_const_bcast(dt, &[len], v)
     };
     let first = lax::div(
         &lax::sub(&lax::slice(&fv, &[1], &[2], None)?, &lax::slice(&fv, &[0], &[1], None)?)?,
-        &s(spacing as f32, 1)?,
+        &s(spacing, 1)?,
     )?;
     let last = lax::div(
         &lax::sub(
             &lax::slice(&fv, &[n - 1], &[n], None)?,
             &lax::slice(&fv, &[n - 2], &[n - 1], None)?,
         )?,
-        &s(spacing as f32, 1)?,
+        &s(spacing, 1)?,
     )?;
     if n == 2 {
         return lax::concatenate(&[first, last], 0);
     }
-    let mid = lax::div(
-        &lax::sub(&lax::slice(&fv, &[2], &[n], None)?, &lax::slice(&fv, &[0], &[n - 2], None)?)?,
-        &s((2.0 * spacing) as f32, n - 2)?,
+    let mid_diff = lax::sub(
+        &lax::slice(&fv, &[2], &[n], None)?,
+        &lax::slice(&fv, &[0], &[n - 2], None)?,
     )?;
+    let mid = lax::div(&lax::mul(&mid_diff, &s(0.5, n - 2)?)?, &s(spacing, n - 2)?)?;
     lax::concatenate(&[first, mid, last], 0)
 }
 
-/// `jnp.cov`: estimate covariance matrix of 1-D or 2-D array `m` (each row is a variable).
+/// `jnp.cov`: estimate covariance matrix of 0-D, 1-D, or 2-D array `m` (each row is a variable)
+/// (upstream `jax/_src/numpy/lax_numpy.py:9194-9362`).
 pub fn cov(m: &CoreIrValue, ddof: f64) -> Result<CoreIrValue, CoreIrError> {
+    let dt = super::array_ops::promote_inexact_dtype("cov", &[value_dtype(m)?])?;
     let shape = host_shape(m)?;
     let (rows, cols) = match shape.as_slice() {
+        [] => (1, 1),
         [n] => (1, *n),
         [r, c] => (*r, *c),
         _ => return Err(shape_error("m has more than 2 dimensions")),
     };
+    if rows == 0 {
+        return super::array_ops::zeros_for_dtype(&[0, 0], dt);
+    }
     let out_shape: Vec<isize> = if rows == 1 { vec![] } else { vec![rows as isize, rows as isize] };
     if cols == 0 {
-        let nan = std::sync::Arc::new(
-            NdArrayValue::from_storage(vec![], crate::_src::ndarray_host::NdArrayStorage::F32(vec![f32::NAN]))
-                .map_err(|e| shape_error(e.to_string()))?,
-        ) as CoreIrValue;
-        return if rows == 1 {
-            Ok(nan)
-        } else {
-            lax::broadcast_in_dim(&nan, &[rows, rows], &[])
-        };
+        let nan_shape: &[usize] = if rows == 1 { &[] } else { &[rows, rows] };
+        return super::array_ops::scalar_const_bcast(dt, nan_shape, f64::NAN);
     }
-    let mf = reshape(&astype(m, DType::Float32)?, &[rows as isize, cols as isize])?;
-    let mu = crate::_src::numpy::reductions::mean(&mf, Some(&[1]), true)?;
+    let mf = reshape(
+        &super::array_ops::cast_if_needed(m, dt)?,
+        &[rows as isize, cols as isize],
+    )?;
+    let mu = super::array_ops::cast_if_needed(
+        &crate::_src::numpy::reductions::mean(&mf, Some(&[1]), true)?,
+        dt,
+    )?;
     let mu_b = lax::broadcast_in_dim(&mu, &[rows, cols], &[0, 1])?;
     let centered = lax::sub(&mf, &mu_b)?;
-    let ct = transpose(&centered, Some(&[1, 0]))?;
+    let ct = ufuncs::conj(&transpose(&centered, Some(&[1, 0]))?)?;
     let prod = lax::dot(&centered, &ct, None)?;
-    let denom = std::sync::Arc::new(
-        NdArrayValue::from_storage(
-            vec![],
-            crate::_src::ndarray_host::NdArrayStorage::F32(vec![((cols as f64) - ddof) as f32]),
-        )
-        .map_err(|e| shape_error(e.to_string()))?,
-    ) as CoreIrValue;
-    let cov_mat = lax::div(&prod, &lax::broadcast_in_dim(&denom, &[rows, rows], &[])?)?;
+    let denom = super::array_ops::scalar_const_bcast(dt, &[rows, rows], (cols as f64) - ddof)?;
+    let cov_mat = lax::div(&prod, &denom)?;
     reshape(&cov_mat, &out_shape)
 }
 
@@ -395,38 +393,38 @@ pub fn resize(a: &CoreIrValue, new_shape: &[usize]) -> Result<CoreIrValue, CoreI
     reshape(&gathered, &dims)
 }
 
-/// `jnp.vander`: generate a Vandermonde matrix over `lax` primitives.
+/// `jnp.vander`: generate a Vandermonde matrix over `lax` primitives
+/// (upstream `jax/_src/numpy/lax_numpy.py:8208-8267`).
 pub fn vander(x: &CoreIrValue, n: Option<usize>, increasing: bool) -> Result<CoreIrValue, CoreIrError> {
-    let rows: usize = host_shape(x)?.iter().product();
+    let dt = super::array_ops::promote_numeric_dtype("vander", &[value_dtype(x)?])?;
+    let shape = host_shape(x)?;
+    if shape.len() != 1 {
+        return Err(shape_error("x must be a one-dimensional array"));
+    }
+    let rows = shape[0];
     let cols = n.unwrap_or(rows);
     if rows == 0 || cols == 0 {
-        return array_creation::zeros(&[rows, cols], DType::Float32);
+        return super::array_ops::zeros_for_dtype(&[rows, cols], dt);
     }
-    let xf = astype(&ravel(x)?, DType::Float32)?;
-    let x_b = lax::broadcast_in_dim(&xf, &[rows, cols], &[0])?;
-    let col_i = lax::iota(DType::Int32, &[cols], 0)?;
-    let exp_i = if increasing {
+    let xv = super::array_ops::cast_if_needed(x, dt)?;
+    let x_b = lax::broadcast_in_dim(&xv, &[rows, cols], &[0])?;
+    let col_i = if super::array_ops::is_complex_dtype(dt) {
+        let real_dt = match dt {
+            DType::Complex128 => DType::Float64,
+            _ => DType::Float32,
+        };
+        astype(&lax::iota(real_dt, &[cols], 0)?, dt)?
+    } else {
+        lax::iota(dt, &[cols], 0)?
+    };
+    let exp = if increasing {
         col_i
     } else {
-        let max_c = lax::broadcast_in_dim(
-            &(std::sync::Arc::new(
-                NdArrayValue::from_storage(
-                    vec![],
-                    crate::_src::ndarray_host::NdArrayStorage::I32(vec![(cols - 1) as i32]),
-                )
-                .map_err(|e| shape_error(e.to_string()))?,
-            ) as CoreIrValue),
-            &[cols],
-            &[],
-        )?;
+        let max_c = super::array_ops::scalar_const_bcast(dt, &[cols], (cols - 1) as f64)?;
         lax::sub(&max_c, &col_i)?
     };
-    let exp_f = lax::broadcast_in_dim(
-        &lax::convert_element_type(&exp_i, DType::Float32)?,
-        &[rows, cols],
-        &[1],
-    )?;
-    lax::pow(&x_b, &exp_f)
+    let exp_b = lax::broadcast_in_dim(&exp, &[rows, cols], &[1])?;
+    lax::pow(&x_b, &exp_b)
 }
 
 /// `jnp.packbits`: pack elements of a binary-valued array into bits in a uint8 array (flattened).
@@ -638,70 +636,94 @@ pub fn choose(a: &CoreIrValue, choices: &[CoreIrValue]) -> Result<CoreIrValue, C
     reshape(&gathered, &dims)
 }
 
-/// `jnp.modf`: return the fractional and integral parts of an array, element-wise.
+/// `jnp.modf`: return the fractional and integral parts of an array, element-wise
+/// (upstream `jax/_src/numpy/ufuncs.py:3666-3695`).
 pub fn modf(x: &CoreIrValue) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
-    let xf = astype(x, DType::Float32)?;
+    let dt = super::array_ops::promote_inexact_dtype("modf", &[value_dtype(x)?])?;
+    if super::array_ops::is_complex_dtype(dt) {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::TypeError,
+            format!(
+                "ge does not accept dtype {dt} at position 0. Accepted dtypes at position 0 are subtypes of integer, floating, bool."
+            ),
+        )));
+    }
+    let xf = super::array_ops::cast_if_needed(x, dt)?;
     let shape = host_shape(&xf)?;
-    let zero = std::sync::Arc::new(
-        NdArrayValue::from_storage(vec![], crate::_src::ndarray_host::NdArrayStorage::F32(vec![0.0]))
-            .map_err(|e| shape_error(e.to_string()))?,
-    ) as CoreIrValue;
-    let zero_b = if shape.is_empty() {
-        zero
-    } else {
-        lax::broadcast_in_dim(&zero, &shape, &[])?
-    };
+    let zero_b = super::array_ops::scalar_const_bcast(dt, &shape, 0.0)?;
+    let neg_zero_b = super::array_ops::scalar_const_bcast(dt, &shape, -0.0)?;
+    let inf_b = super::array_ops::scalar_const_bcast(dt, &shape, f64::INFINITY)?;
     let integ = lax::select(&lax::ge(&xf, &zero_b)?, &lax::floor(&xf)?, &lax::ceil(&xf)?)?;
-    let frac = lax::sub(&xf, &integ)?;
+    // `inf - inf` is NaN, but NumPy/JAX returns signed zero as the fractional part.
+    let is_inf = lax::eq(&lax::abs(&xf)?, &inf_b)?;
+    let signed_zero = lax::select(&signbit(&xf)?, &neg_zero_b, &zero_b)?;
+    let frac = lax::select(&is_inf, &signed_zero, &lax::sub(&xf, &integ)?)?;
     Ok((frac, integ))
 }
 
 /// `jnp.frexp`: decompose elements into mantissa `m` and exponent `e` with `x = m * 2^e`
-/// (`jax/_src/numpy/ufuncs.py:3206-3240`).
+/// (upstream `jax/_src/numpy/ufuncs.py:3206-3330`).
 pub fn frexp(x: &CoreIrValue) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
-    let xf = astype(x, DType::Float32)?;
-    let shape = host_shape(&xf)?;
-    let u32_b = |v: u32| -> Result<CoreIrValue, CoreIrError> {
-        let s = std::sync::Arc::new(
-            NdArrayValue::from_storage(vec![], crate::_src::ndarray_host::NdArrayStorage::U32(vec![v]))
-                .map_err(|e| shape_error(e.to_string()))?,
-        ) as CoreIrValue;
-        if shape.is_empty() {
-            Ok(s)
-        } else {
-            lax::broadcast_in_dim(&s, &shape, &[])
+    let dt = super::array_ops::promote_inexact_dtype("frexp", &[value_dtype(x)?])?;
+    if super::array_ops::is_complex_dtype(dt) {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::TypeError,
+            "frexp does not support complex-valued inputs",
+        )));
+    }
+    let (uint_dt, exp_mask_v, mant_mask_v, sign_mask_v, nmant_v, bias_minus_1): (
+        DType,
+        u64,
+        u64,
+        u64,
+        u64,
+        i32,
+    ) = match dt {
+        DType::Float64 => (
+            DType::Uint64,
+            0x7FF,
+            0x000F_FFFF_FFFF_FFFF,
+            0x8000_0000_0000_0000,
+            52,
+            1022,
+        ),
+        DType::Float32 => (DType::Uint32, 0xFF, 0x007F_FFFF, 0x8000_0000, 23, 126),
+        DType::Float16 => (DType::Uint16, 0x1F, 0x03FF, 0x8000, 10, 14),
+        DType::Bfloat16 => (DType::Uint16, 0xFF, 0x007F, 0x8000, 7, 126),
+        other => {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::TypeError,
+                format!("frexp does not support dtype {other}"),
+            )));
         }
+    };
+    let xf = super::array_ops::cast_if_needed(x, dt)?;
+    let shape = host_shape(&xf)?;
+    let u_b = |v: u64| -> Result<CoreIrValue, CoreIrError> {
+        super::array_ops::scalar_uint_bcast(uint_dt, &shape, v)
     };
     let i32_b = |v: i32| -> Result<CoreIrValue, CoreIrError> {
-        let s = std::sync::Arc::new(
-            NdArrayValue::from_storage(vec![], crate::_src::ndarray_host::NdArrayStorage::I32(vec![v]))
-                .map_err(|e| shape_error(e.to_string()))?,
-        ) as CoreIrValue;
-        if shape.is_empty() {
-            Ok(s)
-        } else {
-            lax::broadcast_in_dim(&s, &shape, &[])
-        }
+        super::array_ops::scalar_const_bcast(DType::Int32, &shape, f64::from(v))
     };
-    let bitcast = |v: &CoreIrValue, dt: DType| -> Result<CoreIrValue, CoreIrError> {
+    let bitcast = |v: &CoreIrValue, target: DType| -> Result<CoreIrValue, CoreIrError> {
         apply(
             lax::bitcast_convert_type_p(),
             std::slice::from_ref(v),
-            lax::host_params(vec![("new_dtype", std::sync::Arc::new(dt) as CoreIrValue)]),
+            lax::host_params(vec![("new_dtype", std::sync::Arc::new(target) as CoreIrValue)]),
         )
     };
-    let u = bitcast(&xf, DType::Uint32)?;
-    let exp_mask = u32_b(0xFF)?;
-    let mant_mask = u32_b(0x007F_FFFF)?;
-    let sign_mask = u32_b(0x8000_0000)?;
-    let nmant = u32_b(23)?;
+    let u = bitcast(&xf, uint_dt)?;
+    let exp_mask = u_b(exp_mask_v)?;
+    let mant_mask = u_b(mant_mask_v)?;
+    let sign_mask = u_b(sign_mask_v)?;
+    let nmant = u_b(nmant_v)?;
     let sign = lax::bitwise_and(&u, &sign_mask)?;
     let exp = lax::bitwise_and(&lax::shift_right_logical(&u, &nmant)?, &exp_mask)?;
     let mant = lax::bitwise_and(&u, &mant_mask)?;
-    let is_zero_or_sub = lax::eq(&exp, &u32_b(0)?)?;
+    let is_zero_or_sub = lax::eq(&exp, &u_b(0)?)?;
     let is_inf_or_nan = lax::eq(&exp, &exp_mask)?;
     let m_norm_bits = lax::bitwise_or(
-        &lax::bitwise_or(&sign, &lax::shift_left(&u32_b(126)?, &nmant)?)?,
+        &lax::bitwise_or(&sign, &lax::shift_left(&u_b(bias_minus_1 as u64)?, &nmant)?)?,
         &mant,
     )?;
     let m_bits = lax::select(
@@ -712,18 +734,29 @@ pub fn frexp(x: &CoreIrValue) -> Result<(CoreIrValue, CoreIrValue), CoreIrError>
     let e = lax::select(
         &lax::bitwise_or(&is_inf_or_nan, &is_zero_or_sub)?,
         &i32_b(0)?,
-        &lax::sub(&lax::convert_element_type(&exp, DType::Int32)?, &i32_b(126)?)?,
+        &lax::sub(&lax::convert_element_type(&exp, DType::Int32)?, &i32_b(bias_minus_1)?)?,
     )?;
-    Ok((bitcast(&m_bits, DType::Float32)?, e))
+    Ok((bitcast(&m_bits, dt)?, e))
 }
 
-/// `jnp.nextafter`: return the next floating-point value after `x1` towards `x2` (`chlo.next_after`).
+/// `jnp.nextafter`: return the next floating-point value after `x1` towards `x2` (`chlo.next_after`)
+/// (upstream `jax/_src/numpy/ufuncs.py:1863-1888`).
 pub fn nextafter(x1: &CoreIrValue, x2: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let dt = super::array_ops::promote_inexact_dtype(
+        "nextafter",
+        &[value_dtype(x1)?, value_dtype(x2)?],
+    )?;
     let s1 = host_shape(x1)?;
     let s2 = host_shape(x2)?;
     let shape = broadcast_shapes(&[&s1, &s2])?;
+    if super::array_ops::is_complex_dtype(dt) {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::TypeError,
+            format!("nextafter does not accept dtype {dt} at position 0. Accepted dtypes at position 0 are subtypes of floating."),
+        )));
+    }
     let prep = |v: &CoreIrValue, s: &[usize]| -> Result<CoreIrValue, CoreIrError> {
-        let vf = astype(v, DType::Float32)?;
+        let vf = super::array_ops::cast_if_needed(v, dt)?;
         if s == shape {
             Ok(vf)
         } else {
@@ -734,25 +767,35 @@ pub fn nextafter(x1: &CoreIrValue, x2: &CoreIrValue) -> Result<CoreIrValue, Core
     lax::nextafter(&prep(x1, &s1)?, &prep(x2, &s2)?)
 }
 
-/// `jnp.spacing`: return the distance between `x` and the nearest adjacent representable float.
+/// `jnp.spacing`: return the distance between `x` and the nearest adjacent representable float
+/// (upstream `jax/_src/numpy/ufuncs.py:1891-1934`).
 pub fn spacing(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let xf = astype(x, DType::Float32)?;
+    let dt = super::array_ops::promote_inexact_dtype("spacing", &[value_dtype(x)?])?;
+    if super::array_ops::is_complex_dtype(dt) {
+        return Err(shape_error("jnp.spacing is not defined for complex inputs."));
+    }
+    let xf = super::array_ops::cast_if_needed(x, dt)?;
     let shape = host_shape(&xf)?;
-    let f32_b = |v: f32| -> Result<CoreIrValue, CoreIrError> {
-        let s = std::sync::Arc::new(
-            NdArrayValue::from_storage(vec![], crate::_src::ndarray_host::NdArrayStorage::F32(vec![v]))
-                .map_err(|e| shape_error(e.to_string()))?,
-        ) as CoreIrValue;
-        if shape.is_empty() {
-            Ok(s)
-        } else {
-            lax::broadcast_in_dim(&s, &shape, &[])
-        }
+    let f_b = |v: f64| -> Result<CoreIrValue, CoreIrError> {
+        super::array_ops::scalar_const_bcast(dt, &shape, v)
     };
-    let ax = lax::abs(&xf)?;
-    let next = lax::nextafter(&ax, &f32_b(f32::INFINITY)?)?;
-    let diff = lax::sub(&next, &ax)?;
-    lax::select(&lax::is_finite(&ax)?, &diff, &f32_b(f32::NAN)?)
+    if dt == DType::Float16 {
+        return lax::sub(&lax::nextafter(&xf, &f_b(f64::INFINITY)?)?, &xf);
+    }
+    let smallest_subnormal = match dt {
+        DType::Float64 => f64::from_bits(1),
+        DType::Bfloat16 => 2.0_f64.powi(-133),
+        _ => f64::from(f32::from_bits(1)),
+    };
+    let sign = signbit(&xf)?;
+    let inf_signed = lax::select(&sign, &f_b(f64::NEG_INFINITY)?, &f_b(f64::INFINITY)?)?;
+    let result = lax::sub(&lax::nextafter(&xf, &inf_signed)?, &xf)?;
+    let sub_signed = lax::select(
+        &sign,
+        &f_b(-smallest_subnormal)?,
+        &f_b(smallest_subnormal)?,
+    )?;
+    lax::select(&lax::eq(&result, &f_b(0.0)?)?, &sub_signed, &result)
 }
 
 /// `jnp.ix_`: construct an open mesh from multiple 1-D sequences.
