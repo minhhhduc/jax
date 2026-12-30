@@ -1,34 +1,84 @@
 use super::*;
-use crate::_src::numpy::{array_creation, indexing, ufuncs, util};
+use crate::_src::numpy::{array_creation, indexing, reductions, ufuncs, util};
+use ndarray::{ArrayD, ArrayView1, ArrayViewD, IxDyn};
+use num_complex::{Complex32, Complex64};
+
+pub(super) fn promote_two_dtypes(left: DType, right: DType) -> Result<DType, CoreIrError> {
+    if left == right {
+        return Ok(left);
+    }
+    let cfg = crate::_src::abstract_arrays::dtype_config();
+    crate::_src::dtypes::promote_types(
+        &cfg,
+        crate::_src::dtypes::DTypeInput::Array(crate::_src::dtypes::ArrayDType::strong(left)),
+        crate::_src::dtypes::DTypeInput::Array(crate::_src::dtypes::ArrayDType::strong(right)),
+    )
+    .map_err(|e| CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, e.to_string())))
+}
+
+fn nanarg_extrema(a: &CoreIrValue, is_max: bool) -> Result<isize, CoreIrError> {
+    let shape = host_shape(a)?;
+    if shape.iter().product::<usize>() == 0 {
+        return Ok(-1);
+    }
+    let dtype = value_dtype(a)?;
+    let idx = if !crate::_src::dtypes::is_inexact(dtype) {
+        let prepared = if dtype == DType::Bool {
+            astype(a, DType::Int32)?
+        } else {
+            a.clone()
+        };
+        if is_max {
+            argmax(&prepared, None, DType::Int32)?
+        } else {
+            argmin(&prepared, None, DType::Int32)?
+        }
+    } else {
+        // Upstream `jax/_src/numpy/lax_numpy.py::_nanargmax` / `_nanargmin`.
+        let nan_mask = ufuncs::isnan(a)?;
+        let sentinel = if dtype == DType::Float64 {
+            scalar_f64(if is_max {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            })?
+        } else {
+            let s = scalar_f32(if is_max {
+                f32::NEG_INFINITY
+            } else {
+                f32::INFINITY
+            })?;
+            if dtype == DType::Float32 {
+                s
+            } else {
+                astype(&s, dtype)?
+            }
+        };
+        let filled = where_(&nan_mask, &sentinel, a)?;
+        let res = if is_max {
+            argmax(&filled, None, DType::Int32)?
+        } else {
+            argmin(&filled, None, DType::Int32)?
+        };
+        let all_nan = reductions::all(&nan_mask, None, false)?;
+        let minus_one = scalar_i32_val(-1)?;
+        where_(&all_nan, &minus_one, &res)?
+    };
+    let host = device_to_ndarray::<i32>(&idx)?;
+    host.iter()
+        .next()
+        .map(|&v| v as isize)
+        .ok_or_else(|| shape_error("nanarg extrema returned empty result"))
+}
 
 /// `jnp.nanargmax`: return the index of the maximum value in the flattened array ignoring NaNs (`-1` if all-NaN).
 pub fn nanargmax(a: &CoreIrValue) -> Result<isize, CoreIrError> {
-    let vals = storage_to_f64_vec(ndarray_host(a)?)?;
-    let mut best: Option<(usize, f64)> = None;
-    for (i, v) in vals.into_iter().enumerate() {
-        if v.is_nan() {
-            continue;
-        }
-        if best.is_none_or(|(_, bv)| v > bv) {
-            best = Some((i, v));
-        }
-    }
-    Ok(best.map(|(i, _)| i as isize).unwrap_or(-1))
+    nanarg_extrema(a, true)
 }
 
 /// `jnp.nanargmin`: return the index of the minimum value in the flattened array ignoring NaNs (`-1` if all-NaN).
 pub fn nanargmin(a: &CoreIrValue) -> Result<isize, CoreIrError> {
-    let vals = storage_to_f64_vec(ndarray_host(a)?)?;
-    let mut best: Option<(usize, f64)> = None;
-    for (i, v) in vals.into_iter().enumerate() {
-        if v.is_nan() {
-            continue;
-        }
-        if best.is_none_or(|(_, bv)| v < bv) {
-            best = Some((i, v));
-        }
-    }
-    Ok(best.map(|(i, _)| i as isize).unwrap_or(-1))
+    nanarg_extrema(a, false)
 }
 
 /// `jnp.gradient`: return the gradient of a 1-D array using second-order accurate central differences.
@@ -41,10 +91,7 @@ pub fn gradient(f: &CoreIrValue, spacing: f64) -> Result<CoreIrValue, CoreIrErro
     }
     let fv = astype(&ravel(f)?, DType::Float32)?;
     let s = |v: f32, len: usize| -> Result<CoreIrValue, CoreIrError> {
-        let sc = std::sync::Arc::new(
-            NdArrayValue::from_storage(vec![], crate::_src::ndarray_host::NdArrayStorage::F32(vec![v]))
-                .map_err(|e| shape_error(e.to_string()))?,
-        ) as CoreIrValue;
+        let sc = scalar_f32(v)?;
         lax::broadcast_in_dim(&sc, &[len], &[])
     };
     let first = lax::div(
@@ -78,10 +125,7 @@ pub fn cov(m: &CoreIrValue, ddof: f64) -> Result<CoreIrValue, CoreIrError> {
     };
     let out_shape: Vec<isize> = if rows == 1 { vec![] } else { vec![rows as isize, rows as isize] };
     if cols == 0 {
-        let nan = std::sync::Arc::new(
-            NdArrayValue::from_storage(vec![], crate::_src::ndarray_host::NdArrayStorage::F32(vec![f32::NAN]))
-                .map_err(|e| shape_error(e.to_string()))?,
-        ) as CoreIrValue;
+        let nan = scalar_f32(f32::NAN)?;
         return if rows == 1 {
             Ok(nan)
         } else {
@@ -89,18 +133,12 @@ pub fn cov(m: &CoreIrValue, ddof: f64) -> Result<CoreIrValue, CoreIrError> {
         };
     }
     let mf = reshape(&astype(m, DType::Float32)?, &[rows as isize, cols as isize])?;
-    let mu = crate::_src::numpy::reductions::mean(&mf, Some(&[1]), true)?;
+    let mu = reductions::mean(&mf, Some(&[1]), true)?;
     let mu_b = lax::broadcast_in_dim(&mu, &[rows, cols], &[0, 1])?;
     let centered = lax::sub(&mf, &mu_b)?;
     let ct = transpose(&centered, Some(&[1, 0]))?;
     let prod = lax::dot(&centered, &ct, None)?;
-    let denom = std::sync::Arc::new(
-        NdArrayValue::from_storage(
-            vec![],
-            crate::_src::ndarray_host::NdArrayStorage::F32(vec![((cols as f64) - ddof) as f32]),
-        )
-        .map_err(|e| shape_error(e.to_string()))?,
-    ) as CoreIrValue;
+    let denom = scalar_f32(((cols as f64) - ddof) as f32)?;
     let cov_mat = lax::div(&prod, &lax::broadcast_in_dim(&denom, &[rows, rows], &[])?)?;
     reshape(&cov_mat, &out_shape)
 }
@@ -145,14 +183,14 @@ pub fn isscalar(element: &CoreIrValue) -> Result<bool, CoreIrError> {
 /// `jnp.iscomplex`: returns a bool array where `imag(x) != 0`.
 pub fn iscomplex(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let im = ufuncs::imag(x)?;
-    let zero = array_creation::full(&[], crate::_src::ndarray_host::NdArrayScalar::F32(0.0))?;
+    let zero = scalar_f32(0.0)?;
     ufuncs::not_equal(&im, &zero)
 }
 
 /// `jnp.isreal`: returns a bool array where `imag(x) == 0`.
 pub fn isreal(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let im = ufuncs::imag(x)?;
-    let zero = array_creation::full(&[], crate::_src::ndarray_host::NdArrayScalar::F32(0.0))?;
+    let zero = scalar_f32(0.0)?;
     ufuncs::equal(&im, &zero)
 }
 
@@ -169,45 +207,24 @@ pub fn ediff1d(ary: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
 
 /// `jnp.flatnonzero`: return indices that are non-zero in the flattened version of `a`.
 pub fn flatnonzero(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let vals = storage_to_f64_vec(ndarray_host(a)?)?;
-    let idx: Vec<i32> = vals
-        .into_iter()
-        .enumerate()
-        .filter_map(|(i, v)| if v != 0.0 { Some(i as i32) } else { None })
-        .collect();
-    let arr = crate::_src::ndarray_host::NdArrayValue::from_storage(
-        vec![idx.len()],
-        crate::_src::ndarray_host::NdArrayStorage::I32(idx),
-    )
-    .map_err(|e| shape_error(e.to_string()))?;
-    Ok(std::sync::Arc::new(arr) as CoreIrValue)
+    // Upstream `jax/_src/numpy/lax_numpy.py::flatnonzero`: `nonzero(ravel(a))[0]`.
+    let mut cols = indexing::nonzero(&ravel(a)?, None, None)?;
+    cols.pop()
+        .ok_or_else(|| shape_error("flatnonzero expected one index array from nonzero"))
 }
 
 /// `jnp.indices`: return an array representing the indices of a grid.
 pub fn indices(dimensions: &[usize]) -> Result<CoreIrValue, CoreIrError> {
-    let ndim = dimensions.len();
-    let total: usize = dimensions.iter().product();
-    let mut strides = vec![1usize; ndim];
-    for i in (0..ndim.saturating_sub(1)).rev() {
-        strides[i] = strides[i + 1] * dimensions[i + 1];
+    // Upstream `jax/_src/numpy/lax_numpy.py::indices`: compose `lax.iota` + `broadcast_in_dim` + `stack`.
+    if dimensions.is_empty() {
+        return array_creation::zeros(&[0], DType::Int32);
     }
-    let mut out = Vec::with_capacity(ndim * total);
-    for axis in 0..ndim {
-        let dim = dimensions[axis];
-        let stride = strides[axis];
-        for flat in 0..total {
-            out.push(((flat / stride) % dim) as i32);
-        }
+    let mut output = Vec::with_capacity(dimensions.len());
+    for (axis, &dim) in dimensions.iter().enumerate() {
+        let idx = lax::iota(DType::Int32, &[dim], 0)?;
+        output.push(lax::broadcast_in_dim(&idx, dimensions, &[axis])?);
     }
-    let mut shape = Vec::with_capacity(ndim + 1);
-    shape.push(ndim);
-    shape.extend_from_slice(dimensions);
-    let arr = crate::_src::ndarray_host::NdArrayValue::from_storage(
-        shape,
-        crate::_src::ndarray_host::NdArrayStorage::I32(out),
-    )
-    .map_err(|e| shape_error(e.to_string()))?;
-    Ok(std::sync::Arc::new(arr) as CoreIrValue)
+    stack(&output, 0)
 }
 
 /// `jnp.diag_indices_from`: return the indices to access the main diagonal from an array.
@@ -243,83 +260,86 @@ pub fn tril_indices_from(arr: &CoreIrValue, k: isize) -> Result<(CoreIrValue, Co
 
 /// `jnp.trim_zeros`: trim leading and/or trailing zeros along every axis (`trim`: "f", "b", "fb").
 pub fn trim_zeros(filt: &CoreIrValue, trim: &str) -> Result<CoreIrValue, CoreIrError> {
-    use crate::_src::ndarray_host::{Num, row_major_strides, storage_to_nums};
-    let arr = ndarray_host(filt)?;
-    let shape = arr.shape().to_vec();
-    let rank = shape.len();
-    if rank == 0 {
-        return Ok(filt.clone());
+    // Upstream `jax/_src/numpy/lax_numpy.py::trim_zeros`: requires concrete input,
+    // computes per-axis nonzero masks via `any`, finds bounds via `argmax(mask)`
+    // and `shape[ax] - argmax(mask[::-1])`, then slices.
+    if is_dynamic_tracer(filt) {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ConcretizationTypeError,
+            "Error arose in the `filt` argument of trim_zeros()",
+        )));
     }
-    let vals = storage_to_nums(arr.storage());
-    let strides = row_major_strides(&shape);
+    let shape = host_shape(filt)?;
+    let rank = shape.len();
     let trim_f = trim.contains('f') || trim.contains('F');
     let trim_b = trim.contains('b') || trim.contains('B');
-    let mut mins = vec![usize::MAX; rank];
-    let mut maxs = vec![0usize; rank];
-    let mut any_nonzero = false;
-    for (flat, &v) in vals.iter().enumerate() {
-        let nonzero = match v {
-            Num::I(i) => i != 0,
-            Num::U(u) => u != 0,
-            Num::F(f) => f != 0.0,
-            Num::C(r, i) => r != 0.0 || i != 0.0,
+    if rank == 0 || (!trim_f && !trim_b) {
+        return Ok(filt.clone());
+    }
+    let mut starts = vec![0usize; rank];
+    let mut limits = shape.clone();
+    for ax in 0..rank {
+        let mask = if rank == 1 {
+            if value_dtype(filt)? == DType::Bool {
+                filt.clone()
+            } else {
+                astype(filt, DType::Bool)?
+            }
+        } else {
+            let other_axes: Vec<isize> = (0..rank)
+                .filter(|&i| i != ax)
+                .map(|i| i as isize)
+                .collect();
+            reductions::any(filt, Some(&other_axes), false)?
         };
-        if !nonzero {
+        let has_nz = reductions::any(&mask, None, false)?;
+        let any_nonzero = device_to_ndarray::<bool>(&has_nz)?
+            .iter()
+            .next()
+            .copied()
+            .unwrap_or(false);
+        if !any_nonzero {
+            starts[ax] = 0;
+            limits[ax] = 0;
             continue;
         }
-        any_nonzero = true;
-        let mut rem = flat;
-        for d in 0..rank {
-            let coord = rem / strides[d];
-            rem %= strides[d];
-            mins[d] = mins[d].min(coord);
-            maxs[d] = maxs[d].max(coord);
-        }
+        let mask_i32 = astype(&mask, DType::Int32)?;
+        starts[ax] = if trim_f {
+            let idx = argmax(&mask_i32, Some(0), DType::Int32)?;
+            *device_to_ndarray::<i32>(&idx)?
+                .iter()
+                .next()
+                .ok_or_else(|| shape_error("trim_zeros argmax returned empty result"))?
+                as usize
+        } else {
+            0
+        };
+        limits[ax] = if trim_b {
+            let rev = lax::rev(&mask_i32, &[0])?;
+            let idx = argmax(&rev, Some(0), DType::Int32)?;
+            let trailing = *device_to_ndarray::<i32>(&idx)?
+                .iter()
+                .next()
+                .ok_or_else(|| shape_error("trim_zeros reverse argmax returned empty result"))?
+                as usize;
+            shape[ax] - trailing
+        } else {
+            shape[ax]
+        };
     }
-    if !any_nonzero {
-        let mut starts = vec![0usize; rank];
-        let mut limits = shape.clone();
-        for d in 0..rank {
-            if trim_f && trim_b {
-                limits[d] = 0;
-            } else if trim_f {
-                starts[d] = shape[d];
-            } else if trim_b {
-                limits[d] = 0;
-            }
-        }
-        return crate::_src::lax::lax::slice(filt, &starts, &limits, None);
-    }
-    let starts: Vec<usize> = (0..rank)
-        .map(|d| if trim_f { mins[d] } else { 0 })
-        .collect();
-    let limits: Vec<usize> = (0..rank)
-        .map(|d| if trim_b { maxs[d] + 1 } else { shape[d] })
-        .collect();
-    crate::_src::lax::lax::slice(filt, &starts, &limits, None)
+    lax::slice(filt, &starts, &limits, None)
 }
 
 /// `jnp.extract`: return the elements of an array that satisfy some condition.
 pub fn extract(condition: &CoreIrValue, arr: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    use crate::_src::ndarray_host::{Num, nums_to_storage, storage_to_nums};
-    let cond = storage_to_f64_vec(ndarray_host(condition)?)?;
-    let a_host = ndarray_host(arr)?;
-    let dtype = a_host.dtype();
-    let vals = storage_to_nums(a_host.storage());
-    let out: Vec<Num> = vals
-        .into_iter()
-        .zip(cond)
-        .filter_map(|(v, c)| if c != 0.0 { Some(v) } else { None })
-        .collect();
-    let res = NdArrayValue::from_storage(vec![out.len()], nums_to_storage(&out, dtype))
-        .map_err(|e| shape_error(e.to_string()))?;
-    Ok(std::sync::Arc::new(res) as CoreIrValue)
+    // Upstream `jax/_src/numpy/lax_numpy.py::extract`: `compress(ravel(condition), ravel(arr))`.
+    compress(&ravel(condition)?, &ravel(arr)?, None)
 }
 
 /// `jnp.compress`: return selected slices of an array along given axis (flattened when `axis` is `None`).
 pub fn compress(condition: &CoreIrValue, a: &CoreIrValue, axis: Option<isize>) -> Result<CoreIrValue, CoreIrError> {
-    let cond_host = ndarray_host(condition)?;
-    if cond_host.shape().len() != 1 {
+    let cond_shape = host_shape(condition)?;
+    if cond_shape.len() != 1 {
         return Err(shape_error("condition must be a 1D array"));
     }
     let a_shape = host_shape(a)?;
@@ -327,15 +347,20 @@ pub fn compress(condition: &CoreIrValue, a: &CoreIrValue, axis: Option<isize>) -
         None => a_shape.iter().product(),
         Some(ax) => a_shape[canonicalize_axis(ax, a_shape.len())?],
     };
-    let cond_nums = crate::_src::ndarray_host::storage_to_nums(cond_host.storage());
+    if is_dynamic_tracer(condition) {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ConcretizationTypeError,
+            "The size argument of jnp.compress must be specified in order to use jnp.compress within JAX transformations",
+        )));
+    }
+    let cond_bool = if value_dtype(condition)? == DType::Bool {
+        condition.clone()
+    } else {
+        astype(condition, DType::Bool)?
+    };
+    let mask = device_to_ndarray::<bool>(&cond_bool)?;
     let mut indices = Vec::new();
-    for (i, &c) in cond_nums.iter().enumerate() {
-        let truthy = match c {
-            crate::_src::ndarray_host::Num::I(v) => v != 0,
-            crate::_src::ndarray_host::Num::U(v) => v != 0,
-            crate::_src::ndarray_host::Num::F(v) => v != 0.0,
-            crate::_src::ndarray_host::Num::C(r, im) => r != 0.0 || im != 0.0,
-        };
+    for (i, &truthy) in mask.iter().enumerate() {
         if truthy {
             if i >= target_len {
                 return Err(shape_error("condition contains entries that are out of bounds"));
@@ -368,14 +393,7 @@ pub fn resize(a: &CoreIrValue, new_shape: &[usize]) -> Result<CoreIrValue, CoreI
         return array_creation::zeros(new_shape, dtype);
     }
     let flat = ravel(a)?;
-    let n_v = lax::broadcast_in_dim(
-        &(std::sync::Arc::new(
-            NdArrayValue::from_storage(vec![], crate::_src::ndarray_host::NdArrayStorage::I32(vec![n as i32]))
-                .map_err(|e| shape_error(e.to_string()))?,
-        ) as CoreIrValue),
-        &[total],
-        &[],
-    )?;
+    let n_v = lax::broadcast_in_dim(&scalar_i32_val(n as i32)?, &[total], &[])?;
     let idx = lax::rem(&lax::iota(DType::Int32, &[total], 0)?, &n_v)?;
     let dnums = lax::GatherDimensionNumbers {
         offset_dims: vec![],
@@ -408,17 +426,7 @@ pub fn vander(x: &CoreIrValue, n: Option<usize>, increasing: bool) -> Result<Cor
     let exp_i = if increasing {
         col_i
     } else {
-        let max_c = lax::broadcast_in_dim(
-            &(std::sync::Arc::new(
-                NdArrayValue::from_storage(
-                    vec![],
-                    crate::_src::ndarray_host::NdArrayStorage::I32(vec![(cols - 1) as i32]),
-                )
-                .map_err(|e| shape_error(e.to_string()))?,
-            ) as CoreIrValue),
-            &[cols],
-            &[],
-        )?;
+        let max_c = lax::broadcast_in_dim(&scalar_i32_val((cols - 1) as i32)?, &[cols], &[])?;
         lax::sub(&max_c, &col_i)?
     };
     let exp_f = lax::broadcast_in_dim(
@@ -455,24 +463,18 @@ pub fn packbits(a: &CoreIrValue, bitorder: &str) -> Result<CoreIrValue, CoreIrEr
     let bits_u8 = astype(&bits_bool, DType::Uint8)?;
     let pad_n = nbytes * 8 - len;
     let padded = if pad_n > 0 {
-        let zero_u8 = std::sync::Arc::new(
-            NdArrayValue::from_storage(vec![], crate::_src::ndarray_host::NdArrayStorage::U8(vec![0]))
-                .map_err(|e| shape_error(e.to_string()))?,
-        ) as CoreIrValue;
+        let zero_u8 = array_creation::zeros(&[], DType::Uint8)?;
         lax::pad(&bits_u8, &zero_u8, &[(0, pad_n as isize, 0)])?
     } else {
         bits_u8
     };
     let grouped = reshape(&padded, &[nbytes as isize, 8])?;
-    let shifts: Vec<u8> = if bitorder == "big" {
-        vec![7, 6, 5, 4, 3, 2, 1, 0]
+    let base_shifts = lax::iota(DType::Uint8, &[8], 0)?;
+    let sh_arr = if bitorder == "big" {
+        lax::rev(&base_shifts, &[0])?
     } else {
-        vec![0, 1, 2, 3, 4, 5, 6, 7]
+        base_shifts
     };
-    let sh_arr = std::sync::Arc::new(
-        NdArrayValue::from_storage(vec![8], crate::_src::ndarray_host::NdArrayStorage::U8(shifts))
-            .map_err(|e| shape_error(e.to_string()))?,
-    ) as CoreIrValue;
     let sh_b = lax::broadcast_in_dim(&sh_arr, &[nbytes, 8], &[1])?;
     let shifted = lax::shift_left(&grouped, &sh_b)?;
     lax::reduce_or(&shifted, &[1])
@@ -495,24 +497,14 @@ pub fn unpackbits(a: &CoreIrValue, bitorder: &str) -> Result<CoreIrValue, CoreIr
     }
     let flat = ravel(a)?;
     let bytes_b = lax::broadcast_in_dim(&flat, &[nbytes, 8], &[0])?;
-    let shifts: Vec<u8> = if bitorder == "big" {
-        vec![7, 6, 5, 4, 3, 2, 1, 0]
+    let base_shifts = lax::iota(DType::Uint8, &[8], 0)?;
+    let sh_arr = if bitorder == "big" {
+        lax::rev(&base_shifts, &[0])?
     } else {
-        vec![0, 1, 2, 3, 4, 5, 6, 7]
+        base_shifts
     };
-    let sh_arr = std::sync::Arc::new(
-        NdArrayValue::from_storage(vec![8], crate::_src::ndarray_host::NdArrayStorage::U8(shifts))
-            .map_err(|e| shape_error(e.to_string()))?,
-    ) as CoreIrValue;
     let sh_b = lax::broadcast_in_dim(&sh_arr, &[nbytes, 8], &[1])?;
-    let one_b = lax::broadcast_in_dim(
-        &(std::sync::Arc::new(
-            NdArrayValue::from_storage(vec![], crate::_src::ndarray_host::NdArrayStorage::U8(vec![1]))
-                .map_err(|e| shape_error(e.to_string()))?,
-        ) as CoreIrValue),
-        &[nbytes, 8],
-        &[],
-    )?;
+    let one_b = array_creation::ones(&[nbytes, 8], DType::Uint8)?;
     let bits = lax::bitwise_and(&lax::shift_right_logical(&bytes_b, &sh_b)?, &one_b)?;
     reshape(&bits, &[(nbytes * 8) as isize])
 }
@@ -531,8 +523,7 @@ pub fn delete(arr: &CoreIrValue, indices: &[isize]) -> Result<CoreIrValue, CoreI
 
 /// `jnp.insert`: insert values before the given index in a flattened 1-D array.
 pub fn insert(arr: &CoreIrValue, index: usize, values: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let dtype = crate::_src::ndarray_host::numpy_promote(value_dtype(arr)?, value_dtype(values)?)
-        .map_err(|e| shape_error(e.to_string()))?;
+    let dtype = promote_two_dtypes(value_dtype(arr)?, value_dtype(values)?)?;
     let a_flat = astype(&ravel(arr)?, dtype)?;
     let v_flat = astype(&ravel(values)?, dtype)?;
     let n: usize = host_shape(&a_flat)?[0];
@@ -555,8 +546,7 @@ pub fn choose(a: &CoreIrValue, choices: &[CoreIrValue]) -> Result<CoreIrValue, C
     let out_shape = broadcast_shapes(&shape_refs)?;
     let mut dtype = value_dtype(&choices[0])?;
     for c in &choices[1..] {
-        dtype = crate::_src::ndarray_host::numpy_promote(dtype, value_dtype(c)?)
-            .map_err(|e| shape_error(e.to_string()))?;
+        dtype = promote_two_dtypes(dtype, value_dtype(c)?)?;
     }
     let total: usize = out_shape.iter().product();
     if total == 0 {
@@ -582,16 +572,13 @@ pub fn choose(a: &CoreIrValue, choices: &[CoreIrValue]) -> Result<CoreIrValue, C
         )));
     }
     let zero_i = array_creation::zeros(&[total], DType::Int32)?;
-    let limit_s = lax::convert_element_type(
-        &array_creation::full(&[], crate::_src::ndarray_host::NdArrayScalar::I64(k as i64))?,
-        DType::Int32,
-    )?;
+    let limit_s = scalar_i32_val(k as i32)?;
     let limit_i = lax::broadcast_in_dim(&limit_s, &[total], &[])?;
     let oob = lax::reduce_or(
         &lax::bitwise_or(&lax::lt(&a_flat, &zero_i)?, &lax::ge(&a_flat, &limit_i)?)?,
         &[0],
     )?;
-    if crate::Array::from_core(oob)?.as_bool_vec()?.first() == Some(&true) {
+    if device_to_ndarray::<bool>(&oob)?.iter().next() == Some(&true) {
         return Err(shape_error("invalid entry in choice array"));
     }
     let mut stacked_rows = Vec::with_capacity(k);
@@ -637,10 +624,7 @@ pub fn choose(a: &CoreIrValue, choices: &[CoreIrValue]) -> Result<CoreIrValue, C
 pub fn modf(x: &CoreIrValue) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
     let xf = astype(x, DType::Float32)?;
     let shape = host_shape(&xf)?;
-    let zero = std::sync::Arc::new(
-        NdArrayValue::from_storage(vec![], crate::_src::ndarray_host::NdArrayStorage::F32(vec![0.0]))
-            .map_err(|e| shape_error(e.to_string()))?,
-    ) as CoreIrValue;
+    let zero = scalar_f32(0.0)?;
     let zero_b = if shape.is_empty() {
         zero
     } else {
@@ -657,10 +641,9 @@ pub fn frexp(x: &CoreIrValue) -> Result<(CoreIrValue, CoreIrValue), CoreIrError>
     let xf = astype(x, DType::Float32)?;
     let shape = host_shape(&xf)?;
     let u32_b = |v: u32| -> Result<CoreIrValue, CoreIrError> {
-        let s = std::sync::Arc::new(
-            NdArrayValue::from_storage(vec![], crate::_src::ndarray_host::NdArrayStorage::U32(vec![v]))
-                .map_err(|e| shape_error(e.to_string()))?,
-        ) as CoreIrValue;
+        let s = scalar_const(v, || {
+            std::sync::Arc::new(TypedInt::new(BigInt::from(v), DType::Uint32)) as CoreIrValue
+        })?;
         if shape.is_empty() {
             Ok(s)
         } else {
@@ -668,10 +651,7 @@ pub fn frexp(x: &CoreIrValue) -> Result<(CoreIrValue, CoreIrValue), CoreIrError>
         }
     };
     let i32_b = |v: i32| -> Result<CoreIrValue, CoreIrError> {
-        let s = std::sync::Arc::new(
-            NdArrayValue::from_storage(vec![], crate::_src::ndarray_host::NdArrayStorage::I32(vec![v]))
-                .map_err(|e| shape_error(e.to_string()))?,
-        ) as CoreIrValue;
+        let s = scalar_i32_val(v)?;
         if shape.is_empty() {
             Ok(s)
         } else {
@@ -734,10 +714,7 @@ pub fn spacing(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let xf = astype(x, DType::Float32)?;
     let shape = host_shape(&xf)?;
     let f32_b = |v: f32| -> Result<CoreIrValue, CoreIrError> {
-        let s = std::sync::Arc::new(
-            NdArrayValue::from_storage(vec![], crate::_src::ndarray_host::NdArrayStorage::F32(vec![v]))
-                .map_err(|e| shape_error(e.to_string()))?,
-        ) as CoreIrValue;
+        let s = scalar_f32(v)?;
         if shape.is_empty() {
             Ok(s)
         } else {
@@ -781,207 +758,140 @@ impl IntoArray for &CoreIrValue {
     }
 }
 
-impl IntoArray for NdArrayValue {
+impl IntoArray for crate::_src::array::Array {
     fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
         Ok(std::sync::Arc::new(self) as CoreIrValue)
     }
 }
 
-impl IntoArray for &NdArrayValue {
+impl IntoArray for &crate::_src::array::Array {
     fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
         Ok(std::sync::Arc::new(self.clone()) as CoreIrValue)
     }
 }
 
-impl IntoArray for crate::_src::array::Array {
+impl<T: PjrtElement> IntoArray for ArrayViewD<'_, T> {
     fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
-        Ok(std::sync::Arc::new(self.to_host()?) as CoreIrValue)
+        device_put_core(self)
     }
 }
 
-impl IntoArray for &crate::_src::array::Array {
+impl<T: PjrtElement> IntoArray for ArrayD<T> {
     fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
-        Ok(std::sync::Arc::new(self.to_host()?) as CoreIrValue)
+        device_put_core(self.view())
+    }
+}
+
+impl<T: PjrtElement> IntoArray for &ArrayD<T> {
+    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
+        device_put_core(self.view())
     }
 }
 
 impl IntoArray for f32 {
     fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
-        Ok(scalar_f32(self))
+        scalar_f32(self)
     }
 }
 
 impl IntoArray for f64 {
     fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
-        Ok(scalar_f64(self))
+        scalar_f64(self)
     }
 }
 
 impl IntoArray for i32 {
     fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
-        Ok(scalar_i32_val(self))
+        scalar_i32_val(self)
     }
 }
 
 impl IntoArray for i64 {
     fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
-        Ok(scalar_i64(self))
+        scalar_i64(self)
     }
 }
 
 impl IntoArray for bool {
     fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
-        let arr = NdArrayValue::from_storage(
-            Vec::new(),
-            crate::_src::ndarray_host::NdArrayStorage::Bool(vec![self]),
-        )
-        .map_err(|e| shape_error(e.to_string()))?;
-        Ok(std::sync::Arc::new(arr) as CoreIrValue)
+        scalar_const(self, || std::sync::Arc::new(self) as CoreIrValue)
     }
 }
 
-impl IntoArray for Vec<f32> {
+macro_rules! impl_into_array_int_scalars {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl IntoArray for $ty {
+                fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
+                    scalar_const(self, || {
+                        std::sync::Arc::new(TypedInt::new(
+                            BigInt::from(self),
+                            <$ty as PjrtElement>::DTYPE,
+                        )) as CoreIrValue
+                    })
+                }
+            }
+        )*
+    };
+}
+
+impl_into_array_int_scalars!(i8, i16, u8, u16, u32, u64);
+
+impl IntoArray for Complex32 {
     fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
-        Ok(std::sync::Arc::new(NdArrayValue::from_vec_f32(self)) as CoreIrValue)
+        scalar_const(self, || {
+            std::sync::Arc::new(TypedComplex::new(
+                f64::from(self.re),
+                f64::from(self.im),
+                DType::Complex64,
+            )) as CoreIrValue
+        })
     }
 }
 
-impl IntoArray for &[f32] {
+impl IntoArray for Complex64 {
     fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
-        Ok(std::sync::Arc::new(NdArrayValue::from_vec_f32(self.to_vec())) as CoreIrValue)
+        scalar_const(self, || {
+            std::sync::Arc::new(TypedComplex::new(self.re, self.im, DType::Complex128))
+                as CoreIrValue
+        })
     }
 }
 
-impl<const N: usize> IntoArray for [f32; N] {
-    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
-        Ok(std::sync::Arc::new(NdArrayValue::from_vec_f32(self.to_vec())) as CoreIrValue)
-    }
+macro_rules! impl_into_array_1d {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl IntoArray for &[$ty] {
+                fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
+                    device_put_core(ArrayView1::from(self).into_dyn())
+                }
+            }
+
+            impl IntoArray for Vec<$ty> {
+                fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
+                    self.as_slice().into_jax_array()
+                }
+            }
+
+            impl<const N: usize> IntoArray for [$ty; N] {
+                fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
+                    self.as_slice().into_jax_array()
+                }
+            }
+
+            impl<const N: usize> IntoArray for &[$ty; N] {
+                fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
+                    self.as_slice().into_jax_array()
+                }
+            }
+        )*
+    };
 }
 
-impl<const N: usize> IntoArray for &[f32; N] {
-    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
-        Ok(std::sync::Arc::new(NdArrayValue::from_vec_f32(self.to_vec())) as CoreIrValue)
-    }
-}
+impl_into_array_1d!(f32, f64, i32, i64, bool);
 
-impl IntoArray for Vec<f64> {
-    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
-        let arr = NdArrayValue::from_storage(
-            vec![self.len()],
-            crate::_src::ndarray_host::NdArrayStorage::F64(self),
-        )
-        .map_err(|e| shape_error(e.to_string()))?;
-        Ok(std::sync::Arc::new(arr) as CoreIrValue)
-    }
-}
-
-impl IntoArray for &[f64] {
-    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
-        self.to_vec().into_jax_array()
-    }
-}
-
-impl<const N: usize> IntoArray for [f64; N] {
-    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
-        self.to_vec().into_jax_array()
-    }
-}
-
-impl<const N: usize> IntoArray for &[f64; N] {
-    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
-        self.to_vec().into_jax_array()
-    }
-}
-
-impl IntoArray for Vec<i32> {
-    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
-        let arr = NdArrayValue::from_storage(
-            vec![self.len()],
-            crate::_src::ndarray_host::NdArrayStorage::I32(self),
-        )
-        .map_err(|e| shape_error(e.to_string()))?;
-        Ok(std::sync::Arc::new(arr) as CoreIrValue)
-    }
-}
-
-impl IntoArray for &[i32] {
-    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
-        self.to_vec().into_jax_array()
-    }
-}
-
-impl<const N: usize> IntoArray for [i32; N] {
-    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
-        self.to_vec().into_jax_array()
-    }
-}
-
-impl<const N: usize> IntoArray for &[i32; N] {
-    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
-        self.to_vec().into_jax_array()
-    }
-}
-
-impl IntoArray for Vec<i64> {
-    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
-        let arr = NdArrayValue::from_storage(
-            vec![self.len()],
-            crate::_src::ndarray_host::NdArrayStorage::I64(self),
-        )
-        .map_err(|e| shape_error(e.to_string()))?;
-        Ok(std::sync::Arc::new(arr) as CoreIrValue)
-    }
-}
-
-impl IntoArray for &[i64] {
-    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
-        self.to_vec().into_jax_array()
-    }
-}
-
-impl<const N: usize> IntoArray for [i64; N] {
-    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
-        self.to_vec().into_jax_array()
-    }
-}
-
-impl<const N: usize> IntoArray for &[i64; N] {
-    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
-        self.to_vec().into_jax_array()
-    }
-}
-
-impl IntoArray for Vec<bool> {
-    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
-        let arr = NdArrayValue::from_storage(
-            vec![self.len()],
-            crate::_src::ndarray_host::NdArrayStorage::Bool(self),
-        )
-        .map_err(|e| shape_error(e.to_string()))?;
-        Ok(std::sync::Arc::new(arr) as CoreIrValue)
-    }
-}
-
-impl IntoArray for &[bool] {
-    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
-        self.to_vec().into_jax_array()
-    }
-}
-
-impl<const N: usize> IntoArray for [bool; N] {
-    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
-        self.to_vec().into_jax_array()
-    }
-}
-
-impl<const N: usize> IntoArray for &[bool; N] {
-    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
-        self.to_vec().into_jax_array()
-    }
-}
-
-/// `jnp.asarray`: convert Rust scalars, slices, arrays, `Vec`s, `NdArrayValue`,
-/// or `Array` handles into a [`CoreIrValue`].
+/// `jnp.asarray`: convert Rust scalars, slices, arrays, `Vec`s, `ndarray` views/arrays,
+/// or native `Array` handles into a [`CoreIrValue`].
 pub fn asarray(value: impl IntoArray) -> Result<CoreIrValue, CoreIrError> {
     value.into_jax_array()
 }
@@ -999,8 +909,12 @@ pub fn asarray_with_shape(
     reshape(&arr, &signed)
 }
 
-/// Construct a shaped `Float32` array from a flat slice.
-pub fn array_from_f32(values: &[f32], shape: &[usize]) -> Result<CoreIrValue, CoreIrError> {
+/// Place a host view with an explicit shape, preserving the source
+/// shape-size validation before the transfer boundary.
+fn host_array<T: PjrtElement>(
+    values: ArrayViewD<'_, T>,
+    shape: &[usize],
+) -> Result<CoreIrValue, CoreIrError> {
     let expected = util::checked_shape_size(shape)?;
     if expected != values.len() {
         return Err(shape_error(format!(
@@ -1008,101 +922,67 @@ pub fn array_from_f32(values: &[f32], shape: &[usize]) -> Result<CoreIrValue, Co
             values.len()
         )));
     }
-    let arr = NdArrayValue::from_storage(
-        shape.to_vec(),
-        crate::_src::ndarray_host::NdArrayStorage::F32(values.to_vec()),
-    )
-    .map_err(|e| shape_error(e.to_string()))?;
-    Ok(std::sync::Arc::new(arr) as CoreIrValue)
+    let host = ArrayD::from_shape_vec(IxDyn(shape), values.iter().copied().collect())
+        .map_err(|e| shape_error(e.to_string()))?;
+    device_put_core(host.view())
 }
 
-/// Construct a shaped `Float64` array from a flat slice.
-pub fn array_from_f64(values: &[f64], shape: &[usize]) -> Result<CoreIrValue, CoreIrError> {
-    let expected = util::checked_shape_size(shape)?;
-    if expected != values.len() {
-        return Err(shape_error(format!(
-            "cannot reshape array of size {} into shape {shape:?}",
-            values.len()
-        )));
-    }
-    let arr = NdArrayValue::from_storage(
-        shape.to_vec(),
-        crate::_src::ndarray_host::NdArrayStorage::F64(values.to_vec()),
-    )
-    .map_err(|e| shape_error(e.to_string()))?;
-    Ok(std::sync::Arc::new(arr) as CoreIrValue)
+/// Construct a shaped `Float32` array from a host view.
+pub fn array_from_f32(
+    values: ArrayViewD<'_, f32>,
+    shape: &[usize],
+) -> Result<CoreIrValue, CoreIrError> {
+    host_array(values, shape)
 }
 
-/// Construct a shaped `Int32` array from a flat slice.
-pub fn array_from_i32(values: &[i32], shape: &[usize]) -> Result<CoreIrValue, CoreIrError> {
-    let expected = util::checked_shape_size(shape)?;
-    if expected != values.len() {
-        return Err(shape_error(format!(
-            "cannot reshape array of size {} into shape {shape:?}",
-            values.len()
-        )));
-    }
-    let arr = NdArrayValue::from_storage(
-        shape.to_vec(),
-        crate::_src::ndarray_host::NdArrayStorage::I32(values.to_vec()),
-    )
-    .map_err(|e| shape_error(e.to_string()))?;
-    Ok(std::sync::Arc::new(arr) as CoreIrValue)
+/// Construct a shaped `Float64` array from a host view.
+pub fn array_from_f64(
+    values: ArrayViewD<'_, f64>,
+    shape: &[usize],
+) -> Result<CoreIrValue, CoreIrError> {
+    host_array(values, shape)
 }
 
-/// Construct a shaped `Int64` array from a flat slice.
-pub fn array_from_i64(values: &[i64], shape: &[usize]) -> Result<CoreIrValue, CoreIrError> {
-    let expected = util::checked_shape_size(shape)?;
-    if expected != values.len() {
-        return Err(shape_error(format!(
-            "cannot reshape array of size {} into shape {shape:?}",
-            values.len()
-        )));
-    }
-    let arr = NdArrayValue::from_storage(
-        shape.to_vec(),
-        crate::_src::ndarray_host::NdArrayStorage::I64(values.to_vec()),
-    )
-    .map_err(|e| shape_error(e.to_string()))?;
-    Ok(std::sync::Arc::new(arr) as CoreIrValue)
+/// Construct a shaped `Int32` array from a host view.
+pub fn array_from_i32(
+    values: ArrayViewD<'_, i32>,
+    shape: &[usize],
+) -> Result<CoreIrValue, CoreIrError> {
+    host_array(values, shape)
+}
+
+/// Construct a shaped `Int64` array from a host view.
+pub fn array_from_i64(
+    values: ArrayViewD<'_, i64>,
+    shape: &[usize],
+) -> Result<CoreIrValue, CoreIrError> {
+    host_array(values, shape)
 }
 
 /// Construct a 0-D `Float32` scalar [`CoreIrValue`].
-pub fn scalar_f32(value: f32) -> CoreIrValue {
-    let arr = NdArrayValue::from_storage(
-        Vec::new(),
-        crate::_src::ndarray_host::NdArrayStorage::F32(vec![value]),
-    )
-    .expect("0-D scalar storage");
-    std::sync::Arc::new(arr) as CoreIrValue
+pub fn scalar_f32(value: f32) -> Result<CoreIrValue, CoreIrError> {
+    scalar_const(value, || {
+        std::sync::Arc::new(TypedFloat::new(f64::from(value), DType::Float32)) as CoreIrValue
+    })
 }
 
 /// Construct a 0-D `Float64` scalar [`CoreIrValue`].
-pub fn scalar_f64(value: f64) -> CoreIrValue {
-    let arr = NdArrayValue::from_storage(
-        Vec::new(),
-        crate::_src::ndarray_host::NdArrayStorage::F64(vec![value]),
-    )
-    .expect("0-D scalar storage");
-    std::sync::Arc::new(arr) as CoreIrValue
+pub fn scalar_f64(value: f64) -> Result<CoreIrValue, CoreIrError> {
+    scalar_const(value, || {
+        std::sync::Arc::new(TypedFloat::new(value, DType::Float64)) as CoreIrValue
+    })
 }
 
 /// Construct a 0-D `Int32` scalar [`CoreIrValue`].
-pub fn scalar_i32_val(value: i32) -> CoreIrValue {
-    let arr = NdArrayValue::from_storage(
-        Vec::new(),
-        crate::_src::ndarray_host::NdArrayStorage::I32(vec![value]),
-    )
-    .expect("0-D scalar storage");
-    std::sync::Arc::new(arr) as CoreIrValue
+pub fn scalar_i32_val(value: i32) -> Result<CoreIrValue, CoreIrError> {
+    scalar_const(value, || {
+        std::sync::Arc::new(TypedInt::new(BigInt::from(value), DType::Int32)) as CoreIrValue
+    })
 }
 
 /// Construct a 0-D `Int64` scalar [`CoreIrValue`].
-pub fn scalar_i64(value: i64) -> CoreIrValue {
-    let arr = NdArrayValue::from_storage(
-        Vec::new(),
-        crate::_src::ndarray_host::NdArrayStorage::I64(vec![value]),
-    )
-    .expect("0-D scalar storage");
-    std::sync::Arc::new(arr) as CoreIrValue
+pub fn scalar_i64(value: i64) -> Result<CoreIrValue, CoreIrError> {
+    scalar_const(value, || {
+        std::sync::Arc::new(TypedInt::new(BigInt::from(value), DType::Int64)) as CoreIrValue
+    })
 }

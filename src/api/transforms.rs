@@ -257,19 +257,97 @@ fn cache_key_matches(key: &CacheKey, client_ptr: usize, device_ptr: usize, args:
             .all(|((shape, dtype), arg)| *dtype == arg.dtype() && shape.as_slice() == arg.shape())
 }
 
+fn const_value_to_device_array(
+    client: &PjrtClient,
+    device: &PjrtDevice,
+    value: &CoreIrValue,
+) -> Result<crate::_src::array::Array, CoreIrError> {
+    let any = &**value as &dyn std::any::Any;
+    if let Some(native) = any.downcast_ref::<crate::_src::array::Array>() {
+        return crate::_src::dispatch::device_to_device(client, device, native);
+    }
+    if let Some(array) = any.downcast_ref::<Array>() {
+        return crate::_src::dispatch::device_to_device(client, device, array.native()?);
+    }
+    if let Some(&b) = any.downcast_ref::<bool>() {
+        return core::device_put(client, device, ndarray::arr0(b).into_dyn().view());
+    }
+    if let Some(v) = any.downcast_ref::<crate::_src::literals::TypedFloat>() {
+        return match v.dtype() {
+            DType::Float32 => {
+                core::device_put(client, device, ndarray::arr0(v.value() as f32).into_dyn().view())
+            }
+            DType::Float64 => {
+                core::device_put(client, device, ndarray::arr0(v.value()).into_dyn().view())
+            }
+            other => Err(crate::_src::core::type_error(format!(
+                "unsupported scalar literal dtype for PJRT transfer: {other}"
+            ))),
+        };
+    }
+    if let Some(v) = any.downcast_ref::<crate::_src::literals::TypedComplex>() {
+        let (re, im) = v.value();
+        return match v.dtype() {
+            DType::Complex64 => core::device_put(
+                client,
+                device,
+                ndarray::arr0(num_complex::Complex32::new(re as f32, im as f32))
+                    .into_dyn()
+                    .view(),
+            ),
+            DType::Complex128 => core::device_put(
+                client,
+                device,
+                ndarray::arr0(num_complex::Complex64::new(re, im))
+                    .into_dyn()
+                    .view(),
+            ),
+            other => Err(crate::_src::core::type_error(format!(
+                "unsupported complex literal dtype for PJRT transfer: {other}"
+            ))),
+        };
+    }
+    if let Some(v) = any.downcast_ref::<crate::_src::literals::TypedInt>() {
+        let n = v.value();
+        return match v.dtype() {
+            DType::Int8 => i8::try_from(n)
+                .map_err(|_| crate::_src::core::value_error(format!("integer literal {n} overflows int8")))
+                .and_then(|x| core::device_put(client, device, ndarray::arr0(x).into_dyn().view())),
+            DType::Int16 => i16::try_from(n)
+                .map_err(|_| crate::_src::core::value_error(format!("integer literal {n} overflows int16")))
+                .and_then(|x| core::device_put(client, device, ndarray::arr0(x).into_dyn().view())),
+            DType::Int32 => i32::try_from(n)
+                .map_err(|_| crate::_src::core::value_error(format!("integer literal {n} overflows int32")))
+                .and_then(|x| core::device_put(client, device, ndarray::arr0(x).into_dyn().view())),
+            DType::Int64 => i64::try_from(n)
+                .map_err(|_| crate::_src::core::value_error(format!("integer literal {n} overflows int64")))
+                .and_then(|x| core::device_put(client, device, ndarray::arr0(x).into_dyn().view())),
+            DType::Uint8 => u8::try_from(n)
+                .map_err(|_| crate::_src::core::value_error(format!("integer literal {n} overflows uint8")))
+                .and_then(|x| core::device_put(client, device, ndarray::arr0(x).into_dyn().view())),
+            DType::Uint16 => u16::try_from(n)
+                .map_err(|_| crate::_src::core::value_error(format!("integer literal {n} overflows uint16")))
+                .and_then(|x| core::device_put(client, device, ndarray::arr0(x).into_dyn().view())),
+            DType::Uint32 => u32::try_from(n)
+                .map_err(|_| crate::_src::core::value_error(format!("integer literal {n} overflows uint32")))
+                .and_then(|x| core::device_put(client, device, ndarray::arr0(x).into_dyn().view())),
+            DType::Uint64 => u64::try_from(n)
+                .map_err(|_| crate::_src::core::value_error(format!("integer literal {n} overflows uint64")))
+                .and_then(|x| core::device_put(client, device, ndarray::arr0(x).into_dyn().view())),
+            other => Err(crate::_src::core::type_error(format!(
+                "unsupported integer literal dtype for PJRT transfer: {other}"
+            ))),
+        };
+    }
+    Err(runtime_error("jit constant must be a concrete array"))
+}
+
 pub(super) fn call_jit<C: JaxCallable>(
     fun: &NaturalJit<C>,
     args: &[&Array],
 ) -> Result<Vec<Array>, CoreIrError> {
-    // Same rule as `_src::api::JitFn::call_values`: fall back to eager evaluation only when
-    // there is no device buffer *and* no PJRT backend. Using "any host argument" instead made
-    // `jax::jit` skip compilation whenever a caller passed plain host arrays, while the
-    // `_src` jit path compiled the same call.
-    if DISABLE_JIT_DEPTH.with(|depth| depth.get() > 0) {
-        return call_values(&fun.fun, args);
-    }
-    if !args.iter().any(|arg| arg.as_native().is_some())
-        && core::default_cpu_backend().is_err()
+    if DISABLE_JIT_DEPTH.with(|depth| depth.get() > 0)
+        || args.iter().any(|arg| arg.as_native().is_none())
     {
         return call_values(&fun.fun, args);
     }
@@ -379,12 +457,7 @@ pub(super) fn call_jit<C: JaxCallable>(
                     let value = constants.get(i).ok_or_else(|| {
                         runtime_error(format!("missing const value for index {i}"))
                     })?;
-                    let arr = Array::from_core(Arc::clone(value))?;
-                    if let Some(native) = arr.as_native() && native.is_on_device() {
-                        Ok(native.clone())
-                    } else {
-                        core::device_put(&client, &device, &arr.to_host()?)
-                    }
+                    const_value_to_device_array(&client, &device, value)
                 })
                 .collect::<Result<Vec<_>, CoreIrError>>()?;
             let entry = Rc::new(CachedExecutable {
@@ -406,32 +479,10 @@ pub(super) fn call_jit<C: JaxCallable>(
             entry
         }
     };
-    let mut staged = Vec::new();
     let mut native = Vec::with_capacity(entry.constants.len() + args.len());
     native.extend(entry.constants.iter());
-    if args.iter().all(|arg| arg.is_on_device()) {
-        for arg in args {
-            native.push(arg.as_native().expect("concrete input"));
-        }
-    } else {
-        staged.reserve(args.len());
-        for arg in args {
-            if arg.is_on_device() {
-                staged.push(None);
-            } else if let Some(host) = arg.as_host() {
-                staged.push(Some(core::device_put(&client, &device, host)?));
-            } else {
-                staged.push(Some(core::device_put(&client, &device, &arg.to_host()?)?));
-            }
-        }
-        for (arg, staged) in args.iter().zip(&staged) {
-            native.push(
-                staged
-                    .as_ref()
-                    .or_else(|| arg.as_native())
-                    .expect("concrete input"),
-            );
-        }
+    for arg in args {
+        native.push(arg.native()?);
     }
     // Pass `None` for `execute_device`, matching upstream `jaxlib/pjit.cc:862`
     // (`/*devices=*/std::nullopt`) for compiled non-portable executables.

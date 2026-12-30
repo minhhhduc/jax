@@ -16,7 +16,6 @@ use crate::_src::core::{value_error,
     ShapedArray, SourceError, SourceErrorClass,
 };
 use crate::_src::dtypes::{DType, DTypeKind, isdtype};
-use crate::_src::ndarray_host::{NdArrayValue, NdArrayScalar};
 use crate::_src::interpreters::ad;
 use crate::_src::interpreters::batching::{self, BatchDim};
 
@@ -433,44 +432,7 @@ pub fn select_and_gather_add_p() -> &'static PrimitiveRef {
     &SELECT_AND_GATHER_ADD_P
 }
 
-/// Source `_get_max_identity`/`_get_min_identity` scalar.
-fn identity_scalar(dtype: DType, maximum: bool) -> Result<CoreIrValue, CoreIrError> {
-    let scalar = |value: NdArrayScalar| {
-        NdArrayValue::scalar(value)
-            .map(|array| Arc::new(array) as CoreIrValue)
-            .map_err(|error| {
-                CoreIrError::Source(SourceError::new(
-                    SourceErrorClass::ValueError,
-                    error.to_string(),
-                ))
-            })
-    };
-    match dtype {
-        DType::Float32 => scalar(NdArrayScalar::F32(if maximum {
-            f32::NEG_INFINITY
-        } else {
-            f32::INFINITY
-        })),
-        DType::Float64 => scalar(NdArrayScalar::F64(if maximum {
-            f64::NEG_INFINITY
-        } else {
-            f64::INFINITY
-        })),
-        DType::Int8 | DType::Int16 | DType::Int32 | DType::Int64 => scalar(NdArrayScalar::I64(
-            if maximum { i64::MIN } else { i64::MAX },
-        )),
-        DType::Uint8 | DType::Uint16 | DType::Uint32 | DType::Uint64 => scalar(NdArrayScalar::U64(
-            if maximum { u64::MIN } else { u64::MAX },
-        )),
-        DType::Bool => scalar(NdArrayScalar::Bool(!maximum)),
-        _ => Err(value_error(format!(
-            "Unsupported dtype for {}: {}",
-            if maximum { "max" } else { "min" },
-            super::utils::dtype_to_string(dtype)
-        ))),
-    }
-}
-
+/// Source `_get_max_identity`/`_get_min_identity` check against a concrete scalar.
 fn is_identity_value(value: &CoreIrValue, maximum: bool) -> Result<bool, CoreIrError> {
     let arr = crate::Array::from_core(Arc::clone(value))?;
     if arr.as_native().is_none() || !arr.shape().is_empty() {
@@ -479,30 +441,45 @@ fn is_identity_value(value: &CoreIrValue, maximum: bool) -> Result<bool, CoreIrE
     match arr.dtype() {
         DType::Float32 => {
             let expected = if maximum { f32::NEG_INFINITY } else { f32::INFINITY };
-            Ok(arr.as_f32_vec()?.first() == Some(&expected))
+            Ok(arr.to_host::<f32>()?.first() == Some(&expected))
         }
         DType::Float64 => {
             let expected = if maximum { f64::NEG_INFINITY } else { f64::INFINITY };
-            Ok(arr.as_f64_vec()?.first() == Some(&expected))
+            Ok(arr.to_host::<f64>()?.first() == Some(&expected))
+        }
+        DType::Int8 => {
+            let expected = if maximum { i8::MIN } else { i8::MAX };
+            Ok(arr.to_host::<i8>()?.first() == Some(&expected))
+        }
+        DType::Int16 => {
+            let expected = if maximum { i16::MIN } else { i16::MAX };
+            Ok(arr.to_host::<i16>()?.first() == Some(&expected))
         }
         DType::Int32 => {
             let expected = if maximum { i32::MIN } else { i32::MAX };
-            Ok(arr.as_i32_vec()?.first() == Some(&expected))
+            Ok(arr.to_host::<i32>()?.first() == Some(&expected))
         }
         DType::Int64 => {
             let expected = if maximum { i64::MIN } else { i64::MAX };
-            Ok(arr.as_i64_vec()?.first() == Some(&expected))
+            Ok(arr.to_host::<i64>()?.first() == Some(&expected))
         }
-        DType::Bool => Ok(arr.as_bool_vec()?.first() == Some(&!maximum)),
-        DType::Int8
-        | DType::Int16
-        | DType::Uint8
-        | DType::Uint16
-        | DType::Uint32
-        | DType::Uint64 => {
-            let expected = crate::Array::from_core(identity_scalar(arr.dtype(), maximum)?)?;
-            Ok(arr.to_host()?.array_equal(&expected.to_host()?))
+        DType::Uint8 => {
+            let expected = if maximum { u8::MIN } else { u8::MAX };
+            Ok(arr.to_host::<u8>()?.first() == Some(&expected))
         }
+        DType::Uint16 => {
+            let expected = if maximum { u16::MIN } else { u16::MAX };
+            Ok(arr.to_host::<u16>()?.first() == Some(&expected))
+        }
+        DType::Uint32 => {
+            let expected = if maximum { u32::MIN } else { u32::MAX };
+            Ok(arr.to_host::<u32>()?.first() == Some(&expected))
+        }
+        DType::Uint64 => {
+            let expected = if maximum { u64::MIN } else { u64::MAX };
+            Ok(arr.to_host::<u64>()?.first() == Some(&expected))
+        }
+        DType::Bool => Ok(arr.to_host::<bool>()?.first() == Some(&!maximum)),
         dtype => Err(value_error(format!(
             "Unsupported dtype for {}: {}",
             if maximum { "max" } else { "min" },
@@ -517,18 +494,26 @@ fn is_zero_value(value: &CoreIrValue) -> Result<bool, CoreIrError> {
         return Ok(false);
     }
     match arr.dtype() {
-        DType::Float32 => Ok(arr.as_f32_vec()?.first() == Some(&0.0)),
-        DType::Float64 => Ok(arr.as_f64_vec()?.first() == Some(&0.0)),
-        DType::Int32 => Ok(arr.as_i32_vec()?.first() == Some(&0)),
-        DType::Int64 => Ok(arr.as_i64_vec()?.first() == Some(&0)),
-        DType::Bool => Ok(arr.as_bool_vec()?.first() == Some(&false)),
-        dtype => {
-            let zero = crate::Array::from_core(crate::_src::numpy::array_creation::zeros(
-                &[],
-                dtype,
-            )?)?;
-            Ok(arr.to_host()?.array_equal(&zero.to_host()?))
+        DType::Float32 => Ok(arr.to_host::<f32>()?.first() == Some(&0.0)),
+        DType::Float64 => Ok(arr.to_host::<f64>()?.first() == Some(&0.0)),
+        DType::Int8 => Ok(arr.to_host::<i8>()?.first() == Some(&0)),
+        DType::Int16 => Ok(arr.to_host::<i16>()?.first() == Some(&0)),
+        DType::Int32 => Ok(arr.to_host::<i32>()?.first() == Some(&0)),
+        DType::Int64 => Ok(arr.to_host::<i64>()?.first() == Some(&0)),
+        DType::Uint8 => Ok(arr.to_host::<u8>()?.first() == Some(&0)),
+        DType::Uint16 => Ok(arr.to_host::<u16>()?.first() == Some(&0)),
+        DType::Uint32 => Ok(arr.to_host::<u32>()?.first() == Some(&0)),
+        DType::Uint64 => Ok(arr.to_host::<u64>()?.first() == Some(&0)),
+        DType::Bool => Ok(arr.to_host::<bool>()?.first() == Some(&false)),
+        DType::Complex64 => {
+            Ok(arr.to_host::<num_complex::Complex32>()?.first()
+                == Some(&num_complex::Complex32::new(0.0, 0.0)))
         }
+        DType::Complex128 => {
+            Ok(arr.to_host::<num_complex::Complex64>()?.first()
+                == Some(&num_complex::Complex64::new(0.0, 0.0)))
+        }
+        _ => Ok(false),
     }
 }
 
@@ -913,14 +898,7 @@ fn install_sum_rules(primitive: &Primitive) {
                 .zip(window_strides.iter())
                 .map(|(&(low, high), &stride)| (low, high, stride as isize - 1))
                 .collect();
-            let zero = Arc::new(NdArrayValue::zeros(Vec::new(), dtype_of(&cotangent)?).map_err(
-                |error| {
-                    CoreIrError::Source(SourceError::new(
-                        SourceErrorClass::ValueError,
-                        error.to_string(),
-                    ))
-                },
-            )?) as CoreIrValue;
+            let zero = crate::_src::numpy::array_creation::zeros(&[], dtype_of(&cotangent)?)?;
             let pad_cotangent = lax::pad(&cotangent, &zero, &padding_config)?;
             let result = reduce_window_sum(
                 &pad_cotangent,

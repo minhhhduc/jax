@@ -1,36 +1,40 @@
 //! Behavioral checks against the JAX 0.12.1 frontend, without a Python runtime.
 
-use std::sync::Arc;
-
+use jax::Array;
 use jax::_src::api::{self, GradOptions, JitOptions};
+use jax::_src::array::PjrtElement;
 use jax::_src::core::{CoreIrError, CoreIrValue, ShapedArray, SourceErrorClass};
 use jax::_src::dtypes::DType;
-use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
-use jax::Array;
 use jax::experimental::array_serialization::tensorstore_impl::LimitInFlightBytes;
 use jax::numpy::lax_numpy as jnp;
 use jax::scipy::linalg;
 use jax::{nn, random};
+use ndarray::{ArrayD, IxDyn};
 use num_complex::Complex32;
 
-fn floats(shape: &[isize], values: &[f32]) -> CoreIrValue {
-    Arc::new(
-        NdArrayValue::from_vec_f32(values.to_vec())
-            .reshape(shape)
-            .unwrap(),
-    )
+fn put<T: PjrtElement>(shape: &[usize], values: &[T]) -> CoreIrValue {
+    let host = ArrayD::from_shape_vec(IxDyn(shape), values.to_vec()).unwrap();
+    jnp::asarray(jax::device_put_default(host.view()).unwrap()).unwrap()
+}
+
+fn floats(shape: &[usize], values: &[f32]) -> CoreIrValue {
+    put(shape, values)
 }
 
 fn ints(values: &[i32]) -> CoreIrValue {
-    Arc::new(NdArrayValue::from_vec_i32(values.to_vec()))
+    jnp::asarray(values).unwrap()
 }
 
-fn host(x: &CoreIrValue) -> NdArrayValue {
-    Array::from_core(x.clone()).unwrap().to_host().unwrap()
+fn to_host<T: PjrtElement>(x: &CoreIrValue) -> ArrayD<T> {
+    Array::from_core(x.clone()).unwrap().to_host::<T>().unwrap()
+}
+
+fn host_vec<T: PjrtElement>(x: &CoreIrValue) -> Vec<T> {
+    to_host::<T>(x).iter().copied().collect()
 }
 
 fn complex(re: f32, im: f32) -> CoreIrValue {
-    Arc::new(NdArrayValue::from_vec_c64(vec![Complex32::new(re, im)]))
+    put(&[1], &[Complex32::new(re, im)])
 }
 
 // jax/_src/numpy/ufuncs.py promotes integer inputs before inexact operations.
@@ -38,11 +42,9 @@ macro_rules! inexact_unary {
     ($($op:ident($input:literal) => $expected:expr),+ $(,)?) => {$(
         #[test]
         fn $op() {
-            let result = host(&jnp::$op(&ints(&[$input])).unwrap());
-            let NdArrayStorage::F32(values) = result.storage() else {
-                panic!("expected float32, got {:?}", result.storage())
-            };
+            let result = to_host::<f32>(&jnp::$op(&ints(&[$input])).unwrap());
             assert_eq!(result.shape(), &[1]);
+            let values: Vec<f32> = result.iter().copied().collect();
             assert!((values[0] - $expected).abs() <= 2e-6, "{values:?}");
         }
     )+};
@@ -61,34 +63,32 @@ inexact_unary!(
 
 #[test]
 fn arctan2_promotes_integers() {
-    let out = host(&jnp::arctan2(&ints(&[1]), &ints(&[1])).unwrap());
-    assert!(
-        matches!(out.storage(),NdArrayStorage::F32(v) if (v[0]-std::f32::consts::FRAC_PI_4).abs()<2e-6)
-    );
+    let v = host_vec::<f32>(&jnp::arctan2(&ints(&[1]), &ints(&[1])).unwrap());
+    assert!((v[0] - std::f32::consts::FRAC_PI_4).abs() < 2e-6, "{v:?}");
 }
 
 #[test]
 fn float_power_promotes_integers() {
-    let out = host(&jnp::float_power(&ints(&[2]), &ints(&[3])).unwrap());
-    assert_eq!(out.storage(), &NdArrayStorage::F32(vec![8.]));
+    let out = host_vec::<f32>(&jnp::float_power(&ints(&[2]), &ints(&[3])).unwrap());
+    assert_eq!(out, vec![8.]);
 }
 
 #[test]
 fn logical_not_converts_nonzero_to_true() {
-    let out = host(&jnp::logical_not(&ints(&[-1, 0, 2])).unwrap());
-    assert_eq!(out.storage(), &NdArrayStorage::Bool(vec![false, true, false]));
+    let out = host_vec::<bool>(&jnp::logical_not(&ints(&[-1, 0, 2])).unwrap());
+    assert_eq!(out, vec![false, true, false]);
 }
 
 #[test]
 fn logical_and_is_not_bitwise_and() {
-    let out = host(&jnp::logical_and(&ints(&[2, 0]), &ints(&[1, 1])).unwrap());
-    assert_eq!(out.storage(), &NdArrayStorage::Bool(vec![true, false]));
+    let out = host_vec::<bool>(&jnp::logical_and(&ints(&[2, 0]), &ints(&[1, 1])).unwrap());
+    assert_eq!(out, vec![true, false]);
 }
 
 #[test]
 fn logical_or_returns_booleans() {
-    let out = host(&jnp::logical_or(&ints(&[2, 0]), &ints(&[1, 0])).unwrap());
-    assert_eq!(out.storage(), &NdArrayStorage::Bool(vec![true, false]));
+    let out = host_vec::<bool>(&jnp::logical_or(&ints(&[2, 0]), &ints(&[1, 0])).unwrap());
+    assert_eq!(out, vec![true, false]);
 }
 
 #[test]
@@ -96,38 +96,35 @@ fn signed_divmod_obeys_divisor_sign() {
     let a = ints(&[-7, 7, -7, 6]);
     let b = ints(&[3, -3, -3, -3]);
     let (q, r) = jnp::divmod(&a, &b).unwrap();
-    assert_eq!(host(&q).storage(), &NdArrayStorage::I32(vec![-3, -3, 2, -2]));
-    let expected = NdArrayStorage::I32(vec![2, -2, -1, 0]);
+    assert_eq!(host_vec::<i32>(&q), vec![-3, -3, 2, -2]);
+    let expected = vec![2_i32, -2, -1, 0];
     for v in [
         r,
         jnp::remainder(&a, &b).unwrap(),
         jnp::mod_(&a, &b).unwrap(),
     ] {
-        assert_eq!(host(&v).storage(), &expected);
+        assert_eq!(host_vec::<i32>(&v), expected);
     }
 }
 
 #[test]
 fn integer_fmod_keeps_dividend_sign_and_dtype() {
     let r = jnp::fmod(&ints(&[-7, 7]), &ints(&[3, -3])).unwrap();
-    assert_eq!(host(&r).storage(), &NdArrayStorage::I32(vec![-1, 1]));
+    assert_eq!(host_vec::<i32>(&r), vec![-1, 1]);
 }
 
 #[test]
 fn complex_nan_to_num_replaces_components_separately() {
     let r = jnp::nan_to_num(&complex(f32::NAN, 7.), 2., 3., -3.).unwrap();
-    assert_eq!(
-        host(&r).storage(),
-        &NdArrayStorage::C64(vec![Complex32::new(2., 7.)])
-    );
+    assert_eq!(host_vec::<Complex32>(&r), vec![Complex32::new(2., 7.)]);
 }
 
 #[test]
 fn complex_division_keeps_finite_component() {
-    let r = jnp::true_divide(&complex(f32::INFINITY, 3.), &jnp::scalar_f32(2.)).unwrap();
+    let r = jnp::true_divide(&complex(f32::INFINITY, 3.), &jnp::scalar_f32(2.).unwrap()).unwrap();
     assert_eq!(
-        host(&r).storage(),
-        &NdArrayStorage::C64(vec![Complex32::new(f32::INFINITY, 1.5)])
+        host_vec::<Complex32>(&r),
+        vec![Complex32::new(f32::INFINITY, 1.5)]
     );
 }
 
@@ -162,8 +159,8 @@ fn nan_is_not_a_member_of_itself() {
     let x = floats(&[2], &[f32::NAN, 1.]);
     for invert in [false, true] {
         assert_eq!(
-            host(&jnp::isin(&x, &x, invert).unwrap()).storage(),
-            &NdArrayStorage::Bool(vec![invert, !invert])
+            host_vec::<bool>(&jnp::isin(&x, &x, invert).unwrap()),
+            vec![invert, !invert]
         );
     }
 }
@@ -171,41 +168,35 @@ fn nan_is_not_a_member_of_itself() {
 #[test]
 fn intersect_excludes_nan_even_for_identical_payloads() {
     let x = floats(&[2], &[f32::NAN, 1.]);
-    assert_eq!(
-        host(&jnp::intersect1d(&x, &x).unwrap()).storage(),
-        &NdArrayStorage::F32(vec![1.])
-    );
+    assert_eq!(host_vec::<f32>(&jnp::intersect1d(&x, &x).unwrap()), vec![1.]);
 }
 
 #[test]
 fn setdiff_keeps_nan() {
     let x = floats(&[1], &[f32::NAN]);
-    let out = host(&jnp::setdiff1d(&x, &x).unwrap());
-    assert!(matches!(out.storage(),NdArrayStorage::F32(v) if v.len()==1 && v[0].is_nan()));
+    let v = host_vec::<f32>(&jnp::setdiff1d(&x, &x).unwrap());
+    assert!(v.len() == 1 && v[0].is_nan());
 }
 
 #[test]
 fn union_preserves_distinct_imaginary_parts() {
-    let out = host(&jnp::union1d(&complex(1., 2.), &complex(1., 3.)).unwrap());
-    assert_eq!(
-        out.storage(),
-        &NdArrayStorage::C64(vec![Complex32::new(1., 2.), Complex32::new(1., 3.)])
-    );
+    let out = host_vec::<Complex32>(&jnp::union1d(&complex(1., 2.), &complex(1., 3.)).unwrap());
+    assert_eq!(out, vec![Complex32::new(1., 2.), Complex32::new(1., 3.)]);
 }
 
 #[test]
 fn one_hot_compares_labels_without_truncation() {
-    let out = host(&nn::one_hot(&floats(&[2], &[1.5, -0.5]), 3).unwrap());
+    let out = to_host::<f32>(&nn::one_hot(&floats(&[2], &[1.5, -0.5]), 3).unwrap());
     assert_eq!(out.shape(), &[2, 3]);
-    assert_eq!(out.storage(), &NdArrayStorage::F32(vec![0.; 6]));
+    assert_eq!(out.iter().copied().collect::<Vec<_>>(), vec![0.; 6]);
 }
 
 #[test]
 fn log_reductions_accept_scalars() {
     for f in [nn::logsumexp, nn::logmeanexp] {
-        let out = host(&f(&jnp::scalar_f32(2.)).unwrap());
+        let out = to_host::<f32>(&f(&jnp::scalar_f32(2.).unwrap()).unwrap());
         assert!(out.shape().is_empty());
-        assert_eq!(out.storage(), &NdArrayStorage::F32(vec![2.]));
+        assert_eq!(out.iter().copied().collect::<Vec<_>>(), vec![2.]);
     }
 }
 
@@ -213,7 +204,7 @@ fn log_reductions_accept_scalars() {
 fn put_empty_indices_return_before_mode_validation() {
     let x = ints(&[1, 2]);
     let out = jnp::put(&x, &[], &ints(&[9]), "raise").unwrap();
-    assert_eq!(host(&out).storage(), host(&x).storage());
+    assert_eq!(host_vec::<i32>(&out), host_vec::<i32>(&x));
 }
 
 #[test]
@@ -244,22 +235,29 @@ fn custom_jvp_overrides_ordinary_derivative() {
         |p: &[CoreIrValue], t: &[CoreIrValue]| -> Result<_, CoreIrError> {
             Ok((
                 square(p)?,
-                vec![jnp::multiply(&t[0], &jnp::scalar_f32(5.))?],
+                vec![jnp::multiply(&t[0], &jnp::scalar_f32(5.)?)?],
             ))
         },
     );
-    let (_, tangent) = api::jvp(f, &[jnp::scalar_f32(3.)], &[jnp::scalar_f32(2.)]).unwrap();
-    assert_eq!(host(&tangent[0]).storage(), &NdArrayStorage::F32(vec![10.]));
+    let (_, tangent) = api::jvp(
+        f,
+        &[jnp::scalar_f32(3.).unwrap()],
+        &[jnp::scalar_f32(2.).unwrap()],
+    )
+    .unwrap();
+    assert_eq!(host_vec::<f32>(&tangent[0]), vec![10.]);
 }
 
 #[test]
 fn custom_vjp_overrides_ordinary_gradient() {
     let f = api::custom_vjp(square).defvjp(
         |a: &[CoreIrValue]| (square(a).unwrap(), ()),
-        |(), ct: &[CoreIrValue]| vec![jnp::multiply(&ct[0], &jnp::scalar_f32(5.)).unwrap()],
+        |(), ct: &[CoreIrValue]| {
+            vec![jnp::multiply(&ct[0], &jnp::scalar_f32(5.).unwrap()).unwrap()]
+        },
     );
-    let g = api::grad(f).call1(&jnp::scalar_f32(3.)).unwrap();
-    assert_eq!(host(&g).storage(), &NdArrayStorage::F32(vec![5.]));
+    let g = api::grad(f).call1(&jnp::scalar_f32(3.).unwrap()).unwrap();
+    assert_eq!(host_vec::<f32>(&g), vec![5.]);
 }
 
 #[test]
@@ -272,25 +270,25 @@ fn grad_returns_auxiliary_value() {
         },
         GradOptions::new().with_has_aux(true),
     );
-    let out = f.call(&[jnp::scalar_f32(3.)]).unwrap();
+    let out = f.call(&[jnp::scalar_f32(3.).unwrap()]).unwrap();
     assert_eq!(out.len(), 2);
-    assert_eq!(host(&out[0]).storage(), &NdArrayStorage::F32(vec![6.]));
-    assert_eq!(host(&out[1]).storage(), &NdArrayStorage::F32(vec![3.]));
+    assert_eq!(host_vec::<f32>(&out[0]), vec![6.]);
+    assert_eq!(host_vec::<f32>(&out[1]), vec![3.]);
 }
 
 #[test]
 fn grad_rejects_missing_auxiliary_value() {
     let f = api::grad_with_options(square, GradOptions::new().with_has_aux(true));
-    let err = f.call(&[jnp::scalar_f32(3.)]).unwrap_err();
+    let err = f.call(&[jnp::scalar_f32(3.).unwrap()]).unwrap_err();
     assert_eq!(err.source_class(), Some(SourceErrorClass::TypeError));
 }
 
 #[test]
 fn vmap_default_broadcasts_unmapped_output() {
-    let f = api::vmap(|_: &[CoreIrValue]| Ok(vec![jnp::scalar_f32(7.)]));
-    let out = host(&f.call1(&ints(&[1, 2, 3])).unwrap());
+    let f = api::vmap(|_: &[CoreIrValue]| Ok(vec![jnp::scalar_f32(7.)?]));
+    let out = to_host::<f32>(&f.call1(&ints(&[1, 2, 3])).unwrap());
     assert_eq!(out.shape(), &[3]);
-    assert_eq!(out.storage(), &NdArrayStorage::F32(vec![7.; 3]));
+    assert_eq!(out.iter().copied().collect::<Vec<_>>(), vec![7.; 3]);
 }
 
 #[test]
@@ -337,21 +335,21 @@ fn switch_empty_branch_diagnostic() {
 fn lu_empty_batch() {
     let (p, l, u) = linalg::lu(&floats(&[0, 2, 2], &[])).unwrap();
     for out in [p, l, u] {
-        assert_eq!(host(&out).shape(), &[0, 2, 2]);
+        assert_eq!(Array::from_core(out).unwrap().shape(), &[0, 2, 2]);
     }
 }
 
 #[test]
 fn eigh_empty_batch() {
     let (values, vectors) = linalg::eigh(&floats(&[0, 2, 2], &[]), None, true, false).unwrap();
-    assert_eq!(host(&values).shape(), &[0, 2]);
-    assert_eq!(host(&vectors.unwrap()).shape(), &[0, 2, 2]);
+    assert_eq!(Array::from_core(values).unwrap().shape(), &[0, 2]);
+    assert_eq!(Array::from_core(vectors.unwrap()).unwrap().shape(), &[0, 2, 2]);
 }
 
 #[test]
 fn expm_empty_batch() {
     let out = linalg::expm(&floats(&[0, 2, 2], &[])).unwrap();
-    assert_eq!(host(&out).shape(), &[0, 2, 2]);
+    assert_eq!(Array::from_core(out).unwrap().shape(), &[0, 2, 2]);
 }
 
 #[test]
@@ -361,68 +359,56 @@ fn sqrtm_rejects_batched_input_before_indexing() {
 
 #[test]
 fn sqrtm_zero_matrix() {
-    let root = host(&linalg::sqrtm(&floats(&[1, 1], &[0.])).unwrap());
-    assert_eq!(
-        root.storage(),
-        &NdArrayStorage::C64(vec![Complex32::new(0., 0.)])
-    );
+    let root = host_vec::<Complex32>(&linalg::sqrtm(&floats(&[1, 1], &[0.])).unwrap());
+    assert_eq!(root, vec![Complex32::new(0., 0.)]);
 }
 
 #[test]
 fn sqrtm_negative_eigenvalue_has_imaginary_root() {
-    let root = host(&linalg::sqrtm(&floats(&[1, 1], &[-4.])).unwrap());
-    assert_eq!(
-        root.storage(),
-        &NdArrayStorage::C64(vec![Complex32::new(0., 2.)])
-    );
+    let root = host_vec::<Complex32>(&linalg::sqrtm(&floats(&[1, 1], &[-4.])).unwrap());
+    assert_eq!(root, vec![Complex32::new(0., 2.)]);
 }
 
 #[test]
 fn determinant_keeps_complex_part() {
-    let x: CoreIrValue = Arc::new(
-        NdArrayValue::from_storage(vec![1, 1], NdArrayStorage::C64(vec![Complex32::new(2., 3.)]))
-            .unwrap(),
-    );
-    let out = host(&linalg::det(&x).unwrap());
-    assert_eq!(
-        out.storage(),
-        &NdArrayStorage::C64(vec![Complex32::new(2., 3.)])
-    );
+    let x = put(&[1, 1], &[Complex32::new(2., 3.)]);
+    let out = host_vec::<Complex32>(&linalg::det(&x).unwrap());
+    assert_eq!(out, vec![Complex32::new(2., 3.)]);
 }
 
 #[test]
 fn trapezoid_preserves_empty_outer_dimension() {
     let out = jax::scipy::integrate::trapezoid(&floats(&[0, 2], &[]), None, 1., -1).unwrap();
-    assert_eq!(host(&out).shape(), &[0]);
+    assert_eq!(Array::from_core(out).unwrap().shape(), &[0]);
 }
 
 // jax/_src/random/threefry2x32.py defaults to partitionable counters (0, i).
 fn key_zero() -> CoreIrValue {
-    Arc::new(NdArrayValue::from_vec_u32(vec![0, 0]))
+    put(&[2], &[0_u32, 0])
 }
 
 #[test]
 fn partitionable_split_uses_consecutive_counter_pairs() {
-    let out = host(&random::split(&key_zero(), &[2]).unwrap());
+    let out = to_host::<u32>(&random::split(&key_zero(), &[2]).unwrap());
     assert_eq!(out.shape(), &[2, 2]);
     assert_eq!(
-        out.storage(),
-        &NdArrayStorage::U32(vec![1797259609, 2579123966, 928981903, 3453687069])
+        out.iter().copied().collect::<Vec<_>>(),
+        vec![1797259609, 2579123966, 928981903, 3453687069]
     );
 }
 
 #[test]
 fn partitionable_random_bits_combines_streams() {
-    let out = host(&random::random_bits(&key_zero(), 32, &[2]).unwrap());
+    let out = host_vec::<u32>(&random::random_bits(&key_zero(), 32, &[2]).unwrap());
     assert_eq!(
-        out.storage(),
-        &NdArrayStorage::U32(vec![1797259609 ^ 2579123966, 928981903 ^ 3453687069])
+        out,
+        vec![1797259609 ^ 2579123966, 928981903 ^ 3453687069]
     );
 }
 
 #[test]
 fn normal_accepts_complex_dtype() {
-    let out = host(&random::normal(&key_zero(), &[2], DType::Complex64).unwrap());
+    let out = Array::from_core(random::normal(&key_zero(), &[2], DType::Complex64).unwrap()).unwrap();
     assert_eq!(out.shape(), &[2]);
     assert_eq!(out.dtype(), DType::Complex64);
 }
@@ -432,7 +418,7 @@ fn check_covariance_method(method: &str) {
     let cov = floats(&[1, 1], &[0.]);
     let out = random::multivariate_normal(&key_zero(), &mean, &cov, None, DType::Float32, method)
         .unwrap();
-    assert_eq!(host(&out).storage(), &NdArrayStorage::F32(vec![2.]));
+    assert_eq!(host_vec::<f32>(&out), vec![2.]);
 }
 
 #[test]
@@ -500,35 +486,30 @@ fn deserialize_jax_export_with_specified_sharding() {
 #[test]
 fn true_divide_promotes_int32() {
     let result = jnp::true_divide(&ints(&[3, -3]), &ints(&[2])).unwrap();
-    assert_eq!(host(&result).storage(), &NdArrayStorage::F32(vec![1.5, -1.5]));
+    assert_eq!(host_vec::<f32>(&result), vec![1.5, -1.5]);
 }
 
 #[test]
 fn integer_linspace_rounds_towards_negative_infinity() {
     let out = jnp::linspace(-1., 1., 5, true, DType::Int32).unwrap();
-    assert_eq!(
-        host(&out).storage(),
-        &NdArrayStorage::I32(vec![-1, -1, 0, 0, 1])
-    );
+    assert_eq!(host_vec::<i32>(&out), vec![-1, -1, 0, 0, 1]);
 }
 
 #[test]
 fn log_reductions_default_to_all_dimensions() {
     let x = floats(&[2, 2], &[0.; 4]);
     for (out, expected) in [(nn::logsumexp(&x), 4.0_f32.ln()), (nn::logmeanexp(&x), 0.)] {
-        let value = host(&out.unwrap());
+        let value = to_host::<f32>(&out.unwrap());
         assert!(value.shape().is_empty());
-        assert!(
-            matches!(value.storage(),NdArrayStorage::F32(v) if (v[0]-expected).abs()<2e-6),
-            "{value:?}"
-        );
+        let v: Vec<f32> = value.iter().copied().collect();
+        assert!((v[0] - expected).abs() < 2e-6, "{value:?}");
     }
 }
 
 #[test]
 fn logsumexp_preserves_positive_infinity() {
     let out = nn::logsumexp(&floats(&[2], &[1., f32::INFINITY])).unwrap();
-    assert_eq!(host(&out).storage(), &NdArrayStorage::F32(vec![f32::INFINITY]));
+    assert_eq!(host_vec::<f32>(&out), vec![f32::INFINITY]);
 }
 
 #[test]
@@ -558,16 +539,16 @@ fn segment_min_propagates_nan() {
 #[test]
 fn full_svd_preserves_full_left_basis() {
     let (u, s, vt) = linalg::svd(&floats(&[2, 1], &[3., 4.]), true, true).unwrap();
-    assert_eq!(host(&u.unwrap()).shape(), &[2, 2]);
-    assert_eq!(host(&s).shape(), &[1]);
-    assert_eq!(host(&vt.unwrap()).shape(), &[1, 1]);
+    assert_eq!(Array::from_core(u.unwrap()).unwrap().shape(), &[2, 2]);
+    assert_eq!(Array::from_core(s).unwrap().shape(), &[1]);
+    assert_eq!(Array::from_core(vt.unwrap()).unwrap().shape(), &[1, 1]);
 }
 
 #[test]
 fn pivoted_qr_moves_largest_column_first() {
     let (_, r) = linalg::qr(&floats(&[2, 2], &[1., 0., 0., 4.]), "economic", true).unwrap();
-    let r = host(&r);
-    assert!(matches!(r.storage(),NdArrayStorage::F32(v) if (v[0].abs()-4.).abs()<1e-6));
+    let v = host_vec::<f32>(&r);
+    assert!((v[0].abs() - 4.).abs() < 1e-6, "{v:?}");
 }
 
 #[test]

@@ -5,10 +5,9 @@ use std::sync::Arc;
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError};
 use crate::_src::dtypes::DType;
 use crate::_src::lax::lax;
-use crate::_src::ndarray_host::NdArrayValue;
 
 use super::lax_numpy::{
-    astype, canonicalize_axis, host_shape, ravel, reshape, shape_error, value_dtype, where_,
+    astype, canonicalize_axis, host_shape, ravel, reshape, scalar_i32_val, value_dtype, where_,
 };
 
 /// `jnp.sort`.
@@ -99,11 +98,7 @@ pub fn lexsort(
         )));
     }
     if shape.is_empty() {
-        return Ok(std::sync::Arc::new(
-            NdArrayValue::from_vec_i32(vec![0])
-                .reshape(&[])
-                .map_err(|error| shape_error(error.to_string()))?,
-        ) as CoreIrValue);
+        return scalar_i32_val(0);
     }
     let axis = canonicalize_axis(axis, shape.len())?;
     let iota = lax::iota(DType::Int32, &shape, axis)?;
@@ -172,13 +167,7 @@ pub fn searchsorted(
         } else {
             let s_i32 = astype(s, DType::Int32)?;
             let zero = super::array_creation::zeros(&[n], DType::Int32)?;
-            let n_s = lax::convert_element_type(
-                &super::array_creation::full(
-                    &[],
-                    crate::_src::ndarray_host::NdArrayScalar::I64(n as i64),
-                )?,
-                DType::Int32,
-            )?;
+            let n_s = scalar_i32_val(n as i32)?;
             let n_v = lax::broadcast_in_dim(&n_s, &[n], &[])?;
             let s_norm = where_(&lax::lt(&s_i32, &zero)?, &lax::add(&s_i32, &n_v)?, &s_i32)?;
             let idx = reshape(&s_norm, &[n as isize, 1])?;

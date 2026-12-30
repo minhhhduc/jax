@@ -46,8 +46,8 @@ fn real_dtype(dtype: DType) -> DType {
 /// A constant array of `value` with `shape` (Python array literals such as `2`).
 fn constant(dtype: DType, value: f64, shape: &[usize]) -> Result<CoreIrValue, CoreIrError> {
     let scalar = match real_dtype(dtype) {
-        DType::Float64 => scalar_f64(value),
-        _ => scalar_f32(value as f32),
+        DType::Float64 => scalar_f64(value)?,
+        _ => scalar_f32(value as f32)?,
     };
     broadcast_to(&scalar, shape)
 }

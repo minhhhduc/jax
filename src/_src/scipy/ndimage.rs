@@ -336,13 +336,13 @@ fn ndimage_constant(dtype: DType, value: f64) -> Result<CoreIrValue, CoreIrError
         astype, scalar_f32, scalar_f64, scalar_i32_val, scalar_i64,
     };
     match dtype {
-        DType::Float64 => Ok(scalar_f64(value)),
-        DType::Float32 => Ok(scalar_f32(value as f32)),
-        DType::Int64 => Ok(scalar_i64(value as i64)),
-        DType::Int32 => Ok(scalar_i32_val(value as i32)),
-        DType::Bool => astype(&scalar_i32_val((value != 0.0) as i32), DType::Bool),
-        DType::Complex128 => astype(&scalar_f64(value), dtype),
-        _ => astype(&scalar_f32(value as f32), dtype),
+        DType::Float64 => scalar_f64(value),
+        DType::Float32 => scalar_f32(value as f32),
+        DType::Int64 => scalar_i64(value as i64),
+        DType::Int32 => scalar_i32_val(value as i32),
+        DType::Bool => astype(&scalar_i32_val((value != 0.0) as i32)?, DType::Bool),
+        DType::Complex128 => astype(&scalar_f64(value)?, dtype),
+        _ => astype(&scalar_f32(value as f32)?, dtype),
     }
 }
 

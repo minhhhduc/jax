@@ -1,97 +1,114 @@
 //! Recorded from JAX f89b64d60e with jaxlib 0.12.1 on CPU, x64 disabled.
 //! Elementwise contracts in JAX numpy.ufuncs and numpy.lax_numpy.
+use jax::Array;
 use jax::_src::{
+    array::PjrtElement,
     core::{CoreIrError, CoreIrValue, SourceErrorClass::*},
-    ndarray_host::{NdArrayValue, NdArrayStorage as S},
     numpy::{lax_numpy as np, ufuncs as u},
 };
-use jax::Array;
+use ndarray::{ArrayD, IxDyn};
 use num_complex::Complex32 as C;
-use std::sync::Arc;
 type Output = Result<CoreIrValue, CoreIrError>;
+fn put<T: PjrtElement>(v: &[T], shape: &[usize]) -> CoreIrValue {
+    let host = ArrayD::from_shape_vec(IxDyn(shape), v.to_vec()).unwrap();
+    np::asarray(jax::device_put_default(host.view()).unwrap()).unwrap()
+}
 fn ints() -> CoreIrValue {
-    np::array_from_i32(&[-2, 0, 3], &[3]).unwrap()
+    np::asarray(&[-2_i32, 0, 3][..]).unwrap()
 }
 fn complex() -> CoreIrValue {
-    Arc::new(NdArrayValue::from_vec_c64(vec![C::new(1.5, -2.5)]))
+    put(&[C::new(1.5, -2.5)], &[1])
 }
-fn values(y: Output) -> S {
-    Array::from_core(y.unwrap()).unwrap().to_host().unwrap().storage().clone()
+fn values<T: PjrtElement>(y: Output) -> Vec<T> {
+    Array::from_core(y.unwrap())
+        .unwrap()
+        .to_host::<T>()
+        .unwrap()
+        .iter()
+        .copied()
+        .collect()
 }
-macro_rules! unary{
- ($($op:ident => $y:expr),+ $(,)?)=>{$(
- #[test]fn $op(){assert_eq!(values(u::$op(&ints())),$y);}
- )+};
+macro_rules! unary {
+    ($($op:ident => $t:ty : $y:expr),+ $(,)?) => {$(
+        #[test]
+        fn $op() {
+            assert_eq!(values::<$t>(u::$op(&ints())), $y);
+        }
+    )+};
 }
 unary!(
- positive=>S::I32(vec![-2,0,3]),
- negative=>S::I32(vec![2,0,-3]),
- floor=>S::I32(vec![-2,0,3]),
- ceil=>S::I32(vec![-2,0,3]),
- abs=>S::I32(vec![2,0,3]),
- absolute=>S::I32(vec![2,0,3]),
- sign=>S::I32(vec![-1,0,1]),
- square=>S::I32(vec![4,0,9]),
- fabs=>S::F32(vec![2.0,0.0,3.0]),
- rint=>S::F32(vec![-2.0,0.0,3.0]),
- real=>S::I32(vec![-2,0,3]),
- imag=>S::I32(vec![0,0,0]),
- conj=>S::I32(vec![-2,0,3]),
- conjugate=>S::I32(vec![-2,0,3]),
- bitwise_not=>S::I32(vec![1,-1,-4]),
- invert=>S::I32(vec![1,-1,-4]),
- bitwise_invert=>S::I32(vec![1,-1,-4]),
- logical_not=>S::Bool(vec![false,true,false]),
- isfinite=>S::Bool(vec![true,true,true]),
- isnan=>S::Bool(vec![false,false,false]),
- isinf=>S::Bool(vec![false,false,false]),
- isposinf=>S::Bool(vec![false,false,false]),
- isneginf=>S::Bool(vec![false,false,false]),
+    positive => i32 : vec![-2, 0, 3],
+    negative => i32 : vec![2, 0, -3],
+    floor => i32 : vec![-2, 0, 3],
+    ceil => i32 : vec![-2, 0, 3],
+    abs => i32 : vec![2, 0, 3],
+    absolute => i32 : vec![2, 0, 3],
+    sign => i32 : vec![-1, 0, 1],
+    square => i32 : vec![4, 0, 9],
+    fabs => f32 : vec![2.0, 0.0, 3.0],
+    rint => f32 : vec![-2.0, 0.0, 3.0],
+    real => i32 : vec![-2, 0, 3],
+    imag => i32 : vec![0, 0, 0],
+    conj => i32 : vec![-2, 0, 3],
+    conjugate => i32 : vec![-2, 0, 3],
+    bitwise_not => i32 : vec![1, -1, -4],
+    invert => i32 : vec![1, -1, -4],
+    bitwise_invert => i32 : vec![1, -1, -4],
+    logical_not => bool : vec![false, true, false],
+    isfinite => bool : vec![true, true, true],
+    isnan => bool : vec![false, false, false],
+    isinf => bool : vec![false, false, false],
+    isposinf => bool : vec![false, false, false],
+    isneginf => bool : vec![false, false, false],
 );
 
 // Cartesian product of a column [-2,0,3] and row [1,2].
-macro_rules! binary{
- ($($op:ident=>$y:expr),+ $(,)?)=>{$(
- #[test]fn $op(){
- let x=np::array_from_i32(&[-2,0,3],&[3,1]).unwrap();
- let y=np::array_from_i32(&[1,2],&[2]).unwrap();
- let out=Array::from_core(u::$op(&x,&y).unwrap()).unwrap().to_host().unwrap();
- assert_eq!(out.shape(),&[3,2]);
- assert_eq!(out.storage(),&$y);
- }
- )+};
+macro_rules! binary {
+    ($($op:ident => $t:ty : $y:expr),+ $(,)?) => {$(
+        #[test]
+        fn $op() {
+            let x = put(&[-2_i32, 0, 3], &[3, 1]);
+            let y = put(&[1_i32, 2], &[2]);
+            let out = Array::from_core(u::$op(&x, &y).unwrap())
+                .unwrap()
+                .to_host::<$t>()
+                .unwrap();
+            assert_eq!(out.shape(), &[3, 2]);
+            assert_eq!(out.iter().copied().collect::<Vec<$t>>(), $y);
+        }
+    )+};
 }
 binary!(
- add=>S::I32(vec![-1,0,1,2,4,5]),
- subtract=>S::I32(vec![-3,-4,-1,-2,2,1]),
- multiply=>S::I32(vec![-2,-4,0,0,3,6]),
- power=>S::I32(vec![-2,4,0,0,3,9]),
- float_power=>S::F32(vec![-2.0,4.0,0.0,0.0,3.0,9.0]),
- divide=>S::F32(vec![-2.0,-1.0,0.0,0.0,3.0,1.5]),
- true_divide=>S::F32(vec![-2.0,-1.0,0.0,0.0,3.0,1.5]),
- floor_divide=>S::I32(vec![-2,-1,0,0,3,1]),
- fmod=>S::I32(vec![0,0,0,0,0,1]),
- mod_=>S::I32(vec![0,0,0,0,0,1]),
- remainder=>S::I32(vec![0,0,0,0,0,1]),
- maximum=>S::I32(vec![1,2,1,2,3,3]),
- minimum=>S::I32(vec![-2,-2,0,0,1,2]),
- fmax=>S::I32(vec![1,2,1,2,3,3]),
- fmin=>S::I32(vec![-2,-2,0,0,1,2]),
- equal=>S::Bool(vec![false,false,false,false,false,false]),
- not_equal=>S::Bool(vec![true,true,true,true,true,true]),
- greater=>S::Bool(vec![false,false,false,false,true,true]),
- greater_equal=>S::Bool(vec![false,false,false,false,true,true]),
- less=>S::Bool(vec![true,true,true,true,false,false]),
- less_equal=>S::Bool(vec![true,true,true,true,false,false]),
- bitwise_and=>S::I32(vec![0,2,0,0,1,2]),
- bitwise_or=>S::I32(vec![-1,-2,1,2,3,3]),
- bitwise_xor=>S::I32(vec![-1,-4,1,2,2,1]),
- left_shift=>S::I32(vec![-4,-8,0,0,6,12]),
- right_shift=>S::I32(vec![-1,-1,0,0,1,0]),
- logical_and=>S::Bool(vec![true,true,false,false,true,true]),
- logical_or=>S::Bool(vec![true,true,true,true,true,true]),
- logical_xor=>S::Bool(vec![false,false,true,true,false,false]),
- ldexp=>S::F32(vec![-4.0,-8.0,0.0,0.0,6.0,12.0]),
+    add => i32 : vec![-1, 0, 1, 2, 4, 5],
+    subtract => i32 : vec![-3, -4, -1, -2, 2, 1],
+    multiply => i32 : vec![-2, -4, 0, 0, 3, 6],
+    power => i32 : vec![-2, 4, 0, 0, 3, 9],
+    float_power => f32 : vec![-2.0, 4.0, 0.0, 0.0, 3.0, 9.0],
+    divide => f32 : vec![-2.0, -1.0, 0.0, 0.0, 3.0, 1.5],
+    true_divide => f32 : vec![-2.0, -1.0, 0.0, 0.0, 3.0, 1.5],
+    floor_divide => i32 : vec![-2, -1, 0, 0, 3, 1],
+    fmod => i32 : vec![0, 0, 0, 0, 0, 1],
+    mod_ => i32 : vec![0, 0, 0, 0, 0, 1],
+    remainder => i32 : vec![0, 0, 0, 0, 0, 1],
+    maximum => i32 : vec![1, 2, 1, 2, 3, 3],
+    minimum => i32 : vec![-2, -2, 0, 0, 1, 2],
+    fmax => i32 : vec![1, 2, 1, 2, 3, 3],
+    fmin => i32 : vec![-2, -2, 0, 0, 1, 2],
+    equal => bool : vec![false, false, false, false, false, false],
+    not_equal => bool : vec![true, true, true, true, true, true],
+    greater => bool : vec![false, false, false, false, true, true],
+    greater_equal => bool : vec![false, false, false, false, true, true],
+    less => bool : vec![true, true, true, true, false, false],
+    less_equal => bool : vec![true, true, true, true, false, false],
+    bitwise_and => i32 : vec![0, 2, 0, 0, 1, 2],
+    bitwise_or => i32 : vec![-1, -2, 1, 2, 3, 3],
+    bitwise_xor => i32 : vec![-1, -4, 1, 2, 2, 1],
+    left_shift => i32 : vec![-4, -8, 0, 0, 6, 12],
+    right_shift => i32 : vec![-1, -1, 0, 0, 1, 0],
+    logical_and => bool : vec![true, true, false, false, true, true],
+    logical_or => bool : vec![true, true, true, true, true, true],
+    logical_xor => bool : vec![false, false, true, true, false, false],
+    ldexp => f32 : vec![-4.0, -8.0, 0.0, 0.0, 6.0, 12.0],
 );
 
 #[track_caller]
@@ -112,7 +129,7 @@ fn fabs_rejects_complex() {
 }
 #[test]
 fn rint_rounds_complex_components_independently() {
-    assert_eq!(values(u::rint(&complex())), S::C64(vec![C::new(2., -2.)]));
+    assert_eq!(values::<C>(u::rint(&complex())), vec![C::new(2., -2.)]);
 }
 #[test]
 fn positive_infinity_rejects_complex() {
@@ -140,9 +157,9 @@ fn floor_divide_rejects_complex() {
 }
 #[test]
 fn floor_divide_unsigned_preserves_precision() {
-    let x: CoreIrValue = Arc::new(NdArrayValue::from_vec_u32(vec![u32::MAX]));
-    let y: CoreIrValue = Arc::new(NdArrayValue::from_vec_u32(vec![2]));
-    assert_eq!(values(u::floor_divide(&x, &y)), S::U32(vec![2147483647]));
+    let x = put(&[u32::MAX], &[1]);
+    let y = put(&[2_u32], &[1]);
+    assert_eq!(values::<u32>(u::floor_divide(&x, &y)), vec![2147483647]);
 }
 #[test]
 fn hypot_complex_error() {
@@ -155,7 +172,7 @@ fn hypot_complex_error() {
 #[test]
 fn ldexp_rejects_floating_exponent() {
     error(
-        u::ldexp(&ints(), &np::scalar_f32(1.)),
+        u::ldexp(&ints(), &np::scalar_f32(1.).unwrap()),
         ValueError,
         "ldexp not supported for input types (dtype('int32'), dtype('float32'))",
     );
@@ -171,24 +188,26 @@ fn ldexp_rejects_complex_mantissa() {
 #[test]
 fn logaddexp2_equal_infinities() {
     for v in [f32::NEG_INFINITY, f32::INFINITY] {
-        let x = np::scalar_f32(v);
-        assert_eq!(values(u::logaddexp2(&x, &x)), S::F32(vec![v]));
+        let x = np::scalar_f32(v).unwrap();
+        assert_eq!(values::<f32>(u::logaddexp2(&x, &x)), vec![v]);
     }
 }
 #[test]
 fn logaddexp2_small_correction() {
-    let S::F32(v) = values(u::logaddexp2(&np::scalar_f32(0.), &np::scalar_f32(-30.))) else {
-        panic!("expected float32")
-    };
+    let v = values::<f32>(u::logaddexp2(
+        &np::scalar_f32(0.).unwrap(),
+        &np::scalar_f32(-30.).unwrap(),
+    ));
     assert!((v[0] - 1.3436144e-9).abs() < 1e-15);
 }
 #[test]
 fn fmin_and_fmax_choose_second_when_zeros_equal() {
     for f in [u::fmin, u::fmax] {
         for z in [-0.0f32, 0.] {
-            let S::F32(v) = values(f(&np::scalar_f32(-z), &np::scalar_f32(z))) else {
-                panic!("expected float32")
-            };
+            let v = values::<f32>(f(
+                &np::scalar_f32(-z).unwrap(),
+                &np::scalar_f32(z).unwrap(),
+            ));
             assert_eq!(v[0].to_bits(), z.to_bits());
         }
     }

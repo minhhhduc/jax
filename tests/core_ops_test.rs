@@ -1,13 +1,16 @@
 use std::sync::Arc;
 
+use jax::_src::abstract_arrays::dtype_config;
 use jax::_src::api::{make_jaxpr, trace_to_jaxpr};
+use jax::_src::array::{Array as NativeArray, PjrtElement};
 use jax::_src::core::{Atom, CoreIrValue, ShapedArray};
 use jax::_src::core_ops::{JaxValue, jax_val};
 use jax::_src::dtypes::DType;
-use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use jax::_src::interpreters::mlir::lower_jaxpr_to_stablehlo;
 use jax::_src::interpreters::partial_eval::DynamicJaxprTracer;
+use jax::_src::literals::{TypedFloat, TypedInt};
 use jax::numpy as jnp;
+use ndarray::{ArrayD, IxDyn};
 use num_bigint::BigInt;
 
 fn shaped(dims: &[usize], dtype: DType) -> ShapedArray {
@@ -18,16 +21,26 @@ fn shaped(dims: &[usize], dtype: DType) -> ShapedArray {
     )
 }
 
-fn host_f32(dims: &[usize], data: Vec<f32>) -> NdArrayValue {
-    NdArrayValue::from_storage(dims.to_vec(), NdArrayStorage::F32(data)).unwrap()
+fn native_array<T: PjrtElement>(dims: &[usize], data: Vec<T>) -> NativeArray {
+    let host = ArrayD::from_shape_vec(IxDyn(dims), data).unwrap();
+    jax::_src::api::device_put_default(host.view()).unwrap()
 }
 
-fn host_f64(dims: &[usize], data: Vec<f64>) -> NdArrayValue {
-    NdArrayValue::from_storage(dims.to_vec(), NdArrayStorage::F64(data)).unwrap()
+fn put<T: PjrtElement>(dims: &[usize], data: Vec<T>) -> CoreIrValue {
+    let host = ArrayD::from_shape_vec(IxDyn(dims), data).unwrap();
+    jnp::lax_numpy::asarray(jax::device_put_default(host.view()).unwrap()).unwrap()
 }
 
-fn host_i64(dims: &[usize], data: Vec<i64>) -> NdArrayValue {
-    NdArrayValue::from_storage(dims.to_vec(), NdArrayStorage::I64(data)).unwrap()
+fn array_f32(dims: &[usize], data: Vec<f32>) -> CoreIrValue {
+    put(dims, data)
+}
+
+fn array_f64(dims: &[usize], data: Vec<f64>) -> CoreIrValue {
+    put(dims, data)
+}
+
+fn array_i64(dims: &[usize], data: Vec<i64>) -> CoreIrValue {
+    put(dims, data)
 }
 
 fn f32_values(val: &CoreIrValue) -> Vec<f32> {
@@ -215,6 +228,16 @@ fn traced_broadcasting_matches_jnp_exact() {
 #[test]
 fn traced_scalar_left_and_right_f32_f64_i64() {
     // Float32 scalar on right and left
+    let (expected_f32, _) = trace_to_jaxpr(
+        |args| {
+            let s = jnp::add(&args[0], &jnp::lax_numpy::scalar_f32(1.0)?)?;
+            let p = jnp::multiply(&jnp::lax_numpy::scalar_f32(2.0)?, &s)?;
+            let d = jnp::subtract(&p, &jnp::lax_numpy::scalar_f32(3.0)?)?;
+            Ok(vec![jnp::divide(&d, &jnp::lax_numpy::scalar_f32(4.0)?)?])
+        },
+        &[shaped(&[4], DType::Float32)],
+    )
+    .unwrap();
     let (jaxpr_f32, consts_f32) = trace_to_jaxpr(
         |args| {
             let x = jax_val(&args[0]);
@@ -225,14 +248,44 @@ fn traced_scalar_left_and_right_f32_f64_i64() {
     )
     .unwrap();
     assert_eq!(consts_f32.len(), 4);
-    assert_eq!(prim_names(&jaxpr_f32), vec!["add", "mul", "subtract", "div"]);
+    assert!(consts_f32.iter().all(|c| {
+        c.downcast_ref::<TypedFloat>()
+            .is_some_and(|v| v.dtype() == DType::Float32)
+    }));
+    // `lax_numpy::binary` currently broadcasts rank-0 scalars explicitly into the trace.
+    assert_eq!(prim_names(&jaxpr_f32), prim_names(&expected_f32));
+    assert_eq!(
+        prim_names(&jaxpr_f32),
+        vec![
+            "broadcast_in_dim",
+            "add",
+            "broadcast_in_dim",
+            "mul",
+            "broadcast_in_dim",
+            "subtract",
+            "broadcast_in_dim",
+            "div",
+        ]
+    );
     let mlir_f32 = lower_jaxpr_to_stablehlo("scalar_f32", &jaxpr_f32).unwrap();
+    assert_eq!(
+        mlir_f32,
+        lower_jaxpr_to_stablehlo("scalar_f32", &expected_f32).unwrap()
+    );
     assert!(mlir_f32.contains("stablehlo.add"), "{mlir_f32}");
     assert!(mlir_f32.contains("stablehlo.multiply"), "{mlir_f32}");
     assert!(mlir_f32.contains("stablehlo.subtract"), "{mlir_f32}");
     assert!(mlir_f32.contains("stablehlo.divide"), "{mlir_f32}");
 
     // Float64 scalar
+    let (expected_f64, _) = trace_to_jaxpr(
+        |args| {
+            let s = jnp::add(&jnp::lax_numpy::scalar_f64(1.0)?, &args[0])?;
+            Ok(vec![jnp::divide(&jnp::lax_numpy::scalar_f64(10.0)?, &s)?])
+        },
+        &[shaped(&[3], DType::Float64)],
+    )
+    .unwrap();
     let (jaxpr_f64, consts_f64) = trace_to_jaxpr(
         |args| {
             let x = jax_val(&args[0]);
@@ -243,11 +296,40 @@ fn traced_scalar_left_and_right_f32_f64_i64() {
     )
     .unwrap();
     assert_eq!(consts_f64.len(), 2);
-    assert_eq!(prim_names(&jaxpr_f64), vec!["add", "convert_element_type", "div"]);
+    assert!(consts_f64.iter().all(|c| {
+        c.downcast_ref::<TypedFloat>()
+            .is_some_and(|v| v.dtype() == DType::Float64)
+    }));
+    assert_eq!(prim_names(&jaxpr_f64), prim_names(&expected_f64));
+    let expected_f64_prims: Vec<&str> = if dtype_config().enable_x64 {
+        vec!["broadcast_in_dim", "add", "broadcast_in_dim", "div"]
+    } else {
+        vec![
+            "broadcast_in_dim",
+            "add",
+            "convert_element_type",
+            "convert_element_type",
+            "broadcast_in_dim",
+            "div",
+        ]
+    };
+    assert_eq!(prim_names(&jaxpr_f64), expected_f64_prims);
     let mlir_f64 = lower_jaxpr_to_stablehlo("scalar_f64", &jaxpr_f64).unwrap();
+    assert_eq!(
+        mlir_f64,
+        lower_jaxpr_to_stablehlo("scalar_f64", &expected_f64).unwrap()
+    );
     assert!(mlir_f64.contains("tensor<3xf64>"), "{mlir_f64}");
 
     // Int64 scalar
+    let (expected_i64, _) = trace_to_jaxpr(
+        |args| {
+            let s = jnp::add(&args[0], &jnp::lax_numpy::scalar_i64(3)?)?;
+            Ok(vec![jnp::multiply(&jnp::lax_numpy::scalar_i64(2)?, &s)?])
+        },
+        &[shaped(&[3], DType::Int64)],
+    )
+    .unwrap();
     let (jaxpr_i64, consts_i64) = trace_to_jaxpr(
         |args| {
             let x = jax_val(&args[0]);
@@ -258,15 +340,27 @@ fn traced_scalar_left_and_right_f32_f64_i64() {
     )
     .unwrap();
     assert_eq!(consts_i64.len(), 2);
-    assert_eq!(prim_names(&jaxpr_i64), vec!["add", "mul"]);
+    assert!(consts_i64.iter().all(|c| {
+        c.downcast_ref::<TypedInt>()
+            .is_some_and(|v| v.dtype() == DType::Int64)
+    }));
+    assert_eq!(prim_names(&jaxpr_i64), prim_names(&expected_i64));
+    assert_eq!(
+        prim_names(&jaxpr_i64),
+        vec!["broadcast_in_dim", "add", "broadcast_in_dim", "mul"]
+    );
     let mlir_i64 = lower_jaxpr_to_stablehlo("scalar_i64", &jaxpr_i64).unwrap();
+    assert_eq!(
+        mlir_i64,
+        lower_jaxpr_to_stablehlo("scalar_i64", &expected_i64).unwrap()
+    );
     assert!(mlir_i64.contains("tensor<3xi64>"), "{mlir_i64}");
 }
 
 #[test]
 fn host_jax_value_eager_arithmetic_and_scalars() {
-    let a = JaxValue::from(host_f32(&[4], vec![1.0, 2.0, 3.0, 4.0]));
-    let b = JaxValue::from(host_f32(&[4], vec![10.0, 20.0, 30.0, 40.0]));
+    let a = JaxValue::from(array_f32(&[4], vec![1.0, 2.0, 3.0, 4.0]));
+    let b = JaxValue::from(array_f32(&[4], vec![10.0, 20.0, 30.0, 40.0]));
 
     // (a + b) * a == jnp::multiply(&jnp::add(&a, &b)?, &a)?
     let op_res = ((&a + &b) * &a).unwrap();
@@ -298,47 +392,74 @@ fn host_jax_value_eager_arithmetic_and_scalars() {
     let div_left = (12.0_f32 / &a).unwrap();
     assert_eq!(f32_values(&div_left), vec![12.0, 6.0, 4.0, 3.0]);
 
-    // f64 host scalar ops
-    let d = JaxValue::from(host_f64(&[2], vec![2.0, 4.0]));
+    // f64 scalar ops
+    let d = JaxValue::from(array_f64(&[2], vec![2.0, 4.0]));
     let d_out = ((&d + 1.0_f64) * 3.0_f64).unwrap();
     assert_eq!(f64_values(&d_out), vec![9.0, 15.0]);
 
-    // i64 host scalar ops
-    let k = JaxValue::from(host_i64(&[3], vec![2, 5, 10]));
+    // i64 scalar ops
+    let k = JaxValue::from(array_i64(&[3], vec![2, 5, 10]));
     let k_out = (-(2_i64 * (&k - 1_i64))).unwrap();
     assert_eq!(i64_values(&k_out), vec![-2, -8, -18]);
 }
 
 #[test]
-fn ndarray_host_direct_operators_delegate_to_jnp() {
-    let x = host_f32(&[4], vec![1.0, 2.0, 3.0, 4.0]);
-    let y = host_f32(&[4], vec![10.0, 20.0, 30.0, 40.0]);
+fn array_direct_operators_delegate_to_jnp() {
+    let x = jnp::array([1.0_f32, 2.0, 3.0, 4.0]);
+    let y = jnp::array([10.0_f32, 20.0, 30.0, 40.0]);
+
+    let out = (&x + &y) * &x;
+    assert_eq!(out.as_f32_vec().unwrap(), vec![11.0, 44.0, 99.0, 176.0]);
+
+    let sub_div = (&y - &x) / &x;
+    assert_eq!(sub_div.as_f32_vec().unwrap(), vec![9.0, 9.0, 9.0, 9.0]);
+
+    let neg = -&x;
+    assert_eq!(neg.as_f32_vec().unwrap(), vec![-1.0, -2.0, -3.0, -4.0]);
+
+    let scalar_expr = 2.0_f32 * (&x + 1.0_f32);
+    assert_eq!(scalar_expr.as_f32_vec().unwrap(), vec![4.0, 6.0, 8.0, 10.0]);
+
+    let res_res = (&x + &y) * (&y - &x);
+    assert_eq!(
+        res_res.as_f32_vec().unwrap(),
+        vec![99.0, 396.0, 891.0, 1584.0]
+    );
+}
+
+#[test]
+fn native_array_direct_operators_delegate_to_jnp() {
+    let x = native_array(&[4], vec![1.0_f32, 2.0, 3.0, 4.0]);
+    let y = native_array(&[4], vec![10.0_f32, 20.0, 30.0, 40.0]);
 
     let out = ((&x + &y) * &x).unwrap();
     assert_eq!(
-        out.storage(),
-        &NdArrayStorage::F32(vec![11.0, 44.0, 99.0, 176.0])
+        out.to_host::<f32>().unwrap(),
+        ArrayD::from_shape_vec(IxDyn(&[4]), vec![11.0, 44.0, 99.0, 176.0]).unwrap()
     );
 
     let sub_div = ((&y - &x) / &x).unwrap();
-    assert_eq!(sub_div.storage(), &NdArrayStorage::F32(vec![9.0, 9.0, 9.0, 9.0]));
+    assert_eq!(
+        jax::device_get::<f32>(&sub_div).unwrap(),
+        ArrayD::from_shape_vec(IxDyn(&[4]), vec![9.0, 9.0, 9.0, 9.0]).unwrap()
+    );
 
     let neg = (-&x).unwrap();
     assert_eq!(
-        neg.storage(),
-        &NdArrayStorage::F32(vec![-1.0, -2.0, -3.0, -4.0])
+        neg.to_host::<f32>().unwrap(),
+        ArrayD::from_shape_vec(IxDyn(&[4]), vec![-1.0, -2.0, -3.0, -4.0]).unwrap()
     );
 
     let scalar_expr = (2.0_f32 * (&x + 1.0_f32)).unwrap();
     assert_eq!(
-        scalar_expr.storage(),
-        &NdArrayStorage::F32(vec![4.0, 6.0, 8.0, 10.0])
+        scalar_expr.to_host::<f32>().unwrap(),
+        ArrayD::from_shape_vec(IxDyn(&[4]), vec![4.0, 6.0, 8.0, 10.0]).unwrap()
     );
 
     let res_res = ((&x + &y) * (&y - &x)).unwrap();
     assert_eq!(
-        res_res.storage(),
-        &NdArrayStorage::F32(vec![99.0, 396.0, 891.0, 1584.0])
+        res_res.to_host::<f32>().unwrap(),
+        ArrayD::from_shape_vec(IxDyn(&[4]), vec![99.0, 396.0, 891.0, 1584.0]).unwrap()
     );
 }
 
@@ -379,6 +500,14 @@ fn dynamic_jaxpr_tracer_direct_operators_match_jnp() {
     );
 
     // Direct scalar ops on DynamicJaxprTracer
+    let (expected_scalar_jaxpr, _) = trace_to_jaxpr(
+        |args| {
+            let s = jnp::add(&args[0], &jnp::lax_numpy::scalar_f32(1.0)?)?;
+            Ok(vec![jnp::multiply(&jnp::lax_numpy::scalar_f32(2.0)?, &s)?])
+        },
+        &[shaped(&[4], DType::Float32)],
+    )
+    .unwrap();
     let (scalar_jaxpr, consts) = trace_to_jaxpr(
         |args| {
             let t0 = args[0]
@@ -392,15 +521,27 @@ fn dynamic_jaxpr_tracer_direct_operators_match_jnp() {
     )
     .unwrap();
     assert_eq!(consts.len(), 2);
-    assert_eq!(prim_names(&scalar_jaxpr), vec!["add", "mul"]);
+    assert!(consts.iter().all(|c| {
+        c.downcast_ref::<TypedFloat>()
+            .is_some_and(|v| v.dtype() == DType::Float32)
+    }));
+    assert_eq!(prim_names(&scalar_jaxpr), prim_names(&expected_scalar_jaxpr));
+    assert_eq!(
+        prim_names(&scalar_jaxpr),
+        vec!["broadcast_in_dim", "add", "broadcast_in_dim", "mul"]
+    );
+    assert_eq!(
+        lower_jaxpr_to_stablehlo("tracer_scalar", &scalar_jaxpr).unwrap(),
+        lower_jaxpr_to_stablehlo("tracer_scalar", &expected_scalar_jaxpr).unwrap()
+    );
 }
 
 #[test]
 fn operator_errors_propagate_cleanly_without_panicking() {
-    // Incompatible host shapes
-    let a = JaxValue::from(host_f32(&[2, 3], vec![1.0; 6]));
-    let b = JaxValue::from(host_f32(&[4, 5], vec![1.0; 20]));
-    let c = JaxValue::from(host_f32(&[2, 3], vec![2.0; 6]));
+    // Incompatible array shapes
+    let a = JaxValue::from(array_f32(&[2, 3], vec![1.0; 6]));
+    let b = JaxValue::from(array_f32(&[4, 5], vec![1.0; 20]));
+    let c = JaxValue::from(array_f32(&[2, 3], vec![2.0; 6]));
 
     assert!((&a + &b).is_err());
     assert!(((&a + &b) * &c).is_err());
@@ -410,10 +551,14 @@ fn operator_errors_propagate_cleanly_without_panicking() {
     assert!(((&a + &b) + 1.0_f32).is_err());
     assert!(((&a + &b) * (&a - &b)).is_err());
 
-    // Incompatible NdArrayValue shapes
-    let ha = host_f32(&[2, 3], vec![1.0; 6]);
-    let hb = host_f32(&[4, 5], vec![1.0; 20]);
-    assert!((&ha + &hb).is_err());
+    // Incompatible Array shapes (public facade and native core Array)
+    let ha = jnp::array(ArrayD::from_shape_vec(IxDyn(&[2, 3]), vec![1.0_f32; 6]).unwrap());
+    let hb = jnp::array(ArrayD::from_shape_vec(IxDyn(&[4, 5]), vec![1.0_f32; 20]).unwrap());
+    assert!(ha.try_add(&hb).is_err());
+
+    let na = native_array(&[2, 3], vec![1.0_f32; 6]);
+    let nb = native_array(&[4, 5], vec![1.0_f32; 20]);
+    assert!((&na + &nb).is_err());
 
     // Incompatible traced shapes
     let traced_err = make_jaxpr(
@@ -432,7 +577,7 @@ fn operator_errors_propagate_cleanly_without_panicking() {
 
 #[test]
 fn jax_value_conversions_deref_and_debug() {
-    let h = host_f32(&[2], vec![0.0, 1.0]);
+    let h = array_f32(&[2], vec![0.0, 1.0]);
     let v = JaxValue::from(h);
 
     // Deref<Target = CoreIrValue> lets &JaxValue pass directly to jnp::*
@@ -449,10 +594,14 @@ fn jax_value_conversions_deref_and_debug() {
     let si = JaxValue::scalar_i64(-7).unwrap();
     assert_eq!(i64_values(&si), vec![-7]);
 
-    // Roundtrip conversions & Debug formatting
+    // Roundtrip conversions & Debug formatting (including From<NativeArray>)
+    let from_native = JaxValue::from(native_array(&[2], vec![5.0_f32, 6.0]));
+    assert!(format!("{from_native:?}").contains("JaxValue::Array"));
+    assert_eq!(f32_values(&from_native), vec![5.0, 6.0]);
+
     let raw: CoreIrValue = CoreIrValue::from(&v);
     let v2 = JaxValue::from(&raw);
-    assert!(format!("{v2:?}").contains("JaxValue::NdArrayValue"));
+    assert!(format!("{v2:?}").contains("JaxValue::Array"));
     let raw2: CoreIrValue = v2.into();
     assert_eq!(f32_values(&raw2), vec![0.0, 1.0]);
 }

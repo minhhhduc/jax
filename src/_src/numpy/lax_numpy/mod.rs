@@ -1,18 +1,21 @@
 //! Shape, indexing, and orchestration helpers from jax/_src/numpy/lax_numpy.py.
 
-use super::array_creation::{full, zeros};
+use super::array_creation::zeros;
 use super::indexing::take;
 use super::reductions::sum;
 use super::ufuncs::{add, equal, greater_equal, less_equal};
+use crate::_src::array::{Array as NativeArray, PjrtElement};
 use crate::_src::core::{
     CoreIrError, CoreIrValue, JaxprParams, PrimitiveRef, SourceError, SourceErrorClass,
 };
 use crate::_src::dtypes::DType;
-use crate::_src::ndarray_host::{NdArrayValue, NdArrayScalar};
-use crate::_src::interpreters::partial_eval::DynamicJaxprTracer;
+use crate::_src::interpreters::partial_eval::{
+    current_active_dynamic_trace, DynamicJaxprTracer,
+};
 use crate::_src::api::trace_primitive;
 use crate::_src::core::aval_shape;
 use crate::_src::lax::lax;
+use crate::_src::literals::{TypedComplex, TypedFloat, TypedInt};
 use crate::_src::tree_util::{RustTreeTuple, RustTreeValue};
 use num_bigint::BigInt;
 
@@ -193,34 +196,87 @@ fn canonicalize_permutation(axes: &[isize], rank: usize) -> Result<Vec<usize>, C
     Ok(permutation)
 }
 
+pub(crate) fn is_tracing() -> bool {
+    current_active_dynamic_trace().is_some()
+}
+
+/// Transfer a host `ndarray` view onto the default PJRT device and return its
+/// native [`NativeArray`] handle as a [`CoreIrValue`] (never the public facade).
+pub(crate) fn device_put_core<T: PjrtElement>(
+    view: ndarray::ArrayViewD<'_, T>,
+) -> Result<CoreIrValue, CoreIrError> {
+    let array = crate::device_put_default(view)?;
+    let native = array.as_native().ok_or_else(|| {
+        CoreIrError::Source(SourceError::new(
+            SourceErrorClass::RuntimeError,
+            "device_put_default returned a non-concrete array",
+        ))
+    })?;
+    Ok(std::sync::Arc::new(native.clone()) as CoreIrValue)
+}
+
+/// Copy a concrete PJRT-backed [`CoreIrValue`] back to host storage as an
+/// [`ndarray::ArrayD<T>`].
+pub(crate) fn device_to_ndarray<T: PjrtElement>(
+    value: &CoreIrValue,
+) -> Result<ndarray::ArrayD<T>, CoreIrError> {
+    if is_dynamic_tracer(value) {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ConcretizationTypeError,
+            "Abstract tracer value encountered where concrete value is expected",
+        )));
+    }
+    let array = (&**value as &dyn std::any::Any)
+        .downcast_ref::<NativeArray>()
+        .ok_or_else(|| {
+            CoreIrError::Source(SourceError::new(
+                SourceErrorClass::TypeError,
+                "expected a concrete PJRT-backed Array operand",
+            ))
+        })?;
+    array.to_host::<T>()
+}
+
+/// Construct a 0-D scalar [`CoreIrValue`]: uses the existing typed scalar
+/// constant when tracing, or transfers directly to PJRT when eager.
+pub(crate) fn scalar_const<T: PjrtElement>(
+    value: T,
+    typed: impl FnOnce() -> CoreIrValue,
+) -> Result<CoreIrValue, CoreIrError> {
+    if is_tracing() {
+        Ok(typed())
+    } else {
+        device_put_core(ndarray::arr0(value).into_dyn().view())
+    }
+}
+
 pub(crate) fn host_shape(value: &CoreIrValue) -> Result<Vec<usize>, CoreIrError> {
-    if let Some(array) = (&**value as &dyn std::any::Any).downcast_ref::<NdArrayValue>() {
+    let any = &**value as &dyn std::any::Any;
+    if let Some(array) = any.downcast_ref::<NativeArray>() {
         return Ok(array.shape().to_vec());
     }
-    if let Some(array) =
-        (&**value as &dyn std::any::Any).downcast_ref::<crate::_src::array::Array>()
-    {
-        return Ok(array.shape().to_vec());
-    }
-    if let Some(tracer) = (&**value as &dyn std::any::Any).downcast_ref::<DynamicJaxprTracer>() {
+    if let Some(tracer) = any.downcast_ref::<DynamicJaxprTracer>() {
         return aval_shape(&tracer.aval());
+    }
+    if any.downcast_ref::<TypedInt>().is_some()
+        || any.downcast_ref::<TypedFloat>().is_some()
+        || any.downcast_ref::<TypedComplex>().is_some()
+        || any.downcast_ref::<bool>().is_some()
+    {
+        return Ok(Vec::new());
     }
     Err(CoreIrError::Source(SourceError::new(
         SourceErrorClass::TypeError,
-        "numpy host operations require a host array operand",
+        "numpy operations require an array or traced operand",
     )))
 }
 
 pub(crate) fn value_dtype(value: &CoreIrValue) -> Result<DType, CoreIrError> {
-    if let Some(array) = (&**value as &dyn std::any::Any).downcast_ref::<NdArrayValue>() {
+    let any = &**value as &dyn std::any::Any;
+    if let Some(array) = any.downcast_ref::<NativeArray>() {
         return Ok(array.dtype());
     }
-    if let Some(array) =
-        (&**value as &dyn std::any::Any).downcast_ref::<crate::_src::array::Array>()
-    {
-        return Ok(array.dtype());
-    }
-    if let Some(tracer) = (&**value as &dyn std::any::Any).downcast_ref::<DynamicJaxprTracer>() {
+    if let Some(tracer) = any.downcast_ref::<DynamicJaxprTracer>() {
         return tracer
             .aval()
             .comparison()
@@ -232,30 +288,26 @@ pub(crate) fn value_dtype(value: &CoreIrValue) -> Result<DType, CoreIrError> {
                 ))
             });
     }
-    Err(CoreIrError::Source(SourceError::new(
-        SourceErrorClass::TypeError,
-        "numpy host operations require a host array operand",
-    )))
-}
-
-pub(crate) fn ndarray_host(
-    value: &CoreIrValue,
-) -> Result<std::borrow::Cow<'_, NdArrayValue>, CoreIrError> {
-    let any = &**value as &dyn std::any::Any;
-    if let Some(host) = any.downcast_ref::<NdArrayValue>() {
-        return Ok(std::borrow::Cow::Borrowed(host));
+    if let Some(v) = any.downcast_ref::<TypedInt>() {
+        return Ok(v.dtype());
     }
-    if let Some(array) = any.downcast_ref::<crate::_src::array::Array>() {
-        return Ok(std::borrow::Cow::Owned(array.to_host()?));
+    if let Some(v) = any.downcast_ref::<TypedFloat>() {
+        return Ok(v.dtype());
+    }
+    if let Some(v) = any.downcast_ref::<TypedComplex>() {
+        return Ok(v.dtype());
+    }
+    if any.downcast_ref::<bool>().is_some() {
+        return Ok(DType::Bool);
     }
     Err(CoreIrError::Source(SourceError::new(
         SourceErrorClass::TypeError,
-        "numpy host operations require a host array operand",
+        "numpy operations require an array or traced operand",
     )))
 }
 
 fn scalar_i32(value: i32) -> Result<CoreIrValue, CoreIrError> {
-    full(&[], NdArrayScalar::I64(value as i64))
+    scalar_i32_val(value)
 }
 
 fn iota_2d(rows: usize, columns: usize, dimension: usize) -> Result<CoreIrValue, CoreIrError> {
@@ -990,5 +1042,4 @@ mod array_ops;
 mod extras_into;
 
 pub use self::array_ops::*;
-use self::array_ops::storage_to_f64_vec;
 pub use self::extras_into::*;

@@ -262,52 +262,94 @@ impl<F: Fn(&Array) -> Array> JaxCallable for RcUnaryCallable<F> {
     }
 }
 
+fn validate_jacobian_dtype(dtype: DType) -> Result<(), CoreIrError> {
+    if matches!(
+        dtype,
+        DType::Float16
+            | DType::Bfloat16
+            | DType::Float32
+            | DType::Float64
+            | DType::Complex64
+            | DType::Complex128
+    ) {
+        Ok(())
+    } else {
+        Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::TypeError,
+            format!("jacobian requires floating or complex dtype, got {dtype}"),
+        )))
+    }
+}
+
+fn put_basis_on_device<T: PjrtElement>(
+    device: &PjrtDevice,
+    shape: &[usize],
+    index: Option<usize>,
+    zero: T,
+    one: T,
+) -> Result<CoreIrValue, CoreIrError> {
+    let size: usize = shape.iter().product();
+    let mut data = vec![zero; size];
+    if let Some(i) = index {
+        data[i] = one;
+    }
+    let host = ArrayD::from_shape_vec(ndarray::IxDyn(shape), data)
+        .map_err(|e| runtime_error(e.to_string()))?;
+    let client = device.client();
+    let arr = core::device_put(&client, device, host.view())?;
+    Ok(Arc::new(arr) as CoreIrValue)
+}
+
 fn basis_array(
     shape: &[usize],
     dtype: DType,
     index: Option<usize>,
+    device: Option<&PjrtDevice>,
+    traced_eye: Option<&CoreIrValue>,
 ) -> Result<CoreIrValue, CoreIrError> {
+    validate_jacobian_dtype(dtype)?;
+    if let Some(dev) = device {
+        return match dtype {
+            DType::Float64 => put_basis_on_device(dev, shape, index, 0.0_f64, 1.0_f64),
+            DType::Float32 => put_basis_on_device(dev, shape, index, 0.0_f32, 1.0_f32),
+            DType::Float16 | DType::Bfloat16 => {
+                let base = put_basis_on_device(dev, shape, index, 0.0_f32, 1.0_f32)?;
+                lax_numpy::astype(&base, dtype)
+            }
+            DType::Complex64 => put_basis_on_device(
+                dev,
+                shape,
+                index,
+                num_complex::Complex32::new(0.0, 0.0),
+                num_complex::Complex32::new(1.0, 0.0),
+            ),
+            DType::Complex128 => put_basis_on_device(
+                dev,
+                shape,
+                index,
+                num_complex::Complex64::new(0.0, 0.0),
+                num_complex::Complex64::new(1.0, 0.0),
+            ),
+            _ => unreachable!("validated above"),
+        };
+    }
+    let Some(i) = index else {
+        return crate::_src::lax::lax::empty(shape, dtype);
+    };
     let size: usize = shape.iter().product();
-    let storage = match dtype {
-        DType::Float64 => {
-            let mut data = vec![0.0_f64; size];
-            if let Some(i) = index {
-                data[i] = 1.0;
+    let target: Vec<isize> = shape.iter().map(|&d| d as isize).collect();
+    let row = match traced_eye {
+        Some(eye) => crate::_src::lax::lax::slice(eye, &[i, 0], &[i + 1, size], None)?,
+        None => {
+            let eye = lax_numpy::eye(size, dtype)?;
+            if size == 1 {
+                eye
+            } else {
+                crate::_src::lax::lax::slice(&eye, &[i, 0], &[i + 1, size], None)?
             }
-            NdArrayStorage::F64(data)
-        }
-        DType::Float32 => {
-            let mut data = vec![0.0_f32; size];
-            if let Some(i) = index {
-                data[i] = 1.0;
-            }
-            NdArrayStorage::F32(data)
-        }
-        DType::Complex64 => {
-            let mut data = vec![num_complex::Complex32::new(0.0, 0.0); size];
-            if let Some(i) = index {
-                data[i] = num_complex::Complex32::new(1.0, 0.0);
-            }
-            NdArrayStorage::C64(data)
-        }
-        DType::Complex128 => {
-            let mut data = vec![num_complex::Complex64::new(0.0, 0.0); size];
-            if let Some(i) = index {
-                data[i] = num_complex::Complex64::new(1.0, 0.0);
-            }
-            NdArrayStorage::C128(data)
-        }
-        other => {
-            return Err(CoreIrError::Source(SourceError::new(
-                SourceErrorClass::TypeError,
-                format!("jacobian requires floating or complex dtype, got {other}"),
-            )));
         }
     };
-    Ok(Arc::new(
-        NdArrayValue::from_storage(shape.to_vec(), storage)
-            .map_err(|e| runtime_error(e.to_string()))?,
-    ) as CoreIrValue)
+    lax_numpy::reshape(&row, &target)
 }
 
 /// Jacobian of `fun` evaluated via reverse-mode AD (`core::vjp`), returning an
@@ -320,6 +362,11 @@ where
     Box::new(move |x: &Array| {
         or_panic((|| {
             let x_val = x.to_core()?;
+            let device = x
+                .as_native()
+                .map(|native| native.device())
+                .transpose()?
+                .flatten();
             let in_shape = x.shape().to_vec();
             let (out_primals, pullback) = core::vjp(RcUnaryCallable(Rc::clone(&fun)), &[x_val])?;
             let y = Array::from_core(
@@ -333,16 +380,34 @@ where
             let out_size = y.size();
             let jac_shape: Vec<usize> = out_shape.iter().chain(&in_shape).copied().collect();
             if out_size == 0 {
-                return Array::from_core(basis_array(&jac_shape, x.dtype(), None)?);
+                return Array::from_core(basis_array(
+                    &jac_shape,
+                    x.dtype(),
+                    None,
+                    device.as_ref(),
+                    None,
+                )?);
             }
             if out_shape.is_empty() {
-                let one = basis_array(&[], out_dtype, Some(0))?;
+                let one = basis_array(&[], out_dtype, Some(0), device.as_ref(), None)?;
                 let mut grads = pullback.call1(&one)?;
                 return Array::from_core(grads.pop().ok_or_else(|| output_error(1, 0))?);
             }
+            let traced_eye = if device.is_none() {
+                validate_jacobian_dtype(out_dtype)?;
+                Some(lax_numpy::eye(out_size, out_dtype)?)
+            } else {
+                None
+            };
             let mut rows = Vec::with_capacity(out_size);
             for i in 0..out_size {
-                let ct = basis_array(&out_shape, out_dtype, Some(i))?;
+                let ct = basis_array(
+                    &out_shape,
+                    out_dtype,
+                    Some(i),
+                    device.as_ref(),
+                    traced_eye.as_ref(),
+                )?;
                 let mut grads = pullback.call1(&ct)?;
                 rows.push(grads.pop().ok_or_else(|| output_error(1, 0))?);
             }
@@ -363,24 +428,47 @@ where
     Box::new(move |x: &Array| {
         or_panic((|| {
             let x_val = x.to_core()?;
+            let device = x
+                .as_native()
+                .map(|native| native.device())
+                .transpose()?
+                .flatten();
             let in_shape = x.shape().to_vec();
             let in_dtype = x.dtype();
             let in_size = x.size();
             if in_size == 0 {
                 let y = fun(x);
                 let jac_shape: Vec<usize> = y.shape().iter().chain(&in_shape).copied().collect();
-                return Array::from_core(basis_array(&jac_shape, y.dtype(), None)?);
+                return Array::from_core(basis_array(
+                    &jac_shape,
+                    y.dtype(),
+                    None,
+                    device.as_ref(),
+                    None,
+                )?);
             }
             if in_shape.is_empty() {
-                let one = basis_array(&[], in_dtype, Some(0))?;
+                let one = basis_array(&[], in_dtype, Some(0), device.as_ref(), None)?;
                 let (_, mut tangents) =
                     core::jvp(RcUnaryCallable(Rc::clone(&fun)), &[x_val], &[one])?;
                 return Array::from_core(tangents.pop().ok_or_else(|| output_error(1, 0))?);
             }
+            let traced_eye = if device.is_none() {
+                validate_jacobian_dtype(in_dtype)?;
+                Some(lax_numpy::eye(in_size, in_dtype)?)
+            } else {
+                None
+            };
             let mut cols = Vec::with_capacity(in_size);
             let mut out_shape = Vec::new();
             for j in 0..in_size {
-                let tangent = basis_array(&in_shape, in_dtype, Some(j))?;
+                let tangent = basis_array(
+                    &in_shape,
+                    in_dtype,
+                    Some(j),
+                    device.as_ref(),
+                    traced_eye.as_ref(),
+                )?;
                 let (primals_out, mut tangents_out) = core::jvp(
                     RcUnaryCallable(Rc::clone(&fun)),
                     std::slice::from_ref(&x_val),

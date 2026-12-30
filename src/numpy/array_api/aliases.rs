@@ -60,11 +60,11 @@ pub fn eye_array(size: usize, dtype: DType) -> Array {
 }
 pub fn try_full_array(
     shape: &[usize],
-    value: crate::_src::ndarray_host::NdArrayScalar,
+    value: impl core::IntoArray,
 ) -> Result<Array, CoreIrError> {
     Array::from_core(array_creation::full(shape, value)?)
 }
-pub fn full_array(shape: &[usize], value: crate::_src::ndarray_host::NdArrayScalar) -> Array {
+pub fn full_array(shape: &[usize], value: impl core::IntoArray) -> Array {
     or_panic(try_full_array(shape, value))
 }
 

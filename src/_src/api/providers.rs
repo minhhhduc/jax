@@ -1,5 +1,7 @@
 use super::*;
 
+use crate::_src::literals::{TypedComplex, TypedFloat, TypedInt, is_typed_scalar};
+
 // ---------------------------------------------------------------------------
 // Internal interpreter providers and standard lax AD/batching rules
 // ---------------------------------------------------------------------------
@@ -282,7 +284,7 @@ impl JaxprEvalProvider for ApiJaxprEvalBridge {
                 .map_err(jaxpr_err_to_core)?;
             return Ok(EvalOutput::Multiple(outs));
         }
-        if let Some(staged) = try_stage_host_broadcast(&prim, args, &bind_params)? {
+        if let Some(staged) = try_stage_broadcast(&prim, args, &bind_params)? {
             return Ok(if prim.multiple_results() {
                 EvalOutput::Multiple(staged)
             } else {
@@ -334,7 +336,7 @@ fn active_backward_dynamic_trace() -> Option<TraceRef<DynamicJaxprTrace>> {
     ACTIVE_BACKWARD_DYNAMIC_TRACE.with(|slot| slot.borrow().clone())
 }
 
-fn try_stage_host_broadcast(
+fn try_stage_broadcast(
     primitive: &PrimitiveRef,
     args: &[CoreIrValue],
     params: &JaxprParams,
@@ -342,7 +344,7 @@ fn try_stage_host_broadcast(
     if primitive.name().as_deref().ok() != Some("broadcast_in_dim") || args.len() != 1 {
         return Ok(None);
     }
-    if args[0].downcast_ref::<NdArrayValue>().is_none() && args[0].downcast_ref::<Array>().is_none() {
+    if args[0].downcast_ref::<Array>().is_none() && !is_typed_scalar_value(&args[0]) {
         return Ok(None);
     }
     let Some(trace) = active_backward_dynamic_trace() else {
@@ -462,7 +464,7 @@ impl AdProvider for ApiAdProvider {
                 .map_err(jaxpr_err_to_core)?;
             return Ok(Arc::new(JaxprTuple::new(outs)) as CoreIrValue);
         }
-        if let Some(mut staged) = try_stage_host_broadcast(primitive, args, params)? {
+        if let Some(mut staged) = try_stage_broadcast(primitive, args, params)? {
             return if primitive.multiple_results() {
                 Ok(Arc::new(JaxprTuple::new(staged)) as CoreIrValue)
             } else {
@@ -694,9 +696,12 @@ pub(super) fn ensure_api_rules() {
                 JaxprParams::default(),
             )
         });
-        ad_util::register_raw_jaxval_adder(TypeId::of::<NdArrayValue>(), Arc::clone(&adder));
         ad_util::register_raw_jaxval_adder(TypeId::of::<Array>(), Arc::clone(&adder));
-        ad_util::register_raw_jaxval_adder(TypeId::of::<DynamicJaxprTracer>(), adder);
+        ad_util::register_raw_jaxval_adder(TypeId::of::<DynamicJaxprTracer>(), Arc::clone(&adder));
+        ad_util::register_raw_jaxval_adder(TypeId::of::<TypedFloat>(), Arc::clone(&adder));
+        ad_util::register_raw_jaxval_adder(TypeId::of::<TypedComplex>(), Arc::clone(&adder));
+        ad_util::register_raw_jaxval_adder(TypeId::of::<TypedInt>(), Arc::clone(&adder));
+        ad_util::register_raw_jaxval_adder(TypeId::of::<bool>(), adder);
 
         register_standard_ad_rules();
         register_standard_batching_rules();
@@ -765,19 +770,22 @@ pub(super) fn shaped_array_of_value(val: &CoreIrValue) -> Result<ShapedArray, Co
     if let Some(tracer) = val.downcast_ref::<DynamicJaxprTracer>() {
         return aval_to_shaped(&tracer.aval());
     }
-    if let Some(host) = val.downcast_ref::<NdArrayValue>() {
-        return Ok(ShapedArray::new(
-            host.shape().iter().map(|&d| BigInt::from(d)).collect(),
-            host.dtype(),
-            false,
-        ));
-    }
     if let Some(arr) = val.downcast_ref::<Array>() {
         return Ok(arr.shaped_array());
     }
-    Err(type_error(
-        "expected an Array, NdArrayValue, or traced CoreIrValue",
-    ))
+    if let Some(v) = val.downcast_ref::<TypedInt>() {
+        return Ok(v.aval());
+    }
+    if let Some(v) = val.downcast_ref::<TypedFloat>() {
+        return Ok(v.aval());
+    }
+    if let Some(v) = val.downcast_ref::<TypedComplex>() {
+        return Ok(v.aval());
+    }
+    if val.downcast_ref::<bool>().is_some() {
+        return Ok(ShapedArray::new(Vec::new(), DType::Bool, true));
+    }
+    Err(type_error("expected an Array or traced CoreIrValue"))
 }
 
 pub(super) fn aval_to_shaped(aval: &AbstractValueRef) -> Result<ShapedArray, CoreIrError> {
@@ -809,28 +817,103 @@ pub(super) fn undefined_or_val_aval(
     }
 }
 
-pub(super) fn value_to_ndarray_host(val: &CoreIrValue) -> Result<NdArrayValue, CoreIrError> {
-    if let Some(host) = val.downcast_ref::<NdArrayValue>() {
-        return Ok(host.clone());
-    }
-    if let Some(arr) = val.downcast_ref::<Array>() {
-        return arr.to_host();
-    }
-    Err(type_error(
-        "expected concrete NdArrayValue or Array value for PJRT staging",
-    ))
+pub(super) fn is_typed_scalar_value(val: &CoreIrValue) -> bool {
+    is_typed_scalar(val) || val.downcast_ref::<bool>().is_some()
 }
 
-pub(super) fn core_value_to_array(val: &CoreIrValue) -> Result<Array, CoreIrError> {
-    if let Some(host) = val.downcast_ref::<NdArrayValue>() {
-        return Ok(Array::from_host(host.clone()));
+pub(super) fn upload_typed_scalar_on_device(
+    client: &PjrtClient,
+    device: &PjrtDevice,
+    val: &CoreIrValue,
+) -> Option<Result<Array, CoreIrError>> {
+    let any = &**val as &dyn Any;
+    if let Some(&b) = any.downcast_ref::<bool>() {
+        return Some(device_put(client, device, ndarray::arr0(b).into_dyn().view()));
     }
+    if let Some(v) = any.downcast_ref::<TypedFloat>() {
+        return Some(match v.dtype() {
+            DType::Float32 => device_put(
+                client,
+                device,
+                ndarray::arr0(v.value() as f32).into_dyn().view(),
+            ),
+            DType::Float64 => device_put(
+                client,
+                device,
+                ndarray::arr0(v.value()).into_dyn().view(),
+            ),
+            other => Err(type_error(format!(
+                "unsupported scalar literal dtype for PJRT transfer: {other}"
+            ))),
+        });
+    }
+    if let Some(v) = any.downcast_ref::<TypedComplex>() {
+        let (re, im) = v.value();
+        return Some(match v.dtype() {
+            DType::Complex64 => device_put(
+                client,
+                device,
+                ndarray::arr0(Complex32::new(re as f32, im as f32))
+                    .into_dyn()
+                    .view(),
+            ),
+            DType::Complex128 => device_put(
+                client,
+                device,
+                ndarray::arr0(Complex64::new(re, im)).into_dyn().view(),
+            ),
+            other => Err(type_error(format!(
+                "unsupported complex literal dtype for PJRT transfer: {other}"
+            ))),
+        });
+    }
+    if let Some(v) = any.downcast_ref::<TypedInt>() {
+        let n = v.value();
+        return Some(match v.dtype() {
+            DType::Int8 => i8::try_from(n)
+                .map_err(|_| value_error(format!("integer literal {n} overflows int8")))
+                .and_then(|x| device_put(client, device, ndarray::arr0(x).into_dyn().view())),
+            DType::Int16 => i16::try_from(n)
+                .map_err(|_| value_error(format!("integer literal {n} overflows int16")))
+                .and_then(|x| device_put(client, device, ndarray::arr0(x).into_dyn().view())),
+            DType::Int32 => i32::try_from(n)
+                .map_err(|_| value_error(format!("integer literal {n} overflows int32")))
+                .and_then(|x| device_put(client, device, ndarray::arr0(x).into_dyn().view())),
+            DType::Int64 => i64::try_from(n)
+                .map_err(|_| value_error(format!("integer literal {n} overflows int64")))
+                .and_then(|x| device_put(client, device, ndarray::arr0(x).into_dyn().view())),
+            DType::Uint8 => u8::try_from(n)
+                .map_err(|_| value_error(format!("integer literal {n} overflows uint8")))
+                .and_then(|x| device_put(client, device, ndarray::arr0(x).into_dyn().view())),
+            DType::Uint16 => u16::try_from(n)
+                .map_err(|_| value_error(format!("integer literal {n} overflows uint16")))
+                .and_then(|x| device_put(client, device, ndarray::arr0(x).into_dyn().view())),
+            DType::Uint32 => u32::try_from(n)
+                .map_err(|_| value_error(format!("integer literal {n} overflows uint32")))
+                .and_then(|x| device_put(client, device, ndarray::arr0(x).into_dyn().view())),
+            DType::Uint64 => u64::try_from(n)
+                .map_err(|_| value_error(format!("integer literal {n} overflows uint64")))
+                .and_then(|x| device_put(client, device, ndarray::arr0(x).into_dyn().view())),
+            other => Err(type_error(format!(
+                "unsupported integer literal dtype for PJRT transfer: {other}"
+            ))),
+        });
+    }
+    None
+}
+
+pub(super) fn core_value_to_device_array(
+    client: &PjrtClient,
+    device: &PjrtDevice,
+    val: &CoreIrValue,
+) -> Result<Array, CoreIrError> {
     if let Some(arr) = val.downcast_ref::<Array>() {
-        return Ok(arr.clone());
+        return device_to_device(client, device, arr);
     }
-    Err(type_error(
-        "jit expects Array or NdArrayValue concrete operands",
-    ))
+    if let Some(result) = upload_typed_scalar_on_device(client, device, val) {
+        return result;
+    }
+    Err(type_error("jit expects Array concrete operands"))
 }
 
 pub(super) fn maybe_conj(val: CoreIrValue, provider: &dyn AdProvider) -> Result<CoreIrValue, CoreIrError> {
@@ -863,21 +946,77 @@ pub(super) fn read_usize_param_or_zero(params: &JaxprParams, key: &str) -> Resul
     Err(type_error(format!("parameter {key} must be an integer")))
 }
 
-pub(super) fn ones_scalar_of_dtype(dtype: DType) -> Result<CoreIrValue, CoreIrError> {
-    let storage = match dtype {
-        DType::Float32 => NdArrayStorage::F32(vec![1.0]),
-        DType::Float64 => NdArrayStorage::F64(vec![1.0]),
-        DType::Complex64 => NdArrayStorage::C64(vec![Complex32::new(1.0, 0.0)]),
-        DType::Complex128 => NdArrayStorage::C128(vec![Complex64::new(1.0, 0.0)]),
-        other => {
-            return Err(type_error(format!(
-                "unsupported scalar cotangent dtype: {other}"
-            )));
+fn floating_scalar_literal(dtype: DType, value: f64) -> Option<CoreIrValue> {
+    Some(match dtype {
+        DType::Float32 | DType::Float64 => Arc::new(TypedFloat::new(value, dtype)) as CoreIrValue,
+        DType::Complex64 | DType::Complex128 => {
+            Arc::new(TypedComplex::new(value, 0.0, dtype)) as CoreIrValue
         }
-    };
-    let arr = NdArrayValue::from_storage(Vec::new(), storage)
-        .map_err(|e| value_error(e.to_string()))?;
-    Ok(Arc::new(arr) as CoreIrValue)
+        _ => return None,
+    })
+}
+
+fn upload_floating_scalar(
+    client: &PjrtClient,
+    device: &PjrtDevice,
+    dtype: DType,
+    value: f64,
+) -> Option<Result<Array, CoreIrError>> {
+    Some(match dtype {
+        DType::Float32 => device_put(client, device, ndarray::arr0(value as f32).into_dyn().view()),
+        DType::Float64 => device_put(client, device, ndarray::arr0(value).into_dyn().view()),
+        DType::Complex64 => device_put(
+            client,
+            device,
+            ndarray::arr0(Complex32::new(value as f32, 0.0))
+                .into_dyn()
+                .view(),
+        ),
+        DType::Complex128 => device_put(
+            client,
+            device,
+            ndarray::arr0(Complex64::new(value, 0.0)).into_dyn().view(),
+        ),
+        _ => return None,
+    })
+}
+
+pub(super) fn ones_scalar_of_dtype(dtype: DType) -> Result<CoreIrValue, CoreIrError> {
+    let literal = floating_scalar_literal(dtype, 1.0)
+        .ok_or_else(|| type_error(format!("unsupported scalar cotangent dtype: {dtype}")))?;
+    if let Some(trace) = partial_eval::current_active_dynamic_trace()
+        .or_else(active_backward_dynamic_trace)
+    {
+        let prim = lax::broadcast_in_dim_p()
+            .as_primitive()
+            .ok_or_else(|| type_error("dynamic tracing requires a concrete Primitive"))?;
+        let params = make_params(vec![
+            ("shape", usizes_param(&[])),
+            ("broadcast_dimensions", usizes_param(&[])),
+        ]);
+        let out = partial_eval::dynamic_default_process_primitive(
+            &trace,
+            &prim,
+            vec![partial_eval::DynamicJaxprValue::Known(literal)],
+            params,
+            None,
+            &ApiPartialEvalValueProvider,
+            &ApiPartialEvalRuntime,
+        )?;
+        return match out {
+            partial_eval::DynamicPrimitiveEvalOutput::Single(tracer) => {
+                Ok(Arc::new(tracer) as CoreIrValue)
+            }
+            partial_eval::DynamicPrimitiveEvalOutput::Multiple(mut tracers) => tracers
+                .pop()
+                .map(|tracer| Arc::new(tracer) as CoreIrValue)
+                .ok_or_else(|| runtime_error("broadcast_in_dim returned no output")),
+        };
+    }
+    let (client, device) = default_device_or_cpu()?;
+    let array = upload_floating_scalar(&client, &device, dtype, 1.0)
+        .expect("validated floating/complex dtype")?;
+    Ok(Arc::new(array) as CoreIrValue)
 }
 
 pub(super) fn scalar_like_value(
@@ -889,20 +1028,33 @@ pub(super) fn scalar_like_value(
     let aval = ad::typeof_core(provider, reference)?;
     let shaped = aval_to_shaped(&aval)?;
     let shape = shaped_usize_dims(&shaped)?;
-    let storage = match shaped.dtype() {
-        DType::Float32 => NdArrayStorage::F32(vec![value as f32]),
-        DType::Float64 => NdArrayStorage::F64(vec![value]),
-        DType::Complex64 => NdArrayStorage::C64(vec![Complex32::new(value as f32, 0.0)]),
-        DType::Complex128 => NdArrayStorage::C128(vec![Complex64::new(value, 0.0)]),
-        other => {
-            return Err(type_error(format!(
-                "cannot construct floating scalar constant for dtype {other}"
-            )));
-        }
+    let literal = floating_scalar_literal(shaped.dtype(), value).ok_or_else(|| {
+        type_error(format!(
+            "cannot construct floating scalar constant for dtype {}",
+            shaped.dtype()
+        ))
+    })?;
+    let is_tracing = parent.is_some()
+        || is_traced_value(reference)
+        || partial_eval::current_active_dynamic_trace().is_some()
+        || active_backward_dynamic_trace().is_some();
+    let scalar = if is_tracing {
+        literal
+    } else {
+        let (client, device) = match reference.downcast_ref::<Array>() {
+            Some(arr) => {
+                let dev = arr
+                    .buffer()
+                    .device()
+                    .map_err(|err| runtime_error(format!("PJRT buffer error: {err}")))?;
+                (dev.client(), dev)
+            }
+            None => default_device_or_cpu()?,
+        };
+        let array = upload_floating_scalar(&client, &device, shaped.dtype(), value)
+            .expect("validated floating/complex dtype")?;
+        Arc::new(array) as CoreIrValue
     };
-    let scalar = Arc::new(
-        NdArrayValue::from_storage(Vec::new(), storage).map_err(|e| value_error(e.to_string()))?,
-    ) as CoreIrValue;
     if shape.is_empty() {
         return Ok(scalar);
     }

@@ -12,8 +12,8 @@ use crate::_src::numpy::lax_numpy::{self as jnp, host_shape};
 
 fn scalar_like(dtype: DType, shape: &[usize], value: f64) -> Result<CoreIrValue, CoreIrError> {
     let s = match dtype {
-        DType::Float64 => jnp::scalar_f64(value),
-        _ => jnp::scalar_f32(value as f32),
+        DType::Float64 => jnp::scalar_f64(value)?,
+        _ => jnp::scalar_f32(value as f32)?,
     };
     if shape.is_empty() {
         Ok(s)

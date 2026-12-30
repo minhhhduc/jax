@@ -1,5 +1,7 @@
+use num_complex::{Complex32, Complex64};
+
+use crate::_src::array::PjrtElement;
 use crate::_src::core::{CoreIrError, CoreIrValue};
-use crate::_src::dtypes::DType;
 use crate::_src::numpy::lax_numpy as core;
 use crate::Array;
 use crate::array::or_panic;
@@ -32,7 +34,12 @@ macro_rules! matrices {
         impl<const N: usize> IntoPublicArray for &[[$scalar; N]] {
             fn into_public_array(self) -> Result<CoreIrValue, CoreIrError> {
                 let flat: Vec<$scalar> = self.iter().flatten().copied().collect();
-                core::reshape(&core::asarray(flat)?, &[self.len() as isize, N as isize])
+                let host = ndarray::ArrayD::from_shape_vec(
+                    ndarray::IxDyn(&[self.len(), N]),
+                    flat,
+                )
+                .map_err(|e| core::shape_error(e.to_string()))?;
+                core::asarray(host)
             }
         }
         impl<const N: usize> IntoPublicArray for Vec<[$scalar; N]> {
@@ -52,65 +59,73 @@ macro_rules! matrices {
                     return Err(core::shape_error("setting an array element with a sequence. The requested array has an inhomogeneous shape"));
                 }
                 let flat: Vec<$scalar> = self.iter().flatten().copied().collect();
-                core::reshape(&core::asarray(flat)?, &[self.len() as isize, columns as isize])
+                let host = ndarray::ArrayD::from_shape_vec(
+                    ndarray::IxDyn(&[self.len(), columns]),
+                    flat,
+                )
+                .map_err(|e| core::shape_error(e.to_string()))?;
+                core::asarray(host)
             }
         }
     )*};
 }
 matrices!(f32, f64, i32, i64, bool);
 
-trait NdarrayScalar: Copy {
-    fn into_core_vec(flat: Vec<Self>) -> Result<CoreIrValue, CoreIrError>;
-}
-macro_rules! impl_ndarray_scalar {
-    ($($ty:ty),*) => {
+// Dynamic `ndarray::ArrayD<T>`, `&ArrayD<T>`, and `ArrayViewD<'_, T>` are
+// already covered by `impl<T: core::IntoArray> IntoPublicArray for T`.
+// Implement fixed-rank `ndarray` arrays/views and `&ArrayViewD` directly so
+// there is no E0119 overlap with the `core::IntoArray` blanket.
+macro_rules! impl_ndarray_fixed_dims {
+    ($($dim:ty),+ $(,)?) => {
         $(
-            impl NdarrayScalar for $ty {
-                fn into_core_vec(flat: Vec<Self>) -> Result<CoreIrValue, CoreIrError> {
-                    core::asarray(flat)
+            impl<S, T> IntoPublicArray for &ndarray::ArrayBase<S, $dim>
+            where
+                S: ndarray::Data<Elem = T>,
+                T: PjrtElement,
+            {
+                fn into_public_array(self) -> Result<CoreIrValue, CoreIrError> {
+                    core::asarray(self.view().into_dyn())
                 }
             }
-        )*
+            impl<S, T> IntoPublicArray for ndarray::ArrayBase<S, $dim>
+            where
+                S: ndarray::Data<Elem = T>,
+                T: PjrtElement,
+            {
+                fn into_public_array(self) -> Result<CoreIrValue, CoreIrError> {
+                    core::asarray(self.view().into_dyn())
+                }
+            }
+        )+
     };
 }
-impl_ndarray_scalar!(f32, f64, i32, i64, bool);
+impl_ndarray_fixed_dims!(
+    ndarray::Ix0,
+    ndarray::Ix1,
+    ndarray::Ix2,
+    ndarray::Ix3,
+    ndarray::Ix4,
+    ndarray::Ix5,
+    ndarray::Ix6,
+);
 
-impl<S, D, T> IntoPublicArray for &ndarray::ArrayBase<S, D>
-where
-    S: ndarray::Data<Elem = T>,
-    D: ndarray::Dimension,
-    T: NdarrayScalar,
-{
+impl<T: PjrtElement> IntoPublicArray for &ndarray::ArrayViewD<'_, T> {
     fn into_public_array(self) -> Result<CoreIrValue, CoreIrError> {
-        let shape: Vec<isize> = self.shape().iter().map(|&d| d as isize).collect();
-        let flat: Vec<T> = self.iter().copied().collect();
-        core::reshape(&T::into_core_vec(flat)?, &shape)
-    }
-}
-impl<S, D, T> IntoPublicArray for ndarray::ArrayBase<S, D>
-where
-    S: ndarray::DataOwned<Elem = T>,
-    D: ndarray::Dimension,
-    T: NdarrayScalar,
-{
-    fn into_public_array(self) -> Result<CoreIrValue, CoreIrError> {
-        (&self).into_public_array()
+        core::asarray(self.view())
     }
 }
 
 pub fn try_array(value: impl IntoPublicArray) -> Result<Array, CoreIrError> {
-    let mut value = value.into_public_array()?;
-    if !crate::_src::abstract_arrays::dtype_config().enable_x64 {
-        let dtype = match Array::from_core(value.clone())?.dtype() {
-            DType::Float64 => Some(DType::Float32),
-            DType::Int64 => Some(DType::Int32),
-            _ => None,
-        };
-        if let Some(dtype) = dtype {
-            value = core::astype(&value, dtype)?;
-        }
+    let value = value.into_public_array()?;
+    let array = Array::from_core(value.clone())?;
+    let canonical = crate::_src::dtypes::canonicalize_dtype(
+        &crate::_src::abstract_arrays::dtype_config(),
+        array.dtype(),
+    );
+    if canonical != array.dtype() {
+        return Array::from_core(core::astype(&value, canonical)?);
     }
-    Array::from_core(value)
+    Ok(array)
 }
 
 pub fn array(value: impl IntoPublicArray) -> Array {
@@ -139,11 +154,35 @@ macro_rules! impl_asarray_core {
 impl_asarray_core!(
     CoreIrValue,
     &CoreIrValue,
-    crate::_src::ndarray_host::NdArrayValue,
-    &crate::_src::ndarray_host::NdArrayValue,
     crate::_src::array::Array,
     &crate::_src::array::Array,
+    i8,
+    i16,
+    u8,
+    u16,
+    u32,
+    u64,
+    Complex32,
+    Complex64,
 );
+impl<T: PjrtElement> AsArrayInput for ndarray::ArrayViewD<'_, T> {
+    type Output = Result<CoreIrValue, CoreIrError>;
+    fn into_asarray(self) -> Self::Output {
+        core::asarray(self)
+    }
+}
+impl<T: PjrtElement> AsArrayInput for ndarray::ArrayD<T> {
+    type Output = Result<CoreIrValue, CoreIrError>;
+    fn into_asarray(self) -> Self::Output {
+        core::asarray(self)
+    }
+}
+impl<T: PjrtElement> AsArrayInput for &ndarray::ArrayD<T> {
+    type Output = Result<CoreIrValue, CoreIrError>;
+    fn into_asarray(self) -> Self::Output {
+        core::asarray(self)
+    }
+}
 macro_rules! impl_asarray_scalars {
     ($($scalar:ty),+ $(,)?) => {
         $(

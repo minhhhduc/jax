@@ -38,7 +38,10 @@ fn promote_inexact_core(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     }
 }
 
-fn scalar_like_dtype(dtype: crate::_src::dtypes::DType, value: f64) -> CoreIrValue {
+fn scalar_like_dtype(
+    dtype: crate::_src::dtypes::DType,
+    value: f64,
+) -> Result<CoreIrValue, CoreIrError> {
     use crate::_src::dtypes::DType;
     match dtype {
         DType::Float64 => crate::_src::numpy::lax_numpy::scalar_f64(value),
@@ -71,7 +74,7 @@ fn logit_core(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let dt = jnp::value_dtype(&x)?;
     let shape = host_shape(&x)?;
     let scalar_bcast = |v: f64| -> Result<CoreIrValue, CoreIrError> {
-        let s = scalar_like_dtype(dt, v);
+        let s = scalar_like_dtype(dt, v)?;
         if shape.is_empty() {
             Ok(s)
         } else {
@@ -196,7 +199,7 @@ pub(crate) fn gammasgn_core(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError>
     let dt = jnp::value_dtype(&x)?;
     let shape = host_shape(&x)?;
     let bcast = |v: f64| -> Result<CoreIrValue, CoreIrError> {
-        let s = scalar_like_dtype(dt, v);
+        let s = scalar_like_dtype(dt, v)?;
         if shape.is_empty() {
             Ok(s)
         } else {
@@ -214,8 +217,8 @@ pub(crate) fn gammasgn_core(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError>
     let nan = bcast(f64::NAN)?;
     let zero_i = {
         let s = match int_dt {
-            DType::Int64 => jnp::scalar_i64(0),
-            _ => jnp::scalar_i32_val(0),
+            DType::Int64 => jnp::scalar_i64(0)?,
+            _ => jnp::scalar_i32_val(0)?,
         };
         if shape.is_empty() {
             s
@@ -307,7 +310,7 @@ use crate::numpy::lax_numpy as jnp;
 
 fn const_like(x: &CoreIrValue, value: f32) -> Result<CoreIrValue, CoreIrError> {
     let dtype = crate::_src::numpy::lax_numpy::value_dtype(x)?;
-    jnp::astype(&crate::_src::numpy::lax_numpy::scalar_f32(value), dtype)
+    jnp::astype(&crate::_src::numpy::lax_numpy::scalar_f32(value)?, dtype)
 }
 
 fn nan_like(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
@@ -581,10 +584,23 @@ mod tests {
     use crate::_src::lax::lax;
     use crate::_src::numpy::lax_numpy::{array_from_f32, array_from_f64, array_from_i64};
     use crate::Array;
+    use ndarray::ArrayView1;
+
+    fn f32_arr(v: &[f32]) -> CoreIrValue {
+        array_from_f32(ArrayView1::from(v).into_dyn(), &[v.len()]).unwrap()
+    }
+
+    fn f64_arr(v: &[f64]) -> CoreIrValue {
+        array_from_f64(ArrayView1::from(v).into_dyn(), &[v.len()]).unwrap()
+    }
+
+    fn i64_arr(v: &[i64]) -> CoreIrValue {
+        array_from_i64(ArrayView1::from(v).into_dyn(), &[v.len()]).unwrap()
+    }
 
     #[test]
     fn entr_and_xlogy_f64_propagate_nan() {
-        let x = array_from_f64(&[f64::NAN, 0.0], &[2]).unwrap();
+        let x = f64_arr(&[f64::NAN, 0.0]);
         let out = entr(&x).unwrap();
         // With default x64 disabled, JAX 0.12.1 canonicalizes float64 input to float32.
         let vals = Array::from_core(out).unwrap().as_f32_vec().unwrap();
@@ -596,9 +612,9 @@ mod tests {
 
     #[test]
     fn betainc_gammainc_gammaincc_domain_boundaries_match_jax() {
-        let a = array_from_f64(&[0.0, 0.0, 1.0, 1.0, 0.0, -1.0], &[6]).unwrap();
-        let b = array_from_f64(&[0.0, 1.0, 0.0, 0.0, 1.0, 1.0], &[6]).unwrap();
-        let x = array_from_f64(&[0.0, 0.0, 0.0, 1.0, 0.5, 0.5], &[6]).unwrap();
+        let a = f64_arr(&[0.0, 0.0, 1.0, 1.0, 0.0, -1.0]);
+        let b = f64_arr(&[0.0, 1.0, 0.0, 0.0, 1.0, 1.0]);
+        let x = f64_arr(&[0.0, 0.0, 0.0, 1.0, 0.5, 0.5]);
         let out = betainc(&a, &b, &x).unwrap();
         let vals = Array::from_core(out).unwrap().as_f64_vec().unwrap();
         assert!(vals[0].is_nan());
@@ -608,8 +624,8 @@ mod tests {
         assert_eq!(vals[4], 1.0);
         assert!(vals[5].is_nan());
 
-        let ga = array_from_f64(&[0.0, 0.0, 0.0, 1.0, f64::INFINITY, -1.0], &[6]).unwrap();
-        let gx = array_from_f64(&[0.0, 0.5, 1.0, 0.0, 1.0, 1.0], &[6]).unwrap();
+        let ga = f64_arr(&[0.0, 0.0, 0.0, 1.0, f64::INFINITY, -1.0]);
+        let gx = f64_arr(&[0.0, 0.5, 1.0, 0.0, 1.0, 1.0]);
         let inc = gammainc(&ga, &gx).unwrap();
         let incc = gammaincc(&ga, &gx).unwrap();
         let inc_v = Array::from_core(inc).unwrap().as_f64_vec().unwrap();
@@ -631,8 +647,8 @@ mod tests {
 
     #[test]
     fn gamma_supports_complex_and_int64_promotion() {
-        let c128_re = array_from_f64(&[0.0, -2.0, 0.25, 0.5, -1.5], &[5]).unwrap();
-        let c128_im = array_from_f64(&[0.0, 0.0, 0.0, 1.0, 2.0], &[5]).unwrap();
+        let c128_re = f64_arr(&[0.0, -2.0, 0.25, 0.5, -1.5]);
+        let c128_im = f64_arr(&[0.0, 0.0, 0.0, 1.0, 2.0]);
         let c128 = lax::complex(&c128_re, &c128_im).unwrap();
         let out = gamma(&c128).unwrap();
         assert_eq!(Array::from_core(out.clone()).unwrap().dtype(), DType::Complex128);
@@ -650,8 +666,8 @@ mod tests {
                 && (vals_im[4] - 0.02093272198692182).abs() < 1e-12
         );
 
-        let c64_re = array_from_f32(&[0.5, 0.0], &[2]).unwrap();
-        let c64_im = array_from_f32(&[1.0, 0.0], &[2]).unwrap();
+        let c64_re = f32_arr(&[0.5, 0.0]);
+        let c64_im = f32_arr(&[1.0, 0.0]);
         let c64 = lax::complex(&c64_re, &c64_im).unwrap();
         let out64 = gamma(&c64).unwrap();
         assert_eq!(Array::from_core(out64.clone()).unwrap().dtype(), DType::Complex64);
@@ -662,7 +678,7 @@ mod tests {
         );
         assert!(vals64_re[1].is_nan() && vals64_im[1].is_nan());
 
-        let i64_in = array_from_i64(&[0, 5], &[2]).unwrap();
+        let i64_in = i64_arr(&[0, 5]);
         let i64_out = gamma(&i64_in).unwrap();
         let i64_vals = Array::from_core(i64_out).unwrap().as_f64_vec().unwrap();
         assert!(i64_vals[0].is_infinite() && i64_vals[0].is_sign_positive());

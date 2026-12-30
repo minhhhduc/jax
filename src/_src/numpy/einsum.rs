@@ -109,7 +109,8 @@ pub fn einsum(
     }
     let mut core_ops: Vec<CoreIrValue> = Vec::with_capacity(operands.len());
     for &(shape, data) in operands {
-        core_ops.push(crate::_src::numpy::lax_numpy::array_from_f64(data, shape)?);
+        let view = ndarray::ArrayView1::from(data).into_dyn();
+        core_ops.push(crate::_src::numpy::lax_numpy::array_from_f64(view, shape)?);
     }
     let out = einsum_values(subscripts, &core_ops)?;
     let arr = crate::Array::from_core(out)?;

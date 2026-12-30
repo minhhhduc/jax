@@ -253,18 +253,31 @@ impl_switch_int!(isize, i32, i64, usize);
 
 impl SwitchIndex for Array {
     fn to_switch_index(&self) -> Result<isize, &'static str> {
-        let host = self
-            .to_host()
-            .map_err(|_| "switch index must be a concrete scalar integer")?;
-        if !host.shape().is_empty() {
+        if self.as_native().is_none() {
+            return Err("switch index must be a concrete scalar integer");
+        }
+        if !self.shape().is_empty() {
             return Err("switch index must be a scalar");
         }
-        match host
-            .scalar_value()
-            .map_err(|_| "switch index must be a scalar")?
-        {
-            NdArrayScalar::I64(v) => Ok(v as isize),
-            NdArrayScalar::U64(v) => Ok(v as isize),
+        macro_rules! read_int {
+            ($ty:ty) => {
+                self.to_host::<$ty>()
+                    .map_err(|_| "switch index must be a concrete scalar integer")?
+                    .first()
+                    .copied()
+                    .map(|v| v as isize)
+                    .ok_or("switch index must be a scalar")
+            };
+        }
+        match self.dtype() {
+            DType::Int8 => read_int!(i8),
+            DType::Int16 => read_int!(i16),
+            DType::Int32 => read_int!(i32),
+            DType::Int64 => read_int!(i64),
+            DType::Uint8 => read_int!(u8),
+            DType::Uint16 => read_int!(u16),
+            DType::Uint32 => read_int!(u32),
+            DType::Uint64 => read_int!(u64),
             _ => Err("switch index must have an integer dtype"),
         }
     }
@@ -436,22 +449,25 @@ fn scalar_array_bool(array: &Array) -> Result<Option<bool>, CoreIrError> {
     if array.as_native().is_none() {
         return Ok(None);
     }
-    let host = array.to_host()?;
-    if !host.shape().is_empty() {
+    if !array.shape().is_empty() {
         return Err(CoreIrError::Source(SourceError::new(
             SourceErrorClass::ValueError,
-            format!("predicate must be a scalar, got shape {:?}", host.shape()),
+            format!("predicate must be a scalar, got shape {:?}", array.shape()),
         )));
     }
-    match host.scalar_value().map_err(|e| {
-        CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, e.to_string()))
-    })? {
-        NdArrayScalar::Bool(b) => Ok(Some(b)),
-        other => Err(CoreIrError::Source(SourceError::new(
+    if array.dtype() != DType::Bool {
+        return Err(CoreIrError::Source(SourceError::new(
             SourceErrorClass::TypeError,
-            format!("predicate must have bool dtype, got {other:?}"),
-        ))),
+            format!("predicate must have bool dtype, got {}", array.dtype()),
+        )));
     }
+    let host = array.to_host::<bool>()?;
+    host.first().copied().map(Some).ok_or_else(|| {
+        CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ValueError,
+            "predicate must be a scalar",
+        ))
+    })
 }
 
 impl CondPred for bool {

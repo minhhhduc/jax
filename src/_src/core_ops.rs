@@ -14,7 +14,7 @@
 //!   `((&a + &b) * (&a - &b)).into_core()?`, and `(-(a + b)).into_core()?`
 //!   chain with zero panics and zero orphan-rule restrictions.
 //! - Direct `std::ops::{Add, Sub, Mul, Div, Neg}` implementations on the local
-//!   types [`NdArrayValue`] and [`DynamicJaxprTracer`].
+//!   types [`crate::_src::array::Array`] and [`DynamicJaxprTracer`].
 //!
 //! Every operator delegates strictly to `crate::numpy::{add, subtract,
 //! multiply, divide, negative}` with zero duplicated numerical or tracing
@@ -24,19 +24,20 @@ use std::fmt;
 use std::ops::{Add, Deref, Div, Mul, Neg, Sub};
 use std::sync::Arc;
 
-use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass, type_error};
-use crate::_src::ndarray_host::{NdArrayValue, NdArrayScalar};
+use crate::_src::array::Array as NativeArray;
+use crate::_src::core::{CoreIrError, CoreIrValue, type_error};
 use crate::_src::interpreters::partial_eval::DynamicJaxprTracer;
+use crate::_src::numpy::lax_numpy::{scalar_f32, scalar_f64, scalar_i64};
 use crate::numpy::{add, divide, multiply, negative, subtract};
 
 /// Zero-cost newtype wrapper around [`CoreIrValue`] enabling Python-close
 /// arithmetic operators (`+`, `-`, `*`, `/`, unary `-`) for both traced
-/// [`DynamicJaxprTracer`] values and eager [`NdArrayValue`] values.
+/// [`DynamicJaxprTracer`] values and concrete PJRT [`NativeArray`] values.
 #[derive(Clone)]
 pub struct JaxValue(pub CoreIrValue);
 
 /// Fallible result wrapper returned by arithmetic operators on [`JaxValue`],
-/// [`NdArrayValue`], and [`DynamicJaxprTracer`].
+/// [`NativeArray`], and [`DynamicJaxprTracer`].
 ///
 /// Being a local type allows arbitrary operator chaining across subexpressions,
 /// scalars, and unary negation (`((&a + &b) * (&a - &b))`, `2.0_f32 * (&a + 1.0_f32)`,
@@ -121,17 +122,17 @@ impl JaxValue {
 
     /// Construct a 0-d `Float32` scalar [`JaxValue`].
     pub fn scalar_f32(value: f32) -> Result<Self, CoreIrError> {
-        scalar_core_value(NdArrayScalar::F32(value)).map(Self)
+        scalar_f32(value).map(Self)
     }
 
     /// Construct a 0-d `Float64` scalar [`JaxValue`].
     pub fn scalar_f64(value: f64) -> Result<Self, CoreIrError> {
-        scalar_core_value(NdArrayScalar::F64(value)).map(Self)
+        scalar_f64(value).map(Self)
     }
 
     /// Construct a 0-d `Int64` scalar [`JaxValue`].
     pub fn scalar_i64(value: i64) -> Result<Self, CoreIrError> {
-        scalar_core_value(NdArrayScalar::I64(value)).map(Self)
+        scalar_i64(value).map(Self)
     }
 }
 
@@ -173,8 +174,8 @@ impl From<&JaxValue> for CoreIrValue {
     }
 }
 
-impl From<NdArrayValue> for JaxValue {
-    fn from(array: NdArrayValue) -> Self {
+impl From<NativeArray> for JaxValue {
+    fn from(array: NativeArray) -> Self {
         Self(Arc::new(array) as CoreIrValue)
     }
 }
@@ -187,8 +188,8 @@ impl From<DynamicJaxprTracer> for JaxValue {
 
 impl fmt::Debug for JaxValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some(array) = self.0.downcast_ref::<NdArrayValue>() {
-            f.debug_tuple("JaxValue::NdArrayValue").field(array).finish()
+        if let Some(array) = self.0.downcast_ref::<NativeArray>() {
+            f.debug_tuple("JaxValue::Array").field(array).finish()
         } else if let Some(tracer) = self.0.downcast_ref::<DynamicJaxprTracer>() {
             let repr = tracer
                 .short_repr()
@@ -200,22 +201,11 @@ impl fmt::Debug for JaxValue {
     }
 }
 
-fn scalar_core_value(scalar: NdArrayScalar) -> Result<CoreIrValue, CoreIrError> {
-    let array = NdArrayValue::scalar(scalar).map_err(|error| {
-        CoreIrError::Source(SourceError::new(
-            SourceErrorClass::ValueError,
-            error.to_string(),
-        ))
-    })?;
-    Ok(Arc::new(array) as CoreIrValue)
-}
-
-
-fn extract_ndarray_host(value: CoreIrValue) -> Result<NdArrayValue, CoreIrError> {
+fn extract_array(value: CoreIrValue) -> Result<NativeArray, CoreIrError> {
     value
-        .downcast::<NdArrayValue>()
+        .downcast::<NativeArray>()
         .map(Arc::unwrap_or_clone)
-        .map_err(|_| type_error("expected NdArrayValue result from numpy operator"))
+        .map_err(|_| type_error("expected Array result from numpy operator"))
 }
 
 fn extract_tracer(value: CoreIrValue) -> Result<DynamicJaxprTracer, CoreIrError> {
@@ -242,13 +232,13 @@ impl CoreOpsTarget for JaxValue {
     }
 }
 
-impl CoreOpsTarget for NdArrayValue {
+impl CoreOpsTarget for NativeArray {
     fn to_core(&self) -> CoreIrValue {
         Arc::new(self.clone()) as CoreIrValue
     }
 
     fn from_core(value: CoreIrValue) -> Result<Self, CoreIrError> {
-        extract_ndarray_host(value)
+        extract_array(value)
     }
 }
 
@@ -357,12 +347,12 @@ macro_rules! impl_binary_op_for_target {
 }
 
 macro_rules! impl_scalar_op_for_target {
-    ($ty:ty, $scalar:ty, $variant:path, $trait:ident, $method:ident, $func:path) => {
+    ($ty:ty, $scalar:ty, $make_scalar:path, $trait:ident, $method:ident, $func:path) => {
         impl $trait<$scalar> for $ty {
             type Output = JaxExpr<$ty>;
 
             fn $method(self, rhs: $scalar) -> Self::Output {
-                JaxExpr(scalar_core_value($variant(rhs)).and_then(|rhs| {
+                JaxExpr($make_scalar(rhs).and_then(|rhs| {
                     apply_binary($func, &self.to_core(), &rhs).0
                 }))
             }
@@ -372,7 +362,7 @@ macro_rules! impl_scalar_op_for_target {
             type Output = JaxExpr<$ty>;
 
             fn $method(self, rhs: $scalar) -> Self::Output {
-                JaxExpr(scalar_core_value($variant(rhs)).and_then(|rhs| {
+                JaxExpr($make_scalar(rhs).and_then(|rhs| {
                     apply_binary($func, &self.to_core(), &rhs).0
                 }))
             }
@@ -383,7 +373,7 @@ macro_rules! impl_scalar_op_for_target {
 
             fn $method(self, rhs: $scalar) -> Self::Output {
                 JaxExpr(self.0.and_then(|lhs| {
-                    scalar_core_value($variant(rhs))
+                    $make_scalar(rhs)
                         .and_then(|rhs| apply_binary($func, &lhs.to_core(), &rhs).0)
                 }))
             }
@@ -393,7 +383,7 @@ macro_rules! impl_scalar_op_for_target {
             type Output = JaxExpr<$ty>;
 
             fn $method(self, rhs: $ty) -> Self::Output {
-                JaxExpr(scalar_core_value($variant(self)).and_then(|lhs| {
+                JaxExpr($make_scalar(self).and_then(|lhs| {
                     apply_binary($func, &lhs, &rhs.to_core()).0
                 }))
             }
@@ -403,7 +393,7 @@ macro_rules! impl_scalar_op_for_target {
             type Output = JaxExpr<$ty>;
 
             fn $method(self, rhs: &$ty) -> Self::Output {
-                JaxExpr(scalar_core_value($variant(self)).and_then(|lhs| {
+                JaxExpr($make_scalar(self).and_then(|lhs| {
                     apply_binary($func, &lhs, &rhs.to_core()).0
                 }))
             }
@@ -414,7 +404,7 @@ macro_rules! impl_scalar_op_for_target {
 
             fn $method(self, rhs: JaxExpr<$ty>) -> Self::Output {
                 JaxExpr(rhs.0.and_then(|rhs| {
-                    scalar_core_value($variant(self))
+                    $make_scalar(self)
                         .and_then(|lhs| apply_binary($func, &lhs, &rhs.to_core()).0)
                 }))
             }
@@ -458,20 +448,20 @@ macro_rules! impl_all_arith_ops {
         impl_binary_op_for_target!($ty, Div, div, divide);
         impl_neg_for_target!($ty);
 
-        impl_scalar_op_for_target!($ty, f32, NdArrayScalar::F32, Add, add, add);
-        impl_scalar_op_for_target!($ty, f32, NdArrayScalar::F32, Sub, sub, subtract);
-        impl_scalar_op_for_target!($ty, f32, NdArrayScalar::F32, Mul, mul, multiply);
-        impl_scalar_op_for_target!($ty, f32, NdArrayScalar::F32, Div, div, divide);
+        impl_scalar_op_for_target!($ty, f32, scalar_f32, Add, add, add);
+        impl_scalar_op_for_target!($ty, f32, scalar_f32, Sub, sub, subtract);
+        impl_scalar_op_for_target!($ty, f32, scalar_f32, Mul, mul, multiply);
+        impl_scalar_op_for_target!($ty, f32, scalar_f32, Div, div, divide);
 
-        impl_scalar_op_for_target!($ty, f64, NdArrayScalar::F64, Add, add, add);
-        impl_scalar_op_for_target!($ty, f64, NdArrayScalar::F64, Sub, sub, subtract);
-        impl_scalar_op_for_target!($ty, f64, NdArrayScalar::F64, Mul, mul, multiply);
-        impl_scalar_op_for_target!($ty, f64, NdArrayScalar::F64, Div, div, divide);
+        impl_scalar_op_for_target!($ty, f64, scalar_f64, Add, add, add);
+        impl_scalar_op_for_target!($ty, f64, scalar_f64, Sub, sub, subtract);
+        impl_scalar_op_for_target!($ty, f64, scalar_f64, Mul, mul, multiply);
+        impl_scalar_op_for_target!($ty, f64, scalar_f64, Div, div, divide);
 
-        impl_scalar_op_for_target!($ty, i64, NdArrayScalar::I64, Add, add, add);
-        impl_scalar_op_for_target!($ty, i64, NdArrayScalar::I64, Sub, sub, subtract);
-        impl_scalar_op_for_target!($ty, i64, NdArrayScalar::I64, Mul, mul, multiply);
-        impl_scalar_op_for_target!($ty, i64, NdArrayScalar::I64, Div, div, divide);
+        impl_scalar_op_for_target!($ty, i64, scalar_i64, Add, add, add);
+        impl_scalar_op_for_target!($ty, i64, scalar_i64, Sub, sub, subtract);
+        impl_scalar_op_for_target!($ty, i64, scalar_i64, Mul, mul, multiply);
+        impl_scalar_op_for_target!($ty, i64, scalar_i64, Div, div, divide);
     };
 }
 
@@ -576,7 +566,7 @@ macro_rules! impl_core_ir_value_interop {
 }
 
 impl_all_arith_ops!(JaxValue);
-impl_all_arith_ops!(NdArrayValue);
+impl_all_arith_ops!(NativeArray);
 impl_all_arith_ops!(DynamicJaxprTracer);
 
 impl_core_ir_value_interop!(Add, add, add);

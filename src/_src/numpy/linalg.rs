@@ -43,17 +43,19 @@ pub(crate) fn promote_inexact(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrErro
     crate::_src::numpy::lax_numpy::astype(a, target)
 }
 
-fn scalar_const(value: f64, dtype: DType) -> CoreIrValue {
+fn scalar_const(value: f64, dtype: DType) -> Result<CoreIrValue, CoreIrError> {
     use crate::_src::numpy::lax_numpy::{astype, scalar_f32, scalar_f64, scalar_i32_val};
     match dtype {
         DType::Float32 => scalar_f32(value as f32),
         DType::Float64 => scalar_f64(value),
         DType::Int32 => scalar_i32_val(value as i32),
         DType::Complex64 | DType::Complex128 => {
-            let real = scalar_f64(value);
-            astype(&real, dtype).expect("complex scalar conversion")
+            let real = scalar_f64(value)?;
+            astype(&real, dtype)
         }
-        other => panic!("scalar_const unsupported dtype {other:?}"),
+        other => Err(value_error(format!(
+            "scalar_const unsupported dtype {other:?}"
+        ))),
     }
 }
 
@@ -66,7 +68,7 @@ fn filled_const(value: f64, shape: &[usize], dtype: DType) -> Result<CoreIrValue
             "filled_const unsupported dtype {dtype:?}"
         )));
     }
-    let scalar = scalar_const(value, dtype);
+    let scalar = scalar_const(value, dtype)?;
     if shape.is_empty() {
         return Ok(scalar);
     }
@@ -253,7 +255,7 @@ pub fn norm(
         "inf" => crate::_src::numpy::reductions::max(&abs, Some(&axes_isize), keepdims),
         "-inf" => crate::_src::numpy::reductions::min(&abs, Some(&axes_isize), keepdims),
         "0" => {
-            let zero = scalar_const(0.0, out_dtype);
+            let zero = scalar_const(0.0, out_dtype)?;
             let nonzeros = crate::_src::numpy::ufuncs::not_equal(&abs, &zero)?;
             let as_float = crate::_src::numpy::lax_numpy::astype(&nonzeros, out_dtype)?;
             crate::_src::numpy::reductions::sum(&as_float, Some(&axes_isize), keepdims)
@@ -263,7 +265,7 @@ pub fn norm(
                 value_error(format!("Invalid order '{order}' for vector norm."))
             })?;
             if p == 0.0 {
-                let zero = scalar_const(0.0, out_dtype);
+                let zero = scalar_const(0.0, out_dtype)?;
                 let nonzeros = crate::_src::numpy::ufuncs::not_equal(&abs, &zero)?;
                 let as_float = crate::_src::numpy::lax_numpy::astype(&nonzeros, out_dtype)?;
                 return crate::_src::numpy::reductions::sum(&as_float, Some(&axes_isize), keepdims);
@@ -275,7 +277,7 @@ pub fn norm(
                     crate::_src::numpy::reductions::min(&abs, Some(&axes_isize), keepdims)
                 };
             }
-            let power_const = scalar_const(p, out_dtype);
+            let power_const = scalar_const(p, out_dtype)?;
             let powered = crate::_src::numpy::lax_numpy::binary(
                 crate::_src::lax::lax::pow_p(),
                 &abs,
@@ -286,7 +288,7 @@ pub fn norm(
                 Some(&axes_isize),
                 keepdims,
             )?;
-            let inv_const = scalar_const(1.0 / p, out_dtype);
+            let inv_const = scalar_const(1.0 / p, out_dtype)?;
             crate::_src::numpy::lax_numpy::binary(
                 crate::_src::lax::lax::pow_p(),
                 &summed,
@@ -591,7 +593,7 @@ pub fn slogdet(a: &CoreIrValue) -> Result<(CoreIrValue, CoreIrValue), CoreIrErro
     }
     let (lu_factor, pivots, _permutation) = crate::_src::lax::linalg::lu(&promoted)?;
     let diag = diagonal(&lu_factor, 0)?;
-    let zero = scalar_const(0.0, dtype);
+    let zero = scalar_const(0.0, dtype)?;
     let is_zero = {
         let mask = crate::_src::numpy::ufuncs::equal(&diag, &zero)?;
         crate::_src::numpy::reductions::any(&mask, Some(&[-1]), false)?
@@ -607,11 +609,11 @@ pub fn slogdet(a: &CoreIrValue) -> Result<(CoreIrValue, CoreIrValue), CoreIrErro
         let neg_count = crate::_src::numpy::reductions::sum(&neg_i32, Some(&[-1]), false)?;
         parity = crate::_src::numpy::ufuncs::add(&parity, &neg_count)?;
     }
-    let two_i32 = scalar_const(2.0, DType::Int32);
+    let two_i32 = scalar_const(2.0, DType::Int32)?;
     let parity_mod = crate::_src::numpy::ufuncs::remainder(&parity, &two_i32)?;
     let parity_mod_f = crate::_src::numpy::lax_numpy::astype(&parity_mod, dtype)?;
-    let two = scalar_const(2.0, dtype);
-    let one = scalar_const(1.0, dtype);
+    let two = scalar_const(2.0, dtype)?;
+    let one = scalar_const(1.0, dtype)?;
     let twice = crate::_src::numpy::ufuncs::multiply(&parity_mod_f, &two)?;
     let sign_factor = crate::_src::numpy::ufuncs::subtract(&one, &twice)?;
     let sign_raw = if complex {
@@ -672,19 +674,19 @@ pub fn diagonal(a: &CoreIrValue, offset: isize) -> Result<CoreIrValue, CoreIrErr
         a,
         &[batch as isize, rows as isize, cols as isize],
     )?;
-    let int_constant = |value: usize| -> CoreIrValue {
+    let int_constant = |value: usize| -> Result<CoreIrValue, CoreIrError> {
         crate::_src::numpy::lax_numpy::scalar_i32_val(value as i32)
     };
     let steps = crate::_src::lax::lax::iota(DType::Int32, &[length], 0)?;
     let rows_index = crate::_src::numpy::lax_numpy::binary(
         crate::_src::lax::lax::add_p(),
         &steps,
-        &int_constant(row_start),
+        &int_constant(row_start)?,
     )?;
     let columns_index = crate::_src::numpy::lax_numpy::binary(
         crate::_src::lax::lax::add_p(),
         &steps,
-        &int_constant(column_start),
+        &int_constant(column_start)?,
     )?;
     let batch_index = crate::_src::lax::lax::iota(DType::Int32, &[batch, 1], 0)?;
     let index = crate::_src::lax::lax::concatenate(
@@ -827,7 +829,7 @@ pub fn pinv(a: &CoreIrValue, rcond: Option<f64>) -> Result<CoreIrValue, CoreIrEr
     let _ = k;
     let s_first = crate::_src::lax::lax::slice(&s, &starts, &limits, None)?;
     starts.clear();
-    let rtol_scalar = scalar_const(rcond_val, real_dt);
+    let rtol_scalar = scalar_const(rcond_val, real_dt)?;
     let cutoff = crate::_src::numpy::ufuncs::multiply(&s_first, &rtol_scalar)?;
     let s_as_u = crate::_src::numpy::lax_numpy::astype(&s, dtype)?;
     let inf_matrix = filled_const(f64::INFINITY, &s_shape, dtype)?;
@@ -898,9 +900,9 @@ pub fn lstsq(
     let (x, rank, s) = if m == 0 || n == 0 || b_shape[1] == 0 {
         let s = crate::_src::numpy::array_creation::zeros(&[0], dtype)?;
         let rank = if rank_dtype == DType::Int64 {
-            crate::_src::numpy::lax_numpy::scalar_i64(0)
+            crate::_src::numpy::lax_numpy::scalar_i64(0)?
         } else {
-            crate::_src::numpy::lax_numpy::scalar_i32_val(0)
+            crate::_src::numpy::lax_numpy::scalar_i32_val(0)?
         };
         let mut x_shape = vec![n, b_shape[1]];
         if b_shape.is_empty() {
@@ -925,18 +927,18 @@ pub fn lstsq(
         let first_starts = vec![0usize; s_rank];
         let s0_slice = lax::slice(&s, &first_starts, &first_limits, None)?;
         let s0 = crate::_src::numpy::lax_numpy::reshape(&s0_slice, &[])?;
-        let rcond_s = scalar_const(rcond_val, s_dtype);
+        let rcond_s = scalar_const(rcond_val, s_dtype)?;
         let cutoff = crate::_src::numpy::ufuncs::multiply(&rcond_s, &s0)?;
-        let s_positive = crate::_src::numpy::ufuncs::greater(&s, &scalar_const(0.0, s_dtype))?;
+        let s_positive = crate::_src::numpy::ufuncs::greater(&s, &scalar_const(0.0, s_dtype)?)?;
         let s_above =
             crate::_src::numpy::ufuncs::greater_equal(&s, &cutoff)?;
         let mask = crate::_src::numpy::ufuncs::logical_and(&s_positive, &s_above)?;
         let rank = crate::_src::numpy::reductions::sum(&mask, None, false)?;
-        let one_s = scalar_const(1.0, s_dtype);
+        let one_s = scalar_const(1.0, s_dtype)?;
         let safe_s = crate::_src::numpy::lax_numpy::where_(&mask, &s, &one_s)?;
         let safe_s = crate::_src::numpy::lax_numpy::astype(&safe_s, dtype)?;
-        let one_d = scalar_const(1.0, dtype);
-        let zero_d = scalar_const(0.0, dtype);
+        let one_d = scalar_const(1.0, dtype)?;
+        let zero_d = scalar_const(0.0, dtype)?;
         let inv_s = crate::_src::numpy::lax_numpy::binary(lax::div_p(), &one_d, &safe_s)?;
         let s_inv_1d = crate::_src::numpy::lax_numpy::where_(&mask, &inv_s, &zero_d)?;
         let s_inv = crate::_src::numpy::lax_numpy::expand_dims(&s_inv_1d, 1)?;
@@ -1006,7 +1008,7 @@ pub fn vector_norm(
         "inf" => crate::_src::numpy::reductions::max(&abs, axes_opt, keepdims),
         "-inf" => crate::_src::numpy::reductions::min(&abs, axes_opt, keepdims),
         "0" => {
-            let zero = scalar_const(0.0, out_dtype);
+            let zero = scalar_const(0.0, out_dtype)?;
             let nonzeros = crate::_src::numpy::ufuncs::not_equal(&abs, &zero)?;
             let as_float = crate::_src::numpy::lax_numpy::astype(&nonzeros, out_dtype)?;
             crate::_src::numpy::reductions::sum(&as_float, axes_opt, keepdims)
@@ -1016,7 +1018,7 @@ pub fn vector_norm(
                 value_error(format!("Invalid order '{order}' for vector norm."))
             })?;
             if p == 0.0 {
-                let zero = scalar_const(0.0, out_dtype);
+                let zero = scalar_const(0.0, out_dtype)?;
                 let nonzeros = crate::_src::numpy::ufuncs::not_equal(&abs, &zero)?;
                 let as_float = crate::_src::numpy::lax_numpy::astype(&nonzeros, out_dtype)?;
                 return crate::_src::numpy::reductions::sum(&as_float, axes_opt, keepdims);
@@ -1028,14 +1030,14 @@ pub fn vector_norm(
                     crate::_src::numpy::reductions::min(&abs, axes_opt, keepdims)
                 };
             }
-            let power_const = scalar_const(p, out_dtype);
+            let power_const = scalar_const(p, out_dtype)?;
             let powered = crate::_src::numpy::lax_numpy::binary(
                 crate::_src::lax::lax::pow_p(),
                 &abs,
                 &power_const,
             )?;
             let summed = crate::_src::numpy::reductions::sum(&powered, axes_opt, keepdims)?;
-            let inv_const = scalar_const(1.0 / p, out_dtype);
+            let inv_const = scalar_const(1.0 / p, out_dtype)?;
             crate::_src::numpy::lax_numpy::binary(
                 crate::_src::lax::lax::pow_p(),
                 &summed,
@@ -1053,7 +1055,7 @@ pub fn matrix_rank(m: &CoreIrValue, rtol: Option<f64>) -> Result<CoreIrValue, Co
     let real_dt = real_norm_dtype(dtype);
     if shape.len() < 2 {
         let abs = crate::_src::numpy::ufuncs::absolute(&promoted)?;
-        let zero = scalar_const(0.0, real_dt);
+        let zero = scalar_const(0.0, real_dt)?;
         let nz = crate::_src::numpy::ufuncs::not_equal(&abs, &zero)?;
         let any = crate::_src::numpy::reductions::any(&nz, None, false)?;
         return crate::_src::numpy::lax_numpy::astype(&any, DType::Int32);
@@ -1067,12 +1069,12 @@ pub fn matrix_rank(m: &CoreIrValue, rtol: Option<f64>) -> Result<CoreIrValue, Co
     let s_shape = crate::_src::numpy::lax_numpy::host_shape(&singular)?;
     let cutoff = match rtol {
         Some(value) => {
-            let scalar = scalar_const(value, real_dt);
+            let scalar = scalar_const(value, real_dt)?;
             crate::_src::lax::lax::broadcast_in_dim(&scalar, &s_shape, &[])?
         }
         None => {
             let s_max = crate::_src::numpy::reductions::max(&singular, Some(&[-1]), false)?;
-            let scale = scalar_const(rows.max(cols) as f64 * eps, real_dt);
+            let scale = scalar_const(rows.max(cols) as f64 * eps, real_dt)?;
             let per_batch = crate::_src::numpy::ufuncs::multiply(&s_max, &scale)?;
             let dims: Vec<usize> = (0..batch_shape.len()).collect();
             crate::_src::lax::lax::broadcast_in_dim(&per_batch, &s_shape, &dims)?
@@ -1172,7 +1174,7 @@ pub fn cond(x: &CoreIrValue, p: Option<&str>) -> Result<CoreIrValue, CoreIrError
     )?;
     let r_shape = crate::_src::numpy::lax_numpy::host_shape(&r)?;
     let r_dtype = crate::_src::numpy::lax_numpy::value_dtype(&r)?;
-    let inf_scalar = scalar_const(f64::INFINITY, r_dtype);
+    let inf_scalar = scalar_const(f64::INFINITY, r_dtype)?;
     let inf_value = crate::_src::lax::lax::broadcast_in_dim(&inf_scalar, &r_shape, &[])?;
     crate::_src::numpy::lax_numpy::where_(&convert, &inf_value, &r)
 }
