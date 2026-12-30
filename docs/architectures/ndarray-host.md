@@ -34,7 +34,7 @@ Decided 2026-12-29: the Pallas HLO interpreter is a reference interpreter, not
 a public execution fallback. Public eager/JIT execution never selects it, and
 it is never reached when a native/StableHLO lowering is missing.
 
-* Host evaluation seam: `src/_src/lax/eval.rs` defines `eval_primitive_host`
+* Host evaluation seam: `src/_src/lax/eval/mod.rs` defines `eval_primitive_host`
   (line 1512). Its module doc records that this is the port's reference
   execution path and not a replacement for PJRT/XLA lowering.
 * Interpreter use: `src/_src/pallas/hlo_interpreter.rs` calls that seam only
