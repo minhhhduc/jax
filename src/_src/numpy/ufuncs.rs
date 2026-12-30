@@ -998,12 +998,7 @@ pub fn bitwise_invert(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     invert(x)
 }
 
-fn is_complex_dtype(dtype: crate::_src::dtypes::DType) -> bool {
-    matches!(
-        dtype,
-        crate::_src::dtypes::DType::Complex64 | crate::_src::dtypes::DType::Complex128
-    )
-}
+use crate::_src::ndarray_host::is_complex_dtype;
 
 /// `jnp.real`: return the real part of the complex argument (identity for real dtypes).
 pub fn real(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {

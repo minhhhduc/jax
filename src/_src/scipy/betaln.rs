@@ -8,15 +8,10 @@ use std::sync::Arc;
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
 use crate::_src::lax::{eval::host_shape, lax};
-use crate::_src::ndarray_host::{NdArrayStorage, NdArrayValue, NdArrayValueError};
+use crate::_src::ndarray_host::{NdArrayStorage, NdArrayValue};
 use crate::_src::numpy::lax_numpy as jnp;
 
-fn host_error(error: NdArrayValueError) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(
-        SourceErrorClass::ValueError,
-        error.to_string(),
-    ))
-}
+use crate::_src::ndarray_host::host_error;
 
 fn scalar_like(dtype: DType, shape: &[usize], value: f64) -> Result<CoreIrValue, CoreIrError> {
     let storage = match dtype {

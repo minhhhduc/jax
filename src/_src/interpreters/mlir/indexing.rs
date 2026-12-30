@@ -1,17 +1,7 @@
 use super::*;
 
 fn bool_tensor_type(dims: &[i64]) -> String {
-    if dims.is_empty() {
-        "tensor<i1>".to_owned()
-    } else {
-        format!(
-            "tensor<{}xi1>",
-            dims.iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("x")
-        )
-    }
+    format_tensor_type(dims, "i1")
 }
 
 fn emit_index_bounds(
@@ -101,41 +91,44 @@ pub(super) fn lower(
             *next_ssa += 1;
             let idx_init = format!("%v{}", *next_ssa);
             *next_ssa += 1;
-            let scalar_val_ty = format!("tensor<{elem_ty}>");
-            let scalar_idx_ty = format!("tensor<{idx_elem_ty}>");
-            let (dims, _) = parse_tensor_type(&aty)?;
-            let idx_tensor_ty = if dims.is_empty() {
-                format!("tensor<{idx_elem_ty}>")
+            let scalar_val_ty = format_tensor_type::<i64>(&[], elem_ty);
+            let scalar_idx_ty = format_tensor_type::<i64>(&[], idx_elem_ty);
+            let idx_cmp_type = if idx_elem_ty.starts_with("ui") {
+                "UNSIGNED"
             } else {
-                let dstr = dims
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join("x");
-                format!("tensor<{dstr}x{idx_elem_ty}>")
+                "SIGNED"
             };
+            let (dims, _) = parse_tensor_type(&aty)?;
+            let idx_tensor_ty = format_tensor_type(&dims, idx_elem_ty);
             let axis = axes.first().copied().unwrap_or(0);
             let axes_str = format_i64_array(&axes);
-            let val_result = format!("%v{}", *next_ssa);
-            *next_ssa += 1;
-            let reduced: Vec<String> = dims
+            let val_result = fresh_ssa(next_ssa);
+            let reduced: Vec<i64> = dims
                 .iter()
                 .enumerate()
                 .filter(|(index, _)| !axes.contains(&(*index as i64)))
-                .map(|(_, dim)| dim.to_string())
+                .map(|(_, &dim)| dim)
                 .collect();
-            let tensor_of = |elem: &str| {
-                if reduced.is_empty() {
-                    format!("tensor<{elem}>")
-                } else {
-                    format!("tensor<{}x{elem}>", reduced.join("x"))
-                }
-            };
-            let val_out_ty = tensor_of(elem_ty);
+            let val_out_ty = format_tensor_type(&reduced, elem_ty);
             // A reduce over (values, indices) returns both: the tuple result type must list
             // the reduced value tensor first and the index tensor second.
             format!(
-                "    {idx_name} = stablehlo.iota dim = {axis} : {idx_tensor_ty}\n    {val_init} = stablehlo.constant dense<{init_val}> : {scalar_val_ty}\n    {idx_init} = stablehlo.constant dense<0> : {scalar_idx_ty}\n    {val_result}, {out_name} = \"stablehlo.reduce\"({arg}, {idx_name}, {val_init}, {idx_init}) ({{\n    ^bb0(%arg_v0: {scalar_val_ty}, %arg_i0: {scalar_idx_ty}, %arg_v1: {scalar_val_ty}, %arg_i1: {scalar_idx_ty}):\n      %cmp = stablehlo.compare {cmp_dir}, %arg_v0, %arg_v1, {value_cmp_type} : ({scalar_val_ty}, {scalar_val_ty}) -> tensor<i1>\n      %is_nan = stablehlo.compare NE, %arg_v0, %arg_v0, {value_cmp_type} : ({scalar_val_ty}, {scalar_val_ty}) -> tensor<i1>\n      %take_val = stablehlo.or %cmp, %is_nan : tensor<i1>\n      %eq = stablehlo.compare EQ, %arg_v0, %arg_v1, {value_cmp_type} : ({scalar_val_ty}, {scalar_val_ty}) -> tensor<i1>\n      %lt_i = stablehlo.compare LT, %arg_i0, %arg_i1, SIGNED : ({scalar_idx_ty}, {scalar_idx_ty}) -> tensor<i1>\n      %tie = stablehlo.and %eq, %lt_i : tensor<i1>\n      %take_idx = stablehlo.or %take_val, %tie : tensor<i1>\n      %rv = stablehlo.select %take_val, %arg_v0, %arg_v1 : tensor<i1>, {scalar_val_ty}\n      %ri = stablehlo.select %take_idx, %arg_i0, %arg_i1 : tensor<i1>, {scalar_idx_ty}\n      stablehlo.return %rv, %ri : {scalar_val_ty}, {scalar_idx_ty}\n    }}) {{dimensions = {axes_str}}} : ({aty}, {idx_tensor_ty}, {scalar_val_ty}, {scalar_idx_ty}) -> ({val_out_ty}, {out_ty})"
+                "    {idx_name} = stablehlo.iota dim = {axis} : {idx_tensor_ty}\n\
+                 \x20   {val_init} = stablehlo.constant dense<{init_val}> : {scalar_val_ty}\n\
+                 \x20   {idx_init} = stablehlo.constant dense<0> : {scalar_idx_ty}\n\
+                 \x20   {val_result}, {out_name} = \"stablehlo.reduce\"({arg}, {idx_name}, {val_init}, {idx_init}) ({{\n\
+                 \x20   ^bb0(%arg_v0: {scalar_val_ty}, %arg_i0: {scalar_idx_ty}, %arg_v1: {scalar_val_ty}, %arg_i1: {scalar_idx_ty}):\n\
+                 \x20     %cmp = stablehlo.compare {cmp_dir}, %arg_v0, %arg_v1, {value_cmp_type} : ({scalar_val_ty}, {scalar_val_ty}) -> tensor<i1>\n\
+                 \x20     %is_nan = stablehlo.compare NE, %arg_v0, %arg_v0, {value_cmp_type} : ({scalar_val_ty}, {scalar_val_ty}) -> tensor<i1>\n\
+                 \x20     %take_val = stablehlo.or %cmp, %is_nan : tensor<i1>\n\
+                 \x20     %eq = stablehlo.compare EQ, %arg_v0, %arg_v1, {value_cmp_type} : ({scalar_val_ty}, {scalar_val_ty}) -> tensor<i1>\n\
+                 \x20     %lt_i = stablehlo.compare LT, %arg_i0, %arg_i1, {idx_cmp_type} : ({scalar_idx_ty}, {scalar_idx_ty}) -> tensor<i1>\n\
+                 \x20     %tie = stablehlo.and %eq, %lt_i : tensor<i1>\n\
+                 \x20     %take_idx = stablehlo.or %take_val, %tie : tensor<i1>\n\
+                 \x20     %rv = stablehlo.select %take_val, %arg_v0, %arg_v1 : tensor<i1>, {scalar_val_ty}\n\
+                 \x20     %ri = stablehlo.select %take_idx, %arg_i0, %arg_i1 : tensor<i1>, {scalar_idx_ty}\n\
+                 \x20     stablehlo.return %rv, %ri : {scalar_val_ty}, {scalar_idx_ty}\n\
+                 \x20   }}) {{dimensions = {axes_str}}} : ({aty}, {idx_tensor_ty}, {scalar_val_ty}, {scalar_idx_ty}) -> ({val_out_ty}, {out_ty})"
             )
         }
         "reduce_window_sum" | "reduce_window_max" | "reduce_window_min" => {

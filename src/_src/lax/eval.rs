@@ -20,7 +20,7 @@ use super::super::core::{
     ShapedArray, SourceError, SourceErrorClass, TraceRef,
 };
 use super::super::dtypes::DType;
-use super::super::ndarray_host::{BinOp, NdArrayValue, NdArrayValueError, NdArrayScalar, UnOp};
+use super::super::ndarray_host::{BinOp, NdArrayValue, NdArrayScalar, UnOp};
 use super::super::interpreters::partial_eval::{
     DynamicJaxprTrace, DynamicJaxprTracer, DynamicJaxprValue, DynamicPrimitiveEvalOutput,
     PartialEvalRuntime, PartialEvalValueProvider, dynamic_default_process_primitive,
@@ -32,12 +32,7 @@ use super::lax::{
 };
 
 
-fn host_error(error: NdArrayValueError) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(
-        SourceErrorClass::ValueError,
-        error.to_string(),
-    ))
-}
+use crate::_src::ndarray_host::host_error;
 
 fn invalid_parameter(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))

@@ -92,20 +92,7 @@ impl PaddingSpec<'_> {
     }
 }
 
-fn python_tuple(values: &[usize]) -> String {
-    match values {
-        [] => "()".to_owned(),
-        [single] => format!("({single},)"),
-        values => format!(
-            "({})",
-            values
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-    }
-}
+use crate::_src::mesh::python_tuple;
 
 fn take_permutation(shape: &[usize], permutation: &[usize]) -> Vec<usize> {
     permutation

@@ -394,6 +394,19 @@ pub(super) fn resolve_atom(
     }
 }
 
+pub(super) fn format_tensor_type<T: std::fmt::Display>(dims: &[T], elem: &str) -> String {
+    if dims.is_empty() {
+        format!("tensor<{elem}>")
+    } else {
+        let shape = dims
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("x");
+        format!("tensor<{shape}x{elem}>")
+    }
+}
+
 pub(super) fn parse_tensor_type(ty: &str) -> Result<(Vec<i64>, &str), CoreIrError> {
     let inner = ty
         .strip_prefix("tensor<")

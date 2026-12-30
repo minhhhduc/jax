@@ -75,9 +75,7 @@ fn promote_default_inexact(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> 
     jnp::astype(x, target).map_err(source_error)
 }
 
-fn is_complex_dtype(dtype: DType) -> bool {
-    matches!(dtype, DType::Complex64 | DType::Complex128)
-}
+use crate::_src::ndarray_host::is_complex_dtype;
 
 /// Elementwise division via `lax::div` preserving exact inexact dtype (`f64`/`c128`
 /// without `x64=False` downcasting) and broadcasting operands cleanly for both host

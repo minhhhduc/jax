@@ -173,20 +173,7 @@ fn write_shape_mismatch(
     ))
 }
 
-fn python_tuple(shape: &[num_bigint::BigInt]) -> String {
-    match shape {
-        [] => "()".to_owned(),
-        [single] => format!("({single},)"),
-        values => format!(
-            "({})",
-            values
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-    }
-}
+use crate::_src::mesh::python_tuple;
 
 /// Source `_get_abstract_eval`.
 pub fn get_abstract_eval(

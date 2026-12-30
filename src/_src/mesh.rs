@@ -48,11 +48,18 @@ impl fmt::Display for AxisType {
 
 
 /// Python tuple repr for already-rendered items (singletons keep a comma).
-pub(crate) fn python_tuple(items: &[String]) -> String {
+pub(crate) fn python_tuple<T: std::fmt::Display>(items: &[T]) -> String {
     match items {
         [] => "()".to_owned(),
         [single] => format!("({single},)"),
-        items => format!("({})", items.join(", ")),
+        items => format!(
+            "({})",
+            items
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
     }
 }
 

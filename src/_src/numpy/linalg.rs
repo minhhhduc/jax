@@ -25,9 +25,7 @@ fn py_shape(shape: &[usize]) -> String {
     }
 }
 
-fn is_complex_dtype(dtype: DType) -> bool {
-    matches!(dtype, DType::Complex64 | DType::Complex128)
-}
+use crate::_src::ndarray_host::is_complex_dtype;
 
 pub(crate) fn promote_inexact(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     // Dtype-driven so it works for host values, native buffers and tracers; promotion follows

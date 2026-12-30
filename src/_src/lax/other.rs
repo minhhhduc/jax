@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::{DType, DTypeKind, isdtype};
-use crate::_src::ndarray_host::{NdArrayValue, NdArrayValueError, Num, nums_to_storage};
+use crate::_src::ndarray_host::{NdArrayValue, Num, nums_to_storage};
 
 use super::convolution::{
     ConvDimensionNumbersSpec, PaddingSpec, conv_dimension_numbers, conv_general_dilated,
@@ -22,9 +22,7 @@ fn assertion_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::AssertionError, message))
 }
 
-fn host_error(error: NdArrayValueError) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, error.to_string()))
-}
+use crate::_src::ndarray_host::host_error;
 
 fn dtype_of(value: &CoreIrValue) -> Result<DType, CoreIrError> {
     crate::_src::numpy::lax_numpy::value_dtype(value)

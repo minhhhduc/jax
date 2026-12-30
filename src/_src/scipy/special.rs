@@ -10,12 +10,7 @@ use crate::_src::ndarray_host::{NdArrayValue, NdArrayValueError};
 use crate::_src::lax::eval::value_as_ndarray_host;
 use crate::_src::lax_reference as reference;
 
-fn host_error(error: NdArrayValueError) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(
-        SourceErrorClass::ValueError,
-        error.to_string(),
-    ))
-}
+use crate::_src::ndarray_host::host_error;
 
 fn wrap(array: NdArrayValue) -> CoreIrValue {
     Arc::new(array) as CoreIrValue
