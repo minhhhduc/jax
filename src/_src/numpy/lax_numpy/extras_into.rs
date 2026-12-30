@@ -575,34 +575,28 @@ pub fn choose(a: &CoreIrValue, choices: &[CoreIrValue]) -> Result<CoreIrValue, C
         lax::broadcast_in_dim(&a_i32, &out_shape, &bdims)?
     };
     let a_flat = ravel(&a_b)?;
-    if !is_dynamic_tracer(a) {
-        let zero_i = lax::broadcast_in_dim(
-            &(std::sync::Arc::new(
-                NdArrayValue::from_storage(vec![], crate::_src::ndarray_host::NdArrayStorage::I32(vec![0]))
-                    .map_err(|e| shape_error(e.to_string()))?,
-            ) as CoreIrValue),
-            &[total],
-            &[],
-        )?;
-        let limit_i = lax::broadcast_in_dim(
-            &(std::sync::Arc::new(
-                NdArrayValue::from_storage(vec![], crate::_src::ndarray_host::NdArrayStorage::I32(vec![k as i32]))
-                    .map_err(|e| shape_error(e.to_string()))?,
-            ) as CoreIrValue),
-            &[total],
-            &[],
-        )?;
-        let oob = lax::reduce_or(
-            &lax::bitwise_or(&lax::lt(&a_flat, &zero_i)?, &lax::ge(&a_flat, &limit_i)?)?,
-            &[0],
-        )?;
-        if let Ok(arr) = crate::_src::lax::eval::value_as_ndarray_host(&oob) {
-            if matches!(
-                arr.storage(),
-                crate::_src::ndarray_host::NdArrayStorage::Bool(v) if v.first() == Some(&true)
-            ) {
-                return Err(shape_error("invalid entry in choice array"));
-            }
+    if is_dynamic_tracer(a) {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ConcretizationTypeError,
+            "The error occurred because jnp.choose was jit-compiled with mode='raise'. Use mode='wrap' or mode='clip' instead.",
+        )));
+    }
+    let zero_i = array_creation::zeros(&[total], DType::Int32)?;
+    let limit_s = lax::convert_element_type(
+        &array_creation::full(&[], crate::_src::ndarray_host::NdArrayScalar::I64(k as i64))?,
+        DType::Int32,
+    )?;
+    let limit_i = lax::broadcast_in_dim(&limit_s, &[total], &[])?;
+    let oob = lax::reduce_or(
+        &lax::bitwise_or(&lax::lt(&a_flat, &zero_i)?, &lax::ge(&a_flat, &limit_i)?)?,
+        &[0],
+    )?;
+    if let Ok(arr) = crate::_src::lax::eval::value_as_ndarray_host(&oob) {
+        if matches!(
+            arr.storage(),
+            crate::_src::ndarray_host::NdArrayStorage::Bool(v) if v.first() == Some(&true)
+        ) {
+            return Err(shape_error("invalid entry in choice array"));
         }
     }
     let mut stacked_rows = Vec::with_capacity(k);

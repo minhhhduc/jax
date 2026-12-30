@@ -81,7 +81,7 @@ pub(super) fn lower(
                 other => other,
             };
             if name == "nextafter" {
-                emit_binary_dialect("chlo", "next_after", &out_name, &lhs, &rhs, &lty)
+                emit_chlo_binary("next_after", &out_name, &lhs, &rhs, &lty)
             } else {
                 emit_binary_same_type(op, &out_name, &lhs, &rhs, &lty)
             }
@@ -283,7 +283,7 @@ pub(super) fn lower(
                     "erf" | "erfc" | "erf_inv" | "lgamma" | "digamma" | "bessel_i1e" | "acos" | "acosh"
                         | "asin" | "asinh" | "atan" | "atanh" | "cosh" | "sinh"
                 ) {
-                    emit_unary_dialect("chlo", op, &out_name, &arg, &aty)
+                    emit_chlo_unary(op, &out_name, &arg, &aty)
                 } else {
                     emit_unary_same_type(op, &out_name, &arg, &aty)
                 }
@@ -368,7 +368,7 @@ pub(super) fn lower(
                 return Err(value_error("sinh expects 1 operand"));
             }
             let (arg, aty) = resolve_atom(&invars[0], env, body, next_ssa)?;
-            emit_unary_dialect("chlo", "sinh", &out_name, &arg, &aty)
+            emit_chlo_unary("sinh", &out_name, &arg, &aty)
         }
         "tan" => {
             if invars.len() != 1 {

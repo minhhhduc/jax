@@ -602,36 +602,25 @@ fn emit_binary_same_type(
     rhs: &str,
     ty: &str,
 ) -> String {
-    emit_binary_dialect("stablehlo", op, out, lhs, rhs, ty)
+    format!("    {out} = stablehlo.{op} {lhs}, {rhs} : {ty}")
 }
 
-fn emit_binary_dialect(
-    dialect: &str,
+fn emit_chlo_binary(
     op: &str,
     out: &str,
     lhs: &str,
     rhs: &str,
     ty: &str,
 ) -> String {
-    if dialect == "stablehlo" {
-        format!("    {out} = {dialect}.{op} {lhs}, {rhs} : {ty}")
-    } else {
-        format!("    {out} = \"{dialect}.{op}\"({lhs}, {rhs}) : ({ty}, {ty}) -> {ty}")
-    }
+    format!("    {out} = \"chlo.{op}\"({lhs}, {rhs}) : ({ty}, {ty}) -> {ty}")
 }
 
 fn emit_unary_same_type(op: &str, out: &str, arg: &str, ty: &str) -> String {
-    emit_unary_dialect("stablehlo", op, out, arg, ty)
+    format!("    {out} = stablehlo.{op} {arg} : {ty}")
 }
 
-fn emit_unary_dialect(dialect: &str, op: &str, out: &str, arg: &str, ty: &str) -> String {
-    // Non-StableHLO dialects (chlo) must use the generic custom-operation form; the
-    // bare `chlo.asin %x : ty` spelling is not valid MLIR and fails to parse.
-    if dialect == "stablehlo" {
-        format!("    {out} = {dialect}.{op} {arg} : {ty}")
-    } else {
-        format!("    {out} = \"{dialect}.{op}\"({arg}) : ({ty}) -> {ty}")
-    }
+fn emit_chlo_unary(op: &str, out: &str, arg: &str, ty: &str) -> String {
+    format!("    {out} = \"chlo.{op}\"({arg}) : ({ty}) -> {ty}")
 }
 
 fn extract_string(eqn: &JaxprEqn, key: &str) -> Result<String, CoreIrError> {

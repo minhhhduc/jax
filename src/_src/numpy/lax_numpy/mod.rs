@@ -114,30 +114,16 @@ pub(crate) fn binary(
         let y_shape = host_shape(y)?;
         if x_shape != y_shape {
             let target = broadcast_shapes(&[x_shape.as_slice(), y_shape.as_slice()])?;
-            let align = |val: &CoreIrValue, shape: &[usize]| -> Result<CoreIrValue, CoreIrError> {
-                if shape == target {
-                    return Ok(val.clone());
-                }
-                // Keep concrete NdArrayValue constants compact while tracing (avoid
-                // eagerly materializing full-shape buffers on host); lax binary
-                // abstract_eval accepts rank-0 scalars and same-rank size-1 dims.
-                if !is_dynamic_tracer(val) {
-                    if shape.is_empty() || shape.len() == target.len() {
-                        return Ok(val.clone());
-                    }
-                    if let Some(arr) = (&**val as &dyn std::any::Any).downcast_ref::<NdArrayValue>() {
-                        let mut padded = vec![1isize; target.len() - shape.len()];
-                        padded.extend(shape.iter().map(|&d| d as isize));
-                        let reshaped = arr
-                            .reshape(&padded)
-                            .map_err(|e| shape_error(e.to_string()))?;
-                        return Ok(std::sync::Arc::new(reshaped) as CoreIrValue);
-                    }
-                }
-                broadcast_to(val, &target)
+            let x_b = if x_shape == target {
+                x.clone()
+            } else {
+                broadcast_to(x, &target)?
             };
-            let x_b = align(x, &x_shape)?;
-            let y_b = align(y, &y_shape)?;
+            let y_b = if y_shape == target {
+                y.clone()
+            } else {
+                broadcast_to(y, &target)?
+            };
             return apply(primitive, &[x_b, y_b], JaxprParams::default());
         }
     }

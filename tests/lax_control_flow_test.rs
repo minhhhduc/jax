@@ -6,7 +6,7 @@ use indexmap::IndexMap;
 
 use jax::_src::core::PrimitiveRef;
 use jax::_src::core::{
-    AbstractValueRef, Atom, CoreIrError, CoreIrValue, Effects, Jaxpr, JaxprConstructionRuntime,
+    AbstractValueRef, Atom, CoreIrValue, Effects, Jaxpr, JaxprConstructionRuntime,
     JaxprEqnContext, JaxprEqnContextProvider, Literal, ShapedArray, SourceError, Var,
     new_jaxpr_eqn, primitive,
 };
@@ -45,7 +45,7 @@ fn primitive_ref(name: &str) -> PrimitiveRef {
 
 fn f32_literal(value: f32) -> Atom {
     Atom::Literal(Literal::new(
-        Arc::new(NdArrayValue::from_vec_f32(vec![value])) as CoreIrValue,
+        Arc::new(NdArrayValue::scalar(NdArrayScalar::F32(value)).unwrap()) as CoreIrValue,
         aval(DType::Float32),
     ))
 }
@@ -97,10 +97,10 @@ fn cond_selects_the_indexed_branch() {
     assert_eq!(scalar_output(&outputs[0]), 5.0);
     let outputs = lax::cond(1, &[input], &branches).unwrap();
     assert_eq!(scalar_output(&outputs[0]), 4.0);
-    assert!(matches!(
-        lax::cond(2, &[scalar_input(1.0)], &branches),
-        Err(CoreIrError::Source(_))
-    ));
+    // Upstream `jax/_src/lax/control_flow/conditionals.py:130-134` & `stablehlo.case`:
+    // out-of-bounds branch indices clamp to `[0, branches.len() - 1]`.
+    let clamped = lax::cond(2, &[scalar_input(4.0)], &branches).unwrap();
+    assert_eq!(scalar_output(&clamped[0]), 4.0);
 }
 
 #[test]

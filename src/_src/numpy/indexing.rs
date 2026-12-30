@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use super::lax_numpy::{
-    astype, broadcast_to, canonicalize_axis, host_shape, is_dynamic_tracer, ndarray_host, ravel,
+    astype, broadcast_to, canonicalize_axis, host_shape, ndarray_host, ravel,
     reshape, shape_error, value_dtype, where_,
 };
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
@@ -226,10 +226,8 @@ pub fn take_along_axis(
     let axis_size = arr_shape[axis];
     let out_size: usize = out_shape.iter().product();
     if axis_size == 0 || out_size == 0 {
-        return match mode {
-            "clip" => super::array_creation::zeros(&out_shape, arr_dtype),
-            _ => broadcast_to(&fill_scalar, &out_shape),
-        };
+        // Upstream `jax/_src/numpy/indexing.py:944-946`: `if axis_size == 0: return lax.full(out_shape, 0, a.dtype)`.
+        return super::array_creation::zeros(&out_shape, arr_dtype);
     }
     let mut arr_b_shape = out_shape.clone();
     arr_b_shape[axis] = axis_size;
@@ -292,22 +290,7 @@ pub fn take_along_axis(
 }
 
 fn fill_default_scalar(dtype: DType) -> Result<CoreIrValue, CoreIrError> {
-    use num_complex::{Complex32, Complex64};
-    let storage = match dtype {
-        DType::Float32 | DType::Float16 | DType::Bfloat16 => NdArrayStorage::F32(vec![f32::NAN]),
-        DType::Float64 => NdArrayStorage::F64(vec![f64::NAN]),
-        DType::Complex64 => NdArrayStorage::C64(vec![Complex32::new(f32::NAN, f32::NAN)]),
-        DType::Complex128 => NdArrayStorage::C128(vec![Complex64::new(f64::NAN, f64::NAN)]),
-        _ => return super::array_creation::zeros(&[], dtype),
-    };
-    let array = NdArrayValue::from_storage(Vec::new(), storage)
-        .map_err(|error| shape_error(error.to_string()))?;
-    let val = Arc::new(array) as CoreIrValue;
-    if matches!(dtype, DType::Float16 | DType::Bfloat16) {
-        astype(&val, dtype)
-    } else {
-        Ok(val)
-    }
+    take_fill_scalar(dtype)
 }
 
 /// `jnp.nonzero`: indices of non-zero elements, one index array per axis.
@@ -803,23 +786,6 @@ pub fn put_along_axis(
     let zero = i32_idx(0)?;
     let ax_sz = i32_idx(shape[ax] as i32)?;
     let idx_norm = where_(&lax::lt(&idx_i32, &zero)?, &lax::add(&idx_i32, &ax_sz)?, &idx_i32)?;
-    if !is_dynamic_tracer(indices) {
-        let oob = lax::bitwise_or(&lax::lt(&idx_norm, &zero)?, &lax::ge(&idx_norm, &ax_sz)?)?;
-        let all_axes: Vec<usize> = (0..idx_shape.len()).collect();
-        let any_oob = if all_axes.is_empty() {
-            oob
-        } else {
-            lax::reduce_or(&oob, &all_axes)?
-        };
-        if let Ok(h) = crate::_src::lax::eval::value_as_ndarray_host(&any_oob) {
-            if matches!(h.storage(), NdArrayStorage::Bool(v) if v.first() == Some(&true)) {
-                return Err(value_error(format!(
-                    "axis {} is out of bounds for array of dimension {}",
-                    shape[ax], shape[ax]
-                )));
-            }
-        }
-    }
     let out_strides = row_major_strides(&shape);
     let mut flat_idx = lax::mul(&idx_norm, &i32_idx(out_strides[ax] as i32)?)?;
     for (dim, &stride) in out_strides.iter().enumerate() {
@@ -867,7 +833,6 @@ mod tests {
         let NdArrayStorage::F32(vals) = taken_h.storage() else {
             panic!("expected f32");
         };
-        assert_eq!(vals.len(), 6);
-        assert!(vals.iter().all(|v| v.is_nan()));
+        assert_eq!(vals, &[0.0; 6]);
     }
 }

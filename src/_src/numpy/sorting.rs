@@ -5,11 +5,10 @@ use std::sync::Arc;
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError};
 use crate::_src::dtypes::DType;
 use crate::_src::lax::lax;
-use crate::_src::ndarray_host::{NdArrayStorage, NdArrayValue};
+use crate::_src::ndarray_host::NdArrayValue;
 
 use super::lax_numpy::{
-    astype, canonicalize_axis, host_shape, is_dynamic_tracer, ravel, reshape, shape_error,
-    value_dtype,
+    astype, canonicalize_axis, host_shape, ravel, reshape, shape_error, value_dtype, where_,
 };
 
 /// `jnp.sort`.
@@ -168,46 +167,21 @@ pub fn searchsorted(
                 "searchsorted: sorter must contain integer indices".to_string(),
             )));
         }
-        if n > 0 && !is_dynamic_tracer(s) {
-            let s_i64 = if s_dt == DType::Int64 {
-                Arc::clone(s)
-            } else {
-                astype(s, DType::Int64)?
-            };
-            let zero = lax::broadcast_in_dim(
-                &(Arc::new(
-                    NdArrayValue::from_storage(vec![], NdArrayStorage::I64(vec![0]))
-                        .expect("scalar i64"),
-                ) as CoreIrValue),
-                &[n],
-                &[],
-            )?;
-            let limit = lax::broadcast_in_dim(
-                &(Arc::new(
-                    NdArrayValue::from_storage(vec![], NdArrayStorage::I64(vec![n as i64]))
-                        .expect("scalar i64"),
-                ) as CoreIrValue),
-                &[n],
-                &[],
-            )?;
-            let oob = lax::reduce_or(
-                &lax::bitwise_or(&lax::lt(&s_i64, &zero)?, &lax::ge(&s_i64, &limit)?)?,
-                &[0],
-            )?;
-            if let Ok(arr) = crate::_src::lax::eval::value_as_ndarray_host(&oob) {
-                if matches!(arr.storage(), NdArrayStorage::Bool(vals) if vals.first() == Some(&true))
-                {
-                    return Err(CoreIrError::Source(SourceError::new(
-                        crate::_src::core::SourceErrorClass::ValueError,
-                        format!("searchsorted: sorter index is out of bounds for length {n}"),
-                    )));
-                }
-            }
-        }
         if n == 0 {
             Arc::clone(a)
         } else {
-            let idx = reshape(&astype(s, DType::Int32)?, &[n as isize, 1])?;
+            let s_i32 = astype(s, DType::Int32)?;
+            let zero = super::array_creation::zeros(&[n], DType::Int32)?;
+            let n_s = lax::convert_element_type(
+                &super::array_creation::full(
+                    &[],
+                    crate::_src::ndarray_host::NdArrayScalar::I64(n as i64),
+                )?,
+                DType::Int32,
+            )?;
+            let n_v = lax::broadcast_in_dim(&n_s, &[n], &[])?;
+            let s_norm = where_(&lax::lt(&s_i32, &zero)?, &lax::add(&s_i32, &n_v)?, &s_i32)?;
+            let idx = reshape(&s_norm, &[n as isize, 1])?;
             let dnums = crate::_src::lax::lax::GatherDimensionNumbers {
                 offset_dims: vec![],
                 collapsed_slice_dims: vec![0],
@@ -220,7 +194,7 @@ pub fn searchsorted(
                 &idx,
                 dnums,
                 &[1],
-                crate::_src::lax::lax::GatherScatterMode::PromiseInBounds,
+                crate::_src::lax::lax::GatherScatterMode::Clip,
             )?
         }
     } else {
