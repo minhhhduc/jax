@@ -1,0 +1,854 @@
+use super::*;
+
+// ---------------------------------------------------------------------------
+// Internal interpreter providers and standard lax AD/batching rules
+// ---------------------------------------------------------------------------
+
+/// `ShapedArray` wrapper supplying `to_ct_aval` for reverse-mode cotangents on
+/// unsharded arrays without modifying `src/_src/core.rs`.
+#[derive(Clone, Debug)]
+pub(super) struct AdShapedAval(pub(super) ShapedArray);
+
+impl AbstractValue for AdShapedAval {
+    fn concrete_type_id(&self) -> Option<TypeId> {
+        Some(TypeId::of::<AdShapedAval>())
+    }
+
+    fn to_tangent_aval(&self) -> Result<AbstractValueRef, CoreIrError> {
+        Ok(AbstractValueRef::new(AdShapedAval(self.0.tangent_aval())))
+    }
+
+    fn to_ct_aval(&self) -> Result<AbstractValueRef, CoreIrError> {
+        Ok(AbstractValueRef::new(AdShapedAval(self.0.tangent_aval())))
+    }
+
+    fn comparison(&self) -> Option<AvalComparison> {
+        AbstractValue::comparison(&self.0)
+    }
+
+    fn weak_type(&self) -> Option<bool> {
+        AbstractValue::weak_type(&self.0)
+    }
+
+    fn source_repr(&self) -> Result<String, SourceError> {
+        AbstractValue::source_repr(&self.0)
+    }
+
+    fn str_short(&self, short_dtypes: bool, mesh_axis_types: bool) -> Result<String, SourceError> {
+        AbstractValue::str_short(&self.0, short_dtypes, mesh_axis_types)
+    }
+}
+
+fn upgrade_aval_for_ct(aval: &AbstractValueRef) -> AbstractValueRef {
+    if let Ok(shaped) = aval_to_shaped(aval) {
+        AbstractValueRef::new(AdShapedAval(shaped))
+    } else {
+        aval.clone()
+    }
+}
+
+pub(super) fn run_backward_pass(
+    jaxpr: &Jaxpr,
+    consts: &[CoreIrValue],
+    primals_in: &[CoreIrValue],
+    cts_in: &[CoreIrValue],
+    provider: &dyn AdProvider,
+) -> Result<(Vec<CoreIrValue>, IndexMap<String, CoreIrValue>), CoreIrError> {
+    let active_trace = find_active_dynamic_trace(primals_in)
+        .or_else(|| find_active_dynamic_trace(cts_in))
+        .or_else(|| find_active_dynamic_trace(consts));
+    let _trace_guard = push_active_dynamic_trace(active_trace);
+
+    let mut wrapped_primals = Vec::with_capacity(primals_in.len());
+    let mut is_accum = Vec::with_capacity(primals_in.len());
+    for x in primals_in {
+        if let Some(up) = (&**x as &dyn Any).downcast_ref::<UndefinedPrimal>() {
+            let ct_aval = upgrade_aval_for_ct(&up.aval);
+            let acc = ad::GradAccum::val(ct_aval, None, provider)?;
+            wrapped_primals.push(Arc::new(acc) as CoreIrValue);
+            is_accum.push(true);
+        } else {
+            wrapped_primals.push(Arc::clone(x));
+            is_accum.push(false);
+        }
+    }
+    let logs = ad::backward_pass3(jaxpr, false, consts, &wrapped_primals, cts_in, provider)
+        .map_err(jaxpr_err_to_core)?;
+    let mut cts_out = Vec::with_capacity(wrapped_primals.len());
+    for (x, was_acc) in wrapped_primals.into_iter().zip(is_accum) {
+        if was_acc {
+            let acc = (&*x as &dyn Any)
+                .downcast_ref::<ad::GradAccum>()
+                .expect("was_acc guarantees GradAccum");
+            cts_out.push(acc.freeze(provider)?);
+        } else {
+            let ct_aval = upgrade_aval_for_ct(&ad::typeof_core(provider, &x)?).to_ct_aval()?;
+            cts_out.push(Arc::new(Zero::new(ct_aval)) as CoreIrValue);
+        }
+    }
+    Ok((cts_out, logs))
+}
+
+pub(super) fn upgrade_jaxpr_vars_for_ct(jaxpr: &Jaxpr) {
+    for v in jaxpr.constvars().read().expect("constvars lock").iter() {
+        v.set_aval(upgrade_aval_for_ct(&v.aval()));
+    }
+    for v in jaxpr.invars().read().expect("invars lock").iter() {
+        v.set_aval(upgrade_aval_for_ct(&v.aval()));
+    }
+    for eqn in jaxpr.eqns().read().expect("eqns lock").iter() {
+        for v in eqn.outvars().read().expect("outvars lock").iter() {
+            v.set_aval(upgrade_aval_for_ct(&v.aval()));
+        }
+        if eqn.primitive().name().as_deref().ok() == Some("remat") {
+            if let Some(sub) = eqn
+                .params()
+                .read()
+                .expect("params lock")
+                .get("jaxpr")
+                .and_then(|v| v.downcast_ref::<Jaxpr>().cloned())
+            {
+                upgrade_jaxpr_vars_for_ct(&sub);
+            }
+        }
+    }
+}
+
+struct EmptyEqnContextProvider;
+
+impl JaxprEqnContextProvider for EmptyEqnContextProvider {
+    fn current_xla_metadata(&self) -> Result<Option<Vec<(String, CoreIrValue)>>, SourceError> {
+        Ok(None)
+    }
+
+    fn jaxpr_eqn_ctx_values(&self) -> Result<Vec<CoreIrValue>, SourceError> {
+        Ok(Vec::new())
+    }
+}
+
+pub(super) struct ApiJaxprEvalBridge;
+
+impl JaxprEvalProvider for ApiJaxprEvalBridge {
+    fn current_name_stack(&self) -> NameStack {
+        NameStack::new()
+    }
+
+    fn bind_primitive(
+        &mut self,
+        eqn: &JaxprEqn,
+        args: &[CoreIrValue],
+        bind_params: JaxprParams,
+        _source_info: &SourceInfo,
+    ) -> Result<EvalOutput, CoreIrError> {
+        let prim = eqn.primitive();
+        if prim.name().as_deref().ok() == Some("add_any") {
+            return Ok(EvalOutput::Single(
+                crate::_src::numpy::lax_numpy::apply(
+                    lax::add_p(),
+                    args,
+                    JaxprParams::default(),
+                )?,
+            ));
+        }
+        if prim.name().as_deref().ok() == Some("remat") {
+            let sub = bind_params
+                .read()
+                .expect("remat params lock")
+                .get("jaxpr")
+                .and_then(|v| v.downcast_ref::<Jaxpr>().cloned())
+                .ok_or_else(|| type_error("remat requires a jaxpr parameter"))?;
+            let sub_consts = sub.consts().read().expect("sub jaxpr consts lock").clone();
+            let _sub_guard = push_active_dynamic_trace(find_active_dynamic_trace(args));
+            let outs = core::eval_jaxpr(&sub, &sub_consts, args, false, self)
+                .map_err(jaxpr_err_to_core)?;
+            return Ok(EvalOutput::Multiple(outs));
+        }
+        if let Some(staged) = try_stage_host_broadcast(&prim, args, &bind_params)? {
+            return Ok(if prim.multiple_results() {
+                EvalOutput::Multiple(staged)
+            } else {
+                EvalOutput::Single(
+                    staged
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| runtime_error("single-result primitive returned no output"))?,
+                )
+            });
+        }
+        let _clear_guard = push_active_dynamic_trace(None);
+        if prim.multiple_results() {
+            Ok(EvalOutput::Multiple(
+                crate::_src::numpy::lax_numpy::apply_multi(&prim, args, bind_params)?,
+            ))
+        } else {
+            Ok(EvalOutput::Single(
+                crate::_src::numpy::lax_numpy::apply(&prim, args, bind_params)?,
+            ))
+        }
+    }
+}
+
+thread_local! {
+    static ACTIVE_BACKWARD_DYNAMIC_TRACE: RefCell<Option<TraceRef<DynamicJaxprTrace>>> =
+        const { RefCell::new(None) };
+}
+
+pub(super) struct BackwardTraceGuard(Option<TraceRef<DynamicJaxprTrace>>);
+impl Drop for BackwardTraceGuard {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        ACTIVE_BACKWARD_DYNAMIC_TRACE.with(|slot| *slot.borrow_mut() = prev);
+    }
+}
+
+pub(super) fn push_active_dynamic_trace(trace: Option<TraceRef<DynamicJaxprTrace>>) -> BackwardTraceGuard {
+    let prev = ACTIVE_BACKWARD_DYNAMIC_TRACE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let prev = slot.clone();
+        *slot = trace;
+        prev
+    });
+    BackwardTraceGuard(prev)
+}
+
+fn active_backward_dynamic_trace() -> Option<TraceRef<DynamicJaxprTrace>> {
+    ACTIVE_BACKWARD_DYNAMIC_TRACE.with(|slot| slot.borrow().clone())
+}
+
+fn try_stage_host_broadcast(
+    primitive: &PrimitiveRef,
+    args: &[CoreIrValue],
+    params: &JaxprParams,
+) -> Result<Option<Vec<CoreIrValue>>, CoreIrError> {
+    if primitive.name().as_deref().ok() != Some("broadcast_in_dim") || args.len() != 1 {
+        return Ok(None);
+    }
+    if args[0].downcast_ref::<NdArrayValue>().is_none() && args[0].downcast_ref::<Array>().is_none() {
+        return Ok(None);
+    }
+    let Some(trace) = active_backward_dynamic_trace() else {
+        return Ok(None);
+    };
+    let Some(prim) = primitive.as_primitive() else {
+        return Ok(None);
+    };
+    let inputs = vec![partial_eval::DynamicJaxprValue::Known(Arc::clone(&args[0]))];
+    let out = match partial_eval::dynamic_default_process_primitive(
+        &trace,
+        &prim,
+        inputs,
+        params.clone(),
+        None,
+        &HostPartialEvalValueProvider,
+        &HostPartialEvalRuntime,
+    )? {
+        partial_eval::DynamicPrimitiveEvalOutput::Single(tracer) => {
+            vec![Arc::new(tracer) as CoreIrValue]
+        }
+        partial_eval::DynamicPrimitiveEvalOutput::Multiple(tracers) => tracers
+            .into_iter()
+            .map(|t| Arc::new(t) as CoreIrValue)
+            .collect(),
+    };
+    Ok(Some(out))
+}
+
+pub(super) struct ApiAdProvider;
+
+impl AdUtilProvider for ApiAdProvider {
+    fn typeof_val(&self, val: &CoreIrValue) -> Result<AbstractValueRef, CoreIrError> {
+        let shaped = shaped_array_of_value(val)?;
+        Ok(AbstractValueRef::new(AdShapedAval(shaped)))
+    }
+
+    fn valid_jaxtype(&self, val: &CoreIrValue) -> bool {
+        HostPartialEvalValueProvider.valid_jaxtype(val)
+    }
+
+    fn bind_add_jaxvals(
+        &self,
+        x: CoreIrValue,
+        y: CoreIrValue,
+    ) -> Result<CoreIrValue, CoreIrError> {
+        crate::_src::numpy::lax_numpy::apply(
+            lax::add_p(),
+            &[x, y],
+            JaxprParams::default(),
+        )
+    }
+}
+
+impl PartialEvalValueProvider for ApiAdProvider {
+    fn typeof_val(&self, val: &CoreIrValue) -> Result<AbstractValueRef, CoreIrError> {
+        let shaped = shaped_array_of_value(val)?;
+        Ok(AbstractValueRef::new(AdShapedAval(shaped)))
+    }
+
+    fn valid_jaxtype(&self, val: &CoreIrValue) -> bool {
+        HostPartialEvalValueProvider.valid_jaxtype(val)
+    }
+
+    fn is_literalable(&self, _val: &CoreIrValue) -> bool {
+        false
+    }
+}
+
+impl JaxprConstructionRuntime for ApiAdProvider {
+    fn enable_checks(&self) -> bool {
+        false
+    }
+}
+
+impl DceProvider for ApiAdProvider {}
+
+impl PartialEvalRuntime for ApiAdProvider {
+    fn current_jaxpr_eqn_context(&self) -> Result<JaxprEqnContext, SourceError> {
+        JaxprEqnContext::new(&EmptyEqnContextProvider)
+    }
+
+    fn current_source_info(&self) -> SourceInfo {
+        new_source_info()
+    }
+
+    fn current_name_stack(&self) -> NameStack {
+        NameStack::new()
+    }
+}
+
+impl AdProvider for ApiAdProvider {
+    fn eval_primitive(
+        &self,
+        primitive: &PrimitiveRef,
+        args: &[CoreIrValue],
+        params: &JaxprParams,
+    ) -> Result<CoreIrValue, CoreIrError> {
+        if primitive.name().as_deref().ok() == Some("add_any") {
+            return crate::_src::numpy::lax_numpy::apply(
+                lax::add_p(),
+                args,
+                JaxprParams::default(),
+            );
+        }
+        if primitive.name().as_deref().ok() == Some("remat") {
+            let sub = params
+                .read()
+                .expect("remat params lock")
+                .get("jaxpr")
+                .and_then(|v| v.downcast_ref::<Jaxpr>().cloned())
+                .ok_or_else(|| type_error("remat requires a jaxpr parameter"))?;
+            let sub_consts = sub.consts().read().expect("sub jaxpr consts lock").clone();
+            let _sub_guard = push_active_dynamic_trace(find_active_dynamic_trace(args));
+            let mut bridge = ApiJaxprEvalBridge;
+            let outs = core::eval_jaxpr(&sub, &sub_consts, args, false, &mut bridge)
+                .map_err(jaxpr_err_to_core)?;
+            return Ok(Arc::new(JaxprTuple::new(outs)) as CoreIrValue);
+        }
+        if let Some(mut staged) = try_stage_host_broadcast(primitive, args, params)? {
+            return if primitive.multiple_results() {
+                Ok(Arc::new(JaxprTuple::new(staged)) as CoreIrValue)
+            } else {
+                Ok(staged
+                    .pop()
+                    .ok_or_else(|| runtime_error("single-result primitive returned no output"))?)
+            };
+        }
+        let _clear_guard = push_active_dynamic_trace(None);
+        if primitive.multiple_results() {
+            Ok(Arc::new(JaxprTuple::new(
+                crate::_src::numpy::lax_numpy::apply_multi(primitive, args, params.clone())?,
+            )) as CoreIrValue)
+        } else {
+            crate::_src::numpy::lax_numpy::apply(primitive, args, params.clone())
+        }
+    }
+
+    fn is_float0(&self, aval: &AbstractValueRef) -> bool {
+        aval.comparison()
+            .is_some_and(|cmp| cmp.dtype == DType::Float0)
+    }
+}
+
+pub(super) struct ApiBatchProvider;
+
+impl BatchProvider for ApiBatchProvider {
+    fn typeof_val(&self, val: &CoreIrValue) -> Result<AbstractValueRef, CoreIrError> {
+        HostPartialEvalValueProvider.typeof_val(val)
+    }
+
+    fn aval_shape(&self, aval: &AbstractValueRef) -> Result<Vec<usize>, CoreIrError> {
+        shaped_usize_dims(&aval_to_shaped(aval)?)
+    }
+
+    fn valid_jaxtype(&self, val: &CoreIrValue) -> bool {
+        HostPartialEvalValueProvider.valid_jaxtype(val)
+    }
+
+    fn is_literalable(&self, _val: &CoreIrValue) -> bool {
+        false
+    }
+
+    fn mapped_aval(
+        &self,
+        size: usize,
+        bdim: usize,
+        aval: &AbstractValueRef,
+    ) -> Result<AbstractValueRef, CoreIrError> {
+        let shaped = aval_to_shaped(aval)?;
+        let mut dims = shaped_usize_dims(&shaped)?;
+        if bdim >= dims.len() || dims[bdim] != size {
+            return Err(value_error(format!(
+                "mapped_aval expected axis {bdim} with size {size}, got shape {dims:?}"
+            )));
+        }
+        dims.remove(bdim);
+        Ok(AbstractValueRef::new(ShapedArray::new(
+            dims.into_iter().map(BigInt::from).collect(),
+            shaped.dtype(),
+            shaped.weak_type(),
+        )))
+    }
+
+    fn unmapped_aval(
+        &self,
+        size: usize,
+        bdim: usize,
+        aval: &AbstractValueRef,
+        _explicit_mesh_axis: Option<&[String]>,
+    ) -> Result<AbstractValueRef, CoreIrError> {
+        let shaped = aval_to_shaped(aval)?;
+        let mut dims = shaped_usize_dims(&shaped)?;
+        if bdim > dims.len() {
+            return Err(value_error(format!(
+                "unmapped_aval axis {bdim} out of bounds for shape {dims:?}"
+            )));
+        }
+        dims.insert(bdim, size);
+        Ok(AbstractValueRef::new(ShapedArray::new(
+            dims.into_iter().map(BigInt::from).collect(),
+            shaped.dtype(),
+            shaped.weak_type(),
+        )))
+    }
+
+    fn moveaxis(
+        &self,
+        parent: Option<&CoreIrValue>,
+        x: CoreIrValue,
+        src: usize,
+        dst: usize,
+    ) -> Result<CoreIrValue, CoreIrError> {
+        if src == dst {
+            return Ok(x);
+        }
+        let shape = self.shape(&x)?;
+        let rank = shape.len();
+        let mut perm: Vec<usize> = (0..rank).filter(|&a| a != src).collect();
+        perm.insert(dst, src);
+        let params = make_params(vec![("permutation", usizes_param(&perm))]);
+        batching::bind_batch_primitive_with_parent(parent, lax::transpose_p(), &[x], &params, self)
+    }
+
+    fn broadcast(
+        &self,
+        parent: Option<&CoreIrValue>,
+        x: CoreIrValue,
+        size: usize,
+        axis: usize,
+        _mesh_axis: Option<&[String]>,
+    ) -> Result<CoreIrValue, CoreIrError> {
+        let shape = self.shape(&x)?;
+        let mut out_shape = shape.clone();
+        out_shape.insert(axis, size);
+        let bdims: Vec<usize> = (0..out_shape.len()).filter(|&d| d != axis).collect();
+        let params = make_params(vec![
+            ("shape", usizes_param(&out_shape)),
+            ("broadcast_dimensions", usizes_param(&bdims)),
+        ]);
+        batching::bind_batch_primitive_with_parent(
+            parent,
+            lax::broadcast_in_dim_p(),
+            &[x],
+            &params,
+            self,
+        )
+    }
+
+    fn sum_axis(
+        &self,
+        parent: Option<&CoreIrValue>,
+        x: CoreIrValue,
+        axis: usize,
+    ) -> Result<CoreIrValue, CoreIrError> {
+        let params = make_params(vec![("axes", usizes_param(&[axis]))]);
+        batching::bind_batch_primitive_with_parent(parent, lax::reduce_sum_p(), &[x], &params, self)
+    }
+
+    fn expand_dims(
+        &self,
+        parent: Option<&CoreIrValue>,
+        x: CoreIrValue,
+        dims: &[usize],
+    ) -> Result<CoreIrValue, CoreIrError> {
+        if dims.is_empty() {
+            return Ok(x);
+        }
+        let shape = self.shape(&x)?;
+        let out_rank = shape.len() + dims.len();
+        let mut out_shape = Vec::with_capacity(out_rank);
+        let mut bdims = Vec::with_capacity(shape.len());
+        let mut src_idx = 0usize;
+        for ax in 0..out_rank {
+            if dims.contains(&ax) {
+                out_shape.push(1);
+            } else {
+                out_shape.push(shape[src_idx]);
+                bdims.push(ax);
+                src_idx += 1;
+            }
+        }
+        let params = make_params(vec![
+            ("shape", usizes_param(&out_shape)),
+            ("broadcast_dimensions", usizes_param(&bdims)),
+        ]);
+        batching::bind_batch_primitive_with_parent(
+            parent,
+            lax::broadcast_in_dim_p(),
+            &[x],
+            &params,
+            self,
+        )
+    }
+
+    fn eval_primitive(
+        &self,
+        prim: &PrimitiveRef,
+        args: &[CoreIrValue],
+        params: &JaxprParams,
+    ) -> Result<CoreIrValue, CoreIrError> {
+        ApiAdProvider.eval_primitive(prim, args, params)
+    }
+
+    fn current_jaxpr_eqn_context(&self) -> Result<JaxprEqnContext, SourceError> {
+        JaxprEqnContext::new(&EmptyEqnContextProvider)
+    }
+
+    fn current_source_info(&self) -> SourceInfo {
+        new_source_info()
+    }
+
+    fn current_name_stack(&self) -> NameStack {
+        NameStack::new()
+    }
+
+    fn enable_checks(&self) -> bool {
+        false
+    }
+}
+
+pub(super) fn ensure_api_rules() {
+    API_RULES_INIT.call_once(|| {
+        ad::ensure_ad_builtin_rules();
+        batching::ensure_batching_builtin_rules();
+        ad_checkpoint::install_name_rules();
+        ad_checkpoint::install_remat_rules();
+        ad_checkpoint::install_remat_vmap_rule();
+
+        let zeros_liker: ad_util::AvalLiker = Arc::new(|aval: &AbstractValueRef| {
+            let shaped = aval_to_shaped(aval)?;
+            let dims = shaped_usize_dims(&shaped)?;
+            let dtype = if shaped.dtype() == DType::Float0 {
+                DType::Float32
+            } else {
+                shaped.dtype()
+            };
+            crate::_src::numpy::array_creation::zeros(&dims, dtype)
+        });
+        ad_util::register_aval_zeros_liker(TypeId::of::<ShapedArray>(), Arc::clone(&zeros_liker));
+        ad_util::register_aval_zeros_liker(TypeId::of::<AdShapedAval>(), Arc::clone(&zeros_liker));
+        ad_util::register_aval_empty_liker(TypeId::of::<ShapedArray>(), Arc::clone(&zeros_liker));
+        ad_util::register_aval_empty_liker(TypeId::of::<AdShapedAval>(), zeros_liker);
+
+        let adder: ad_util::RawJaxvalAdder = Arc::new(|x: &CoreIrValue, y: &CoreIrValue| {
+            crate::_src::numpy::lax_numpy::apply(
+                lax::add_p(),
+                &[Arc::clone(x), Arc::clone(y)],
+                JaxprParams::default(),
+            )
+        });
+        ad_util::register_raw_jaxval_adder(TypeId::of::<NdArrayValue>(), Arc::clone(&adder));
+        ad_util::register_raw_jaxval_adder(TypeId::of::<Array>(), Arc::clone(&adder));
+        ad_util::register_raw_jaxval_adder(TypeId::of::<DynamicJaxprTracer>(), adder);
+
+        register_standard_ad_rules();
+        register_standard_batching_rules();
+    });
+}
+
+use super::ad_rules::register_standard_ad_rules;
+use super::batch_rules::register_standard_batching_rules;
+pub(super) fn validate_jit_options(options: &JitOptions, num_args: usize) -> Result<(), CoreIrError> {
+    for &pos in &options.static_argnums {
+        if pos >= num_args {
+            return Err(value_error(format!(
+                "static_argnums position {pos} out of range for {num_args} arguments"
+            )));
+        }
+    }
+    for &pos in &options.donate_argnums {
+        if pos >= num_args {
+            return Err(value_error(format!(
+                "donate_argnums position {pos} out of range for {num_args} arguments"
+            )));
+        }
+    }
+    for &pos in &options.static_argnums {
+        if options.donate_argnums.contains(&pos) {
+            return Err(value_error(format!(
+                "Argument position {pos} cannot be both static and donated"
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn inline_remat_jaxpr(
+    jaxpr: &Jaxpr,
+    consts: &[CoreIrValue],
+    in_avals: &[ShapedArray],
+) -> Result<(Jaxpr, Vec<CoreIrValue>), CoreIrError> {
+    trace_to_jaxpr(
+        |args| {
+            let mut bridge = ApiJaxprEvalBridge;
+            core::eval_jaxpr(jaxpr, consts, args, false, &mut bridge).map_err(jaxpr_err_to_core)
+        },
+        in_avals,
+    )
+}
+
+pub(super) fn find_active_dynamic_trace(args: &[CoreIrValue]) -> Option<TraceRef<DynamicJaxprTrace>> {
+    for arg in args {
+        if let Some(tracer) = arg.downcast_ref::<DynamicJaxprTracer>() {
+            return Some(tracer.trace().clone());
+        }
+    }
+    None
+}
+
+pub(crate) fn is_traced_value(val: &CoreIrValue) -> bool {
+    let any = &**val as &dyn Any;
+    any.downcast_ref::<DynamicJaxprTracer>().is_some()
+        || any.downcast_ref::<ad::JVPTracer>().is_some()
+        || any.downcast_ref::<ad::LinearizeTracer>().is_some()
+        || any.downcast_ref::<batching::BatchTracer>().is_some()
+}
+
+pub(super) fn shaped_array_of_value(val: &CoreIrValue) -> Result<ShapedArray, CoreIrError> {
+    if let Some(tracer) = val.downcast_ref::<DynamicJaxprTracer>() {
+        return aval_to_shaped(&tracer.aval());
+    }
+    if let Some(host) = val.downcast_ref::<NdArrayValue>() {
+        return Ok(ShapedArray::new(
+            host.shape().iter().map(|&d| BigInt::from(d)).collect(),
+            host.dtype(),
+            false,
+        ));
+    }
+    if let Some(arr) = val.downcast_ref::<Array>() {
+        return Ok(arr.shaped_array());
+    }
+    Err(type_error(
+        "expected an Array, NdArrayValue, or traced CoreIrValue",
+    ))
+}
+
+pub(super) fn aval_to_shaped(aval: &AbstractValueRef) -> Result<ShapedArray, CoreIrError> {
+    let cmp = aval
+        .comparison()
+        .ok_or_else(|| type_error("expected a shaped abstract value"))?;
+    Ok(ShapedArray::new(cmp.shape, cmp.dtype, cmp.weak_type))
+}
+
+pub(super) fn shaped_usize_dims(shaped: &ShapedArray) -> Result<Vec<usize>, CoreIrError> {
+    shaped
+        .shape()
+        .iter()
+        .map(|d| {
+            usize::try_from(d.clone())
+                .map_err(|_| value_error("abstract dimension must be non-negative"))
+        })
+        .collect()
+}
+
+pub(super) fn undefined_or_val_aval(
+    val: &CoreIrValue,
+    provider: &dyn AdProvider,
+) -> Result<AbstractValueRef, CoreIrError> {
+    if let Some(up) = (&**val as &dyn Any).downcast_ref::<UndefinedPrimal>() {
+        Ok(up.aval.clone())
+    } else {
+        ad::accum_typeof(val, provider)
+    }
+}
+
+pub(super) fn value_to_ndarray_host(val: &CoreIrValue) -> Result<NdArrayValue, CoreIrError> {
+    if let Some(host) = val.downcast_ref::<NdArrayValue>() {
+        return Ok(host.clone());
+    }
+    if let Some(arr) = val.downcast_ref::<Array>() {
+        return arr.to_host();
+    }
+    Err(type_error(
+        "expected concrete NdArrayValue or Array value for PJRT staging",
+    ))
+}
+
+pub(super) fn core_value_to_array(val: &CoreIrValue) -> Result<Array, CoreIrError> {
+    if let Some(host) = val.downcast_ref::<NdArrayValue>() {
+        return Ok(Array::from_host(host.clone()));
+    }
+    if let Some(arr) = val.downcast_ref::<Array>() {
+        return Ok(arr.clone());
+    }
+    Err(type_error(
+        "jit expects Array or NdArrayValue concrete operands",
+    ))
+}
+
+pub(super) fn maybe_conj(val: CoreIrValue, provider: &dyn AdProvider) -> Result<CoreIrValue, CoreIrError> {
+    let aval = ad::typeof_core(provider, &val)?;
+    if aval
+        .comparison()
+        .is_some_and(|cmp| cmp.dtype.kind() == DTypeKind::ComplexFloating)
+    {
+        provider.eval_primitive(lax::conj_p(), &[val], &JaxprParams::default())
+    } else {
+        Ok(val)
+    }
+}
+
+pub(super) fn read_usize_param_or_zero(params: &JaxprParams, key: &str) -> Result<usize, CoreIrError> {
+    let guard = params.read().expect("params lock poisoned");
+    let Some(val) = guard.get(key) else {
+        return Ok(0);
+    };
+    if let Some(n) = val.downcast_ref::<usize>() {
+        return Ok(*n);
+    }
+    if let Some(n) = val.downcast_ref::<i64>() {
+        return usize::try_from(*n).map_err(|_| value_error(format!("{key} must be non-negative")));
+    }
+    if let Some(n) = val.downcast_ref::<BigInt>() {
+        return usize::try_from(n.clone())
+            .map_err(|_| value_error(format!("{key} must be non-negative")));
+    }
+    Err(type_error(format!("parameter {key} must be an integer")))
+}
+
+pub(super) fn ones_scalar_of_dtype(dtype: DType) -> Result<CoreIrValue, CoreIrError> {
+    let storage = match dtype {
+        DType::Float32 => NdArrayStorage::F32(vec![1.0]),
+        DType::Float64 => NdArrayStorage::F64(vec![1.0]),
+        DType::Complex64 => NdArrayStorage::C64(vec![Complex32::new(1.0, 0.0)]),
+        DType::Complex128 => NdArrayStorage::C128(vec![Complex64::new(1.0, 0.0)]),
+        other => {
+            return Err(type_error(format!(
+                "unsupported scalar cotangent dtype: {other}"
+            )));
+        }
+    };
+    let arr = NdArrayValue::from_storage(Vec::new(), storage)
+        .map_err(|e| value_error(e.to_string()))?;
+    Ok(Arc::new(arr) as CoreIrValue)
+}
+
+pub(super) fn scalar_like_value(
+    parent: Option<&CoreIrValue>,
+    reference: &CoreIrValue,
+    value: f64,
+    provider: &dyn AdProvider,
+) -> Result<CoreIrValue, CoreIrError> {
+    let aval = ad::typeof_core(provider, reference)?;
+    let shaped = aval_to_shaped(&aval)?;
+    let shape = shaped_usize_dims(&shaped)?;
+    let storage = match shaped.dtype() {
+        DType::Float32 => NdArrayStorage::F32(vec![value as f32]),
+        DType::Float64 => NdArrayStorage::F64(vec![value]),
+        DType::Complex64 => NdArrayStorage::C64(vec![Complex32::new(value as f32, 0.0)]),
+        DType::Complex128 => NdArrayStorage::C128(vec![Complex64::new(value, 0.0)]),
+        other => {
+            return Err(type_error(format!(
+                "cannot construct floating scalar constant for dtype {other}"
+            )));
+        }
+    };
+    let scalar = Arc::new(
+        NdArrayValue::from_storage(Vec::new(), storage).map_err(|e| value_error(e.to_string()))?,
+    ) as CoreIrValue;
+    if shape.is_empty() {
+        return Ok(scalar);
+    }
+    let params = make_params(vec![
+        ("shape", usizes_param(&shape)),
+        ("broadcast_dimensions", usizes_param(&[])),
+    ]);
+    ad::bind_primitive_with_parent(
+        parent,
+        lax::broadcast_in_dim_p(),
+        &[scalar],
+        &params,
+        provider,
+    )
+}
+
+pub(super) fn usizes_param(values: &[usize]) -> CoreIrValue {
+    Arc::new(RustTreeTuple(
+        values
+            .iter()
+            .map(|&v| Arc::new(BigInt::from(v)) as RustTreeValue)
+            .collect(),
+    )) as CoreIrValue
+}
+
+pub(super) fn dot_dims_param(dims: &DotDimensionNumbers) -> CoreIrValue {
+    let pair = |a: &[usize], b: &[usize]| {
+        Arc::new(RustTreeTuple(vec![usizes_param(a), usizes_param(b)])) as CoreIrValue
+    };
+    Arc::new(RustTreeTuple(vec![
+        pair(&dims.0.0, &dims.0.1),
+        pair(&dims.1.0, &dims.1.1),
+    ])) as CoreIrValue
+}
+
+pub(super) fn make_params(entries: Vec<(&str, CoreIrValue)>) -> JaxprParams {
+    let map: IndexMap<String, CoreIrValue> = entries
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect();
+    Arc::new(RwLock::new(map))
+}
+
+pub(super) fn read_usize_tuple_param(params: &JaxprParams, key: &str) -> Result<Vec<usize>, CoreIrError> {
+    let ints = lax::param_ints(params, key)
+        .map_err(CoreIrError::Source)?
+        .ok_or_else(|| value_error(format!("missing integer tuple parameter '{key}'")))?;
+    ints.into_iter()
+        .map(|v| {
+            usize::try_from(v)
+                .map_err(|_| value_error(format!("negative integer in parameter '{key}'")))
+        })
+        .collect()
+}
+
+pub(super) fn jaxpr_err_to_core(err: JaxprError) -> CoreIrError {
+    match err {
+        JaxprError::Core(core_err) => core_err,
+        JaxprError::Source(src_err) => CoreIrError::Source(src_err),
+        other => CoreIrError::Source(SourceError::new(
+            SourceErrorClass::RuntimeError,
+            other.to_string(),
+        )),
+    }
+}
+
+
+

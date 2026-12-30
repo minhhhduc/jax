@@ -1,0 +1,810 @@
+//! Source translation of `jax/_src/pallas/mosaic_gpu/core.py`
+//! (alignment constants and `TraceScope`).
+
+pub const SMEM_ALIGNMENT: usize = 1024;
+pub const TMEM_COL_ALIGNMENT: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TraceScope {
+    Warp,
+    Warpgroup,
+}
+
+impl TraceScope {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Warp => "warp",
+            Self::Warpgroup => "warpgroup",
+        }
+    }
+}
+
+use crate::_src::core::{value_error, CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::dtypes::{DType, DTypeKind, itemsize_bits};
+use crate::_src::pallas::mosaic_gpu::lowering::LoweringSemantics;
+
+
+fn zero_division_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(
+        SourceErrorClass::ZeroDivisionError,
+        message,
+    ))
+}
+
+fn overflow_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::OverflowError, message))
+}
+
+fn not_implemented(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(
+        SourceErrorClass::NotImplementedError,
+        message,
+    ))
+}
+
+/// Source `DimensionSemantics`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DimensionSemantics {
+    /// Dimensions may execute in any order.
+    Parallel,
+    /// Dimensions must execute sequentially.
+    Sequential,
+}
+
+/// One index expression for [`is_trivial_index`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndexPart {
+    /// `...`
+    Ellipsis,
+    /// `:` (a full slice).
+    Full,
+    /// `slice(start, stop, step)`.
+    Slice {
+        /// Start (or `None`).
+        start: Option<isize>,
+        /// Stop (or `None`).
+        stop: Option<isize>,
+        /// Step (or `None`).
+        step: Option<isize>,
+    },
+}
+
+fn slice_selects_all(part: IndexPart, dim: usize) -> bool {
+    match part {
+        IndexPart::Full => true,
+        IndexPart::Slice { start, stop, step } => {
+            matches!(start, None | Some(0))
+                && match stop {
+                    None => true,
+                    Some(value) => value >= 0 && value as usize == dim,
+                }
+                && matches!(step, None | Some(1))
+        }
+        IndexPart::Ellipsis => false,
+    }
+}
+
+/// Source `is_trivial_index`: whether `idx` selects the entire shape.
+pub fn is_trivial_index(idx: &[IndexPart], shape: &[usize]) -> bool {
+    if idx.len() > 1 {
+        return idx
+            .iter()
+            .zip(shape)
+            .all(|(part, &dim)| slice_selects_all(*part, dim));
+    }
+    match idx.first() {
+        Some(IndexPart::Ellipsis) => true,
+        Some(part) => shape.len() == 1 && slice_selects_all(*part, shape[0]),
+        None => false,
+    }
+}
+
+/// Source `MemorySpace`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MemorySpace {
+    /// Global memory.
+    Gmem,
+    /// Shared memory.
+    Smem,
+    /// Tensor memory (Blackwell).
+    Tmem,
+    /// Registers.
+    Regs,
+}
+
+impl MemorySpace {
+    /// The source enum value.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Gmem => "gmem",
+            Self::Smem => "smem",
+            Self::Tmem => "tmem",
+            Self::Regs => "regs",
+        }
+    }
+}
+
+/// Source `SemaphoreType`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SemaphoreType {
+    /// A regular semaphore.
+    Regular,
+    /// A barrier semaphore.
+    Barrier,
+}
+
+impl SemaphoreType {
+    /// The source enum value.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Regular => "regular",
+            Self::Barrier => "barrier",
+        }
+    }
+
+    /// Source `get_array_aval`/`get_ref_aval`: extended semaphore dtypes are
+    /// not representable on the port's avals.
+    pub fn get_array_aval(self) -> CoreIrError {
+        CoreIrError::UnsupportedProvider {
+            operation: "mosaic_gpu.SemaphoreType.get_array_aval (extended semaphore dtype)",
+        }
+    }
+}
+
+/// Source `PrimitiveSemantics`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PrimitiveSemantics {
+    /// Warp-level primitive.
+    Warp,
+    /// Warpgroup-level primitive.
+    Warpgroup,
+}
+
+/// Source `LANExWG_SEMANTICS`.
+pub const LANE_X_WG_SEMANTICS: (LoweringSemantics, PrimitiveSemantics) =
+    (LoweringSemantics::Lane, PrimitiveSemantics::Warpgroup);
+/// Source `LANExWARP_SEMANTICS`.
+pub const LANE_X_WARP_SEMANTICS: (LoweringSemantics, PrimitiveSemantics) =
+    (LoweringSemantics::Lane, PrimitiveSemantics::Warp);
+/// Source `WGxWG_SEMANTICS`.
+pub const WG_X_WG_SEMANTICS: (LoweringSemantics, PrimitiveSemantics) =
+    (LoweringSemantics::Warpgroup, PrimitiveSemantics::Warpgroup);
+/// Source `WGxWARP_SEMANTICS`.
+pub const WG_X_WARP_SEMANTICS: (LoweringSemantics, PrimitiveSemantics) =
+    (LoweringSemantics::Warpgroup, PrimitiveSemantics::Warp);
+
+/// Source `MAX_COLLECTIVE_IDS` from `mgpu.launch_context`.
+pub const MAX_COLLECTIVE_IDS: usize = 32;
+
+/// Source `CompilerParams`: Mosaic GPU compiler parameters.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompilerParams {
+    /// Allow approximate math implementations.
+    pub approx_math: bool,
+    /// Per-grid-dimension execution semantics.
+    pub dimension_semantics: Option<Vec<DimensionSemantics>>,
+    /// Sequential stages active concurrently.
+    pub max_concurrent_steps: usize,
+    /// Skip conservative automatic barriers.
+    pub unsafe_no_auto_barriers: bool,
+    /// Shared memory reserved for cross-warp reductions.
+    pub reduction_scratch_bytes: usize,
+    /// Number of profiler events per invocation.
+    pub profile_space: usize,
+    /// Directory for profiling traces.
+    pub profile_dir: String,
+    /// Profiling trace scope.
+    pub profile_trace_scope: TraceScope,
+    /// Drop profiler events beyond `profile_space`.
+    pub profile_bounds_check: bool,
+    /// Lowering semantics.
+    pub lowering_semantics: LoweringSemantics,
+    /// Skip the cross-device barrier before launch.
+    pub skip_device_barrier: bool,
+    /// Kernel performs cross-process communication.
+    pub is_multi_process: bool,
+    /// Collective kernel id.
+    pub collective_id: Option<usize>,
+}
+
+impl Default for CompilerParams {
+    fn default() -> Self {
+        Self {
+            approx_math: false,
+            dimension_semantics: None,
+            max_concurrent_steps: 1,
+            unsafe_no_auto_barriers: false,
+            reduction_scratch_bytes: 128 * 4 * 4,
+            profile_space: 0,
+            profile_dir: String::new(),
+            profile_trace_scope: TraceScope::Warpgroup,
+            profile_bounds_check: false,
+            lowering_semantics: LoweringSemantics::Warpgroup,
+            skip_device_barrier: false,
+            is_multi_process: false,
+            collective_id: None,
+        }
+    }
+}
+
+impl CompilerParams {
+    /// Source `__post_init__` validation (the port validates after
+    /// construction instead of inside a dataclass initializer).
+    pub fn validate(&self) -> Result<(), CoreIrError> {
+        if let Some(collective_id) = self.collective_id
+            && collective_id >= MAX_COLLECTIVE_IDS
+        {
+            return Err(value_error(format!(
+                "collective_id must be in [0, {MAX_COLLECTIVE_IDS}), got {collective_id}"
+            )));
+        }
+        if (self.profile_space != 0) != (!self.profile_dir.is_empty()) {
+            return Err(value_error(
+                "Either both profile_space and profile_dir must be set, or neither.",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Source `align_to`: rounds `x` up with Python modulo semantics.
+pub fn align_to(x: i64, alignment: i64) -> Result<i64, CoreIrError> {
+    if alignment == 0 {
+        return Err(zero_division_error("integer modulo by zero"));
+    }
+    // Python `%` has the sign of the divisor (`alignment`), unlike `rem_euclid`.
+    let raw = x % alignment;
+    let rem = if raw != 0 && (raw < 0) != (alignment < 0) {
+        raw + alignment
+    } else {
+        raw
+    };
+    if rem == 0 {
+        return Ok(x);
+    }
+    x.checked_add(alignment)
+        .and_then(|aligned| aligned.checked_sub(rem))
+        .ok_or_else(|| overflow_error("aligned value exceeds i64"))
+}
+
+/// A ref's shape and dtype for [`ref_group_size`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RefShape<'a> {
+    /// The ref shape.
+    pub shape: &'a [usize],
+    /// The ref dtype.
+    pub dtype: DType,
+}
+
+/// Source `_ref_group_size`: bytes used by a group of aliased SMEM refs.
+fn leaf_bytes(dtype: DType, shape: &[usize]) -> Result<usize, CoreIrError> {
+    let bits = itemsize_bits(dtype).map_err(|error| value_error(error.to_string()))?;
+    if !matches!(
+        dtype.kind(),
+        DTypeKind::SignedInteger | DTypeKind::UnsignedInteger | DTypeKind::RealFloating
+    ) {
+        return Err(not_implemented(format!("Unsupported dtype: {dtype}")));
+    }
+    let elements = shape.iter().try_fold(1usize, |elements, &dim| {
+        elements
+            .checked_mul(dim)
+            .ok_or_else(|| overflow_error("reference element count exceeds usize"))
+    })?;
+    let ref_bits = elements
+        .checked_mul(usize::from(bits))
+        .ok_or_else(|| overflow_error("reference size exceeds usize"))?;
+    if ref_bits % 8 != 0 {
+        return Err(value_error(format!(
+            "Only byte-aligned shapes are supported. Got shape: {dtype}{shape:?}"
+        )));
+    }
+    Ok(ref_bits / 8)
+}
+
+pub fn ref_group_size(refs: &[RefShape<'_>]) -> Result<usize, CoreIrError> {
+    let mut size = 0usize;
+    for reference in refs {
+        let aligned = i64::try_from(size)
+            .map_err(|_| overflow_error("aligned reference offset exceeds i64"))?;
+        size = usize::try_from(align_to(aligned, SMEM_ALIGNMENT as i64)?)
+            .map_err(|_| overflow_error("aligned reference offset exceeds usize"))?;
+        size = size
+            .checked_add(leaf_bytes(reference.dtype, reference.shape)?)
+            .ok_or_else(|| overflow_error("reference group size exceeds usize"))?;
+    }
+    Ok(size)
+}
+
+/// Source `_check_no_semaphore_outputs`: needs semaphore dtypes on outputs.
+pub fn check_no_semaphore_outputs() -> CoreIrError {
+    CoreIrError::UnsupportedProvider {
+        operation: "mosaic_gpu.check_no_semaphore_outputs (extended semaphore dtype)",
+    }
+}
+
+/// Source `alloc_semaphore`: allocates a GMEM semaphore ref (needs refs).
+pub fn alloc_semaphore() -> CoreIrError {
+    CoreIrError::UnsupportedProvider {
+        operation: "mosaic_gpu.alloc_semaphore (ref allocation)",
+    }
+}
+
+/// Source `infer_tmem_layout`: needs the tcgen05 layout inference.
+pub fn infer_tmem_layout() -> CoreIrError {
+    CoreIrError::UnsupportedProvider {
+        operation: "mosaic_gpu.infer_tmem_layout (tcgen05)",
+    }
+}
+
+/// Metadata for one GPU memory ref leaf.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GPURefSpec {
+    /// The ref shape.
+    pub shape: Vec<usize>,
+    /// The ref dtype.
+    pub dtype: DType,
+    /// The ref memory space.
+    pub memory_space: MemorySpace,
+}
+
+/// Source `RefUnion` for SMEM aliases: the union aval and its ref groups.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefUnion {
+    /// The aliased ref groups.
+    pub refs: Vec<Vec<GPURefSpec>>,
+    /// The union shape (`[num_bytes]`).
+    pub shape: Vec<usize>,
+    /// The union dtype (`int8`).
+    pub dtype: DType,
+    /// The union memory space.
+    pub memory_space: MemorySpace,
+    /// Whether the aliased TMEM refs are collective (always `None` for SMEM).
+    pub collective: Option<bool>,
+}
+
+/// Source `RefUnion.__init__` for the representable (SMEM) case.
+pub fn new_ref_union(refs: &[Vec<GPURefSpec>]) -> Result<RefUnion, CoreIrError> {
+    let leaves: Vec<&GPURefSpec> = refs.iter().flatten().collect();
+    if leaves.is_empty() {
+        return Err(value_error(
+            "RefUnion requires at least one aliased reference",
+        ));
+    }
+    let all_smem = leaves
+        .iter()
+        .all(|reference| reference.memory_space == MemorySpace::Smem);
+    let all_tmem = leaves
+        .iter()
+        .all(|reference| reference.memory_space == MemorySpace::Tmem);
+    if all_smem {
+        let mut num_bytes = 0usize;
+        for group in refs {
+            let group_size = ref_group_size(
+                &group
+                    .iter()
+                    .map(|reference| RefShape {
+                        shape: &reference.shape,
+                        dtype: reference.dtype,
+                    })
+                    .collect::<Vec<_>>(),
+            )?;
+            num_bytes = num_bytes.max(group_size);
+        }
+        return Ok(RefUnion {
+            refs: refs.to_vec(),
+            shape: vec![num_bytes],
+            dtype: DType::Int8,
+            memory_space: MemorySpace::Smem,
+            collective: None,
+        });
+    }
+    if all_tmem {
+        return Err(CoreIrError::UnsupportedProvider {
+            operation: "mosaic_gpu.RefUnion TMEM (TMEM layout columns)",
+        });
+    }
+    let spaces = leaves
+        .iter()
+        .map(|reference| reference.memory_space.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(not_implemented(format!(
+        "All aliased Refs must have the same memory space (SMEM or TMEM). Got [{spaces}]."
+    )))
+}
+
+use crate::_src::core::{AbstractValueRef, ShapedArray};
+use crate::_src::pretty_printer::{self as pp, Doc};
+use crate::_src::state::types::{Transform, TransposeTransform};
+
+fn assertion_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::AssertionError, message))
+}
+
+fn reshape(
+    aval: &AbstractValueRef,
+    shape: Vec<num_bigint::BigInt>,
+) -> Result<AbstractValueRef, CoreIrError> {
+    let comparison = aval
+        .comparison()
+        .ok_or_else(|| value_error("expected a shaped aval"))?;
+    Ok(AbstractValueRef::new(ShapedArray::new(
+        shape,
+        comparison.dtype,
+        comparison.weak_type,
+    )))
+}
+
+fn shape_as_usizes(aval: &AbstractValueRef) -> Result<Option<Vec<usize>>, CoreIrError> {
+    let Some(comparison) = aval.comparison() else {
+        return Ok(None);
+    };
+    let shape = comparison
+        .shape
+        .iter()
+        .map(|dim| {
+            usize::try_from(dim.clone()).map_err(|_| {
+                value_error(format!(
+                    "Shape dimensions must be non-negative: {:?}",
+                    comparison.shape
+                ))
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Some(shape))
+}
+
+/// Source `TilingTransform`: splits the trailing dimensions into tiles.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TilingTransform {
+    /// The tile sizes for the trailing dimensions.
+    pub tiling: Vec<usize>,
+}
+
+impl Transform for TilingTransform {
+    fn transform_type(&self, x: &AbstractValueRef) -> Result<AbstractValueRef, CoreIrError> {
+        let Some(shape) = shape_as_usizes(x)? else {
+            return Err(CoreIrError::UnsupportedProvider {
+                operation: "TilingTransform.transform_type on a ref aval",
+            });
+        };
+        if self.tiling.len() > shape.len() {
+            return Err(value_error(format!(
+                "Tiling rank {} exceeds shape rank {}",
+                self.tiling.len(),
+                shape.len()
+            )));
+        }
+        if self.tiling.contains(&0) {
+            return Err(zero_division_error("integer modulo by zero"));
+        }
+        let split = shape.len() - self.tiling.len();
+        let tiled = &shape[split..];
+        if !tiled
+            .iter()
+            .zip(&self.tiling)
+            .all(|(dim, tile)| dim.is_multiple_of(*tile))
+        {
+            return Err(assertion_error(format!("({shape:?}, {:?})", self.tiling)));
+        }
+        let mut new_shape: Vec<num_bigint::BigInt> = shape[..split]
+            .iter()
+            .map(|&dim| num_bigint::BigInt::from(dim))
+            .collect();
+        new_shape.extend(
+            tiled
+                .iter()
+                .zip(&self.tiling)
+                .map(|(dim, tile)| num_bigint::BigInt::from(dim / tile)),
+        );
+        new_shape.extend(
+            self.tiling
+                .iter()
+                .map(|&tile| num_bigint::BigInt::from(tile)),
+        );
+        reshape(x, new_shape)
+    }
+
+    fn undo(&self, _x: &AbstractValueRef) -> Result<Box<dyn Transform>, CoreIrError> {
+        Ok(Box::new(UntilingTransform {
+            tiling: self.tiling.clone(),
+        }))
+    }
+
+    fn pretty_print(&self, _context: &crate::_src::core::JaxprPpContext) -> Doc {
+        pp::text(format!("{{tiling={:?}}}", self.tiling), None, None, None)
+    }
+}
+
+/// Source `UntilingTransform`: merges tiles back into full dimensions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UntilingTransform {
+    /// The tile sizes for the trailing dimensions.
+    pub tiling: Vec<usize>,
+}
+
+impl Transform for UntilingTransform {
+    fn transform_type(&self, x: &AbstractValueRef) -> Result<AbstractValueRef, CoreIrError> {
+        let Some(shape) = shape_as_usizes(x)? else {
+            return Err(CoreIrError::UnsupportedProvider {
+                operation: "UntilingTransform.transform_type on a ref aval",
+            });
+        };
+        if self.tiling.len() > shape.len() {
+            return Err(value_error(format!(
+                "Tiling rank {} exceeds shape rank {}",
+                self.tiling.len(),
+                shape.len()
+            )));
+        }
+        let split = shape.len() - self.tiling.len();
+        if shape[split..] != self.tiling {
+            return Err(assertion_error(format!("({shape:?}, {:?})", self.tiling)));
+        }
+        let blocks = &shape[..split];
+        if self.tiling.len() > blocks.len() {
+            return Err(value_error(format!(
+                "Tiling rank {} exceeds untiled shape rank {}",
+                self.tiling.len(),
+                blocks.len()
+            )));
+        }
+        let block_split = blocks.len() - self.tiling.len();
+        let mut new_shape: Vec<num_bigint::BigInt> = blocks[..block_split]
+            .iter()
+            .map(|&dim| num_bigint::BigInt::from(dim))
+            .collect();
+        new_shape.extend(
+            blocks[block_split..]
+                .iter()
+                .zip(&self.tiling)
+                .map(|(block, tile)| {
+                    num_bigint::BigInt::from(*block) * num_bigint::BigInt::from(*tile)
+                }),
+        );
+        reshape(x, new_shape)
+    }
+
+    fn undo(&self, _x: &AbstractValueRef) -> Result<Box<dyn Transform>, CoreIrError> {
+        Ok(Box::new(TilingTransform {
+            tiling: self.tiling.clone(),
+        }))
+    }
+
+    fn pretty_print(&self, _context: &crate::_src::core::JaxprPpContext) -> Doc {
+        pp::text(format!("{{untiling={:?}}}", self.tiling), None, None, None)
+    }
+}
+
+impl UntilingTransform {
+    /// Source `commute_transpose`: moves a transpose before the untiling.
+    pub fn commute_transpose(
+        &self,
+        transpose: &TransposeTransform,
+    ) -> Result<(TransposeTransform, UntilingTransform), CoreIrError> {
+        let perm = &transpose.permutation;
+        let off = perm.len();
+        let new_suffix: Vec<usize> = perm[perm.len() - self.tiling.len()..]
+            .iter()
+            .map(|index| index + off)
+            .collect();
+        let mut expected: Vec<usize> = (off..off + self.tiling.len()).collect();
+        expected.sort_unstable();
+        let mut suffix_sorted = new_suffix.clone();
+        suffix_sorted.sort_unstable();
+        if suffix_sorted != expected {
+            return Err(value_error(format!(
+                "Transpose cannot be moved before a tiling transform when it changes the set of tiled dimensions. (permutation: {perm:?}, tiling: {:?})",
+                self.tiling
+            )));
+        }
+        let new_tiling: Vec<usize> = new_suffix
+            .iter()
+            .map(|index| self.tiling[index - off])
+            .collect();
+        let mut new_perm = perm.clone();
+        new_perm.extend(&new_suffix);
+        Ok((
+            TransposeTransform {
+                permutation: new_perm,
+            },
+            UntilingTransform { tiling: new_tiling },
+        ))
+    }
+
+    /// Source `commute_ndindexer`: needs the unported `NDIndexer`.
+    pub fn commute_ndindexer_boundary() -> CoreIrError {
+        CoreIrError::UnsupportedProvider {
+            operation: "UntilingTransform.commute_ndindexer (NDIndexer)",
+        }
+    }
+}
+
+use std::sync::Arc;
+
+use crate::_src::pallas::primitives::{DeviceId, DeviceIdType};
+use crate::_src::state::types::TransformedRef;
+
+/// Marker trait methods are overridden by the GPU ref transforms below.
+fn ref_is_multicast(reference: &TransformedRef) -> bool {
+    reference
+        .transforms()
+        .iter()
+        .any(|transform| transform.is_multicast_ref())
+}
+
+fn ref_is_peer(reference: &TransformedRef) -> bool {
+    reference
+        .transforms()
+        .iter()
+        .any(|transform| transform.is_peer_mem_ref())
+}
+
+/// Source `PeerMemRef`: a symmetric memref on a peer device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerMemRef {
+    /// The peer device id.
+    pub device_id: DeviceId,
+    /// How to interpret the device id.
+    pub device_id_type: DeviceIdType,
+}
+
+impl Transform for PeerMemRef {
+    fn transform_type(&self, x: &AbstractValueRef) -> Result<AbstractValueRef, CoreIrError> {
+        Ok(x.clone())
+    }
+
+    fn undo(&self, _x: &AbstractValueRef) -> Result<Box<dyn Transform>, CoreIrError> {
+        Err(CoreIrError::NotImplemented { method: "undo" })
+    }
+
+    fn pretty_print(&self, _context: &crate::_src::core::JaxprPpContext) -> Doc {
+        pp::text("{peer_memref}", None, None, None)
+    }
+
+    fn is_peer_mem_ref(&self) -> bool {
+        true
+    }
+}
+
+/// Source `MulticastRef`: a multicast reference over collective axes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MulticastRef {
+    /// The collective mesh axes.
+    pub collective_axes: Vec<String>,
+}
+
+impl Transform for MulticastRef {
+    fn transform_type(&self, x: &AbstractValueRef) -> Result<AbstractValueRef, CoreIrError> {
+        Ok(x.clone())
+    }
+
+    fn undo(&self, _x: &AbstractValueRef) -> Result<Box<dyn Transform>, CoreIrError> {
+        Err(CoreIrError::NotImplemented { method: "undo" })
+    }
+
+    fn pretty_print(&self, _context: &crate::_src::core::JaxprPpContext) -> Doc {
+        pp::text("{multicast_ref}", None, None, None)
+    }
+
+    fn is_multicast_ref(&self) -> bool {
+        true
+    }
+}
+
+/// Source `ClusterRefTransform`: a peer memref inside the cluster.
+#[derive(Clone, Debug)]
+pub struct ClusterRefTransform {
+    /// Cluster axis names.
+    pub dims: Vec<String>,
+    /// Per-axis block ids.
+    pub idxs: Vec<crate::_src::core::CoreIrValue>,
+}
+
+impl PartialEq for ClusterRefTransform {
+    fn eq(&self, other: &Self) -> bool {
+        self.dims == other.dims
+            && self.idxs.len() == other.idxs.len()
+            && self
+                .idxs
+                .iter()
+                .zip(&other.idxs)
+                .all(|(left, right)| std::sync::Arc::ptr_eq(left, right))
+    }
+}
+
+impl ClusterRefTransform {
+    /// Source `__post_init__`: the dims and ids must line up.
+    pub fn new(
+        dims: Vec<String>,
+        idxs: Vec<crate::_src::core::CoreIrValue>,
+    ) -> Result<Self, CoreIrError> {
+        if dims.len() != idxs.len() {
+            return Err(value_error("dims and idxs must have the same length"));
+        }
+        Ok(Self { dims, idxs })
+    }
+}
+
+impl Transform for ClusterRefTransform {
+    fn transform_type(&self, x: &AbstractValueRef) -> Result<AbstractValueRef, CoreIrError> {
+        Ok(x.clone())
+    }
+
+    fn undo(&self, _x: &AbstractValueRef) -> Result<Box<dyn Transform>, CoreIrError> {
+        Err(CoreIrError::NotImplemented { method: "undo" })
+    }
+
+    fn pretty_print(&self, _context: &crate::_src::core::JaxprPpContext) -> Doc {
+        pp::text("{cluster_ref}", None, None, None)
+    }
+}
+
+fn append_transform(
+    reference: &TransformedRef,
+    transform: Arc<dyn Transform>,
+) -> Result<TransformedRef, CoreIrError> {
+    let mut transforms = reference.transforms().to_vec();
+    transforms.push(transform);
+    TransformedRef::new(reference.target().clone(), transforms).map_err(CoreIrError::Source)
+}
+
+/// Source `remote_ref`: append a `PeerMemRef` transform.
+pub fn remote_ref(
+    reference: &TransformedRef,
+    device_id: DeviceId,
+    device_id_type: Option<DeviceIdType>,
+) -> Result<TransformedRef, CoreIrError> {
+    let device_id_type = match device_id_type {
+        Some(device_id_type) => device_id_type,
+        None => DeviceIdType::Mesh(Vec::new()),
+    };
+    let device_id = crate::_src::pallas::primitives::canonicalize_device_id(device_id)?;
+    if ref_is_multicast(reference) {
+        return Err(value_error(
+            "Can't make a multicast reference into a peer reference.",
+        ));
+    }
+    append_transform(
+        reference,
+        Arc::new(PeerMemRef {
+            device_id,
+            device_id_type,
+        }),
+    )
+}
+
+/// Source `cluster_ref`: append a `ClusterRefTransform`.
+pub fn cluster_ref(
+    reference: &TransformedRef,
+    block_id: Vec<(String, crate::_src::core::CoreIrValue)>,
+) -> Result<TransformedRef, CoreIrError> {
+    let (dims, idxs): (Vec<String>, Vec<crate::_src::core::CoreIrValue>) =
+        block_id.into_iter().unzip();
+    let transform = ClusterRefTransform::new(dims, idxs)?;
+    append_transform(reference, Arc::new(transform))
+}
+
+/// Source `multicast_ref`: append a `MulticastRef` transform.
+pub fn multicast_ref(
+    reference: &TransformedRef,
+    collective_axes: Vec<String>,
+) -> Result<TransformedRef, CoreIrError> {
+    if ref_is_peer(reference) {
+        return Err(value_error(
+            "Can't make a peer reference into a multicast reference.",
+        ));
+    }
+    append_transform(reference, Arc::new(MulticastRef { collective_axes }))
+}
+
+/// Source `commute_transpose_indexer`: needs the unported `NDIndexer`.
+pub fn commute_transpose_indexer_boundary() -> CoreIrError {
+    CoreIrError::UnsupportedProvider {
+        operation: "mosaic_gpu.commute_transpose_indexer (NDIndexer)",
+    }
+}
+
+
+mod transforms;
+pub use self::transforms::*;
