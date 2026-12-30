@@ -198,21 +198,182 @@ pub(super) fn lower(
             }
             if is_gather {
                 let slice_sizes = extract_int_list(eqn, "slice_sizes")?;
-                let slice_sizes = slice_sizes
+                let slice_sizes_str = slice_sizes
                     .iter()
                     .map(|v| v.to_string())
                     .collect::<Vec<_>>()
                     .join(", ");
-                format!(
-                    "    {out_name} = \"stablehlo.gather\"({operand}, {indices}) {{dimension_numbers = #stablehlo.gather<offset_dims = [{}], collapsed_slice_dims = [{}], start_index_map = [{}], index_vector_dim = {index_vector_dim}>, slice_sizes = array<i64: {slice_sizes}>}} : ({oty}, {ity}) -> {out_ty}",
-                    list(&dims[0]),
-                    list(&dims[1]),
-                    list(&dims[2]),
-                )
+                let mode =
+                    extract_string(eqn, "mode").unwrap_or_else(|_| "promise_in_bounds".to_owned());
+                if mode == "fill" || mode == "drop" {
+                    let (op_dims, _) = parse_tensor_type(&oty)?;
+                    let (idx_dims, idx_elem) = parse_tensor_type(&ity)?;
+                    let (out_dims, out_elem) = parse_tensor_type(out_ty)?;
+                    let ubs: Vec<i64> = dims[2]
+                        .iter()
+                        .map(|&d| {
+                            let di = d as usize;
+                            op_dims[di] as i64 - slice_sizes[di]
+                        })
+                        .collect();
+                    let k = dims[2].len();
+                    let vec_ty = format!("tensor<{k}x{idx_elem}>");
+                    let ub_vec = fresh_ssa(next_ssa);
+                    body.push(format!(
+                        "    {ub_vec} = stablehlo.constant dense<[{}]> : {vec_ty}",
+                        list(&ubs)
+                    ));
+                    let ub_bcast = fresh_ssa(next_ssa);
+                    body.push(format!(
+                        "    {ub_bcast} = stablehlo.broadcast_in_dim {ub_vec}, dims = [{index_vector_dim}] : ({vec_ty}) -> {ity}"
+                    ));
+                    let zero_i = fresh_ssa(next_ssa);
+                    body.push(format!(
+                        "    {zero_i} = stablehlo.constant dense<0> : {ity}"
+                    ));
+                    let idx_bool_ty = if idx_dims.is_empty() {
+                        "tensor<i1>".to_owned()
+                    } else {
+                        format!(
+                            "tensor<{}xi1>",
+                            idx_dims
+                                .iter()
+                                .map(ToString::to_string)
+                                .collect::<Vec<_>>()
+                                .join("x")
+                        )
+                    };
+                    let ge_zero = fresh_ssa(next_ssa);
+                    let le_ub = fresh_ssa(next_ssa);
+                    let in_bounds = fresh_ssa(next_ssa);
+                    body.push(format!(
+                        "    {ge_zero} = stablehlo.compare GE, {indices}, {zero_i}, SIGNED : ({ity}, {ity}) -> {idx_bool_ty}"
+                    ));
+                    body.push(format!(
+                        "    {le_ub} = stablehlo.compare LE, {indices}, {ub_bcast}, SIGNED : ({ity}, {ity}) -> {idx_bool_ty}"
+                    ));
+                    body.push(format!(
+                        "    {in_bounds} = stablehlo.and {ge_zero}, {le_ub} : {idx_bool_ty}"
+                    ));
+                    let true_init = fresh_ssa(next_ssa);
+                    body.push(format!(
+                        "    {true_init} = stablehlo.constant dense<true> : tensor<i1>"
+                    ));
+                    let batch_dims = &idx_dims[..index_vector_dim];
+                    let mask_ty = if batch_dims.is_empty() {
+                        "tensor<i1>".to_owned()
+                    } else {
+                        format!(
+                            "tensor<{}xi1>",
+                            batch_dims
+                                .iter()
+                                .map(ToString::to_string)
+                                .collect::<Vec<_>>()
+                                .join("x")
+                        )
+                    };
+                    let mask = fresh_ssa(next_ssa);
+                    body.push(format!(
+                        "    {mask} = \"stablehlo.reduce\"({in_bounds}, {true_init}) ({{\n      ^bb0(%gm_a: tensor<i1>, %gm_b: tensor<i1>):\n        %gm_o = stablehlo.and %gm_a, %gm_b : tensor<i1>\n        stablehlo.return %gm_o : tensor<i1>\n    }}) {{dimensions = array<i64: {index_vector_dim}>}} : ({idx_bool_ty}, tensor<i1>) -> {mask_ty}"
+                    ));
+                    let batch_dims_in_out: Vec<i64> = (0..out_dims.len() as i64)
+                        .filter(|d| !dims[0].contains(d))
+                        .collect();
+                    let out_bool_ty = if out_dims.is_empty() {
+                        "tensor<i1>".to_owned()
+                    } else {
+                        format!(
+                            "tensor<{}xi1>",
+                            out_dims
+                                .iter()
+                                .map(ToString::to_string)
+                                .collect::<Vec<_>>()
+                                .join("x")
+                        )
+                    };
+                    let mask_bcast = fresh_ssa(next_ssa);
+                    body.push(format!(
+                        "    {mask_bcast} = stablehlo.broadcast_in_dim {mask}, dims = [{}] : ({mask_ty}) -> {out_bool_ty}",
+                        list(&batch_dims_in_out)
+                    ));
+                    let gathered = fresh_ssa(next_ssa);
+                    body.push(format!(
+                        "    {gathered} = \"stablehlo.gather\"({operand}, {indices}) {{dimension_numbers = #stablehlo.gather<offset_dims = [{}], collapsed_slice_dims = [{}], start_index_map = [{}], index_vector_dim = {index_vector_dim}>, slice_sizes = array<i64: {slice_sizes_str}>}} : ({oty}, {ity}) -> {out_ty}",
+                        list(&dims[0]),
+                        list(&dims[1]),
+                        list(&dims[2]),
+                    ));
+                    let zero_lit = if matches!(out_elem, "f16" | "bf16" | "f32" | "f64") {
+                        "0.0"
+                    } else if out_elem == "i1" {
+                        "false"
+                    } else {
+                        "0"
+                    };
+                    let fill_val = fresh_ssa(next_ssa);
+                    body.push(format!(
+                        "    {fill_val} = stablehlo.constant dense<{zero_lit}> : {out_ty}"
+                    ));
+                    format!(
+                        "    {out_name} = stablehlo.select {mask_bcast}, {gathered}, {fill_val} : {out_bool_ty}, {out_ty}"
+                    )
+                } else {
+                    format!(
+                        "    {out_name} = \"stablehlo.gather\"({operand}, {indices}) {{dimension_numbers = #stablehlo.gather<offset_dims = [{}], collapsed_slice_dims = [{}], start_index_map = [{}], index_vector_dim = {index_vector_dim}>, slice_sizes = array<i64: {slice_sizes_str}>}} : ({oty}, {ity}) -> {out_ty}",
+                        list(&dims[0]),
+                        list(&dims[1]),
+                        list(&dims[2]),
+                    )
+                }
             } else {
                 let (updates, uty) = resolve_atom(&invars[2], env, body, next_ssa)?;
                 let element = parse_tensor_type(&oty)?.1;
                 let update_kind = extract_string(eqn, "update_kind").unwrap_or_else(|_| "update".to_string());
+                let mode =
+                    extract_string(eqn, "mode").unwrap_or_else(|_| "promise_in_bounds".to_owned());
+                let scatter_indices = if mode == "clip" {
+                    let (op_dims, _) = parse_tensor_type(&oty)?;
+                    let (upd_dims, _) = parse_tensor_type(&uty)?;
+                    let (_, idx_elem) = parse_tensor_type(&ity)?;
+                    let ubs: Vec<i64> = dims[2]
+                        .iter()
+                        .map(|&d| {
+                            let di = d as usize;
+                            let window_size = if dims[1].contains(&d) {
+                                1i64
+                            } else {
+                                let non_inserted_pos = (0..d)
+                                    .filter(|p| !dims[1].contains(p))
+                                    .count();
+                                let upd_dim = dims[0][non_inserted_pos] as usize;
+                                upd_dims[upd_dim] as i64
+                            };
+                            (op_dims[di] as i64 - window_size).max(0)
+                        })
+                        .collect();
+                    let k = dims[2].len();
+                    let vec_ty = format!("tensor<{k}x{idx_elem}>");
+                    let ub_vec = fresh_ssa(next_ssa);
+                    body.push(format!(
+                        "    {ub_vec} = stablehlo.constant dense<[{}]> : {vec_ty}",
+                        list(&ubs)
+                    ));
+                    let ub_bcast = fresh_ssa(next_ssa);
+                    body.push(format!(
+                        "    {ub_bcast} = stablehlo.broadcast_in_dim {ub_vec}, dims = [{index_vector_dim}] : ({vec_ty}) -> {ity}"
+                    ));
+                    let zero_i = fresh_ssa(next_ssa);
+                    body.push(format!(
+                        "    {zero_i} = stablehlo.constant dense<0> : {ity}"
+                    ));
+                    let clamped = fresh_ssa(next_ssa);
+                    body.push(format!(
+                        "    {clamped} = stablehlo.clamp {zero_i}, {indices}, {ub_bcast} : {ity}"
+                    ));
+                    clamped
+                } else {
+                    indices
+                };
                 let combine_body = match update_kind.as_str() {
                     "update" => format!("\"stablehlo.return\"(%sc_b) : (tensor<{element}>) -> ()"),
                     "add" => format!(
@@ -230,7 +391,7 @@ pub(super) fn lower(
                 // StableHLO scatter carries a region that combines the current value with the
                 // update; plain `.at[...].set(...)` is the identity on the update.
                 format!(
-                    "    {out_name} = \"stablehlo.scatter\"({operand}, {indices}, {updates}) ({{\n      ^bb0(%sc_a: tensor<{element}>, %sc_b: tensor<{element}>):\n        {combine_body}\n    }}) {{scatter_dimension_numbers = #stablehlo.scatter<update_window_dims = [{}], inserted_window_dims = [{}], scatter_dims_to_operand_dims = [{}], index_vector_dim = {index_vector_dim}>}} : ({oty}, {ity}, {uty}) -> {out_ty}",
+                    "    {out_name} = \"stablehlo.scatter\"({operand}, {scatter_indices}, {updates}) ({{\n      ^bb0(%sc_a: tensor<{element}>, %sc_b: tensor<{element}>):\n        {combine_body}\n    }}) {{scatter_dimension_numbers = #stablehlo.scatter<update_window_dims = [{}], inserted_window_dims = [{}], scatter_dims_to_operand_dims = [{}], index_vector_dim = {index_vector_dim}>}} : ({oty}, {ity}, {uty}) -> {out_ty}",
                     list(&dims[0]),
                     list(&dims[1]),
                     list(&dims[2]),
