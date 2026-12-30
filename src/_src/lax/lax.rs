@@ -349,6 +349,14 @@ make_getter!(
     ResultKind::Input,
     true
 );
+make_getter!(
+    bessel_i1e_p,
+    BESSEL_I1E_P,
+    "bessel_i1e",
+    &[FLOAT],
+    ResultKind::Input,
+    true
+);
 
 /// Source `_pow_dtype_rule`.
 pub fn pow_dtype_rule(avals: &[&AbstractValueRef]) -> Result<DType, SourceError> {
@@ -2345,7 +2353,7 @@ pub fn iota_p() -> &'static PrimitiveRef {
 // parameters and result packing.
 // ---------------------------------------------------------------------------
 
-fn host_params(
+pub(crate) fn host_params(
     entries: Vec<(&str, super::super::core::CoreIrValue)>,
 ) -> super::super::core::JaxprParams {
     Arc::new(RwLock::new(
