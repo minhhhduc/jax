@@ -247,16 +247,7 @@ pub(super) fn lower(
                 let (shape, elem) = parse_tensor_type(&aty)?;
                 if elem.starts_with("complex") {
                     let real_elem = if elem == "complex<f32>" { "f32" } else { "f64" };
-                    let dims_str = shape
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join("x");
-                    let real_ty = if dims_str.is_empty() {
-                        format!("tensor<{real_elem}>")
-                    } else {
-                        format!("tensor<{dims_str}x{real_elem}>")
-                    };
+                    let real_ty = format_tensor_type(&shape, real_elem);
                     let re = fresh_ssa(next_ssa);
                     let im = fresh_ssa(next_ssa);
                     let re_sq = fresh_ssa(next_ssa);

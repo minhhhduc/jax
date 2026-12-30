@@ -1,7 +1,7 @@
 use crate::_src::core::{Atom, CoreIrError, Jaxpr, JaxprEqn, Var};
 
 use super::{
-    aval_to_ir_type, block_signature, extract_int, indent_lines, lower_region,
+    aval_to_ir_type, block_signature, extract_int, format_tensor_type, indent_lines, lower_region,
     parse_tensor_type, resolve_atom, tuple_signature, value_error, LoweringPlatform,
 };
 
@@ -111,18 +111,7 @@ pub(super) fn lower_cond_or_while(
             return Ok(());
         }
         let (which_shape, _) = parse_tensor_type(&which_ty)?;
-        let pred_ty = if which_shape.is_empty() {
-            "tensor<i1>".to_owned()
-        } else {
-            format!(
-                "tensor<{}xi1>",
-                which_shape
-                    .iter()
-                    .map(|d| d.to_string())
-                    .collect::<Vec<_>>()
-                    .join("x")
-            )
-        };
+        let pred_ty = format_tensor_type(&which_shape, "i1");
         let zero = format!("%v{}", *next_ssa);
         *next_ssa += 1;
         let predicate = format!("%v{}", *next_ssa);

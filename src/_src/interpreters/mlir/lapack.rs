@@ -11,9 +11,9 @@ use crate::_src::core::{
 use crate::_src::dtypes::DType;
 
 use super::{
-    aval_to_ir_type, column_major_matrix_layout, extract_bool, format_i64_array, fresh_ssa, layout_attr_text,
-    nan_literal_for, not_implemented, parse_tensor_type, resolve_atom, row_major_layout,
-    LoweringPlatform,
+    aval_to_ir_type, column_major_matrix_layout, extract_bool, format_i64_array,
+    format_tensor_type, fresh_ssa, layout_attr_text, nan_literal_for, not_implemented,
+    parse_tensor_type, resolve_atom, row_major_layout, LoweringPlatform,
 };
 
 /// CPU lowering for `eig_p`: `stablehlo.custom_call @lapack_<p>geev_ffi`.
@@ -912,16 +912,7 @@ pub(super) fn lower_qr_eqn(
             "mlir lowering: qr with an empty matrix dimension is not implemented",
         ));
     }
-    let tensor_ty = |dims: &[usize]| {
-        if dims.is_empty() {
-            format!("tensor<{elem}>")
-        } else {
-            format!(
-                "tensor<{}x{elem}>",
-                dims.iter().map(ToString::to_string).collect::<Vec<_>>().join("x")
-            )
-        }
-    };
+    let tensor_ty = |dims: &[usize]| format_tensor_type(dims, elem);
     let batch_rank = rank - 2;
     let (prefix, orgqr) = match dtype {
         DType::Float32 => ('s', "sorgqr"),
@@ -1071,22 +1062,8 @@ pub(super) fn lower_qr_eqn(
     };
     // `_triu(r, 0)`: keep entries where row <= col, zero below the diagonal.
     let (r_dims, _r_elem) = parse_tensor_type(&r_out_ty)?;
-    let r_iota_ty = {
-        let dims_str = r_dims
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join("x");
-        format!("tensor<{dims_str}xi32>")
-    };
-    let pred_ty = {
-        let dims_str = r_dims
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join("x");
-        format!("tensor<{dims_str}xi1>")
-    };
+    let r_iota_ty = format_tensor_type(&r_dims, "i32");
+    let pred_ty = format_tensor_type(&r_dims, "i1");
     let rows = fresh_ssa(next_ssa);
     let cols = fresh_ssa(next_ssa);
     body.push(format!(
