@@ -109,23 +109,16 @@ pub(crate) fn binary(
     // without this the primitive rejects e.g. int32 + int64.
     let (promoted_x, promoted_y) = promote_binary_args(x, y)?;
     let (x, y) = (&promoted_x, &promoted_y);
-    {
-        let x_shape = host_shape(x)?;
-        let y_shape = host_shape(y)?;
-        if x_shape != y_shape {
-            let target = broadcast_shapes(&[x_shape.as_slice(), y_shape.as_slice()])?;
-            let x_b = if x_shape == target {
-                x.clone()
-            } else {
-                broadcast_to(x, &target)?
-            };
-            let y_b = if y_shape == target {
-                y.clone()
-            } else {
-                broadcast_to(y, &target)?
-            };
-            return apply(primitive, &[x_b, y_b], JaxprParams::default());
-        }
+    // Source `promote_shapes` relies on lax's own broadcast rule unless both operands are
+    // non-scalar with different ranks: equal ranks, or a rank-0 operand, reach the
+    // primitive unchanged and lowering inserts the elementwise `broadcast_in_dim`.
+    let x_shape = host_shape(x)?;
+    let y_shape = host_shape(y)?;
+    if !x_shape.is_empty() && !y_shape.is_empty() && x_shape.len() != y_shape.len() {
+        let result_rank = broadcast_shapes(&[x_shape.as_slice(), y_shape.as_slice()])?.len();
+        let x = broadcast_to_rank(x, result_rank)?;
+        let y = broadcast_to_rank(y, result_rank)?;
+        return apply(primitive, &[x, y], JaxprParams::default());
     }
     apply(primitive, &[x.clone(), y.clone()], JaxprParams::default())
 }
@@ -235,6 +228,27 @@ pub(crate) fn value_dtype(value: &CoreIrValue) -> Result<DType, CoreIrError> {
         SourceErrorClass::TypeError,
         "numpy host operations require a host array operand",
     )))
+}
+
+/// Source `_dtype_and_weaktype` (`jax/_src/dtypes.py:726-728`): host inputs get
+/// the x64-canonicalized `dtypes.dtype`, JAX arrays/tracers their recorded one.
+pub(crate) fn promotion_dtype_and_weak(
+    value: &CoreIrValue,
+) -> Result<(DType, bool), CoreIrError> {
+    let any = &**value as &dyn std::any::Any;
+    if let Some(tracer) = any.downcast_ref::<DynamicJaxprTracer>() {
+        let comparison = tracer.aval().comparison().ok_or_else(|| {
+            CoreIrError::Source(SourceError::new(
+                SourceErrorClass::TypeError,
+                "numpy operations require a shaped abstract value",
+            ))
+        })?;
+        return Ok((comparison.dtype, comparison.weak_type));
+    }
+    if any.downcast_ref::<crate::_src::array::Array>().is_some() {
+        return Ok((value_dtype(value)?, false));
+    }
+    crate::_src::dtypes::dtype_and_weaktype(value).map_err(CoreIrError::Source)
 }
 
 pub(crate) fn ndarray_host(
@@ -379,6 +393,26 @@ pub fn broadcast_to(x: &CoreIrValue, shape: &[usize]) -> Result<CoreIrValue, Cor
             parameter("broadcast_dimensions", int_tuple(&dims)),
         ]),
     )
+}
+
+/// `lax.broadcast_to_rank`: prepend singleton dimensions only; equal rank is
+/// the identity (`jax/_src/lax/lax.py:3178-3185`).
+pub(crate) fn broadcast_to_rank(
+    x: &CoreIrValue,
+    rank: usize,
+) -> Result<CoreIrValue, CoreIrError> {
+    let shape = host_shape(x)?;
+    if shape.len() == rank {
+        return Ok(CoreIrValue::clone(x));
+    }
+    if shape.len() > rank {
+        return Err(shape_error(format!(
+            "cannot broadcast array with shape {shape:?} to rank {rank}"
+        )));
+    }
+    let mut padded = vec![1usize; rank - shape.len()];
+    padded.extend_from_slice(&shape);
+    broadcast_to(x, &padded)
 }
 
 pub fn concatenate(arrays: &[CoreIrValue], axis: isize) -> Result<CoreIrValue, CoreIrError> {
