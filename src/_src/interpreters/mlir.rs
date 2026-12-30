@@ -68,11 +68,7 @@ pub fn aval_to_ir_type(aval: &AbstractValueRef) -> Result<String, CoreIrError> {
         .comparison()
         .ok_or_else(|| value_error("mlir lowering requires shaped abstract values"))?;
     let elem = dtype_to_ir_type(cmp.dtype)?;
-    if cmp.shape.is_empty() {
-        return Ok(format!("tensor<{elem}>"));
-    }
-    let dims: Vec<String> = cmp.shape.iter().map(|d| d.to_string()).collect();
-    Ok(format!("tensor<{}x{elem}>", dims.join("x")))
+    Ok(format_tensor_type(&cmp.shape, elem))
 }
 
 fn lookup_var(env: &[(Var, String)], target: &Var) -> Option<String> {
@@ -476,16 +472,7 @@ fn emit_broadcast_if_needed(
         }
         dims.push((offset + i).to_string());
     }
-    let target_ty = if target_shape.is_empty() {
-        format!("tensor<{elem}>")
-    } else {
-        let shape_str = target_shape
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join("x");
-        format!("tensor<{shape_str}x{elem}>")
-    };
+    let target_ty = format_tensor_type(target_shape, elem);
     let bcast_name = format!("%v{}", *next_ssa);
     *next_ssa += 1;
     body.push(format!(
@@ -562,16 +549,7 @@ fn emit_select_tree(
         ));
         thresh_b
     };
-    let pred_ty = if wshape.is_empty() {
-        "tensor<i1>".to_owned()
-    } else {
-        let shape_str = wshape
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join("x");
-        format!("tensor<{shape_str}xi1>")
-    };
+    let pred_ty = format_tensor_type(&wshape, "i1");
     let pred = format!("%v{}", *next_ssa);
     *next_ssa += 1;
     body.push(format!(
