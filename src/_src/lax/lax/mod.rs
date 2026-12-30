@@ -366,6 +366,14 @@ make_getter!(
     ResultKind::Input,
     true
 );
+make_getter!(
+    nextafter_p,
+    NEXTAFTER_P,
+    "nextafter",
+    &[FLOAT, FLOAT],
+    ResultKind::Input,
+    false
+);
 
 /// Source `_pow_dtype_rule`.
 pub fn pow_dtype_rule(avals: &[&AbstractValueRef]) -> Result<DType, SourceError> {

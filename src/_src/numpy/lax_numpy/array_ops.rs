@@ -146,60 +146,61 @@ pub fn allclose(
 
 /// `jnp.signbit`: returns element-wise `True` where the IEEE sign bit is set (including `-0.0` and `-NaN`).
 pub fn signbit(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    if is_dynamic_tracer(x) {
-        let zero = array_creation::full(&[], crate::_src::ndarray_host::NdArrayScalar::F32(0.0))?;
-        return ufuncs::less(x, &zero);
-    }
-    use crate::_src::ndarray_host::NdArrayStorage;
-    let arr = ndarray_host(x)?;
-    let flags: Vec<bool> = match arr.storage() {
-        NdArrayStorage::F32(v) => v.iter().map(|val| val.is_sign_negative()).collect(),
-        NdArrayStorage::F64(v) => v.iter().map(|val| val.is_sign_negative()).collect(),
-        NdArrayStorage::I8(v) => v.iter().map(|&val| val < 0).collect(),
-        NdArrayStorage::I16(v) => v.iter().map(|&val| val < 0).collect(),
-        NdArrayStorage::I32(v) => v.iter().map(|&val| val < 0).collect(),
-        NdArrayStorage::I64(v) => v.iter().map(|&val| val < 0).collect(),
-        _ => vec![false; arr.size()],
+    use crate::_src::lax::lax;
+    let dt = value_dtype(x)?;
+    let shape = host_shape(x)?;
+    let bitcast_to = |target: DType| -> Result<CoreIrValue, CoreIrError> {
+        apply(
+            lax::bitcast_convert_type_p(),
+            std::slice::from_ref(x),
+            lax::host_params(vec![("new_dtype", std::sync::Arc::new(target) as CoreIrValue)]),
+        )
     };
-    let out = NdArrayValue::from_storage(arr.shape().to_vec(), NdArrayStorage::Bool(flags))
-        .map_err(|e| shape_error(e.to_string()))?;
-    Ok(std::sync::Arc::new(out) as CoreIrValue)
+    let zero_of = |z_dt: DType| -> Result<CoreIrValue, CoreIrError> {
+        let z = array_creation::zeros(&[], z_dt)?;
+        if shape.is_empty() {
+            Ok(z)
+        } else {
+            lax::broadcast_in_dim(&z, &shape, &[])
+        }
+    };
+    match dt {
+        DType::Float32 => lax::lt(&bitcast_to(DType::Int32)?, &zero_of(DType::Int32)?),
+        DType::Float64 => lax::lt(&bitcast_to(DType::Int64)?, &zero_of(DType::Int64)?),
+        DType::Float16 | DType::Bfloat16 => {
+            lax::lt(&bitcast_to(DType::Int16)?, &zero_of(DType::Int16)?)
+        }
+        DType::Int8 | DType::Int16 | DType::Int32 | DType::Int64 => lax::lt(x, &zero_of(dt)?),
+        _ => array_creation::full(&shape, crate::_src::ndarray_host::NdArrayScalar::Bool(false)),
+    }
 }
 
 /// `jnp.sinc`: normalized sinc function `sin(pi * x) / (pi * x)` with `sinc(0) = 1`.
 pub fn sinc(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    if !is_dynamic_tracer(x) {
-        let arr = ndarray_host(x)?;
-        let shape = arr.shape().to_vec();
-        let vals = storage_to_f64_vec(arr)?;
-        let out: Vec<f32> = vals
-            .into_iter()
-            .map(|v| {
-                if v == 0.0 {
-                    1.0
-                } else if v.is_finite() && v.fract() == 0.0 {
-                    0.0
-                } else {
-                    let pv = std::f64::consts::PI * v;
-                    (pv.sin() / pv) as f32
-                }
-            })
-            .collect();
-        let res = NdArrayValue::from_storage(shape, crate::_src::ndarray_host::NdArrayStorage::F32(out))
-            .map_err(|e| shape_error(e.to_string()))?;
-        return Ok(std::sync::Arc::new(res) as CoreIrValue);
-    }
-    let pi = array_creation::full(
-        &[],
-        crate::_src::ndarray_host::NdArrayScalar::F32(std::f32::consts::PI),
-    )?;
-    let one = array_creation::full(&[], crate::_src::ndarray_host::NdArrayScalar::F32(1.0))?;
-    let zero = array_creation::full(&[], crate::_src::ndarray_host::NdArrayScalar::F32(0.0))?;
-    let is_zero = ufuncs::equal(x, &zero)?;
-    let safe_x = where_(&is_zero, &one, x)?;
-    let pix = ufuncs::multiply(&pi, &safe_x)?;
-    let ratio = ufuncs::true_divide(&ufuncs::sin(&pix)?, &pix)?;
-    where_(&is_zero, &one, &ratio)
+    use crate::_src::lax::lax;
+    let shape = host_shape(x)?;
+    let xf = if value_dtype(x)? == DType::Float32 {
+        std::sync::Arc::clone(x)
+    } else {
+        astype(x, DType::Float32)?
+    };
+    let f32_b = |v: f32| -> Result<CoreIrValue, CoreIrError> {
+        let s = array_creation::full(&[], crate::_src::ndarray_host::NdArrayScalar::F32(v))?;
+        if shape.is_empty() {
+            Ok(s)
+        } else {
+            lax::broadcast_in_dim(&s, &shape, &[])
+        }
+    };
+    let pi = f32_b(std::f32::consts::PI)?;
+    let one = f32_b(1.0)?;
+    let zero = f32_b(0.0)?;
+    let is_zero = lax::eq(&xf, &zero)?;
+    let is_int = lax::bitwise_and(&lax::is_finite(&xf)?, &lax::eq(&xf, &lax::floor(&xf)?)?)?;
+    let safe_x = where_(&is_zero, &one, &xf)?;
+    let pix = lax::mul(&pi, &safe_x)?;
+    let ratio = lax::div(&lax::sin(&pix)?, &pix)?;
+    where_(&is_zero, &one, &where_(&is_int, &zero, &ratio)?)
 }
 
 /// `jnp.heaviside`: Heaviside step function `0` for `x1 < 0`, `x2` for `x1 == 0`, `1` for `x1 > 0`.
@@ -485,38 +486,42 @@ pub fn digitize(
     bins: &CoreIrValue,
     right: bool,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let x_arr = ndarray_host(x)?;
-    let b_arr = ndarray_host(bins)?;
-    if b_arr.shape().len() != 1 {
+    use crate::_src::lax::lax;
+    let b_shape = host_shape(bins)?;
+    if b_shape.len() != 1 {
         return Err(shape_error("bins must be a 1-dimensional array"));
     }
-    let shape = x_arr.shape().to_vec();
-    let xs = storage_to_f64_vec(x_arr)?;
-    let bs = storage_to_f64_vec(b_arr)?;
-    let decreasing = bs.len() > 1 && bs[0] > bs[bs.len() - 1];
-    let mut out = Vec::with_capacity(xs.len());
-    for val in xs {
-        let mut idx = 0i32;
-        for &b in &bs {
-            let cond = if decreasing {
-                if right { val <= b } else { val < b }
-            } else if right {
-                val > b
-            } else {
-                val >= b
-            };
-            if cond {
-                idx += 1;
-            }
-        }
-        out.push(idx);
+    let x_shape = host_shape(x)?;
+    let n_bins = b_shape[0];
+    let n_x: usize = x_shape.iter().product();
+    if n_bins == 0 || n_x == 0 {
+        return array_creation::zeros(&x_shape, DType::Int32);
     }
-    let arr = crate::_src::ndarray_host::NdArrayValue::from_storage(
-        shape,
-        crate::_src::ndarray_host::NdArrayStorage::I32(out),
-    )
-    .map_err(|e| shape_error(e.to_string()))?;
-    Ok(std::sync::Arc::new(arr) as CoreIrValue)
+    let x_flat = ravel(x)?;
+    let (x_p, b_p) = promote_binary_args(&x_flat, bins)?;
+    let x_b = lax::broadcast_in_dim(&x_p, &[n_x, n_bins], &[0])?;
+    let b_b = lax::broadcast_in_dim(&b_p, &[n_x, n_bins], &[1])?;
+    let inc_cmp = if right {
+        lax::gt(&x_b, &b_b)?
+    } else {
+        lax::ge(&x_b, &b_b)?
+    };
+    let cmp = if n_bins > 1 {
+        let dec_cmp = if right {
+            lax::le(&x_b, &b_b)?
+        } else {
+            lax::lt(&x_b, &b_b)?
+        };
+        let b0 = reshape(&lax::slice(&b_p, &[0], &[1], None)?, &[])?;
+        let blast = reshape(&lax::slice(&b_p, &[n_bins - 1], &[n_bins], None)?, &[])?;
+        let dec = lax::broadcast_in_dim(&lax::gt(&b0, &blast)?, &[n_x, n_bins], &[])?;
+        where_(&dec, &dec_cmp, &inc_cmp)?
+    } else {
+        inc_cmp
+    };
+    let counts = lax::reduce_sum(&astype(&cmp, DType::Int32)?, &[1])?;
+    let out_dims: Vec<isize> = x_shape.iter().map(|&d| d as isize).collect();
+    reshape(&counts, &out_dims)
 }
 
 /// `jnp.interp`: one-dimensional linear interpolation.
@@ -527,136 +532,202 @@ pub fn interp(
     left: Option<f64>,
     right: Option<f64>,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let x_arr = ndarray_host(x)?;
-    let xp_arr = ndarray_host(xp)?;
-    let fp_arr = ndarray_host(fp)?;
-    if xp_arr.shape().len() != 1
-        || fp_arr.shape().len() != 1
-        || xp_arr.shape()[0] != fp_arr.shape()[0]
-    {
+    use crate::_src::lax::lax;
+    let xp_shape = host_shape(xp)?;
+    let fp_shape = host_shape(fp)?;
+    if xp_shape.len() != 1 || fp_shape.len() != 1 || xp_shape[0] != fp_shape[0] {
         return Err(shape_error(
             "xp and fp must be one-dimensional arrays of equal size",
         ));
     }
-    let shape = x_arr.shape().to_vec();
-    let xs = storage_to_f64_vec(x_arr)?;
-    let xps = storage_to_f64_vec(xp_arr)?;
-    let fps = storage_to_f64_vec(fp_arr)?;
-    if xps.is_empty() {
-        return Err(shape_error("xp and fp must be non-empty and have the same length"));
+    let n_pts = xp_shape[0];
+    if n_pts == 0 {
+        return Err(shape_error(
+            "xp and fp must be non-empty and have the same length",
+        ));
     }
-    let lval = left.unwrap_or(fps[0]);
-    let rval = right.unwrap_or(fps[fps.len() - 1]);
-    let mut out = Vec::with_capacity(xs.len());
-    for v in xs {
-        if v.is_nan() {
-            out.push(f32::NAN);
-        } else if v < xps[0] {
-            out.push(lval as f32);
-        } else if v > xps[xps.len() - 1] {
-            out.push(rval as f32);
-        } else if xps.len() == 1 {
-            out.push(fps[0] as f32);
-        } else {
-            let mut pos = 0usize;
-            while pos + 1 < xps.len() && xps[pos + 1] <= v {
-                pos += 1;
-            }
-            if pos + 1 >= xps.len() {
-                out.push(fps[fps.len() - 1] as f32);
-            } else {
-                let x0 = xps[pos];
-                let x1 = xps[pos + 1];
-                let f0 = fps[pos];
-                let f1 = fps[pos + 1];
-                if v == x0 {
-                    out.push(f0 as f32);
-                } else if v == x1 {
-                    out.push(f1 as f32);
-                } else {
-                    let t = if x1 == x0 { 0.0 } else { (v - x0) / (x1 - x0) };
-                    out.push(((1.0 - t) * f0 + t * f1) as f32);
-                }
-            }
-        }
+    let x_shape = host_shape(x)?;
+    let n_x: usize = x_shape.iter().product();
+    if n_x == 0 {
+        return array_creation::zeros(&x_shape, DType::Float32);
     }
-    let arr = crate::_src::ndarray_host::NdArrayValue::from_storage(
-        shape,
-        crate::_src::ndarray_host::NdArrayStorage::F32(out),
-    )
-    .map_err(|e| shape_error(e.to_string()))?;
-    Ok(std::sync::Arc::new(arr) as CoreIrValue)
+    let x_flat = astype(&ravel(x)?, DType::Float32)?;
+    let xp_f = astype(xp, DType::Float32)?;
+    let fp_f = astype(fp, DType::Float32)?;
+    let f32_n = |v: f32| -> Result<CoreIrValue, CoreIrError> {
+        let s = array_creation::full(&[], crate::_src::ndarray_host::NdArrayScalar::F32(v))?;
+        lax::broadcast_in_dim(&s, &[n_x], &[])
+    };
+    let xp_first = lax::broadcast_in_dim(
+        &reshape(&lax::slice(&xp_f, &[0], &[1], None)?, &[])?,
+        &[n_x],
+        &[],
+    )?;
+    let xp_last = lax::broadcast_in_dim(
+        &reshape(&lax::slice(&xp_f, &[n_pts - 1], &[n_pts], None)?, &[])?,
+        &[n_x],
+        &[],
+    )?;
+    let fp_first = lax::broadcast_in_dim(
+        &reshape(&lax::slice(&fp_f, &[0], &[1], None)?, &[])?,
+        &[n_x],
+        &[],
+    )?;
+    let fp_last = lax::broadcast_in_dim(
+        &reshape(&lax::slice(&fp_f, &[n_pts - 1], &[n_pts], None)?, &[])?,
+        &[n_x],
+        &[],
+    )?;
+    let lval = match left {
+        Some(v) => f32_n(v as f32)?,
+        None => std::sync::Arc::clone(&fp_first),
+    };
+    let rval = match right {
+        Some(v) => f32_n(v as f32)?,
+        None => std::sync::Arc::clone(&fp_last),
+    };
+    let body = if n_pts == 1 {
+        fp_first
+    } else {
+        let i32_n = |v: i32| -> Result<CoreIrValue, CoreIrError> {
+            let s = std::sync::Arc::new(
+                NdArrayValue::from_storage(
+                    vec![],
+                    crate::_src::ndarray_host::NdArrayStorage::I32(vec![v]),
+                )
+                .map_err(|e| shape_error(e.to_string()))?,
+            ) as CoreIrValue;
+            lax::broadcast_in_dim(&s, &[n_x], &[])
+        };
+        let pos_raw = crate::_src::numpy::sorting::searchsorted(&xp_f, &x_flat, "right", None)?;
+        let pos1 = lax::clamp(&i32_n(1)?, &pos_raw, &i32_n((n_pts - 1) as i32)?)?;
+        let pos0 = lax::sub(&pos1, &i32_n(1)?)?;
+        let dnums = lax::GatherDimensionNumbers {
+            offset_dims: vec![],
+            collapsed_slice_dims: vec![0],
+            operand_batching_dims: vec![],
+            start_indices_batching_dims: vec![],
+            start_index_map: vec![0],
+        };
+        let gather1d = |arr: &CoreIrValue, idx: &CoreIrValue| -> Result<CoreIrValue, CoreIrError> {
+            let col = reshape(idx, &[n_x as isize, 1])?;
+            lax::gather(arr, &col, dnums.clone(), &[1], lax::GatherScatterMode::Clip)
+        };
+        let x0 = gather1d(&xp_f, &pos0)?;
+        let x1 = gather1d(&xp_f, &pos1)?;
+        let f0 = gather1d(&fp_f, &pos0)?;
+        let f1 = gather1d(&fp_f, &pos1)?;
+        let dx = lax::sub(&x1, &x0)?;
+        let zero = f32_n(0.0)?;
+        let one = f32_n(1.0)?;
+        let zero_dx = lax::eq(&dx, &zero)?;
+        let safe_dx = where_(&zero_dx, &one, &dx)?;
+        let t = where_(&zero_dx, &zero, &lax::div(&lax::sub(&x_flat, &x0)?, &safe_dx)?)?;
+        let interp_v = lax::add(&lax::mul(&lax::sub(&one, &t)?, &f0)?, &lax::mul(&t, &f1)?)?;
+        where_(
+            &lax::eq(&x_flat, &x1)?,
+            &f1,
+            &where_(&lax::eq(&x_flat, &x0)?, &f0, &interp_v)?,
+        )?
+    };
+    let clamped = where_(
+        &lax::lt(&x_flat, &xp_first)?,
+        &lval,
+        &where_(&lax::gt(&x_flat, &xp_last)?, &rval, &body)?,
+    )?;
+    let is_nan = lax::ne(&x_flat, &x_flat)?;
+    let res = where_(&is_nan, &f32_n(f32::NAN)?, &clamped)?;
+    let out_dims: Vec<isize> = x_shape.iter().map(|&d| d as isize).collect();
+    reshape(&res, &out_dims)
 }
 
 /// `jnp.unwrap`: unwrap a 1-D phase array by changing deltas between values to their `period` complement.
 pub fn unwrap(p: &CoreIrValue, discont: Option<f64>, period: f64) -> Result<CoreIrValue, CoreIrError> {
-    let arr = ndarray_host(p)?;
-    let shape = arr.shape().to_vec();
-    let vals = storage_to_f64_vec(arr)?;
-    if vals.is_empty() {
+    use crate::_src::lax::lax;
+    let shape = host_shape(p)?;
+    let n: usize = shape.iter().product();
+    if n == 0 {
         return Ok(p.clone());
     }
-    let d = discont.unwrap_or(period * 0.5);
-    let mut out = Vec::with_capacity(vals.len());
-    out.push(vals[0] as f32);
-    let mut offset = 0.0_f64;
-    for i in 1..vals.len() {
-        let mut diff = vals[i] - vals[i - 1];
-        if diff.abs() > d {
-            let half = period * 0.5;
-            let wrapped = (diff + half).rem_euclid(period) - half;
-            let adj = if wrapped == -half && diff > 0.0 {
-                half
-            } else {
-                wrapped
-            };
-            offset += adj - diff;
-        }
-        diff = vals[i] + offset;
-        out.push(diff as f32);
+    let flat = astype(&ravel(p)?, DType::Float32)?;
+    if n == 1 {
+        let out_dims: Vec<isize> = shape.iter().map(|&d| d as isize).collect();
+        return reshape(&flat, &out_dims);
     }
-    let res = crate::_src::ndarray_host::NdArrayValue::from_storage(
-        shape,
-        crate::_src::ndarray_host::NdArrayStorage::F32(out),
-    )
-    .map_err(|e| shape_error(e.to_string()))?;
-    Ok(std::sync::Arc::new(res) as CoreIrValue)
+    let d = discont.unwrap_or(period * 0.5) as f32;
+    let half = (period * 0.5) as f32;
+    let period_f = period as f32;
+    let m = n - 1;
+    let f32_m = |v: f32| -> Result<CoreIrValue, CoreIrError> {
+        let s = array_creation::full(&[], crate::_src::ndarray_host::NdArrayScalar::F32(v))?;
+        lax::broadcast_in_dim(&s, &[m], &[])
+    };
+    let head = lax::slice(&flat, &[0], &[1], None)?;
+    let tail = lax::slice(&flat, &[1], &[n], None)?;
+    let prev = lax::slice(&flat, &[0], &[m], None)?;
+    let dd = lax::sub(&tail, &prev)?;
+    let half_v = f32_m(half)?;
+    let neg_half_v = f32_m(-half)?;
+    let period_v = f32_m(period_f)?;
+    let zero_v = f32_m(0.0)?;
+    let wrapped = lax::sub(&ufuncs::remainder(&lax::add(&dd, &half_v)?, &period_v)?, &half_v)?;
+    let is_neg_half_pos = lax::bitwise_and(&lax::eq(&wrapped, &neg_half_v)?, &lax::gt(&dd, &zero_v)?)?;
+    let adj = where_(&is_neg_half_pos, &half_v, &wrapped)?;
+    let needs_fix = lax::gt(&lax::abs(&dd)?, &f32_m(d)?)?;
+    let correction = where_(&needs_fix, &lax::sub(&adj, &dd)?, &zero_v)?;
+    let cum_corr = reductions::cumsum(&correction, Some(0), None)?;
+    let unwrapped_tail = lax::add(&tail, &cum_corr)?;
+    let out = lax::concatenate(&[head, unwrapped_tail], 0)?;
+    let out_dims: Vec<isize> = shape.iter().map(|&d| d as isize).collect();
+    reshape(&out, &out_dims)
 }
 
 /// `jnp.convolve`: discrete, linear convolution of two 1-D sequences (`mode`: "full", "same", "valid").
 pub fn convolve(a: &CoreIrValue, v: &CoreIrValue, mode: &str) -> Result<CoreIrValue, CoreIrError> {
-    let av = storage_to_f64_vec(ndarray_host(a)?)?;
-    let vv = storage_to_f64_vec(ndarray_host(v)?)?;
-    if av.is_empty() || vv.is_empty() {
+    use crate::_src::lax::{convolution, lax};
+    let a_shape = host_shape(a)?;
+    let v_shape = host_shape(v)?;
+    let n: usize = a_shape.iter().product();
+    let m: usize = v_shape.iter().product();
+    if n == 0 || m == 0 {
         return Err(shape_error("convolve inputs cannot be empty"));
     }
-    let full_len = av.len() + vv.len() - 1;
-    let mut full = vec![0.0_f64; full_len];
-    for (i, &x) in av.iter().enumerate() {
-        for (j, &y) in vv.iter().enumerate() {
-            full[i + j] += x * y;
-        }
+    if !matches!(mode, "full" | "same" | "valid") {
+        return Err(shape_error(format!("unsupported convolve mode: {mode}")));
     }
-    let slice: Vec<f32> = match mode {
-        "full" => full.into_iter().map(|x| x as f32).collect(),
+    let a_f = astype(&ravel(a)?, DType::Float32)?;
+    let v_rev = indexing::flip(&astype(&ravel(v)?, DType::Float32)?, None)?;
+    let lhs = reshape(&a_f, &[1, 1, n as isize])?;
+    let rhs = reshape(&v_rev, &[1, 1, m as isize])?;
+    let pad = (m - 1) as isize;
+    let conv = convolution::conv_general_dilated(
+        &lhs,
+        &rhs,
+        &[1],
+        &convolution::PaddingSpec::Explicit(&[(pad, pad)]),
+        None,
+        None,
+        None,
+        1,
+        1,
+        None,
+    )?;
+    let full_len = n + m - 1;
+    let full = reshape(&conv, &[full_len as isize])?;
+    match mode {
+        "full" => Ok(full),
         "same" => {
-            let out_len = av.len().max(vv.len());
+            let out_len = n.max(m);
             let start = (full_len - out_len) / 2;
-            full[start..start + out_len].iter().map(|&x| x as f32).collect()
+            lax::slice(&full, &[start], &[start + out_len], None)
         }
         "valid" => {
-            let out_len = av.len().max(vv.len()) - av.len().min(vv.len()) + 1;
-            let start = av.len().min(vv.len()) - 1;
-            full[start..start + out_len].iter().map(|&x| x as f32).collect()
+            let out_len = n.max(m) - n.min(m) + 1;
+            let start = n.min(m) - 1;
+            lax::slice(&full, &[start], &[start + out_len], None)
         }
-        other => return Err(shape_error(format!("unsupported convolve mode: {other}"))),
-    };
-    let arr = crate::_src::ndarray_host::NdArrayValue::from_storage(
-        vec![slice.len()],
-        crate::_src::ndarray_host::NdArrayStorage::F32(slice),
-    )
-    .map_err(|e| shape_error(e.to_string()))?;
-    Ok(std::sync::Arc::new(arr) as CoreIrValue)
+        _ => unreachable!(),
+    }
 }
 
 /// `jnp.correlate`: cross-correlation of two 1-D sequences (`mode`: "full", "same", "valid").
@@ -667,63 +738,33 @@ pub fn correlate(a: &CoreIrValue, v: &CoreIrValue, mode: &str) -> Result<CoreIrV
 
 /// `jnp.cross`: cross product of two 3-D vectors (broadcast across leading batch dimensions).
 pub fn cross(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let a_arr = ndarray_host(a)?;
-    let b_arr = ndarray_host(b)?;
-    let a_shape = a_arr.shape();
-    let b_shape = b_arr.shape();
+    use crate::_src::lax::lax;
+    let a_shape = host_shape(a)?;
+    let b_shape = host_shape(b)?;
     if a_shape.last() != Some(&3) || b_shape.last() != Some(&3) {
         return Err(shape_error("Dimension must be 3 for cross product"));
     }
     let batch = broadcast_shapes(&[&a_shape[..a_shape.len() - 1], &b_shape[..b_shape.len() - 1]])?;
     let mut target = batch;
     target.push(3);
-    let dtype = crate::_src::ndarray_host::numpy_promote(a_arr.dtype(), b_arr.dtype())
+    let dtype = crate::_src::ndarray_host::numpy_promote(value_dtype(a)?, value_dtype(b)?)
         .map_err(|e| shape_error(e.to_string()))?;
-    let a_b = a_arr
-        .cast(dtype)
-        .and_then(|x| x.broadcast_to(&target))
-        .map_err(|e| shape_error(e.to_string()))?;
-    let b_b = b_arr
-        .cast(dtype)
-        .and_then(|x| x.broadcast_to(&target))
-        .map_err(|e| shape_error(e.to_string()))?;
-    let av = crate::_src::ndarray_host::storage_to_nums(a_b.storage());
-    let bv = crate::_src::ndarray_host::storage_to_nums(b_b.storage());
-    let mut out = Vec::with_capacity(av.len());
-    let is_int = matches!(
-        dtype.kind(),
-        crate::_src::dtypes::DTypeKind::SignedInteger
-            | crate::_src::dtypes::DTypeKind::UnsignedInteger
-    );
-    for chunk in (0..av.len()).step_by(3) {
-        if is_int {
-            let a0 = crate::_src::ndarray_host::num_to_i128(av[chunk]);
-            let a1 = crate::_src::ndarray_host::num_to_i128(av[chunk + 1]);
-            let a2 = crate::_src::ndarray_host::num_to_i128(av[chunk + 2]);
-            let b0 = crate::_src::ndarray_host::num_to_i128(bv[chunk]);
-            let b1 = crate::_src::ndarray_host::num_to_i128(bv[chunk + 1]);
-            let b2 = crate::_src::ndarray_host::num_to_i128(bv[chunk + 2]);
-            out.push(crate::_src::ndarray_host::Num::I(a1 * b2 - a2 * b1));
-            out.push(crate::_src::ndarray_host::Num::I(a2 * b0 - a0 * b2));
-            out.push(crate::_src::ndarray_host::Num::I(a0 * b1 - a1 * b0));
-        } else {
-            let a0 = crate::_src::ndarray_host::num_to_f64(av[chunk]);
-            let a1 = crate::_src::ndarray_host::num_to_f64(av[chunk + 1]);
-            let a2 = crate::_src::ndarray_host::num_to_f64(av[chunk + 2]);
-            let b0 = crate::_src::ndarray_host::num_to_f64(bv[chunk]);
-            let b1 = crate::_src::ndarray_host::num_to_f64(bv[chunk + 1]);
-            let b2 = crate::_src::ndarray_host::num_to_f64(bv[chunk + 2]);
-            out.push(crate::_src::ndarray_host::Num::F(a1 * b2 - a2 * b1));
-            out.push(crate::_src::ndarray_host::Num::F(a2 * b0 - a0 * b2));
-            out.push(crate::_src::ndarray_host::Num::F(a0 * b1 - a1 * b0));
-        }
-    }
-    let arr = crate::_src::ndarray_host::NdArrayValue::from_storage(
-        target,
-        crate::_src::ndarray_host::nums_to_storage(&out, dtype),
-    )
-    .map_err(|e| shape_error(e.to_string()))?;
-    Ok(std::sync::Arc::new(arr) as CoreIrValue)
+    let a_b = broadcast_to(&astype(a, dtype)?, &target)?;
+    let b_b = broadcast_to(&astype(b, dtype)?, &target)?;
+    let last_ax = target.len() - 1;
+    let comp = |arr: &CoreIrValue, i: usize| -> Result<CoreIrValue, CoreIrError> {
+        let mut starts = vec![0usize; target.len()];
+        let mut limits = target.clone();
+        starts[last_ax] = i;
+        limits[last_ax] = i + 1;
+        lax::slice(arr, &starts, &limits, None)
+    };
+    let (a0, a1, a2) = (comp(&a_b, 0)?, comp(&a_b, 1)?, comp(&a_b, 2)?);
+    let (b0, b1, b2) = (comp(&b_b, 0)?, comp(&b_b, 1)?, comp(&b_b, 2)?);
+    let c0 = lax::sub(&lax::mul(&a1, &b2)?, &lax::mul(&a2, &b1)?)?;
+    let c1 = lax::sub(&lax::mul(&a2, &b0)?, &lax::mul(&a0, &b2)?)?;
+    let c2 = lax::sub(&lax::mul(&a0, &b1)?, &lax::mul(&a1, &b0)?)?;
+    lax::concatenate(&[c0, c1, c2], last_ax)
 }
 
 /// `jnp.bincount`: count number of occurrences of each value in array of non-negative ints.
@@ -792,73 +833,98 @@ pub fn histogram(
     bins: usize,
     range: Option<(f64, f64)>,
 ) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
+    use crate::_src::lax::lax;
     if bins == 0 {
         return Err(shape_error("bins must be positive"));
     }
-    let av = storage_to_f64_vec(ndarray_host(a)?)?;
+    let flat = astype(&ravel(a)?, DType::Float32)?;
+    let n = host_shape(&flat)?[0];
+    let f32_s = |v: f32| -> Result<CoreIrValue, CoreIrError> {
+        array_creation::full(&[], crate::_src::ndarray_host::NdArrayScalar::F32(v))
+    };
     let (lo, hi) = match range {
-        Some((lo, hi)) => {
-            if lo == hi {
-                (lo - 0.5, hi + 0.5)
+        Some((lo_v, hi_v)) => {
+            if lo_v == hi_v {
+                (f32_s((lo_v - 0.5) as f32)?, f32_s((hi_v + 0.5) as f32)?)
             } else {
-                (lo, hi)
+                (f32_s(lo_v as f32)?, f32_s(hi_v as f32)?)
             }
         }
+        None if n == 0 => (f32_s(0.0)?, f32_s(1.0)?),
         None => {
-            let min_v = av.iter().copied().fold(f64::INFINITY, f64::min);
-            let max_v = av.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            if !min_v.is_finite() || !max_v.is_finite() {
-                (0.0, 1.0)
-            } else if min_v == max_v {
-                (min_v - 0.5, max_v + 0.5)
-            } else {
-                (min_v, max_v)
-            }
+            let min_v = reductions::nanmin(&flat, None, false)?;
+            let max_v = reductions::nanmax(&flat, None, false)?;
+            let both_fin = lax::bitwise_and(&lax::is_finite(&min_v)?, &lax::is_finite(&max_v)?)?;
+            let same = lax::eq(&min_v, &max_v)?;
+            let half = f32_s(0.5)?;
+            let lo_s = where_(
+                &both_fin,
+                &where_(&same, &lax::sub(&min_v, &half)?, &min_v)?,
+                &f32_s(0.0)?,
+            )?;
+            let hi_s = where_(
+                &both_fin,
+                &where_(&same, &lax::add(&max_v, &half)?, &max_v)?,
+                &f32_s(1.0)?,
+            )?;
+            (lo_s, hi_s)
         }
     };
-    let width = (hi - lo) / bins as f64;
-    let edges: Vec<f32> = (0..=bins).map(|i| (lo + i as f64 * width) as f32).collect();
-    let mut counts = vec![0.0_f32; bins];
-    for v in av {
-        if v.is_nan() || v < lo || v > hi {
-            continue;
-        }
-        let idx = if v == hi {
-            bins - 1
-        } else {
-            ((v - lo) / width).floor() as usize
-        };
-        counts[idx.min(bins - 1)] += 1.0;
+    let width = lax::div(&lax::sub(&hi, &lo)?, &f32_s(bins as f32)?)?;
+    let lo_e = lax::broadcast_in_dim(&lo, &[bins + 1], &[])?;
+    let width_e = lax::broadcast_in_dim(&width, &[bins + 1], &[])?;
+    let edges = lax::add(&lo_e, &lax::mul(&lax::iota(DType::Float32, &[bins + 1], 0)?, &width_e)?)?;
+    if n == 0 {
+        return Ok((array_creation::zeros(&[bins], DType::Float32)?, edges));
     }
-    let c_arr = crate::_src::ndarray_host::NdArrayValue::from_storage(
-        vec![bins],
-        crate::_src::ndarray_host::NdArrayStorage::F32(counts),
-    )
-    .map_err(|e| shape_error(e.to_string()))?;
-    let e_arr = crate::_src::ndarray_host::NdArrayValue::from_storage(
-        vec![bins + 1],
-        crate::_src::ndarray_host::NdArrayStorage::F32(edges),
-    )
-    .map_err(|e| shape_error(e.to_string()))?;
-    Ok((
-        std::sync::Arc::new(c_arr) as CoreIrValue,
-        std::sync::Arc::new(e_arr) as CoreIrValue,
-    ))
+    let lo_n = lax::broadcast_in_dim(&lo, &[n], &[])?;
+    let hi_n = lax::broadcast_in_dim(&hi, &[n], &[])?;
+    let width_n = lax::broadcast_in_dim(&width, &[n], &[])?;
+    let in_range = lax::bitwise_and(
+        &lax::is_finite(&flat)?,
+        &lax::bitwise_and(&lax::ge(&flat, &lo_n)?, &lax::le(&flat, &hi_n)?)?,
+    )?;
+    let raw_idx = astype(&lax::floor(&lax::div(&lax::sub(&flat, &lo_n)?, &width_n)?)?, DType::Int32)?;
+    let i32_n = |v: i32| -> Result<CoreIrValue, CoreIrError> {
+        let s = std::sync::Arc::new(
+            NdArrayValue::from_storage(
+                vec![],
+                crate::_src::ndarray_host::NdArrayStorage::I32(vec![v]),
+            )
+            .map_err(|e| shape_error(e.to_string()))?,
+        ) as CoreIrValue;
+        lax::broadcast_in_dim(&s, &[n], &[])
+    };
+    let last_bin = i32_n((bins - 1) as i32)?;
+    let clamped = lax::clamp(&i32_n(0)?, &raw_idx, &last_bin)?;
+    let idx = where_(&lax::eq(&flat, &hi_n)?, &last_bin, &clamped)?;
+    let ones_n = array_creation::full(&[n], crate::_src::ndarray_host::NdArrayScalar::F32(1.0))?;
+    let zeros_n = array_creation::zeros(&[n], DType::Float32)?;
+    let updates = where_(&in_range, &ones_n, &zeros_n)?;
+    let counts = lax::scatter_add(
+        &array_creation::zeros(&[bins], DType::Float32)?,
+        &reshape(&idx, &[n as isize, 1])?,
+        &updates,
+        &lax::ScatterDimensionNumbers {
+            update_window_dims: vec![],
+            inserted_window_dims: vec![0],
+            scatter_dims_to_operand_dims: vec![0],
+            operand_batching_dims: vec![],
+            scatter_indices_batching_dims: vec![],
+        },
+        lax::GatherScatterMode::Clip,
+    )?;
+    Ok((counts, edges))
 }
 
 /// `jnp.ravel_multi_index`: converts a tuple of coordinate arrays into a flat index array.
 pub fn ravel_multi_index(multi_index: &[CoreIrValue], dims: &[usize]) -> Result<CoreIrValue, CoreIrError> {
+    use crate::_src::lax::lax;
     if multi_index.len() != dims.len() {
         return Err(shape_error("multi_index length must match dims length"));
     }
     if dims.is_empty() {
-        return Ok(std::sync::Arc::new(
-            crate::_src::ndarray_host::NdArrayValue::from_storage(
-                vec![],
-                crate::_src::ndarray_host::NdArrayStorage::I32(vec![0]),
-            )
-            .map_err(|e| shape_error(e.to_string()))?,
-        ) as CoreIrValue);
+        return array_creation::zeros(&[], DType::Int32);
     }
     let mut total_u128 = 1u128;
     for &d in dims {
@@ -873,73 +939,95 @@ pub fn ravel_multi_index(multi_index: &[CoreIrValue], dims: &[usize]) -> Result<
         .collect::<Result<Vec<_>, _>>()?;
     let shape_refs: Vec<&[usize]> = shapes.iter().map(Vec::as_slice).collect();
     let out_shape = broadcast_shapes(&shape_refs)?;
-    let coords: Vec<Vec<i128>> = multi_index
-        .iter()
-        .map(|c| {
-            let h = ndarray_host(c)?;
-            let b = h
-                .broadcast_to(&out_shape)
-                .map_err(|e| shape_error(e.to_string()))?;
-            Ok(crate::_src::ndarray_host::storage_to_nums(b.storage())
-                .into_iter()
-                .map(crate::_src::ndarray_host::num_to_i128)
-                .collect())
-        })
-        .collect::<Result<Vec<_>, CoreIrError>>()?;
     let n: usize = out_shape.iter().product();
-    let mut out = vec![0i32; n];
-    for i in 0..n {
-        let mut flat = 0i128;
-        for (axis, &dim) in dims.iter().enumerate() {
-            let c = coords[axis][i];
-            if c < 0 || c >= dim as i128 {
+    if n == 0 {
+        return array_creation::zeros(&out_shape, DType::Int32);
+    }
+    let i32_out = |v: i32| -> Result<CoreIrValue, CoreIrError> {
+        let s = std::sync::Arc::new(
+            NdArrayValue::from_storage(
+                vec![],
+                crate::_src::ndarray_host::NdArrayStorage::I32(vec![v]),
+            )
+            .map_err(|e| shape_error(e.to_string()))?,
+        ) as CoreIrValue;
+        if out_shape.is_empty() {
+            Ok(s)
+        } else {
+            lax::broadcast_in_dim(&s, &out_shape, &[])
+        }
+    };
+    let zero = i32_out(0)?;
+    let mut flat = std::sync::Arc::clone(&zero);
+    let mut any_oob = array_creation::full(&out_shape, crate::_src::ndarray_host::NdArrayScalar::Bool(false))?;
+    let concrete = !multi_index.iter().any(is_dynamic_tracer);
+    for (coord, &dim) in multi_index.iter().zip(dims.iter()) {
+        let c = astype(&broadcast_to(coord, &out_shape)?, DType::Int32)?;
+        let d_v = i32_out(dim as i32)?;
+        if concrete {
+            let oob = lax::bitwise_or(&lax::lt(&c, &zero)?, &lax::ge(&c, &d_v)?)?;
+            any_oob = lax::bitwise_or(&any_oob, &oob)?;
+        }
+        flat = lax::add(&lax::mul(&flat, &d_v)?, &c)?;
+    }
+    if concrete {
+        let all_axes: Vec<usize> = (0..out_shape.len()).collect();
+        let reduced = if all_axes.is_empty() {
+            any_oob
+        } else {
+            lax::reduce_or(&any_oob, &all_axes)?
+        };
+        if let Ok(arr) = crate::_src::lax::eval::value_as_ndarray_host(&reduced) {
+            if matches!(arr.storage(), crate::_src::ndarray_host::NdArrayStorage::Bool(v) if v.first() == Some(&true))
+            {
                 return Err(shape_error("invalid entry in coordinates array"));
             }
-            flat = flat * dim as i128 + c;
         }
-        out[i] = flat as i32;
     }
-    let arr = crate::_src::ndarray_host::NdArrayValue::from_storage(
-        out_shape,
-        crate::_src::ndarray_host::NdArrayStorage::I32(out),
-    )
-    .map_err(|e| shape_error(e.to_string()))?;
-    Ok(std::sync::Arc::new(arr) as CoreIrValue)
+    Ok(flat)
 }
 
 /// `jnp.unravel_index`: converts flat indices into coordinate arrays for the given `shape`.
 pub fn unravel_index(indices: &CoreIrValue, shape: &[usize]) -> Result<Vec<CoreIrValue>, CoreIrError> {
-    let idx_arr = ndarray_host(indices)?;
-    let out_shape = idx_arr.shape().to_vec();
-    let idx: Vec<i128> = crate::_src::ndarray_host::storage_to_nums(idx_arr.storage())
-        .into_iter()
-        .map(crate::_src::ndarray_host::num_to_i128)
-        .collect();
+    use crate::_src::lax::lax;
+    let out_shape = host_shape(indices)?;
     let rank = shape.len();
-    let total: usize = shape.iter().product();
-    let mut cols = vec![vec![0i32; idx.len()]; rank];
-    for (pos, &flat_i) in idx.iter().enumerate() {
-        let mut adjusted = flat_i;
-        if adjusted < 0 {
-            adjusted += total as i128;
+    if rank == 0 {
+        return Ok(Vec::new());
+    }
+    let idx = astype(indices, DType::Int32)?;
+    let i32_out = |v: i32| -> Result<CoreIrValue, CoreIrError> {
+        let s = std::sync::Arc::new(
+            NdArrayValue::from_storage(
+                vec![],
+                crate::_src::ndarray_host::NdArrayStorage::I32(vec![v]),
+            )
+            .map_err(|e| shape_error(e.to_string()))?,
+        ) as CoreIrValue;
+        if out_shape.is_empty() {
+            Ok(s)
+        } else {
+            lax::broadcast_in_dim(&s, &out_shape, &[])
         }
-        let mut rem = adjusted.clamp(0, total.saturating_sub(1) as i128) as usize;
-        for axis in (0..rank).rev() {
-            let d = shape[axis];
-            cols[axis][pos] = (rem % d) as i32;
-            rem /= d;
+    };
+    let total: usize = shape.iter().product();
+    let zero = i32_out(0)?;
+    let total_v = i32_out(total as i32)?;
+    let max_v = i32_out(total.saturating_sub(1) as i32)?;
+    let adj = where_(&lax::lt(&idx, &zero)?, &lax::add(&idx, &total_v)?, &idx)?;
+    let mut rem = lax::clamp(&zero, &adj, &max_v)?;
+    let mut cols: Vec<Option<CoreIrValue>> = vec![None; rank];
+    for axis in (0..rank).rev() {
+        let d = shape[axis] as i32;
+        if d <= 1 {
+            cols[axis] = Some(std::sync::Arc::clone(&zero));
+        } else {
+            let dv = i32_out(d)?;
+            cols[axis] = Some(lax::rem(&rem, &dv)?);
+            rem = lax::div(&rem, &dv)?;
         }
     }
-    cols.into_iter()
-        .map(|c| {
-            let arr = crate::_src::ndarray_host::NdArrayValue::from_storage(
-                out_shape.clone(),
-                crate::_src::ndarray_host::NdArrayStorage::I32(c),
-            )
-            .map_err(|e| shape_error(e.to_string()))?;
-            Ok(std::sync::Arc::new(arr) as CoreIrValue)
-        })
-        .collect()
+    Ok(cols.into_iter().map(Option::unwrap).collect())
 }
 
 /// `jnp.meshgrid`: return coordinate matrices from 1-D coordinate vectors (`indexing`: "xy" or "ij").
