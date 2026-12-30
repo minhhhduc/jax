@@ -29,7 +29,9 @@ the existing tracing, AD, batching and JIT implementations. Function, bang and
 attribute forms share these adapters, including options and decorator order.
 JIT uses the existing tracer, compiler and dispatch path, retains device outputs
 and caches executables by shape/dtype/client/device. `PJRT_CPU_PLUGIN_PATH` selects the
-default CPU plugin; absence of a backend is an error, not eager JIT.
+default CPU plugin; absence of a backend is an error, not eager JIT. Set
+`XLA_FLAGS=--xla_cpu_enable_fast_min_max=false` on the CPU plugin to preserve
+symmetric IEEE `NaN` propagation in `maximum`/`minimum`.
 
 The public adapter serializes legacy reduction descriptors into actual
 StableHLO reducer regions before handing them to the existing compiler. This

@@ -81,6 +81,52 @@ pub fn matmul_f32(a: &[f32], m: usize, k: usize, b: &[f32], n: usize) -> Vec<f32
     out
 }
 
+/// Matrix multiply `A (m x k) * B (k x n)` natively in `Complex32` via `faer`.
+pub fn matmul_c32(
+    a: &[num_complex::Complex32],
+    m: usize,
+    k: usize,
+    b: &[num_complex::Complex32],
+    n: usize,
+) -> Vec<num_complex::Complex32> {
+    let ma = faer::MatRef::from_column_major_slice(a, k, m).transpose();
+    let mb = faer::MatRef::from_column_major_slice(b, n, k).transpose();
+    let mut out = vec![num_complex::Complex32::new(0.0, 0.0); m * n];
+    let mc = faer::MatMut::from_column_major_slice_mut(&mut out, n, m).transpose_mut();
+    faer::linalg::matmul::matmul(
+        mc,
+        faer::Accum::Replace,
+        ma,
+        mb,
+        num_complex::Complex32::new(1.0, 0.0),
+        linalg_par(m.max(k).max(n)),
+    );
+    out
+}
+
+/// Matrix multiply `A (m x k) * B (k x n)` natively in `Complex64` via `faer`.
+pub fn matmul_c64(
+    a: &[num_complex::Complex64],
+    m: usize,
+    k: usize,
+    b: &[num_complex::Complex64],
+    n: usize,
+) -> Vec<num_complex::Complex64> {
+    let ma = faer::MatRef::from_column_major_slice(a, k, m).transpose();
+    let mb = faer::MatRef::from_column_major_slice(b, n, k).transpose();
+    let mut out = vec![num_complex::Complex64::new(0.0, 0.0); m * n];
+    let mc = faer::MatMut::from_column_major_slice_mut(&mut out, n, m).transpose_mut();
+    faer::linalg::matmul::matmul(
+        mc,
+        faer::Accum::Replace,
+        ma,
+        mb,
+        num_complex::Complex64::new(1.0, 0.0),
+        linalg_par(m.max(k).max(n)),
+    );
+    out
+}
+
 /// Lower Cholesky factor `L` of SPD row-major `[n, n]`, or `None` if not SPD.
 pub fn cholesky_lower(a: &[f64], n: usize) -> Option<Vec<f64>> {
     let mat = mat_ref_from_row_major(a, n, n);

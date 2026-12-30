@@ -1563,14 +1563,7 @@ fn fast_dot_general(
                 for batch in 0..batch_count {
                     let a = &lv[batch * lhs_stride..(batch + 1) * lhs_stride];
                     let b_mat = &rv[batch * rhs_stride..(batch + 1) * rhs_stride];
-                    let ma = faer::Mat::from_fn(m, k, |r, c| a[r * k + c]);
-                    let mb = faer::Mat::from_fn(k, n, |r, c| b_mat[r * n + c]);
-                    let mc = &ma * &mb;
-                    for r in 0..m {
-                        for c in 0..n {
-                            out.push(mc[(r, c)]);
-                        }
-                    }
+                    out.extend(crate::_src::linalg_adapter::matmul_f32(a, m, k, b_mat, n));
                 }
                 NdArrayStorage::F32(out)
             }

@@ -104,7 +104,7 @@ upstream XLA target `//xla/pjrt/c:pjrt_c_api_cpu_plugin.so` was built in WSL2
 Ubuntu with Bazel 8.8.2 (`--config=linux_cpu --jobs=3 --local_ram_resources=4800
 --strip=always`), completing all 13,139 actions with zero edits to XLA sources.
 
-- Artifact: `/root/pjrt_c_api_cpu_plugin.so` (215 MB stripped ELF x86-64).
+- Artifact: `/home/revent/opt/pjrt_c_api_cpu_plugin.so` (215 MB stripped ELF x86-64; moved from `/root/` for non-root execution).
 - SHA-256: `e2a2fbdd3ba5a5a2319e959f1794452968f0a62befcab5bdcbede1a5fdf71243`.
 - Dynamic closure (`ldd`): `linux-vdso.so.1`, `librt.so.1`, `libm.so.6`,
   `libdl.so.2`, `libpthread.so.0`, `libc.so.6`, `ld-linux-x86-64.so.2` (zero
@@ -154,6 +154,13 @@ Public eager operations require a real StableHLO/PJRT backend. On Windows hosts
 without the CPU PJRT plugin they return the explicit `requires a StableHLO/PJRT
 backend` error; Linux/WSL2 with `PJRT_CPU_PLUGIN_PATH` pointing at
 `pjrt_c_api_cpu_plugin.so` is the verified execution target (Q-04).
+
+Pass `XLA_FLAGS=--xla_cpu_enable_fast_min_max=false` when running against the
+CPU PJRT plugin to preserve symmetric IEEE `NaN` propagation in
+`stablehlo.maximum` / `stablehlo.minimum` (with the plugin's default
+`xla_cpu_enable_fast_min_max=true`, `maximum(0.0, NaN)` evaluates to `0.0`
+while `maximum(NaN, 0.0)` evaluates to `NaN`, breaking
+`_src::nn::functions::tests::nan_propagation_and_inf_stability`).
 
 ## Integrated client and device slice
 
