@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue};
 use crate::_src::dtypes::{DType, DTypeKind};
 
-use super::lax_numpy::ndarray_host;
+use super::lax_numpy::{host_shape, value_dtype};
 
 pub use crate::_src::hijax::HiPrimitiveSpec;
 
@@ -34,13 +34,15 @@ impl SearchSortedContract {
         method: &str,
         out_dtype: DType,
     ) -> Result<Self, CoreIrError> {
-        let sorted = ndarray_host(sorted_arr)?;
-        let query = ndarray_host(query)?;
-        if sorted.dtype() != query.dtype() {
+        let sorted_dtype = value_dtype(sorted_arr)?;
+        let query_dtype = value_dtype(query)?;
+        let sorted_shape = host_shape(sorted_arr)?;
+        let query_shape = host_shape(query)?;
+        if sorted_dtype != query_dtype {
             return Err(value_error(format!(
                 "dtypes of sorted_arr and query must match; got {} and {}",
-                sorted.dtype().name(),
-                query.dtype().name()
+                sorted_dtype.name(),
+                query_dtype.name()
             )));
         }
         if !matches!(side, "left" | "right") {
@@ -63,8 +65,6 @@ impl SearchSortedContract {
             )));
         }
 
-        let sorted_shape = sorted.shape();
-        let query_shape = query.shape();
         if batch_dims < 0 || batch_dims as usize >= sorted_shape.len() {
             return Err(value_error(format!(
                 "batch_dims={batch_dims} must be in range [0, {})",
@@ -80,7 +80,7 @@ impl SearchSortedContract {
         let batch_dims = batch_dims as usize;
         let dimension = dimension as usize;
         let sorted_batch = &sorted_shape[..batch_dims];
-        let query_batch = query_shape.get(..batch_dims).unwrap_or(query_shape);
+        let query_batch = query_shape.get(..batch_dims).unwrap_or(&query_shape);
         if query_shape.len() < batch_dims || sorted_batch != query_batch {
             return Err(value_error(format!(
                 "batch dimension sizes must match; got {sorted_batch:?} != {query_batch:?}"
@@ -120,7 +120,7 @@ impl NonzeroContract {
         fill_values: &[&CoreIrValue],
         out_dtype: DType,
     ) -> Result<Self, CoreIrError> {
-        let array = ndarray_host(a)?;
+        let array_shape = host_shape(a)?;
         if size < 0 {
             return Err(value_error(format!("size must be a positive integer; got size={size}")));
         }
@@ -128,11 +128,11 @@ impl NonzeroContract {
             Some(axes) => axes
                 .iter()
                 .map(|&axis| {
-                    super::util::canonicalize_axis(axis, array.ndim())
+                    super::util::canonicalize_axis(axis, array_shape.len())
                         .map_err(value_error)
                 })
                 .collect::<Result<_, _>>()?,
-            None => (0..array.ndim()).collect(),
+            None => (0..array_shape.len()).collect(),
         };
         let mut seen = BTreeSet::new();
         if axes.iter().any(|axis| !seen.insert(*axis)) {
@@ -146,20 +146,20 @@ impl NonzeroContract {
             )));
         }
         for fill_value in fill_values {
-            let fill = ndarray_host(fill_value)?;
-            if !fill.shape().is_empty() {
+            let fill_shape = host_shape(fill_value)?;
+            let fill_dtype = value_dtype(fill_value)?;
+            if !fill_shape.is_empty() {
                 return Err(value_error("fill_value must be a scalar or tuple of scalars"));
             }
-            if fill.dtype() != out_dtype {
+            if fill_dtype != out_dtype {
                 return Err(value_error(format!(
                     "Expected fill values to have dtype {}, got {}",
                     out_dtype.name(),
-                    fill.dtype().name()
+                    fill_dtype.name()
                 )));
             }
         }
-        let batch_shape: Vec<usize> = array
-            .shape()
+        let batch_shape: Vec<usize> = array_shape
             .iter()
             .enumerate()
             .filter_map(|(axis, &size)| (!axes.contains(&axis)).then_some(size))

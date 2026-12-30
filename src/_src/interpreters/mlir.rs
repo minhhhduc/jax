@@ -1029,6 +1029,8 @@ fn reduction_op_and_init(reducer: &str, elem_ty: &str) -> Result<(&'static str, 
         "sum" => {
             if floating {
                 Ok(("add", "0.0"))
+            } else if elem_ty.starts_with("complex") {
+                Ok(("add", "(0.0, 0.0)"))
             } else if elem_ty == "i1" {
                 Ok(("add", "false"))
             } else if is_int {
@@ -1042,6 +1044,8 @@ fn reduction_op_and_init(reducer: &str, elem_ty: &str) -> Result<(&'static str, 
         "prod" => {
             if floating {
                 Ok(("multiply", "1.0"))
+            } else if elem_ty.starts_with("complex") {
+                Ok(("multiply", "(1.0, 0.0)"))
             } else if elem_ty == "i1" {
                 Ok(("multiply", "true"))
             } else if is_int {
