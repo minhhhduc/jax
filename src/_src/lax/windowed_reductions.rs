@@ -716,8 +716,8 @@ pub fn reduce_window(
         .unwrap_or_else(|| vec![1; rank]);
 
     let monoid = if operands.len() == 1
-        && value_as_ndarray_host(&init_values[0])
-            .map(|array| array.shape().is_empty())
+        && super::eval::host_shape(&init_values[0])
+            .map(|shape| shape.is_empty())
             .unwrap_or(false)
     {
         match computation {

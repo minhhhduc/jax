@@ -195,6 +195,8 @@ pub(super) fn lower(
         | "erf"
         | "erfc"
         | "erf_inv"
+        | "lgamma"
+        | "digamma"
         | "acos"
         | "acosh"
         | "asin"
@@ -280,14 +282,14 @@ pub(super) fn lower(
                     "expm1" => "exponential_minus_one",
                     "log1p" => "log_plus_one",
                     "population_count" => "popcnt",
-                    "erf" | "erfc" | "erf_inv" | "acos" | "acosh" | "asin" | "asinh"
-                    | "atan" | "atanh" | "cosh" | "sinh" => name.as_str(),
+                    "erf" | "erfc" | "erf_inv" | "lgamma" | "digamma" | "acos" | "acosh"
+                    | "asin" | "asinh" | "atan" | "atanh" | "cosh" | "sinh" => name.as_str(),
                     other => other,
                 };
                 if matches!(
                     name.as_str(),
-                    "erf" | "erfc" | "erf_inv" | "acos" | "acosh" | "asin" | "asinh" | "atan"
-                        | "atanh" | "cosh" | "sinh"
+                    "erf" | "erfc" | "erf_inv" | "lgamma" | "digamma" | "acos" | "acosh"
+                        | "asin" | "asinh" | "atan" | "atanh" | "cosh" | "sinh"
                 ) {
                     emit_unary_dialect("chlo", op, &out_name, &arg, &aty)
                 } else {

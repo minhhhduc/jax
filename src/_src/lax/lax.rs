@@ -340,6 +340,15 @@ make_getter!(
     ResultKind::Input,
     true
 );
+make_getter!(lgamma_p, LGAMMA_P, "lgamma", &[FLOAT], ResultKind::Input, true);
+make_getter!(
+    digamma_p,
+    DIGAMMA_P,
+    "digamma",
+    &[FLOAT],
+    ResultKind::Input,
+    true
+);
 
 /// Source `_pow_dtype_rule`.
 pub fn pow_dtype_rule(avals: &[&AbstractValueRef]) -> Result<DType, SourceError> {
