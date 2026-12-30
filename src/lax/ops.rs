@@ -428,16 +428,49 @@ impl LaxReducer for core_ref::ReduceComputation {
         init_value: &CoreIrValue,
         dimensions: &[usize],
     ) -> Result<CoreIrValue, CoreIrError> {
-        let host_op = core_eval::value_as_ndarray_host(operand)?;
-        let host_init = core_eval::value_as_ndarray_host(init_value)?;
-        let init_scalar = host_init.scalar_value().map_err(|e| {
-            CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, e.to_string()))
-        })?;
-        let dims: Vec<isize> = dimensions.iter().map(|&d| d as isize).collect();
-        let out = core_ref::reduce(&host_op, init_scalar, self, &dims).map_err(|e| {
-            CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, e.to_string()))
-        })?;
-        Ok(Arc::new(out) as CoreIrValue)
+        let shape = core_eval::host_shape(operand)?;
+        let dims = validate_reduce_dims(shape.len(), dimensions)?;
+        let out_shape: Vec<usize> = shape
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &s)| (!dims.contains(&i)).then_some(s))
+            .collect();
+        if dims.iter().any(|&d| shape[d] == 0) {
+            return core_lax::broadcast_in_dim(init_value, &out_shape, &[]);
+        }
+        let op = match self {
+            core_ref::ReduceComputation::Add => {
+                let r = if dims.is_empty() { operand.clone() } else { core_lax::reduce_sum(operand, &dims)? };
+                core_lax::add(&r, init_value)?
+            }
+            core_ref::ReduceComputation::Mul => {
+                let r = if dims.is_empty() { operand.clone() } else { core_lax::reduce_prod(operand, &dims)? };
+                core_lax::mul(&r, init_value)?
+            }
+            core_ref::ReduceComputation::Max => {
+                let r = if dims.is_empty() { operand.clone() } else { core_lax::reduce_max(operand, &dims)? };
+                core_lax::max(&r, init_value)?
+            }
+            core_ref::ReduceComputation::Min => {
+                let r = if dims.is_empty() { operand.clone() } else { core_lax::reduce_min(operand, &dims)? };
+                core_lax::min(&r, init_value)?
+            }
+            core_ref::ReduceComputation::And => {
+                let r = if dims.is_empty() { operand.clone() } else { core_lax::reduce_and(operand, &dims)? };
+                core_lax::bitwise_and(&r, init_value)?
+            }
+            core_ref::ReduceComputation::Or => {
+                let r = if dims.is_empty() { operand.clone() } else { core_lax::reduce_or(operand, &dims)? };
+                core_lax::bitwise_or(&r, init_value)?
+            }
+            core_ref::ReduceComputation::Xor => {
+                return Err(CoreIrError::Source(SourceError::new(
+                    SourceErrorClass::ValueError,
+                    "reduce:xor is not supported",
+                )));
+            }
+        };
+        Ok(op)
     }
 }
 

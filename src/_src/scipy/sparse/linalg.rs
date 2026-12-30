@@ -767,7 +767,9 @@ pub fn gmres_with_options<
     A::finish_solve((|| {
         let a_core = a.core_value()?;
         let b_core = b.core_value()?;
-        let n = host(&b_core)?.shape().iter().product();
+        let n = crate::_src::lax::eval::host_shape(&b_core)?
+            .iter()
+            .product();
         let restart = options.restart_for(n)?;
         let _ = options.solve_method;
         gmres_core(
