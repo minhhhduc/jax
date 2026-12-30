@@ -640,33 +640,10 @@ pub fn digitize(
 }
 
 pub(super) fn is_complex_dtype(dtype: DType) -> bool {
-    matches!(
-        dtype,
-        DType::Complex32 | DType::Bcomplex32 | DType::Complex64 | DType::Complex128
-    )
+    dtype.kind() == crate::_src::dtypes::DTypeKind::ComplexFloating
 }
 
-pub(super) fn promote_result_dtype(dts: &[DType]) -> Result<DType, CoreIrError> {
-    let cfg = crate::_src::abstract_arrays::dtype_config();
-    let inputs: Vec<crate::_src::dtypes::DTypeInput> = dts
-        .iter()
-        .map(|&dt| {
-            crate::_src::dtypes::DTypeInput::Array(crate::_src::dtypes::ArrayDType::strong(dt))
-        })
-        .collect();
-    let (dt, _) = crate::_src::dtypes::lattice_builtin_result_type(&cfg, &inputs).map_err(|e| {
-        CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, e.to_string()))
-    })?;
-    Ok(dt)
-}
-
-pub(super) fn promote_inexact_dtype(fun_name: &str, dts: &[DType]) -> Result<DType, CoreIrError> {
-    super::super::util::check_no_float0s(fun_name, dts)?;
-    Ok(crate::_src::dtypes::to_inexact_dtype(promote_result_dtype(dts)?))
-}
-
-pub(super) fn promote_with_weak_float(fun_name: &str, dts: &[DType]) -> Result<DType, CoreIrError> {
-    super::super::util::check_no_float0s(fun_name, dts)?;
+fn promote_dtype_with(dts: &[DType], weak_float: bool) -> Result<DType, CoreIrError> {
     let cfg = crate::_src::abstract_arrays::dtype_config();
     let mut inputs: Vec<crate::_src::dtypes::DTypeInput> = dts
         .iter()
@@ -674,27 +651,38 @@ pub(super) fn promote_with_weak_float(fun_name: &str, dts: &[DType]) -> Result<D
             crate::_src::dtypes::DTypeInput::Array(crate::_src::dtypes::ArrayDType::strong(dt))
         })
         .collect();
-    inputs.push(crate::_src::dtypes::DTypeInput::Weak(
-        crate::_src::dtypes::WeakScalar::Float,
-    ));
+    if weak_float {
+        inputs.push(crate::_src::dtypes::DTypeInput::Weak(
+            crate::_src::dtypes::WeakScalar::Float,
+        ));
+    }
     let (dt, _) = crate::_src::dtypes::lattice_builtin_result_type(&cfg, &inputs).map_err(|e| {
         CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, e.to_string()))
     })?;
     Ok(dt)
 }
 
-pub(super) fn promote_inexact_with_weak_float(
-    fun_name: &str,
-    dts: &[DType],
-) -> Result<DType, CoreIrError> {
-    Ok(crate::_src::dtypes::to_inexact_dtype(
-        promote_with_weak_float(fun_name, dts)?,
-    ))
+pub(super) fn promote_result_dtype(dts: &[DType]) -> Result<DType, CoreIrError> {
+    promote_dtype_with(dts, false)
+}
+
+pub(super) fn promote_inexact_dtype(fun_name: &str, dts: &[DType]) -> Result<DType, CoreIrError> {
+    super::super::util::check_no_float0s(fun_name, dts)?;
+    Ok(crate::_src::dtypes::to_inexact_dtype(promote_dtype_with(
+        dts, false,
+    )?))
+}
+
+pub(super) fn promote_with_weak_float(fun_name: &str, dts: &[DType]) -> Result<DType, CoreIrError> {
+    super::super::util::check_no_float0s(fun_name, dts)?;
+    promote_dtype_with(dts, true)
 }
 
 pub(super) fn promote_numeric_dtype(fun_name: &str, dts: &[DType]) -> Result<DType, CoreIrError> {
     super::super::util::check_no_float0s(fun_name, dts)?;
-    Ok(crate::_src::dtypes::to_numeric_dtype(promote_result_dtype(dts)?))
+    Ok(crate::_src::dtypes::to_numeric_dtype(promote_dtype_with(
+        dts, false,
+    )?))
 }
 
 pub(super) fn cast_if_needed(x: &CoreIrValue, target: DType) -> Result<CoreIrValue, CoreIrError> {
@@ -705,8 +693,18 @@ pub(super) fn cast_if_needed(x: &CoreIrValue, target: DType) -> Result<CoreIrVal
     }
 }
 
+fn bitcast_scalar(x: &CoreIrValue, target: DType) -> Result<CoreIrValue, CoreIrError> {
+    apply(
+        crate::_src::lax::lax::bitcast_convert_type_p(),
+        std::slice::from_ref(x),
+        crate::_src::lax::lax::host_params(vec![(
+            "new_dtype",
+            std::sync::Arc::new(target) as CoreIrValue,
+        )]),
+    )
+}
+
 pub(super) fn scalar_const(dtype: DType, value: f64) -> Result<CoreIrValue, CoreIrError> {
-    use crate::_src::ndarray_host::NdArrayStorage;
     if matches!(dtype, DType::Complex64 | DType::Complex128) {
         let real_dt = if dtype == DType::Complex128 {
             DType::Float64
@@ -718,32 +716,43 @@ pub(super) fn scalar_const(dtype: DType, value: f64) -> Result<CoreIrValue, Core
             &scalar_const(real_dt, 0.0)?,
         );
     }
-    let storage = match dtype {
-        DType::Float64 => NdArrayStorage::F64(vec![value]),
-        DType::Float32 => NdArrayStorage::F32(vec![value as f32]),
-        DType::Int64 => NdArrayStorage::I64(vec![value as i64]),
-        DType::Int32 => NdArrayStorage::I32(vec![value as i32]),
-        DType::Int16 => NdArrayStorage::I16(vec![value as i16]),
-        DType::Int8 => NdArrayStorage::I8(vec![value as i8]),
-        DType::Uint64 => NdArrayStorage::U64(vec![if value >= 0.0 {
-            value as u64
-        } else {
-            (value as i128).rem_euclid(1i128 << 64) as u64
-        }]),
-        DType::Uint32 => NdArrayStorage::U32(vec![(value as i128).rem_euclid(1i128 << 32) as u32]),
-        DType::Uint16 => NdArrayStorage::U16(vec![(value as i128).rem_euclid(1i128 << 16) as u16]),
-        DType::Uint8 => NdArrayStorage::U8(vec![(value as i128).rem_euclid(1i128 << 8) as u8]),
-        DType::Bool => NdArrayStorage::Bool(vec![value != 0.0]),
-        other => {
-            let f32_s = std::sync::Arc::new(
-                NdArrayValue::from_storage(vec![], NdArrayStorage::F32(vec![value as f32]))
-                    .map_err(|e| shape_error(e.to_string()))?,
-            ) as CoreIrValue;
-            return astype(&f32_s, other);
+    match dtype {
+        DType::Float64 => Ok(scalar_f64(value)),
+        DType::Float32 => Ok(scalar_f32(value as f32)),
+        DType::Int64 => Ok(scalar_i64(value as i64)),
+        DType::Int32 => Ok(scalar_i32_val(value as i32)),
+        DType::Int16 | DType::Int8 => astype(&scalar_i32_val(value as i32), dtype),
+        DType::Uint64 => {
+            let bits = if value >= 0.0 {
+                value as u64
+            } else {
+                (value as i128).rem_euclid(1i128 << 64) as u64
+            };
+            bitcast_scalar(&scalar_i64(bits as i64), DType::Uint64)
         }
-    };
-    let arr = NdArrayValue::from_storage(vec![], storage).map_err(|e| shape_error(e.to_string()))?;
-    Ok(std::sync::Arc::new(arr) as CoreIrValue)
+        DType::Uint32 => {
+            let bits = (value as i128).rem_euclid(1i128 << 32) as u32;
+            bitcast_scalar(&scalar_i32_val(bits as i32), DType::Uint32)
+        }
+        DType::Uint16 => {
+            let bits = (value as i128).rem_euclid(1i128 << 16) as i32;
+            astype(&scalar_i32_val(bits), DType::Uint16)
+        }
+        DType::Uint8 => {
+            let bits = (value as i128).rem_euclid(1i128 << 8) as i32;
+            astype(&scalar_i32_val(bits), DType::Uint8)
+        }
+        DType::Bool => asarray(value != 0.0),
+        other => astype(&scalar_f32(value as f32), other),
+    }
+}
+
+fn bcast_scalar(s: CoreIrValue, shape: &[usize]) -> Result<CoreIrValue, CoreIrError> {
+    if shape.is_empty() {
+        Ok(s)
+    } else {
+        crate::_src::lax::lax::broadcast_in_dim(&s, shape, &[])
+    }
 }
 
 pub(super) fn scalar_const_bcast(
@@ -751,12 +760,7 @@ pub(super) fn scalar_const_bcast(
     shape: &[usize],
     value: f64,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let s = scalar_const(dtype, value)?;
-    if shape.is_empty() {
-        Ok(s)
-    } else {
-        crate::_src::lax::lax::broadcast_in_dim(&s, shape, &[])
-    }
+    bcast_scalar(scalar_const(dtype, value)?, shape)
 }
 
 pub(super) fn scalar_uint_bcast(
@@ -764,12 +768,11 @@ pub(super) fn scalar_uint_bcast(
     shape: &[usize],
     value: u64,
 ) -> Result<CoreIrValue, CoreIrError> {
-    use crate::_src::ndarray_host::NdArrayStorage;
-    let storage = match dtype {
-        DType::Uint64 => NdArrayStorage::U64(vec![value]),
-        DType::Uint32 => NdArrayStorage::U32(vec![value as u32]),
-        DType::Uint16 => NdArrayStorage::U16(vec![value as u16]),
-        DType::Uint8 => NdArrayStorage::U8(vec![value as u8]),
+    let s = match dtype {
+        DType::Uint64 => bitcast_scalar(&scalar_i64(value as i64), DType::Uint64)?,
+        DType::Uint32 => bitcast_scalar(&scalar_i32_val(value as i32), DType::Uint32)?,
+        DType::Uint16 => astype(&scalar_i32_val((value as u16) as i32), DType::Uint16)?,
+        DType::Uint8 => astype(&scalar_i32_val((value as u8) as i32), DType::Uint8)?,
         other => {
             return Err(CoreIrError::Source(SourceError::new(
                 SourceErrorClass::TypeError,
@@ -777,14 +780,7 @@ pub(super) fn scalar_uint_bcast(
             )));
         }
     };
-    let s = std::sync::Arc::new(
-        NdArrayValue::from_storage(vec![], storage).map_err(|e| shape_error(e.to_string()))?,
-    ) as CoreIrValue;
-    if shape.is_empty() {
-        Ok(s)
-    } else {
-        crate::_src::lax::lax::broadcast_in_dim(&s, shape, &[])
-    }
+    bcast_scalar(s, shape)
 }
 
 pub(super) fn zeros_for_dtype(shape: &[usize], dtype: DType) -> Result<CoreIrValue, CoreIrError> {
@@ -1214,16 +1210,13 @@ pub fn bincount(
 }
 
 /// `jnp.histogram`: compute the histogram of a dataset
-/// (upstream `jax/_src/numpy/lax_numpy.py:813-922`).
+/// (upstream `jax/_src/numpy/lax_numpy.py:799-809, 813-925`, `array_creation.py:612-633`).
 pub fn histogram(
     a: &CoreIrValue,
     bins: usize,
     range: Option<(f64, f64)>,
 ) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
     use crate::_src::lax::lax;
-    if bins == 0 {
-        return Err(shape_error("bins must be positive"));
-    }
     let dt = promote_inexact_dtype("histogram", &[value_dtype(a)?])?;
     if is_complex_dtype(dt) {
         return Err(CoreIrError::Source(SourceError::new(
@@ -1233,48 +1226,36 @@ pub fn histogram(
     }
     let flat = cast_if_needed(&ravel(a)?, dt)?;
     let n = host_shape(&flat)?[0];
-    let s_dt = |v: f64| -> Result<CoreIrValue, CoreIrError> { scalar_const(dt, v) };
-    let (lo, hi) = match range {
-        Some((lo_v, hi_v)) => {
-            let lo_s = s_dt(lo_v)?;
-            let hi_s = s_dt(hi_v)?;
-            let same = lax::eq(&lo_s, &hi_s)?;
-            let half = s_dt(0.5)?;
-            (
-                where_(&same, &lax::sub(&lo_s, &half)?, &lo_s)?,
-                where_(&same, &lax::add(&hi_s, &half)?, &hi_s)?,
-            )
-        }
-        None if n == 0 => (s_dt(0.0)?, s_dt(1.0)?),
-        None => {
-            let min_v = reductions::nanmin(&flat, None, false)?;
-            let max_v = reductions::nanmax(&flat, None, false)?;
-            let both_fin = lax::bitwise_and(&lax::is_finite(&min_v)?, &lax::is_finite(&max_v)?)?;
-            let same = lax::eq(&min_v, &max_v)?;
-            let half = s_dt(0.5)?;
-            let lo_s = where_(
-                &both_fin,
-                &where_(&same, &lax::sub(&min_v, &half)?, &min_v)?,
-                &s_dt(0.0)?,
-            )?;
-            let hi_s = where_(
-                &both_fin,
-                &where_(&same, &lax::add(&max_v, &half)?, &max_v)?,
-                &s_dt(1.0)?,
-            )?;
-            (lo_s, hi_s)
-        }
+    let (r0, r1) = match range {
+        Some((lo_v, hi_v)) => (scalar_const(dt, lo_v)?, scalar_const(dt, hi_v)?),
+        None if n == 0 => (scalar_const(dt, 0.0)?, scalar_const(dt, 1.0)?),
+        None => (
+            reductions::min(&flat, None, false)?,
+            reductions::max(&flat, None, false)?,
+        ),
     };
-    let width = lax::div(&lax::sub(&hi, &lo)?, &s_dt(bins as f64)?)?;
-    let lo_e = lax::broadcast_in_dim(&lo, &[bins + 1], &[])?;
-    let hi_e = lax::broadcast_in_dim(&hi, &[bins + 1], &[])?;
-    let width_e = lax::broadcast_in_dim(&width, &[bins + 1], &[])?;
-    let raw_edges = lax::add(&lo_e, &lax::mul(&lax::iota(dt, &[bins + 1], 0)?, &width_e)?)?;
-    let is_last = lax::eq(
-        &lax::iota(DType::Int32, &[bins + 1], 0)?,
-        &scalar_const_bcast(DType::Int32, &[bins + 1], bins as f64)?,
-    )?;
-    let edges = where_(&is_last, &hi_e, &raw_edges)?;
+    // `lax_numpy.py:804-805`: expand equal range when `ptp(range) == 0`.
+    let ptp = lax::sub(&lax::max(&r0, &r1)?, &lax::min(&r0, &r1)?)?;
+    let zero_ptp = lax::eq(&ptp, &scalar_const(dt, 0.0)?)?;
+    let half = scalar_const(dt, 0.5)?;
+    let lo = where_(&zero_ptp, &lax::sub(&r0, &half)?, &r0)?;
+    let hi = where_(&zero_ptp, &lax::add(&r1, &half)?, &r1)?;
+    // `array_creation.py:612-633`: `linspace(lo, hi, bins + 1, endpoint=True, dtype=dt)`.
+    let edges = if bins == 0 {
+        reshape(&lo, &[1])?
+    } else {
+        let iota = lax::iota(dt, &[bins], 0)?;
+        let div = scalar_const_bcast(dt, &[bins], bins as f64)?;
+        let step = lax::div(&iota, &div)?;
+        let one = scalar_const_bcast(dt, &[bins], 1.0)?;
+        let lo_b = lax::broadcast_in_dim(&lo, &[bins], &[])?;
+        let hi_b = lax::broadcast_in_dim(&hi, &[bins], &[])?;
+        let body = lax::add(
+            &lax::mul(&lo_b, &lax::sub(&one, &step)?)?,
+            &lax::mul(&lax::div(&hi_b, &div)?, &iota)?,
+        )?;
+        lax::concatenate(&[body, reshape(&hi, &[1])?], 0)?
+    };
     if n == 0 {
         return Ok((zeros_for_dtype(&[bins], dt)?, edges));
     }

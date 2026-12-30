@@ -34,7 +34,7 @@ pub fn nanargmin(a: &CoreIrValue) -> Result<isize, CoreIrError> {
 /// `jnp.gradient`: return the gradient of a 1-D array using second-order accurate central differences
 /// (upstream `jax/_src/numpy/lax_numpy.py:1777-1910`).
 pub fn gradient(f: &CoreIrValue, spacing: f64) -> Result<CoreIrValue, CoreIrError> {
-    let dt = super::array_ops::promote_inexact_with_weak_float("gradient", &[value_dtype(f)?])?;
+    let dt = super::array_ops::promote_with_weak_float("gradient", &[value_dtype(f)?])?;
     let n: usize = host_shape(f)?.iter().product();
     if n < 2 {
         return Err(shape_error(
@@ -83,12 +83,8 @@ pub fn cov(m: &CoreIrValue, ddof: f64) -> Result<CoreIrValue, CoreIrError> {
     }
     let out_shape: Vec<isize> = if rows == 1 { vec![] } else { vec![rows as isize, rows as isize] };
     if cols == 0 {
-        let nan = super::array_ops::scalar_const(dt, f64::NAN)?;
-        return if rows == 1 {
-            Ok(nan)
-        } else {
-            lax::broadcast_in_dim(&nan, &[rows, rows], &[])
-        };
+        let nan_shape: &[usize] = if rows == 1 { &[] } else { &[rows, rows] };
+        return super::array_ops::scalar_const_bcast(dt, nan_shape, f64::NAN);
     }
     let mf = reshape(
         &super::array_ops::cast_if_needed(m, dt)?,
@@ -647,7 +643,9 @@ pub fn modf(x: &CoreIrValue) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> 
     if super::array_ops::is_complex_dtype(dt) {
         return Err(CoreIrError::Source(SourceError::new(
             SourceErrorClass::TypeError,
-            format!("floor does not accept dtype {dt}. Accepted dtypes are subtypes of floating."),
+            format!(
+                "ge does not accept dtype {dt} at position 0. Accepted dtypes at position 0 are subtypes of integer, floating, bool."
+            ),
         )));
     }
     let xf = super::array_ops::cast_if_needed(x, dt)?;
@@ -748,15 +746,15 @@ pub fn nextafter(x1: &CoreIrValue, x2: &CoreIrValue) -> Result<CoreIrValue, Core
         "nextafter",
         &[value_dtype(x1)?, value_dtype(x2)?],
     )?;
+    let s1 = host_shape(x1)?;
+    let s2 = host_shape(x2)?;
+    let shape = broadcast_shapes(&[&s1, &s2])?;
     if super::array_ops::is_complex_dtype(dt) {
         return Err(CoreIrError::Source(SourceError::new(
             SourceErrorClass::TypeError,
             format!("nextafter does not accept dtype {dt} at position 0. Accepted dtypes at position 0 are subtypes of floating."),
         )));
     }
-    let s1 = host_shape(x1)?;
-    let s2 = host_shape(x2)?;
-    let shape = broadcast_shapes(&[&s1, &s2])?;
     let prep = |v: &CoreIrValue, s: &[usize]| -> Result<CoreIrValue, CoreIrError> {
         let vf = super::array_ops::cast_if_needed(v, dt)?;
         if s == shape {
