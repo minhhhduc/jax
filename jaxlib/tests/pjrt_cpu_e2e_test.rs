@@ -12,7 +12,7 @@ use jaxlib::pjrt_executable::{
 use jaxlib::pjrt_loader::PjrtApiLoader;
 use jaxlib::pjrt_plugin::initialize_pjrt_plugin;
 
-const DEFAULT_CPU_PLUGIN: &str = "/root/pjrt_c_api_cpu_plugin.so";
+const DEFAULT_CPU_PLUGIN: &str = "/home/revent/opt/pjrt_c_api_cpu_plugin.so";
 const DEFAULT_XLA_FLAGS: &str = "--xla_force_host_platform_device_count=4";
 
 const STABLEHLO_ADD_F32: &str = r#"module @add_f32 {

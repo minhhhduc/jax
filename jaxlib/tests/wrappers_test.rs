@@ -22,7 +22,7 @@ fn jaxlib_wrapper_flags_compile() {
     assert!(!LAPACK_AVAILABLE);
     let info = PluginLibraryInfo {
         name: "pjrt_cpu".into(),
-        path: "/root/pjrt_c_api_cpu_plugin.so".into(),
+        path: "/home/revent/opt/pjrt_c_api_cpu_plugin.so".into(),
     };
     assert_eq!(info.name, "pjrt_cpu");
 }

@@ -1615,16 +1615,7 @@ fn matmul_c32(a: &[Complex32], m: usize, k: usize, b: &[Complex32], n: usize) ->
     if k == 0 {
         return vec![Complex32::new(0.0, 0.0); m * n];
     }
-    let ma = faer::Mat::<Complex32>::from_fn(m, k, |i, j| a[i * k + j]);
-    let mb = faer::Mat::<Complex32>::from_fn(k, n, |i, j| b[i * n + j]);
-    let mc = &ma * &mb;
-    let mut out = Vec::with_capacity(m * n);
-    for i in 0..m {
-        for j in 0..n {
-            out.push(mc[(i, j)]);
-        }
-    }
-    out
+    crate::_src::linalg_adapter::matmul_c32(a, m, k, b, n)
 }
 
 fn matmul_c64(a: &[Complex64], m: usize, k: usize, b: &[Complex64], n: usize) -> Vec<Complex64> {
@@ -1634,16 +1625,7 @@ fn matmul_c64(a: &[Complex64], m: usize, k: usize, b: &[Complex64], n: usize) ->
     if k == 0 {
         return vec![Complex64::new(0.0, 0.0); m * n];
     }
-    let ma = faer::Mat::<Complex64>::from_fn(m, k, |i, j| a[i * k + j]);
-    let mb = faer::Mat::<Complex64>::from_fn(k, n, |i, j| b[i * n + j]);
-    let mc = &ma * &mb;
-    let mut out = Vec::with_capacity(m * n);
-    for i in 0..m {
-        for j in 0..n {
-            out.push(mc[(i, j)]);
-        }
-    }
-    out
+    crate::_src::linalg_adapter::matmul_c64(a, m, k, b, n)
 }
 
 fn dot_general_complex(
