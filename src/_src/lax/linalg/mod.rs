@@ -15,6 +15,7 @@ use crate::_src::core::{
 };
 use crate::_src::dtypes::DType;
 use crate::_src::interpreters::ad;
+use crate::_src::numpy::lax_numpy::scalar_i32_val;
 
 pub use crate::numpy::linalg::{det, inv, matrix_power, norm, solve};
 pub use crate::scipy::linalg::solve_triangular;
@@ -158,16 +159,6 @@ pub fn svd_p() -> &'static PrimitiveRef {
     &SVD_P
 }
 
-fn scalar_i32(value: i32) -> CoreIrValue {
-    std::sync::Arc::new(
-        crate::_src::ndarray_host::NdArrayValue::from_storage(
-            Vec::new(),
-            crate::_src::ndarray_host::NdArrayStorage::I32(vec![value]),
-        )
-        .expect("scalar i32 shape"),
-    ) as CoreIrValue
-}
-
 /// Solve `a @ x = b` (or `a^T @ x = b` when `transpose_a`) for matrix RHS.
 /// `a` has shape `batch + [n, n]`, `b` has shape `batch + [n, k]`; uses the
 /// `lu` primitive, row permutation gather, and `triangular_solve` primitives.
@@ -211,7 +202,7 @@ pub fn solve_matrix(
     let scaled = crate::_src::numpy::lax_numpy::binary(
         crate::_src::lax::lax::mul_p(),
         &batch_idx,
-        &scalar_i32(n as i32),
+        &scalar_i32_val(n as i32)?,
     )?;
     let flat_idx = crate::_src::numpy::lax_numpy::binary(
         crate::_src::lax::lax::add_p(),
@@ -940,7 +931,7 @@ pub fn qr_pivoted(
     let p = crate::_src::numpy::lax_numpy::binary(
         crate::_src::lax::lax::add_p(),
         &jpvt_out,
-        &scalar_i32(-1),
+        &scalar_i32_val(-1)?,
     )?;
     let slice_last2 = |rows_end: usize, cols_end: usize| -> Result<CoreIrValue, CoreIrError> {
         let mut limits = shape.clone();
@@ -1145,35 +1136,9 @@ pub fn cholesky(
 }
 
 /// `(x + x^H) / 2` over the last two axes.
-/// Symmetrize a matrix over its last two axes (`(x + x^H) / 2`) preserving exact dtype.
-pub fn symmetrize(
-    x: &crate::_src::core::CoreIrValue,
-) -> Result<crate::_src::core::CoreIrValue, crate::_src::core::CoreIrError> {
-    let hermitian = conj_last_two(x)?;
-    let sum = crate::_src::lax::lax::add(x, &hermitian)?;
-    let dtype = crate::_src::numpy::lax_numpy::value_dtype(x)?;
-    let real = match dtype {
-        crate::_src::dtypes::DType::Float64 | crate::_src::dtypes::DType::Complex128 => {
-            crate::_src::dtypes::DType::Float64
-        }
-        _ => crate::_src::dtypes::DType::Float32,
-    };
-    let real_two = linalg_scalar(2.0, real)?;
-    let two = if matches!(
-        dtype,
-        crate::_src::dtypes::DType::Complex64 | crate::_src::dtypes::DType::Complex128
-    ) {
-        crate::_src::lax::lax::complex(&real_two, &linalg_scalar(0.0, real)?)?
-    } else {
-        real_two
-    };
-    let shape = crate::_src::numpy::lax_numpy::host_shape(&sum)?;
-    let two_b = if shape.is_empty() {
-        two
-    } else {
-        crate::_src::lax::lax::broadcast_in_dim(&two, &shape, &[])?
-    };
-    crate::_src::lax::lax::div(&sum, &two_b)
+pub fn symmetrize(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let sum = super::lax::add(x, &conj_last_two(x)?)?;
+    super::lax::div(&sum, &super::other::const_scalar(x, 2.0)?)
 }
 
 /// Conjugate transpose of the last two axes (`_H` in `jax/_src/lax/linalg.py`).
@@ -1182,26 +1147,6 @@ pub fn conj_last_two(
 ) -> Result<crate::_src::core::CoreIrValue, crate::_src::core::CoreIrError> {
     let transposed = crate::_src::numpy::lax_numpy::matrix_transpose(x)?;
     crate::_src::numpy::ufuncs::conj(&transposed)
-}
-
-/// Rank-0 constant of a real `dtype`.
-fn linalg_scalar(
-    value: f64,
-    dtype: crate::_src::dtypes::DType,
-) -> Result<crate::_src::core::CoreIrValue, crate::_src::core::CoreIrError> {
-    use crate::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
-    let storage = if matches!(dtype, crate::_src::dtypes::DType::Float64) {
-        NdArrayStorage::F64(vec![value])
-    } else {
-        NdArrayStorage::F32(vec![value as f32])
-    };
-    let array = NdArrayValue::from_storage(Vec::new(), storage).map_err(|error| {
-        crate::_src::core::CoreIrError::Source(SourceError::new(
-            SourceErrorClass::ValueError,
-            error.to_string(),
-        ))
-    })?;
-    Ok(Arc::new(array) as crate::_src::core::CoreIrValue)
 }
 
 /// Bind `triangular_solve_p` preserving all solver options.

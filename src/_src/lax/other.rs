@@ -2,15 +2,11 @@
 //! `_wrap_between` and the overflow-free `logaddexp`/`logaddexp2` helpers with
 //! their source JVP rules.
 //!
-//! The convolution helpers compose the translated `lax` primitives over the
-//! host-array execution seam (`lax::conv_general_dilated`,
-//! `lax::dot_general`), mirroring the primitive composition in the source.
-
-use std::sync::Arc;
+//! Convolution helpers compose `lax::conv_general_dilated` and `lax::dot_general`.
 
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::{DType, DTypeKind, isdtype};
-use crate::_src::ndarray_host::{NdArrayValue, Num, nums_to_storage};
+use crate::_src::numpy::lax_numpy::{scalar_f32, scalar_f64};
 
 use super::convolution::{
     ConvDimensionNumbersSpec, PaddingSpec, conv_dimension_numbers, conv_general_dilated,
@@ -21,8 +17,6 @@ use super::lax::{self, PrecisionLike};
 fn assertion_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::AssertionError, message))
 }
-
-use crate::_src::ndarray_host::host_error;
 
 fn dtype_of(value: &CoreIrValue) -> Result<DType, CoreIrError> {
     crate::_src::numpy::lax_numpy::value_dtype(value)
@@ -44,11 +38,17 @@ fn canonicalize_axis(axis: isize, rank: usize) -> Result<usize, CoreIrError> {
 }
 
 /// Source `lax._const`: a scalar constant in `example`'s dtype.
-fn const_scalar(example: &CoreIrValue, value: f64) -> Result<CoreIrValue, CoreIrError> {
-    let dtype = dtype_of(example)?;
-    let storage = nums_to_storage(&[Num::F(value)], dtype);
-    let array = NdArrayValue::from_storage(Vec::new(), storage).map_err(host_error)?;
-    Ok(Arc::new(array) as CoreIrValue)
+pub(super) fn const_scalar(example: &CoreIrValue, value: f64) -> Result<CoreIrValue, CoreIrError> {
+    scalar_of_dtype(value, dtype_of(example)?)
+}
+
+pub(super) fn scalar_of_dtype(value: f64, dtype: DType) -> Result<CoreIrValue, CoreIrError> {
+    match dtype {
+        DType::Float32 => scalar_f32(value as f32),
+        DType::Float64 => scalar_f64(value),
+        DType::Complex128 => lax::convert_element_type(&scalar_f64(value)?, dtype),
+        _ => lax::convert_element_type(&scalar_f32(value as f32)?, dtype),
+    }
 }
 
 /// Source `util.moveaxis` over translated arrays (`transpose` composition).
@@ -97,10 +97,6 @@ fn eye(dtype: DType, size: usize) -> Result<CoreIrValue, CoreIrError> {
 
 /// `conv_general_dilated_patches`: unshared convolution patches in the output
 /// channel dimension.
-///
-/// `precision` is accepted for signature parity; the host-array kernel is
-/// exact `f64`, so CPU precision modes have no effect (as upstream documents
-/// for CPU backends).
 #[allow(clippy::too_many_arguments)]
 pub fn conv_general_dilated_patches(
     lhs: &CoreIrValue,
