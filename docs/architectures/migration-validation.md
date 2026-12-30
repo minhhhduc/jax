@@ -4,13 +4,13 @@
 
 | Scope | Tools | Purpose |
 | --- | --- | --- |
-| Upstream JAX in the `/jax/` clone | Previously parsed GitNexus and depgraph graphs | Understand the original implementation, dependencies, callers/callees, flows, and tests to translate into Rust. |
+| Upstream JAX in the `/jax/` clone | GitNexus and optional read-only depgraph | Understand the original implementation, dependencies, callers/callees, flows, and tests to translate into Rust. |
 | This repository's Rust code, outside `/jax/` | GitNexus | Inspect Rust implementation structure and relationships, assess change impact, and trace execution flows. |
 
 ## Translating a Python component into Rust
 
 1. Identify the baseline source path and symbol. Query the upstream GitNexus index with repository `jax` explicitly selected.
-2. Use the canonical full-scope reference and working depgraph graphs documented in [depgraph navigation](depgraph-navigation.md). Verify the pinned checkout, parser failures, and opaque coverage gates before relying on individual dependencies; full inventory coverage does not imply every construct parsed successfully. Older interpreter-only graphs are historical and are not the current translation authority.
+2. Verify the pinned checkout and graph coverage. Check source directly for opaque or missing dependencies. See [optional depgraph lookup](depgraph-navigation.md).
 3. Follow callers, callees, and related tests to identify the complete translation scope. Map them to Rust paths using the repository's path rules. Perform Rust symbol, caller, context, and impact queries through the project-local GitNexus `rust-jax` index; refresh it with `.agent/skills/review-rust-jax/scripts/analyze-rust.ps1` and verify the storage path/commit/freshness before relying on results (FTS is disabled in this guarded index).
 4. Once implemented, use the Rust GitNexus index to compare corresponding call paths. Identify paths through functions, macros, and FFI so structural differences between the language graphs are not mistaken for missing logic.
 5. Verify with Rust builds and tests. Graphs support inspection but do not prove behavioral equivalence or numerical correctness.
@@ -22,7 +22,7 @@
 - Golden fixtures for parity tests are generated from pinned Python JAX 0.12.1 using the recorded source-derived generator procedure and must represent `Py -> native` for the same inputs/dtypes/precision. Tests do not run Python at runtime.
 - Never modify tests, assertions, tolerances, fixtures, or expectations to fit current Rust behavior. Do not add allowlists or known-gap exceptions. A mismatch must be fixed at the source-logic or fixture-generation level (with source evidence), never by weakening the test.
 
-Use [depgraph state and navigation](depgraph-navigation.md) to track the selected slice and resume work through persisted states: `active` means remaining/unverified and `deactive` means translated and verified. Native propagation applies to owned subtrees and crossing edges. The coordinator verifies file-scoped subagent output before changing working states.
+Depgraph is optional for read-only upstream dependency lookup. Preserve all graph states. GitHub issues and linked PRs track current work. Verify affected callers and tests against the issue acceptance criteria before closing it.
 
 ## A separate GitNexus index for Rust
 

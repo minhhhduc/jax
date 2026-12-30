@@ -14,12 +14,12 @@ Status: Rust calls native code directly without using Python. Under Q-04 (2026-1
 | [Host device grids](host-device-grids.md) | Approved DeviceGrid/provider boundary for NumPy-dependent host mesh metadata. |
 | [Source layout](source-layout.md) | Upstream-to-Rust path mappings and the proposed directory tree. |
 | [Migration and validation](migration-validation.md) | Using upstream graphs for translation and a separate GitNexus index to inspect Rust. |
-| [Depgraph state and navigation](depgraph-navigation.md) | Persistent active/deactive states, subtree propagation, baseline preservation, and resumable translation slices. |
+| [Depgraph lookup](depgraph-navigation.md) | Optional read-only navigation of the completed translation inventory. |
 | [Evidence and limitations](evidence.md) | Analysis baseline, graph coverage, and unverified areas. |
 
 ## Maintaining this documentation
 
-Full-scope execution is coordinated by the [full-port plan](../superpowers/plans/2026-12-10-full-jax-port.md), [source inventory](../migration/source-inventory.md), and [worker prompt](../migration/prompts/translator.md). Read the [actual progress ledger](../migration/progress.md) before assuming any planned API or graph coverage exists.
+Use GitHub issues and linked PRs for current scope, progress and verification. The [source inventory](../migration/source-inventory.md) records the baseline. Earlier plans and progress snapshots are historical.
 
 - Write all project documentation in English.
 - Record product requirements and scope in [requirements](../requirements.md), and describe implementation decisions in the relevant architecture document.
