@@ -1,47 +1,12 @@
-//! Special functions from `jax/_src/scipy/special.py`.
-//!
-//! The numerical kernels are the translated `lax_reference` implementations
-//! (backed by `so-special`); these functions apply them to host-array values.
+//! Special functions from `jax/_src/scipy/special.py`, composed over `lax` primitives.
 
 use std::sync::Arc;
 
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
-use crate::_src::ndarray_host::{NdArrayValue, NdArrayValueError};
-use crate::_src::lax::eval::value_as_ndarray_host;
-use crate::_src::lax_reference as reference;
-
-use crate::_src::ndarray_host::host_error;
+use crate::_src::ndarray_host::{host_error, NdArrayValue};
 
 fn wrap(array: NdArrayValue) -> CoreIrValue {
     Arc::new(array) as CoreIrValue
-}
-
-fn to_inexact_host(host: NdArrayValue) -> Result<NdArrayValue, NdArrayValueError> {
-    use crate::_src::dtypes::DType;
-    use crate::_src::ndarray_host::NdArrayStorage;
-    let target = match host.dtype() {
-        DType::Float32 | DType::Float64 | DType::Complex64 | DType::Complex128 => return Ok(host),
-        DType::Int64 | DType::Uint64 => DType::Float64,
-        _ => DType::Float32,
-    };
-    let shape = host.shape().to_vec();
-    let storage = match target {
-        DType::Float64 => {
-            let v: Vec<f64> = crate::_src::ndarray_host::storage_to_nums(host.storage())
-                .into_iter()
-                .map(crate::_src::ndarray_host::num_to_f64)
-                .collect();
-            NdArrayStorage::F64(v)
-        }
-        _ => {
-            let v: Vec<f32> = crate::_src::ndarray_host::storage_to_nums(host.storage())
-                .into_iter()
-                .map(|n| crate::_src::ndarray_host::num_to_f64(n) as f32)
-                .collect();
-            NdArrayStorage::F32(v)
-        }
-    };
-    NdArrayValue::from_storage(shape, storage)
 }
 
 use crate::numpy::NumpyOperand;
@@ -464,55 +429,477 @@ fn promote_real_inexact_dtype(dtypes: &[crate::_src::dtypes::DType]) -> crate::_
     }
 }
 
-/// `jax.scipy.special.betainc`.
+fn special_fconst(
+    dt: crate::_src::dtypes::DType,
+    shape: &[usize],
+    value: f64,
+) -> Result<CoreIrValue, CoreIrError> {
+    use crate::_src::dtypes::DType;
+    use crate::_src::lax::lax;
+    use crate::_src::ndarray_host::NdArrayStorage;
+    let storage = match dt {
+        DType::Float64 => NdArrayStorage::F64(vec![value]),
+        _ => NdArrayStorage::F32(vec![value as f32]),
+    };
+    let s = wrap(NdArrayValue::from_storage(vec![], storage).map_err(host_error)?);
+    if shape.is_empty() {
+        Ok(s)
+    } else {
+        lax::broadcast_in_dim(&s, shape, &[])
+    }
+}
+
+fn special_iconst(shape: &[usize], value: i32) -> Result<CoreIrValue, CoreIrError> {
+    use crate::_src::lax::lax;
+    use crate::_src::ndarray_host::NdArrayStorage;
+    let s = wrap(NdArrayValue::from_storage(vec![], NdArrayStorage::I32(vec![value])).map_err(host_error)?);
+    if shape.is_empty() {
+        Ok(s)
+    } else {
+        lax::broadcast_in_dim(&s, shape, &[])
+    }
+}
+
+fn special_bconst(shape: &[usize], value: bool) -> Result<CoreIrValue, CoreIrError> {
+    use crate::_src::lax::lax;
+    use crate::_src::ndarray_host::NdArrayStorage;
+    let s = wrap(NdArrayValue::from_storage(vec![], NdArrayStorage::Bool(vec![value])).map_err(host_error)?);
+    if shape.is_empty() {
+        Ok(s)
+    } else {
+        lax::broadcast_in_dim(&s, shape, &[])
+    }
+}
+
+fn special_any(pred: &CoreIrValue, shape: &[usize]) -> Result<CoreIrValue, CoreIrError> {
+    use crate::_src::lax::lax;
+    if shape.is_empty() {
+        Ok(Arc::clone(pred))
+    } else {
+        let axes: Vec<usize> = (0..shape.len()).collect();
+        lax::reduce_or(pred, &axes)
+    }
+}
+
+fn special_shaped_aval(
+    dt: crate::_src::dtypes::DType,
+    shape: &[usize],
+) -> crate::_src::core::ShapedArray {
+    let dims: Vec<num_bigint::BigInt> = shape
+        .iter()
+        .map(|&d| num_bigint::BigInt::from(d))
+        .collect();
+    crate::_src::core::ShapedArray::new(dims, dt, false)
+}
+
+fn special_promote_bcast_real(
+    operands: &[&CoreIrValue],
+    op_name: &str,
+) -> Result<(crate::_src::dtypes::DType, Vec<usize>, Vec<CoreIrValue>), CoreIrError> {
+    use crate::_src::lax::{eval::host_shape, lax};
+    use crate::_src::numpy::lax_numpy as jnp;
+    let mut dtypes = Vec::with_capacity(operands.len());
+    let mut shapes = Vec::with_capacity(operands.len());
+    for &op in operands {
+        let dt = jnp::value_dtype(op)?;
+        if is_complex_dtype(dt) {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::ValueError,
+                format!("{op_name} does not support complex-valued inputs."),
+            )));
+        }
+        dtypes.push(dt);
+        shapes.push(host_shape(op)?);
+    }
+    let dt = promote_real_inexact_dtype(&dtypes);
+    let shape_refs: Vec<&[usize]> = shapes.iter().map(Vec::as_slice).collect();
+    let target = jnp::broadcast_shapes(&shape_refs)?;
+    let mut out = Vec::with_capacity(operands.len());
+    for ((&op, &cur_dt), s) in operands.iter().zip(dtypes.iter()).zip(shapes.iter()) {
+        let casted = if cur_dt == dt {
+            Arc::clone(op)
+        } else {
+            jnp::astype(op, dt)?
+        };
+        if s == &target {
+            out.push(casted);
+        } else {
+            let dims: Vec<usize> = (target.len() - s.len()..target.len()).collect();
+            out.push(lax::broadcast_in_dim(&casted, &target, &dims)?);
+        }
+    }
+    Ok((dt, target, out))
+}
+
+fn special_finfo(dt: crate::_src::dtypes::DType) -> (f64, f64, f64) {
+    use crate::_src::dtypes::DType;
+    if dt == DType::Float64 {
+        (f64::EPSILON, f64::MIN_POSITIVE, f64::MAX)
+    } else {
+        (f32::EPSILON as f64, f32::MIN_POSITIVE as f64, f32::MAX as f64)
+    }
+}
+
+/// `jax.scipy.special.betainc` via `lentz_thompson_barnett_algorithm` and `lax::while_loop`
+/// (`jax/_src/lax/special.py:224-367`).
+fn betainc_core(
+    a: &CoreIrValue,
+    b: &CoreIrValue,
+    x: &CoreIrValue,
+) -> Result<CoreIrValue, CoreIrError> {
+    use crate::_src::api::trace_to_jaxpr;
+    use crate::_src::dtypes::DType;
+    use crate::_src::lax::lax;
+    use crate::_src::numpy::lax_numpy as jnp;
+
+    let (dt, shape, ops) = special_promote_bcast_real(&[a, b, x], "betainc")?;
+    let [a0, b0, x0] = [&ops[0], &ops[1], &ops[2]];
+    let (eps, tiny, _max) = special_finfo(dt);
+    let small = eps * 0.5;
+    let num_iterations = if dt == DType::Float32 { 200_i32 } else { 600_i32 };
+    let zero = special_fconst(dt, &shape, 0.0)?;
+    let one = special_fconst(dt, &shape, 1.0)?;
+    let two = special_fconst(dt, &shape, 2.0)?;
+    let inf = special_fconst(dt, &shape, f64::INFINITY)?;
+
+    let a_is_zero = lax::bitwise_or(&lax::eq(a0, &zero)?, &lax::eq(b0, &inf)?)?;
+    let b_is_zero = lax::bitwise_or(&lax::eq(b0, &zero)?, &lax::eq(a0, &inf)?)?;
+    let x_is_zero = lax::eq(x0, &zero)?;
+    let x_is_one = lax::eq(x0, &one)?;
+    let is_nan = lax::bitwise_or(
+        &lax::bitwise_or(&lax::not(&lax::eq(a0, a0)?)?, &lax::not(&lax::eq(b0, b0)?)?)?,
+        &lax::not(&lax::eq(x0, x0)?)?,
+    )?;
+    let result_is_zero = lax::bitwise_or(
+        &lax::bitwise_and(&b_is_zero, &lax::not(&x_is_one)?)?,
+        &lax::bitwise_and(&a_is_zero, &x_is_zero)?,
+    )?;
+    let result_is_one = lax::bitwise_or(
+        &lax::bitwise_and(&a_is_zero, &lax::not(&x_is_zero)?)?,
+        &lax::bitwise_and(&b_is_zero, &x_is_one)?,
+    )?;
+    let result_is_nan = lax::bitwise_or(
+        &lax::bitwise_or(
+            &lax::bitwise_or(&lax::lt(a0, &zero)?, &lax::lt(b0, &zero)?)?,
+            &lax::bitwise_or(&lax::lt(x0, &zero)?, &lax::gt(x0, &one)?)?,
+        )?,
+        &lax::bitwise_or(&lax::bitwise_and(&a_is_zero, &b_is_zero)?, &is_nan)?,
+    )?;
+
+    let converges_rapidly = lax::lt(x0, &lax::div(&lax::add(a0, &one)?, &lax::add(&lax::add(a0, b0)?, &two)?)?)?;
+    let a_sym = lax::select(&converges_rapidly, a0, b0)?;
+    let b_sym = lax::select(&converges_rapidly, b0, a0)?;
+    let x_sym = lax::select(&converges_rapidly, x0, &lax::sub(&one, x0)?)?;
+
+    // Carry: [iteration(i32[]), unconverged(bool[shape]), c, d, h, a, b, x].
+    let f_aval = special_shaped_aval(dt, &shape);
+    let b_aval = special_shaped_aval(DType::Bool, &shape);
+    let i_aval = special_shaped_aval(DType::Int32, &[]);
+    let carry_avals = vec![
+        i_aval, b_aval, f_aval.clone(), f_aval.clone(), f_aval.clone(),
+        f_aval.clone(), f_aval.clone(), f_aval,
+    ];
+    let shape_c = shape.clone();
+    let (cond_jaxpr, _) = trace_to_jaxpr(
+        move |args| {
+            let iter_rem = lax::lt(&args[0], &special_iconst(&[], num_iterations)?)?;
+            let any_unc = special_any(&args[1], &shape_c)?;
+            Ok(vec![lax::bitwise_and(&iter_rem, &any_unc)?])
+        },
+        &carry_avals,
+    )?;
+    let shape_b = shape.clone();
+    let (body_jaxpr, _) = trace_to_jaxpr(
+        move |args| {
+            let (iteration, unconverged, c_prev, d_prev, h_prev, a, b, x) = (
+                &args[0], &args[1], &args[2], &args[3], &args[4], &args[5], &args[6], &args[7],
+            );
+            let iter_b = if shape_b.is_empty() {
+                Arc::clone(iteration)
+            } else {
+                lax::broadcast_in_dim(iteration, &shape_b, &[])?
+            };
+            let i_zero = special_iconst(&shape_b, 0)?;
+            let i_one = special_iconst(&shape_b, 1)?;
+            let i_two = special_iconst(&shape_b, 2)?;
+            let is_even = lax::eq(&lax::rem(&iter_b, &i_two)?, &i_zero)?;
+            let is_one = lax::eq(&iter_b, &i_one)?;
+            let iter_m1 = lax::sub(&iter_b, &i_one)?;
+            let m_int = lax::div(&iter_m1, &i_two)?;
+            let m_is_zero = lax::eq(&m_int, &i_zero)?;
+            let m = lax::convert_element_type(&m_int, dt)?;
+            let f_one = special_fconst(dt, &shape_b, 1.0)?;
+            let f_two = special_fconst(dt, &shape_b, 2.0)?;
+            let zero_num = lax::div(&lax::mul(&lax::neg(&lax::add(a, b)?)?, x)?, &lax::add(a, &f_one)?)?;
+            let a_plus_2m = lax::add(a, &lax::mul(&f_two, &m)?)?;
+            let even_num = lax::select(
+                &m_is_zero,
+                &zero_num,
+                &lax::div(
+                    &lax::mul(&lax::mul(&lax::neg(&lax::add(a, &m)?)?, &lax::add(&lax::add(a, b)?, &m)?)?, x)?,
+                    &lax::mul(&a_plus_2m, &lax::add(&a_plus_2m, &f_one)?)?,
+                )?,
+            )?;
+            let odd_num = lax::div(
+                &lax::mul(&lax::mul(&m, &lax::sub(b, &m)?)?, x)?,
+                &lax::mul(&lax::sub(&a_plus_2m, &f_one)?, &a_plus_2m)?,
+            )?;
+            let p_num = lax::select(&is_one, &f_one, &lax::select(&is_even, &even_num, &odd_num)?)?;
+            let p_den = lax::select(&lax::eq(&iter_b, &i_zero)?, &special_fconst(dt, &shape_b, 0.0)?, &f_one)?;
+
+            let small_c = special_fconst(dt, &shape_b, small)?;
+            let c_raw = lax::add(&p_den, &lax::div(&p_num, c_prev)?)?;
+            let c_new = lax::select(&lax::lt(&lax::abs(&c_raw)?, &small_c)?, &small_c, &c_raw)?;
+            let d_raw = lax::add(&p_den, &lax::mul(&p_num, d_prev)?)?;
+            let d_clamped = lax::select(&lax::lt(&lax::abs(&d_raw)?, &small_c)?, &small_c, &d_raw)?;
+            let d_new = lax::reciprocal(&d_clamped)?;
+            let delta = lax::mul(&c_new, &d_new)?;
+            let h_new = lax::mul(h_prev, &delta)?;
+            let tol = lax::ge(&lax::abs(&lax::sub(&delta, &f_one)?)?, &small_c)?;
+            Ok(vec![
+                lax::add(iteration, &special_iconst(&[], 1)?)?,
+                lax::bitwise_and(unconverged, &tol)?,
+                lax::select(unconverged, &c_new, c_prev)?,
+                lax::select(unconverged, &d_new, d_prev)?,
+                lax::select(unconverged, &h_new, h_prev)?,
+                Arc::clone(a),
+                Arc::clone(b),
+                Arc::clone(x),
+            ])
+        },
+        &carry_avals,
+    )?;
+
+    let h_init = special_fconst(dt, &shape, small)?;
+    let carry = vec![
+        special_iconst(&[], 1)?,
+        special_bconst(&shape, true)?,
+        Arc::clone(&h_init),
+        Arc::clone(&zero),
+        h_init,
+        Arc::clone(&a_sym),
+        Arc::clone(&b_sym),
+        Arc::clone(&x_sym),
+    ];
+    let cf_outs = lax::while_loop(&cond_jaxpr, &body_jaxpr, 0, 0, &carry)?;
+    let cf = &cf_outs[4];
+
+    let very_small = special_fconst(dt, &shape, tiny * 2.0)?;
+    let lbeta_ab_small_a = lax::sub(&jnp::unary(lax::lgamma_p(), &b_sym)?, &jnp::unary(lax::lgamma_p(), &lax::add(&a_sym, &b_sym)?)?)?;
+    let lbeta_ab = lax::add(&jnp::unary(lax::lgamma_p(), &a_sym)?, &lbeta_ab_small_a)?;
+    let log1p_neg_x = lax::log1p(&lax::neg(&x_sym)?)?;
+    let factor_small = lax::exp(&lax::sub(&lax::mul(&log1p_neg_x, &b_sym)?, &lbeta_ab_small_a)?)?;
+    let factor_normal = lax::div(
+        &lax::exp(&lax::sub(&lax::add(&lax::mul(&lax::log(&x_sym)?, &a_sym)?, &lax::mul(&log1p_neg_x, &b_sym)?)?, &lbeta_ab)?)?,
+        &a_sym,
+    )?;
+    let factor = lax::select(&lax::lt(&a_sym, &very_small)?, &factor_small, &factor_normal)?;
+    let res = lax::mul(cf, &factor)?;
+    let res = lax::select(&converges_rapidly, &res, &lax::sub(&one, &res)?)?;
+    let res = lax::select(&result_is_zero, &zero, &res)?;
+    let res = lax::select(&result_is_one, &one, &res)?;
+    lax::select(&result_is_nan, &special_fconst(dt, &shape, f64::NAN)?, &res)
+}
+
 pub fn betainc<A: NumpyOperand + ?Sized, B: NumpyOperand + ?Sized, X: NumpyOperand + ?Sized>(
     a: &A,
     b: &B,
     x: &X,
 ) -> A::Output {
-    A::finish((|| {
-        let ha = to_inexact_host(value_as_ndarray_host(&a.core_value()?)?).map_err(host_error)?;
-        let hb = to_inexact_host(value_as_ndarray_host(&b.core_value()?)?).map_err(host_error)?;
-        let hx = to_inexact_host(value_as_ndarray_host(&x.core_value()?)?).map_err(host_error)?;
-        if is_complex_dtype(ha.dtype())
-            || is_complex_dtype(hb.dtype())
-            || is_complex_dtype(hx.dtype())
-        {
-            return Err(CoreIrError::Source(SourceError::new(
-                SourceErrorClass::ValueError,
-                "betainc does not support complex-valued inputs.",
-            )));
-        }
-        let dtype = promote_real_inexact_dtype(&[ha.dtype(), hb.dtype(), hx.dtype()]);
-        let ha = ha.cast(dtype).map_err(host_error)?;
-        let hb = hb.cast(dtype).map_err(host_error)?;
-        let hx = hx.cast(dtype).map_err(host_error)?;
-        Ok(wrap(reference::betainc(&ha, &hb, &hx).map_err(host_error)?))
-    })())
+    A::finish((|| betainc_core(&a.core_value()?, &b.core_value()?, &x.core_value()?))())
 }
 
-/// `jax.scipy.special.gammainc`.
+fn igamma_series_core(
+    ax: &CoreIrValue,
+    x: &CoreIrValue,
+    a: &CoreIrValue,
+    enabled: &CoreIrValue,
+    dt: crate::_src::dtypes::DType,
+    shape: &[usize],
+) -> Result<CoreIrValue, CoreIrError> {
+    use crate::_src::api::trace_to_jaxpr;
+    use crate::_src::dtypes::DType;
+    use crate::_src::lax::lax;
+    let (eps, _, _) = special_finfo(dt);
+    let f_aval = special_shaped_aval(dt, shape);
+    let b_aval = special_shaped_aval(DType::Bool, shape);
+    // Carry: [enabled, r, c, ans, x].
+    let carry_avals = vec![b_aval, f_aval.clone(), f_aval.clone(), f_aval.clone(), f_aval];
+    let shape_c = shape.to_vec();
+    let (cond_jaxpr, _) = trace_to_jaxpr(
+        move |args| Ok(vec![special_any(&args[0], &shape_c)?]),
+        &carry_avals,
+    )?;
+    let shape_b = shape.to_vec();
+    let (body_jaxpr, _) = trace_to_jaxpr(
+        move |args| {
+            let (en, r, c, ans, x) = (&args[0], &args[1], &args[2], &args[3], &args[4]);
+            let r_new = lax::add(r, &special_fconst(dt, &shape_b, 1.0)?)?;
+            let c_new = lax::mul(c, &lax::div(x, &r_new)?)?;
+            let ans_new = lax::add(ans, &c_new)?;
+            let cond = lax::bitwise_and(en, &lax::gt(&lax::div(&c_new, &ans_new)?, &special_fconst(dt, &shape_b, eps)?)?)?;
+            Ok(vec![
+                cond,
+                lax::select(en, &r_new, r)?,
+                lax::select(en, &c_new, c)?,
+                lax::select(en, &ans_new, ans)?,
+                Arc::clone(x),
+            ])
+        },
+        &carry_avals,
+    )?;
+    let one = special_fconst(dt, shape, 1.0)?;
+    let carry = vec![Arc::clone(enabled), Arc::clone(a), Arc::clone(&one), one, Arc::clone(x)];
+    let outs = lax::while_loop(&cond_jaxpr, &body_jaxpr, 0, 0, &carry)?;
+    lax::div(&lax::mul(&outs[3], ax)?, a)
+}
+
+fn igammac_cf_core(
+    ax: &CoreIrValue,
+    x: &CoreIrValue,
+    a: &CoreIrValue,
+    enabled: &CoreIrValue,
+    dt: crate::_src::dtypes::DType,
+    shape: &[usize],
+) -> Result<CoreIrValue, CoreIrError> {
+    use crate::_src::api::trace_to_jaxpr;
+    use crate::_src::dtypes::DType;
+    use crate::_src::lax::lax;
+    let (eps, _, _) = special_finfo(dt);
+    let f_aval = special_shaped_aval(dt, shape);
+    let b_aval = special_shaped_aval(DType::Bool, shape);
+    // Carry: [enabled, ans, t, y, z, c, pkm1, qkm1, pkm2, qkm2].
+    let carry_avals = vec![
+        b_aval, f_aval.clone(), f_aval.clone(), f_aval.clone(), f_aval.clone(),
+        f_aval.clone(), f_aval.clone(), f_aval.clone(), f_aval.clone(), f_aval,
+    ];
+    let shape_c = shape.to_vec();
+    let (cond_jaxpr, _) = trace_to_jaxpr(
+        move |args| {
+            let c_lt = lax::lt(&args[5], &special_fconst(dt, &shape_c, 2000.0)?)?;
+            let any_en = special_any(&args[0], &shape_c)?;
+            Ok(vec![lax::bitwise_and(&special_any(&c_lt, &shape_c)?, &any_en)?])
+        },
+        &carry_avals,
+    )?;
+    let shape_b = shape.to_vec();
+    let (body_jaxpr, _) = trace_to_jaxpr(
+        move |args| {
+            let (en, ans, t, y, z, c, pkm1, qkm1, pkm2, qkm2) = (
+                &args[0], &args[1], &args[2], &args[3], &args[4],
+                &args[5], &args[6], &args[7], &args[8], &args[9],
+            );
+            let one = special_fconst(dt, &shape_b, 1.0)?;
+            let two = special_fconst(dt, &shape_b, 2.0)?;
+            let zero = special_fconst(dt, &shape_b, 0.0)?;
+            let eps_v = special_fconst(dt, &shape_b, eps)?;
+            let c_new = lax::add(c, &one)?;
+            let y_new = lax::add(y, &one)?;
+            let z_new = lax::add(z, &two)?;
+            let yc = lax::mul(&y_new, &c_new)?;
+            let pk = lax::sub(&lax::mul(pkm1, &z_new)?, &lax::mul(pkm2, &yc)?)?;
+            let qk = lax::sub(&lax::mul(qkm1, &z_new)?, &lax::mul(qkm2, &yc)?)?;
+            let qk_nz = lax::ne(&qk, &zero)?;
+            let r = lax::div(&pk, &qk)?;
+            let t_new = lax::select(&qk_nz, &lax::abs(&lax::div(&lax::sub(ans, &r)?, &r)?)?, &one)?;
+            let ans_new = lax::select(&qk_nz, &r, ans)?;
+            let rescale = lax::gt(&lax::abs(&pk)?, &lax::reciprocal(&eps_v)?)?;
+            let cond = lax::bitwise_and(en, &lax::gt(&t_new, &eps_v)?)?;
+            let sc = |v: &CoreIrValue| lax::select(&rescale, &lax::mul(v, &eps_v)?, v);
+            Ok(vec![
+                cond,
+                lax::select(en, &ans_new, ans)?,
+                lax::select(en, &t_new, t)?,
+                lax::select(en, &y_new, y)?,
+                lax::select(en, &z_new, z)?,
+                c_new,
+                lax::select(en, &sc(&pk)?, pkm1)?,
+                lax::select(en, &sc(&qk)?, qkm1)?,
+                lax::select(en, &sc(pkm1)?, pkm2)?,
+                lax::select(en, &sc(qkm1)?, qkm2)?,
+            ])
+        },
+        &carry_avals,
+    )?;
+    let one = special_fconst(dt, shape, 1.0)?;
+    let zero = special_fconst(dt, shape, 0.0)?;
+    let y = lax::sub(&one, a)?;
+    let z = lax::add(&lax::add(x, &y)?, &one)?;
+    let pkm2 = Arc::clone(&one);
+    let qkm2 = Arc::clone(x);
+    let pkm1 = lax::add(x, &one)?;
+    let qkm1 = lax::mul(&z, x)?;
+    let ans = lax::div(&pkm1, &qkm1)?;
+    let carry = vec![Arc::clone(enabled), ans, one, y, z, zero, pkm1, qkm1, pkm2, qkm2];
+    let outs = lax::while_loop(&cond_jaxpr, &body_jaxpr, 0, 0, &carry)?;
+    lax::mul(&outs[1], ax)
+}
+
+fn gammainc_core(a: &CoreIrValue, x: &CoreIrValue, complement: bool) -> Result<CoreIrValue, CoreIrError> {
+    use crate::_src::lax::lax;
+    use crate::_src::numpy::lax_numpy as jnp;
+    let op_name = if complement { "gammaincc" } else { "gammainc" };
+    let (dt, shape, ops) = special_promote_bcast_real(&[a, x], op_name)?;
+    let [a0, x0] = [&ops[0], &ops[1]];
+    let (_, _, max_val) = special_finfo(dt);
+    let zero = special_fconst(dt, &shape, 0.0)?;
+    let one = special_fconst(dt, &shape, 1.0)?;
+    let inf = special_fconst(dt, &shape, f64::INFINITY)?;
+    let nan = special_fconst(dt, &shape, f64::NAN)?;
+
+    let is_nan = lax::bitwise_or(&lax::not(&lax::eq(a0, a0)?)?, &lax::not(&lax::eq(x0, x0)?)?)?;
+    let x_is_inf = lax::eq(x0, &inf)?;
+    let a_is_inf = lax::eq(a0, &inf)?;
+    let a_is_zero = lax::eq(a0, &zero)?;
+    let x_is_zero = lax::eq(x0, &zero)?;
+    let domain_error = lax::bitwise_or(
+        &lax::bitwise_or(&lax::lt(x0, &zero)?, &lax::lt(a0, &zero)?)?,
+        &lax::bitwise_or(
+            &lax::bitwise_or(&lax::bitwise_and(&a_is_zero, &x_is_zero)?, &lax::bitwise_and(&a_is_inf, &x_is_inf)?)?,
+            &is_nan,
+        )?,
+    )?;
+    let log_ax = lax::sub(&lax::sub(&lax::mul(a0, &lax::log(x0)?)?, x0)?, &jnp::unary(lax::lgamma_p(), a0)?)?;
+    let underflow = lax::lt(&log_ax, &special_fconst(dt, &shape, -max_val.ln())?)?;
+    let ax = lax::exp(&log_ax)?;
+
+    let out = if complement {
+        let use_igamma = lax::bitwise_or(&lax::lt(x0, &one)?, &lax::lt(x0, a0)?)?;
+        let disabled = lax::bitwise_or(
+            &lax::bitwise_or(&domain_error, &underflow)?,
+            &lax::bitwise_or(&x_is_inf, &lax::bitwise_or(&a_is_zero, &a_is_inf)?)?,
+        )?;
+        let enabled = lax::not(&disabled)?;
+        let ig = igamma_series_core(&ax, x0, a0, &lax::bitwise_and(&enabled, &use_igamma)?, dt, &shape)?;
+        let cf = igammac_cf_core(&ax, x0, a0, &lax::bitwise_and(&enabled, &lax::not(&use_igamma)?)?, dt, &shape)?;
+        let out = lax::select(&use_igamma, &lax::sub(&one, &ig)?, &cf)?;
+        let out = lax::select(&a_is_inf, &one, &out)?;
+        let out = lax::select(&lax::bitwise_or(&x_is_inf, &a_is_zero)?, &zero, &out)?;
+        lax::select(&domain_error, &nan, &out)?
+    } else {
+        let use_igammac = lax::bitwise_and(&lax::ge(x0, &one)?, &lax::gt(x0, a0)?)?;
+        let disabled = lax::bitwise_or(
+            &lax::bitwise_or(&x_is_zero, &domain_error)?,
+            &lax::bitwise_or(&underflow, &lax::bitwise_or(&x_is_inf, &a_is_inf)?)?,
+        )?;
+        let enabled = lax::not(&disabled)?;
+        let cf = igammac_cf_core(&ax, x0, a0, &lax::bitwise_and(&enabled, &use_igammac)?, dt, &shape)?;
+        let ig = igamma_series_core(&ax, x0, a0, &lax::bitwise_and(&enabled, &lax::not(&use_igammac)?)?, dt, &shape)?;
+        let out = lax::select(&use_igammac, &lax::sub(&one, &cf)?, &ig)?;
+        let out = lax::select(&a_is_inf, &zero, &out)?;
+        let out = lax::select(&x_is_zero, &zero, &out)?;
+        let out = lax::select(&x_is_inf, &one, &out)?;
+        lax::select(&domain_error, &nan, &out)?
+    };
+    Ok(out)
+}
+
 pub fn gammainc<A: NumpyOperand + ?Sized, X: NumpyOperand + ?Sized>(a: &A, x: &X) -> A::Output {
-    A::finish((|| {
-        let ha = to_inexact_host(value_as_ndarray_host(&a.core_value()?)?).map_err(host_error)?;
-        let hx = to_inexact_host(value_as_ndarray_host(&x.core_value()?)?).map_err(host_error)?;
-        let dtype = promote_real_inexact_dtype(&[ha.dtype(), hx.dtype()]);
-        let ha = ha.cast(dtype).map_err(host_error)?;
-        let hx = hx.cast(dtype).map_err(host_error)?;
-        Ok(wrap(reference::igamma(&ha, &hx).map_err(host_error)?))
-    })())
+    A::finish((|| gammainc_core(&a.core_value()?, &x.core_value()?, false))())
 }
 
-/// `jax.scipy.special.gammaincc`.
 pub fn gammaincc<A: NumpyOperand + ?Sized, X: NumpyOperand + ?Sized>(a: &A, x: &X) -> A::Output {
-    A::finish((|| {
-        let ha = to_inexact_host(value_as_ndarray_host(&a.core_value()?)?).map_err(host_error)?;
-        let hx = to_inexact_host(value_as_ndarray_host(&x.core_value()?)?).map_err(host_error)?;
-        let dtype = promote_real_inexact_dtype(&[ha.dtype(), hx.dtype()]);
-        let ha = ha.cast(dtype).map_err(host_error)?;
-        let hx = hx.cast(dtype).map_err(host_error)?;
-        Ok(wrap(reference::igammac(&ha, &hx).map_err(host_error)?))
-    })())
+    A::finish((|| gammainc_core(&a.core_value()?, &x.core_value()?, true))())
 }
 
 /// `jax.scipy.special.gamma` for real and complex operands.
@@ -1201,6 +1588,7 @@ pub fn native_boundary(operation: &'static str) -> CoreIrError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::_src::lax::eval::value_as_ndarray_host;
 
     #[test]
     fn entr_and_xlogy_f64_propagate_nan() {
