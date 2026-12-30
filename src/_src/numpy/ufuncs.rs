@@ -416,8 +416,22 @@ pub fn positive(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     Ok(x.clone())
 }
 
+/// `jnp.isfinite`: `jax/_src/numpy/ufuncs.py:3731-3738`. Real floating inputs use
+/// `lax.is_finite`; complex inputs combine the real/imag checks with `lax.bitwise_and`;
+/// every other dtype returns `lax.full_like(x, True, dtype=bool)` without touching
+/// `stablehlo.is_finite`, which has no integer/bool representation.
 pub fn isfinite(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    unary(lax::is_finite_p(), x)
+    let dtype = value_dtype(x)?;
+    if dtypes::issubdtype(dtype, dtypes::DTypeKind::RealFloating) {
+        unary(lax::is_finite_p(), x)
+    } else if dtypes::issubdtype(dtype, dtypes::DTypeKind::ComplexFloating) {
+        let re_finite = unary(lax::is_finite_p(), &unary(lax::real_p(), x)?)?;
+        let im_finite = unary(lax::is_finite_p(), &unary(lax::imag_p(), x)?)?;
+        binary(lax::and_p(), &re_finite, &im_finite)
+    } else {
+        // `lax.full_like(x, True, dtype=bool)`: broadcast the bool scalar to x's shape.
+        lax::broadcast_in_dim(&super::lax_numpy::asarray(true)?, &host_shape(x)?, &[])
+    }
 }
 
 /// `jnp.isnan`: `lax.ne(x, x)` matching `jax/_src/numpy/ufuncs.py:3909`.
