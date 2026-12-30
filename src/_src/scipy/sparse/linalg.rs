@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use crate::_src::dtypes::DType;
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue};
-use crate::_src::ndarray_host::NdArrayValue;
+use crate::_src::lax::other::scalar_of_dtype as cg_scalar;
 
 
 /// GMRES's source-level solver selection.
@@ -283,20 +283,6 @@ fn cg_core(
         .ok_or_else(|| value_error("cg loop lost its solution"))?;
     let solution = jnp::reshape(&x, &rhs_shape.iter().map(|&d| d as isize).collect::<Vec<_>>())?;
     Ok((solution, None))
-}
-
-/// Rank-0 constant of `dtype` (float or int32 counters).
-fn cg_scalar(value: f64, dtype: DType) -> Result<CoreIrValue, CoreIrError> {
-    use crate::_src::ndarray_host::NdArrayStorage;
-    let storage = match dtype {
-        DType::Float64 => NdArrayStorage::F64(vec![value]),
-        DType::Int32 => NdArrayStorage::I32(vec![value as i32]),
-        DType::Int64 => NdArrayStorage::I64(vec![value as i64]),
-        _ => NdArrayStorage::F32(vec![value as f32]),
-    };
-    let array = NdArrayValue::from_storage(Vec::new(), storage)
-        .map_err(|error| value_error(error.to_string()))?;
-    Ok(Arc::new(array) as CoreIrValue)
 }
 
 /// Contract-shaped `cg` entry point using the source keyword defaults.
@@ -798,13 +784,7 @@ fn gmres_core(
                 &lax::broadcast_in_dim(&one, &[m, m + 1], &[])?,
                 &lax::broadcast_in_dim(&zero, &[m, m + 1], &[])?,
             )?;
-            let bd_init = Arc::new(
-                NdArrayValue::from_storage(
-                    Vec::new(),
-                    crate::_src::ndarray_host::NdArrayStorage::Bool(vec![false]),
-                )
-                .map_err(|e| value_error(e.to_string()))?,
-            ) as CoreIrValue;
+            let bd_init = crate::_src::numpy::lax_numpy::asarray(false)?;
             let arnoldi_outs = lax::while_loop(
                 &arnoldi_cond,
                 &arnoldi_body,

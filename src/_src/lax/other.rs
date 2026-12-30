@@ -42,10 +42,15 @@ pub(super) fn const_scalar(example: &CoreIrValue, value: f64) -> Result<CoreIrVa
     scalar_of_dtype(value, dtype_of(example)?)
 }
 
-pub(super) fn scalar_of_dtype(value: f64, dtype: DType) -> Result<CoreIrValue, CoreIrError> {
+pub(crate) fn scalar_of_dtype(value: f64, dtype: DType) -> Result<CoreIrValue, CoreIrError> {
+    use crate::_src::numpy::lax_numpy::{scalar_i32_val, scalar_i64};
     match dtype {
         DType::Float32 => scalar_f32(value as f32),
         DType::Float64 => scalar_f64(value),
+        DType::Int32 => scalar_i32_val(value as i32),
+        DType::Int64 => scalar_i64(value as i64),
+        DType::Int8 | DType::Int16 | DType::Uint8 | DType::Uint16 | DType::Uint32 | DType::Uint64 =>
+            lax::convert_element_type(&scalar_i64(value as i128 as i64)?, dtype),
         DType::Complex128 => lax::convert_element_type(&scalar_f64(value)?, dtype),
         _ => lax::convert_element_type(&scalar_f32(value as f32)?, dtype),
     }
