@@ -1435,3 +1435,4 @@ pub fn lu_pivots_to_permutation(
 
 mod jvp;
 use jvp::*;
+pub use jvp::qr_prim;

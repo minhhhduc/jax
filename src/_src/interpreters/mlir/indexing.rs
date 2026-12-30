@@ -29,6 +29,102 @@ fn emit_index_bounds(
     Ok((zero_i, ub_bcast))
 }
 
+fn format_reduce_window_attrs(eqn: &JaxprEqn, dimensions: &[i64]) -> Result<String, CoreIrError> {
+    let rank = dimensions.len();
+    let strides = extract_int_list(eqn, "window_strides").unwrap_or_else(|_| vec![1; rank]);
+    let base_dilation = extract_int_list(eqn, "base_dilation").unwrap_or_else(|_| vec![1; rank]);
+    let window_dilation = extract_int_list(eqn, "window_dilation").unwrap_or_else(|_| vec![1; rank]);
+    let pad_rows = crate::_src::lax::lax::param_padding_config(&eqn.params(), "padding")
+        .map_err(CoreIrError::Source)?
+        .unwrap_or_default();
+    let pad_str = if pad_rows.is_empty() {
+        (0..rank).map(|_| "[0, 0]".to_owned()).collect::<Vec<_>>().join(", ")
+    } else {
+        pad_rows.iter().map(|(lo, hi, _)| format!("[{lo}, {hi}]")).collect::<Vec<_>>().join(", ")
+    };
+    Ok(format!(
+        "{{base_dilations = {}, padding = dense<[{pad_str}]> : tensor<{rank}x2xi64>, window_dilations = {}, window_dimensions = {}, window_strides = {}}}",
+        format_i64_array(&base_dilation),
+        format_i64_array(&window_dilation),
+        format_i64_array(dimensions),
+        format_i64_array(&strides),
+    ))
+}
+
+/// Lower general `reduce_window` primitive with an arbitrary reducer jaxpr.
+pub(super) fn lower_reduce_window(
+    eqn: &JaxprEqn,
+    invars: &[Atom],
+    outvars: &[Var],
+    env: &mut Vec<(Var, String)>,
+    body: &mut Vec<String>,
+    next_ssa: &mut usize,
+    platform: LoweringPlatform,
+) -> Result<(), CoreIrError> {
+    let n = outvars.len();
+    if n == 0 || invars.len() != 2 * n {
+        return Err(value_error("reduce_window expects equal operand and init counts"));
+    }
+    let jaxpr = eqn
+        .params()
+        .read()
+        .expect("JaxprParams lock poisoned")
+        .get("jaxpr")
+        .and_then(|v| (&**v as &dyn Any).downcast_ref::<crate::_src::core::Jaxpr>().cloned())
+        .ok_or_else(|| value_error("reduce_window requires a jaxpr parameter"))?;
+    let dimensions = extract_int_list(eqn, "window_dimensions")?;
+    let attrs = format_reduce_window_attrs(eqn, &dimensions)?;
+    let mut op_names = Vec::with_capacity(n);
+    let mut op_tys = Vec::with_capacity(n);
+    let mut init_names = Vec::with_capacity(n);
+    let mut init_tys = Vec::with_capacity(n);
+    for invar in &invars[..n] {
+        let (name, ty) = resolve_atom(invar, env, body, next_ssa)?;
+        op_names.push(name);
+        op_tys.push(ty);
+    }
+    for invar in &invars[n..] {
+        let (name, ty) = resolve_atom(invar, env, body, next_ssa)?;
+        init_names.push(name);
+        init_tys.push(ty);
+    }
+    let mut block_args = Vec::with_capacity(2 * n);
+    let mut sig_args = Vec::with_capacity(2 * n);
+    for i in 0..n {
+        let lhs = format!("%rw_lhs{i}");
+        sig_args.push(format!("{lhs}: {}", init_tys[i]));
+        block_args.push((lhs, init_tys[i].clone()));
+    }
+    for i in 0..n {
+        let rhs = format!("%rw_rhs{i}");
+        sig_args.push(format!("{rhs}: {}", init_tys[i]));
+        block_args.push((rhs, init_tys[i].clone()));
+    }
+    let mut region_lines = Vec::new();
+    let returns = lower_region(&jaxpr, &block_args, &[], &mut region_lines, next_ssa, platform)?;
+    let ret_names: Vec<&str> = returns.iter().map(|(v, _)| v.as_str()).collect();
+    let ret_tys: Vec<&str> = returns.iter().map(|(_, t)| t.as_str()).collect();
+    let out_names: Vec<String> = (0..n).map(|_| fresh_ssa(next_ssa)).collect();
+    let out_tys: Vec<String> = outvars.iter().map(|v| aval_to_ir_type(&v.aval())).collect::<Result<_, _>>()?;
+    let in_names: Vec<&str> = op_names.iter().chain(init_names.iter()).map(String::as_str).collect();
+    let in_tys: Vec<&str> = op_tys.iter().chain(init_tys.iter()).map(String::as_str).collect();
+    let out_sig = if n == 1 { out_tys[0].clone() } else { format!("({})", out_tys.join(", ")) };
+    let indented = indent_lines(&region_lines);
+    body.push(format!(
+        "    {} = \"stablehlo.reduce_window\"({}) ({{\n    ^bb0({}):\n{indented}\n      stablehlo.return {} : {}\n    }}) {attrs} : ({}) -> {out_sig}",
+        out_names.join(", "),
+        in_names.join(", "),
+        sig_args.join(", "),
+        ret_names.join(", "),
+        ret_tys.join(", "),
+        in_tys.join(", "),
+    ));
+    for (var, name) in outvars.iter().zip(out_names) {
+        env.push((var.clone(), name));
+    }
+    Ok(())
+}
+
 pub(super) fn lower(
     eqn: &JaxprEqn,
     name: &String,
@@ -137,39 +233,14 @@ pub(super) fn lower(
             }
             let (arg, aty) = resolve_atom(&invars[0], env, body, next_ssa)?;
             let dimensions = extract_int_list(eqn, "window_dimensions")?;
-            let rank = dimensions.len();
-            let strides = extract_int_list(eqn, "window_strides").unwrap_or_else(|_| vec![1; rank]);
-            let base_dilation =
-                extract_int_list(eqn, "base_dilation").unwrap_or_else(|_| vec![1; rank]);
-            let window_dilation =
-                extract_int_list(eqn, "window_dilation").unwrap_or_else(|_| vec![1; rank]);
-            let pad_rows = crate::_src::lax::lax::param_padding_config(&eqn.params(), "padding")
-                .map_err(CoreIrError::Source)?
-                .unwrap_or_default();
-            let pad_str = if pad_rows.is_empty() {
-                (0..rank)
-                    .map(|_| "[0, 0]".to_owned())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            } else {
-                pad_rows
-                    .iter()
-                    .map(|(lo, hi, _)| format!("[{lo}, {hi}]"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            };
+            let attrs = format_reduce_window_attrs(eqn, &dimensions)?;
             let reducer = name.strip_prefix("reduce_window_").unwrap_or("sum");
             let (_, elem_ty) = parse_tensor_type(&aty)?;
             let (op, init) = reduction_op_and_init(reducer, elem_ty)?;
-            let init_name = format!("%v{}", *next_ssa);
-            *next_ssa += 1;
+            let init_name = fresh_ssa(next_ssa);
             let scalar_ty = format!("tensor<{elem_ty}>");
             format!(
-                "    {init_name} = stablehlo.constant dense<{init}> : {scalar_ty}\n    {out_name} = \"stablehlo.reduce_window\"({arg}, {init_name}) ({{\n    ^bb0(%lhs: {scalar_ty}, %rhs: {scalar_ty}):\n      %reduced = stablehlo.{op} %lhs, %rhs : {scalar_ty}\n      stablehlo.return %reduced : {scalar_ty}\n    }}) {{base_dilations = {}, padding = dense<[{pad_str}]> : tensor<{rank}x2xi64>, window_dilations = {}, window_dimensions = {}, window_strides = {}}} : ({aty}, {scalar_ty}) -> {out_ty}",
-                format_i64_array(&base_dilation),
-                format_i64_array(&window_dilation),
-                format_i64_array(&dimensions),
-                format_i64_array(&strides),
+                "    {init_name} = stablehlo.constant dense<{init}> : {scalar_ty}\n    {out_name} = \"stablehlo.reduce_window\"({arg}, {init_name}) ({{\n    ^bb0(%lhs: {scalar_ty}, %rhs: {scalar_ty}):\n      %reduced = stablehlo.{op} %lhs, %rhs : {scalar_ty}\n      stablehlo.return %reduced : {scalar_ty}\n    }}) {attrs} : ({aty}, {scalar_ty}) -> {out_ty}"
             )
         }
         "square" => {
