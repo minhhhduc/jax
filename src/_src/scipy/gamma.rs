@@ -7,16 +7,14 @@
 
 use std::sync::Arc;
 
-use num_complex::{Complex32, Complex64};
-
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
 use crate::_src::lax::double_word::{
     bitcast, exp_f2_mant_exp, f2_add, f2_div, f2_mul, f2_recip, f2_square, fast_two_sum, fconst,
     iconst, log_f2, nan_where, poly_hybrid, scale_f2_pow2, two_prod, Dw, HybridPoly,
 };
-use crate::_src::lax::{eval::{host_shape, value_as_ndarray_host}, lax};
-use crate::_src::ndarray_host::{host_error, is_complex_dtype, NdArrayStorage, NdArrayValue};
+use crate::_src::lax::{eval::host_shape, lax};
+use crate::_src::ndarray_host::is_complex_dtype;
 use crate::_src::numpy::lax_numpy as jnp;
 
 pub use crate::scipy::special::{beta, betainc, betaln, gammainc, gammaincc, gammaln};
@@ -102,37 +100,72 @@ const SINC_DIRECT_F64: HybridPoly = HybridPoly {
     ],
 };
 
-fn complex_loggamma_c128(z: Complex64) -> Complex64 {
-    let needs_reflection = z.re < 0.5;
-    let z_lanczos = if needs_reflection {
-        Complex64::new(1.0, 0.0) - z
-    } else {
-        z
+/// Complex `gamma` composed over `lax` primitives (Lanczos series + Euler reflection).
+fn gamma_complex(z: &CoreIrValue, dt: DType) -> Result<CoreIrValue, CoreIrError> {
+    let real_dt = match dt {
+        DType::Complex128 => DType::Float64,
+        _ => DType::Float32,
     };
-    let zz = z_lanczos - Complex64::new(1.0, 0.0);
-    let mut ag = Complex64::new(LANCZOS_COEFFS[0], 0.0);
-    for (idx, &coeff) in LANCZOS_COEFFS.iter().enumerate().skip(1) {
-        ag += Complex64::new(coeff, 0.0) / (zz + Complex64::new(idx as f64, 0.0));
-    }
-    let t = zz + Complex64::new(LANCZOS_G + 0.5, 0.0);
-    let half_log2pi = Complex64::new(0.5 * (2.0 * std::f64::consts::PI).ln(), 0.0);
-    let log_gamma_lanczos =
-        half_log2pi + (zz + Complex64::new(0.5, 0.0)) * t.ln() - t + ag.ln();
-    if needs_reflection {
-        let pi = Complex64::new(std::f64::consts::PI, 0.0);
-        pi.ln() - (pi * z).sin().ln() - log_gamma_lanczos
-    } else {
-        log_gamma_lanczos
-    }
-}
+    let shape = host_shape(z)?;
+    let rconst = |v: f64| fconst(real_dt, &shape, v);
+    let cconst = |re: f64, im: f64| -> Result<CoreIrValue, CoreIrError> {
+        lax::complex(&rconst(re)?, &rconst(im)?)
+    };
 
-fn complex_gamma_c128(z: Complex64) -> Complex64 {
-    let is_nan = z.re.is_nan() || z.im.is_nan();
-    let is_pole = z.im == 0.0 && z.re == z.re.floor() && z.re <= 0.0;
-    if is_nan || is_pole {
-        return Complex64::new(f64::NAN, f64::NAN);
+    let re = lax::real(z)?;
+    let im = lax::imag(z)?;
+    let zero_r = rconst(0.0)?;
+    let half_r = rconst(0.5)?;
+    let pi_r = rconst(std::f64::consts::PI)?;
+    let one_c = cconst(1.0, 0.0)?;
+    let nan_c = cconst(f64::NAN, f64::NAN)?;
+
+    let is_nan = lax::bitwise_or(&lax::ne(&re, &re)?, &lax::ne(&im, &im)?)?;
+    let is_pole = lax::bitwise_and(
+        &lax::eq(&im, &zero_r)?,
+        &lax::bitwise_and(&lax::eq(&re, &lax::floor(&re)?)?, &lax::le(&re, &zero_r)?)?,
+    )?;
+    let bad = lax::bitwise_or(&is_nan, &is_pole)?;
+    let z_safe = lax::select(&bad, &one_c, z)?;
+
+    let re_safe = lax::real(&z_safe)?;
+    let needs_refl = lax::lt(&re_safe, &half_r)?;
+    let z_lanczos = lax::select(&needs_refl, &lax::sub(&one_c, &z_safe)?, &z_safe)?;
+    let zz = lax::sub(&z_lanczos, &one_c)?;
+
+    let mut ag = cconst(LANCZOS_COEFFS[0], 0.0)?;
+    for (idx, &coeff) in LANCZOS_COEFFS.iter().enumerate().skip(1) {
+        let term = lax::div(&cconst(coeff, 0.0)?, &lax::add(&zz, &cconst(idx as f64, 0.0)?)?)?;
+        ag = lax::add(&ag, &term)?;
     }
-    complex_loggamma_c128(z).exp()
+    let t = lax::add(&zz, &cconst(LANCZOS_G + 0.5, 0.0)?)?;
+    let half_log2pi = cconst(0.5 * (2.0 * std::f64::consts::PI).ln(), 0.0)?;
+    let log_gamma_lanczos = lax::add(
+        &lax::sub(
+            &lax::add(
+                &half_log2pi,
+                &lax::mul(&lax::add(&zz, &cconst(0.5, 0.0)?)?, &lax::log(&t)?)?,
+            )?,
+            &t,
+        )?,
+        &lax::log(&ag)?,
+    )?;
+
+    // Euler reflection: pi / (sin(pi * z) * exp(log_gamma_lanczos))
+    // sin(a + i b) = sin(a) cosh(b) + i cos(a) sinh(b) using real lax trig/hyperbolic ops.
+    let a = lax::mul(&pi_r, &re_safe)?;
+    let b = lax::mul(&pi_r, &lax::imag(&z_safe)?)?;
+    let sin_pi_z = lax::complex(
+        &lax::mul(&lax::sin(&a)?, &lax::cosh(&b)?)?,
+        &lax::mul(&lax::cos(&a)?, &lax::sinh(&b)?)?,
+    )?;
+    let log_gamma_refl = lax::sub(
+        &lax::sub(&cconst(std::f64::consts::PI.ln(), 0.0)?, &lax::log(&sin_pi_z)?)?,
+        &log_gamma_lanczos,
+    )?;
+    let log_gamma = lax::select(&needs_refl, &log_gamma_refl, &log_gamma_lanczos)?;
+    let out = lax::exp(&log_gamma)?;
+    lax::select(&bad, &nan_c, &out)
 }
 
 /// Source `gamma_real`: double-word Stirling + Euler reflection over `lax` primitives.
@@ -315,32 +348,10 @@ pub fn gamma_real(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
 }
 
 /// Compatibility entry point matching `jax.scipy.special.gamma` (real and complex).
-/// Complex inputs remain on host Lanczos until a complex `lgamma` primitive exists.
 pub fn gamma(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let in_dt = jnp::value_dtype(x)?;
-    if !is_complex_dtype(in_dt) && in_dt != DType::Complex128 {
-        return gamma_real(x);
+    if is_complex_dtype(in_dt) || in_dt == DType::Complex128 {
+        return gamma_complex(x, in_dt);
     }
-    let input = value_as_ndarray_host(x)?;
-    match input.storage() {
-        NdArrayStorage::C64(values) => {
-            let out: Vec<Complex32> = values
-                .iter()
-                .map(|&z| {
-                    let res = complex_gamma_c128(Complex64::new(f64::from(z.re), f64::from(z.im)));
-                    Complex32::new(res.re as f32, res.im as f32)
-                })
-                .collect();
-            let arr = NdArrayValue::from_storage(input.shape().to_vec(), NdArrayStorage::C64(out))
-                .map_err(host_error)?;
-            Ok(Arc::new(arr) as CoreIrValue)
-        }
-        NdArrayStorage::C128(values) => {
-            let out: Vec<Complex64> = values.iter().map(|&z| complex_gamma_c128(z)).collect();
-            let arr = NdArrayValue::from_storage(input.shape().to_vec(), NdArrayStorage::C128(out))
-                .map_err(host_error)?;
-            Ok(Arc::new(arr) as CoreIrValue)
-        }
-        _ => gamma_real(x),
-    }
+    gamma_real(x)
 }

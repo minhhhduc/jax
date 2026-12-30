@@ -1,7 +1,7 @@
 //! Array creation helpers from jax/_src/numpy/array_creation.py.
 
 use super::array_constructors::array;
-use super::lax_numpy::{astype, ndarray_host, shape_error};
+use super::lax_numpy::{astype, binary, host_shape, shape_error, value_dtype};
 use super::ufuncs::power;
 use crate::_src::core::{CoreIrError, CoreIrValue};
 use crate::_src::dtypes::DType;
@@ -101,12 +101,8 @@ pub fn logspace(
 ) -> Result<CoreIrValue, CoreIrError> {
     let exponents = linspace(start, stop, num, endpoint, DType::Float64)?;
     if dtype == DType::Float64 {
-        let exp_arr = ndarray_host(&exponents)?;
-        let crate::_src::ndarray_host::NdArrayStorage::F64(exps) = exp_arr.storage() else {
-            unreachable!("linspace Float64 returns Float64 storage");
-        };
-        let values: Vec<f64> = exps.iter().map(|&e| base.powf(e)).collect();
-        return Ok(std::sync::Arc::new(NdArrayValue::from_vec_f64(values)) as CoreIrValue);
+        let base_array = full(&[], NdArrayScalar::F64(base))?;
+        return binary(crate::_src::lax::lax::pow_p(), &base_array, &exponents);
     }
     let exponent_array = astype(&exponents, DType::Float32)?;
     let base_array = full(&[], NdArrayScalar::F32(base as f32))?;
@@ -120,22 +116,31 @@ pub fn logspace(
 
 /// `jnp.zeros_like`: returns an array of zeros with the same shape and dtype as `a`.
 pub fn zeros_like(a: &CoreIrValue, dtype: Option<DType>) -> Result<CoreIrValue, CoreIrError> {
-    let arr = ndarray_host(a)?;
-    zeros(arr.shape(), dtype.unwrap_or_else(|| arr.dtype()))
+    let shape = host_shape(a)?;
+    let target = match dtype {
+        Some(dt) => dt,
+        None => value_dtype(a)?,
+    };
+    zeros(&shape, target)
 }
 
 /// `jnp.ones_like`: returns an array of ones with the same shape and dtype as `a`.
 pub fn ones_like(a: &CoreIrValue, dtype: Option<DType>) -> Result<CoreIrValue, CoreIrError> {
-    let arr = ndarray_host(a)?;
-    ones(arr.shape(), dtype.unwrap_or_else(|| arr.dtype()))
+    let shape = host_shape(a)?;
+    let target = match dtype {
+        Some(dt) => dt,
+        None => value_dtype(a)?,
+    };
+    ones(&shape, target)
 }
 
 /// `jnp.full_like`: returns an array filled with `fill_value` matching `a`'s shape and dtype.
 pub fn full_like(a: &CoreIrValue, fill_value: NdArrayScalar) -> Result<CoreIrValue, CoreIrError> {
-    let arr = ndarray_host(a)?;
+    let shape = host_shape(a)?;
+    let target = value_dtype(a)?;
     let scalar = NdArrayValue::scalar(fill_value)
-        .and_then(|s| s.cast(arr.dtype()))
-        .and_then(|s| s.broadcast_to(arr.shape()))
+        .and_then(|s| s.cast(target))
+        .and_then(|s| s.broadcast_to(&shape))
         .map_err(|error| shape_error(error.to_string()))?;
     Ok(std::sync::Arc::new(scalar) as CoreIrValue)
 }
@@ -194,6 +199,7 @@ pub fn empty_like(a: &CoreIrValue, dtype: Option<DType>) -> Result<CoreIrValue, 
 
 #[cfg(test)]
 mod tests {
+    use super::super::lax_numpy::ndarray_host;
     use super::*;
     use crate::_src::ndarray_host::NdArrayStorage;
 

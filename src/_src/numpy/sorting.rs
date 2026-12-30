@@ -1,11 +1,16 @@
 //! Port of `jax/_src/numpy/sorting.py` (`sort` and `argsort`).
 
+use std::sync::Arc;
+
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError};
 use crate::_src::dtypes::DType;
-use crate::_src::ndarray_host::{NdArrayValue, num_to_i128, storage_to_nums};
 use crate::_src::lax::lax;
+use crate::_src::ndarray_host::{NdArrayStorage, NdArrayValue};
 
-use super::lax_numpy::{canonicalize_axis, ndarray_host, host_shape, ravel, shape_error};
+use super::lax_numpy::{
+    astype, canonicalize_axis, host_shape, is_dynamic_tracer, ravel, reshape, shape_error,
+    value_dtype,
+};
 
 /// `jnp.sort`.
 ///
@@ -112,15 +117,17 @@ pub fn lexsort(
 /// `jnp.searchsorted` (default `method="scan"` semantics).
 ///
 /// `sorter` selects the ordering of `a`; the returned indices are positions in
-/// `a`. The comparison uses the sort total order (NaNs sort last).
+/// `jnp.searchsorted`: binary/compare-all insertion positions into sorted 1-D
+/// `a` (`jax/_src/numpy/hijax.py::_searchsorted_compare_all_impl`).
+/// The comparison uses the sort total order (NaNs sort last).
 pub fn searchsorted(
     a: &CoreIrValue,
     v: &CoreIrValue,
     side: &str,
     sorter: Option<&CoreIrValue>,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let array = ndarray_host(a)?;
-    if array.shape().len() != 1 {
+    let a_shape = host_shape(a)?;
+    if a_shape.len() != 1 {
         return Err(CoreIrError::Source(SourceError::new(
             crate::_src::core::SourceErrorClass::ValueError,
             "a should be 1-dimensional".to_string(),
@@ -132,16 +139,21 @@ pub fn searchsorted(
             format!("invalid argument side='{side}', expected 'left' or 'right'"),
         )));
     }
-    let sorter_array = sorter.map(ndarray_host).transpose()?;
-    if let Some(sorter_array) = &sorter_array {
-        if sorter_array.shape() != array.shape() {
+    let n = a_shape[0];
+    let v_shape = host_shape(v)?;
+    let m: usize = v_shape.iter().product();
+
+    let ordered = if let Some(s) = sorter {
+        let s_shape = host_shape(s)?;
+        let s_dt = value_dtype(s)?;
+        if s_shape != a_shape {
             return Err(CoreIrError::Source(SourceError::new(
                 crate::_src::core::SourceErrorClass::ValueError,
                 "searchsorted: sorter must have the same shape as a".to_string(),
             )));
         }
         if !matches!(
-            sorter_array.dtype(),
+            s_dt,
             DType::Int8
                 | DType::Int16
                 | DType::Int32
@@ -156,64 +168,100 @@ pub fn searchsorted(
                 "searchsorted: sorter must contain integer indices".to_string(),
             )));
         }
-    }
-    let order: Vec<usize> = match sorter {
-        Some(sorter) => storage_to_nums(ndarray_host(sorter)?.storage())
-            .into_iter()
-            .map(num_to_i128)
-            .map(|value| {
-                if value < 0 || value >= array.shape()[0] as i128 {
-                    Err(CoreIrError::Source(SourceError::new(
-                        crate::_src::core::SourceErrorClass::ValueError,
-                        format!(
-                            "searchsorted: sorter index {value} is out of bounds for length {}",
-                            array.shape()[0]
-                        ),
-                    )))
-                } else {
-                    Ok(value as usize)
-                }
-            })
-            .collect::<Result<_, _>>()?,
-        None => (0..array.shape()[0]).collect(),
-    };
-    let ordered: Vec<crate::_src::ndarray_host::Num> = storage_to_nums(array.storage());
-    let queries = storage_to_nums(ndarray_host(v)?.storage());
-    let mut results = Vec::with_capacity(queries.len());
-    for query in queries {
-        let mut position = 0usize;
-        for &source in &order {
-            let ordering = crate::_src::ndarray_host::num_compare(ordered[source], query);
-            let take = match side {
-                "left" => ordering == std::cmp::Ordering::Less,
-                _ => ordering != std::cmp::Ordering::Greater,
+        if n > 0 && !is_dynamic_tracer(s) {
+            let s_i64 = if s_dt == DType::Int64 {
+                Arc::clone(s)
+            } else {
+                astype(s, DType::Int64)?
             };
-            if !take {
-                break;
+            let zero = lax::broadcast_in_dim(
+                &(Arc::new(
+                    NdArrayValue::from_storage(vec![], NdArrayStorage::I64(vec![0]))
+                        .expect("scalar i64"),
+                ) as CoreIrValue),
+                &[n],
+                &[],
+            )?;
+            let limit = lax::broadcast_in_dim(
+                &(Arc::new(
+                    NdArrayValue::from_storage(vec![], NdArrayStorage::I64(vec![n as i64]))
+                        .expect("scalar i64"),
+                ) as CoreIrValue),
+                &[n],
+                &[],
+            )?;
+            let oob = lax::reduce_or(
+                &lax::bitwise_or(&lax::lt(&s_i64, &zero)?, &lax::ge(&s_i64, &limit)?)?,
+                &[0],
+            )?;
+            if let Ok(arr) = crate::_src::lax::eval::value_as_ndarray_host(&oob) {
+                if matches!(arr.storage(), NdArrayStorage::Bool(vals) if vals.first() == Some(&true))
+                {
+                    return Err(CoreIrError::Source(SourceError::new(
+                        crate::_src::core::SourceErrorClass::ValueError,
+                        format!("searchsorted: sorter index is out of bounds for length {n}"),
+                    )));
+                }
             }
-            position += 1;
         }
-        results.push(position);
+        if n == 0 {
+            Arc::clone(a)
+        } else {
+            let idx = reshape(&astype(s, DType::Int32)?, &[n as isize, 1])?;
+            let dnums = crate::_src::lax::lax::GatherDimensionNumbers {
+                offset_dims: vec![],
+                collapsed_slice_dims: vec![0],
+                operand_batching_dims: vec![],
+                start_indices_batching_dims: vec![],
+                start_index_map: vec![0],
+            };
+            lax::gather(
+                a,
+                &idx,
+                dnums,
+                &[1],
+                crate::_src::lax::lax::GatherScatterMode::PromiseInBounds,
+            )?
+        }
+    } else {
+        Arc::clone(a)
+    };
+
+    if n == 0 || m == 0 {
+        return super::array_creation::zeros(&v_shape, DType::Int32);
     }
-    let output = NdArrayValue::from_vec_i32(results.iter().map(|&value| value as i32).collect());
-    let out_shape = host_shape(v)?;
-    let reshaped = output
-        .reshape(
-            &out_shape
-                .iter()
-                .map(|&dim| dim as isize)
-                .collect::<Vec<_>>(),
-        )
-        .map_err(|error| shape_error(error.to_string()))?;
-    Ok(std::sync::Arc::new(reshaped) as CoreIrValue)
+
+    let v_flat = ravel(v)?;
+    let (a_prom, v_prom) = super::lax_numpy::promote_binary_args(&ordered, &v_flat)?;
+    let dt = value_dtype(&a_prom)?;
+    let a_b = lax::broadcast_in_dim(&a_prom, &[n, m], &[0])?;
+    let v_b = lax::broadcast_in_dim(&v_prom, &[n, m], &[1])?;
+
+    let cmp = if matches!(dt, DType::Float32 | DType::Float64 | DType::Float16 | DType::Bfloat16) {
+        let a_nan = lax::ne(&a_b, &a_b)?;
+        let v_nan = lax::ne(&v_b, &v_b)?;
+        let finite_lt_nan = lax::bitwise_and(&lax::not(&a_nan)?, &v_nan)?;
+        if side == "left" {
+            lax::bitwise_or(&finite_lt_nan, &lax::lt(&a_b, &v_b)?)?
+        } else {
+            lax::bitwise_or(
+                &lax::bitwise_or(&finite_lt_nan, &lax::le(&a_b, &v_b)?)?,
+                &lax::bitwise_and(&a_nan, &v_nan)?,
+            )?
+        }
+    } else if side == "left" {
+        lax::lt(&a_b, &v_b)?
+    } else {
+        lax::le(&a_b, &v_b)?
+    };
+    let counts = lax::reduce_sum(&astype(&cmp, DType::Int32)?, &[0])?;
+    let out_dims: Vec<isize> = v_shape.iter().map(|&d| d as isize).collect();
+    reshape(&counts, &out_dims)
 }
 
 /// `jnp.partition`: return a partitioned copy of an array along `axis` (reuses `sort`).
 pub fn partition(a: &CoreIrValue, kth: isize, axis: isize) -> Result<CoreIrValue, CoreIrError> {
-    if matches!(
-        ndarray_host(a)?.dtype(),
-        DType::Complex64 | DType::Complex128
-    ) {
+    if matches!(value_dtype(a)?, DType::Complex64 | DType::Complex128) {
         return Err(CoreIrError::Source(SourceError::new(
             crate::_src::core::SourceErrorClass::NotImplementedError,
             "jnp.partition for complex dtype is not implemented.".to_string(),
@@ -227,10 +275,7 @@ pub fn partition(a: &CoreIrValue, kth: isize, axis: isize) -> Result<CoreIrValue
 
 /// `jnp.argpartition`: return indices that would partition an array along `axis` (reuses `argsort`).
 pub fn argpartition(a: &CoreIrValue, kth: isize, axis: isize) -> Result<CoreIrValue, CoreIrError> {
-    if matches!(
-        ndarray_host(a)?.dtype(),
-        DType::Complex64 | DType::Complex128
-    ) {
+    if matches!(value_dtype(a)?, DType::Complex64 | DType::Complex128) {
         return Err(CoreIrError::Source(SourceError::new(
             crate::_src::core::SourceErrorClass::NotImplementedError,
             "jnp.argpartition for complex dtype is not implemented.".to_string(),

@@ -631,7 +631,7 @@ pub fn tile(x: &CoreIrValue, reps: &[usize]) -> Result<CoreIrValue, CoreIrError>
         if rep == 0 {
             let mut zero_shape = shape.clone();
             zero_shape[axis] = 0;
-            current = zeros(&zero_shape, ndarray_host(&current)?.dtype())?;
+            current = zeros(&zero_shape, value_dtype(&current)?)?;
             shape = zero_shape;
             continue;
         }
