@@ -426,6 +426,9 @@ lax_binary!(
     bitwise_and => and_p,
     bitwise_or => or_p,
     bitwise_xor => xor_p,
+    shift_left => shift_left_p,
+    shift_right_arithmetic => shift_right_arithmetic_p,
+    shift_right_logical => shift_right_logical_p,
     atan2 => atan2_p,
 );
 

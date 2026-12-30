@@ -223,6 +223,14 @@ make_getter!(
     true
 );
 make_getter!(
+    shift_right_logical_p,
+    SHIFT_RIGHT_LOGICAL_P,
+    "shift_right_logical",
+    &[INT, INT],
+    ResultKind::Input,
+    true
+);
+make_getter!(
     atan2_p,
     ATAN2_P,
     "atan2",
