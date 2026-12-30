@@ -979,6 +979,16 @@ fn emit_eqn(
         )));
     }
 
+    // Source `jax/_src/interpreters/mlir.py:3261`: stop_gradient lowers to identity.
+    if name == "stop_gradient" {
+        if invars.len() != 1 {
+            return Err(value_error("stop_gradient expects 1 operand"));
+        }
+        let (src, _) = resolve_atom(&invars[0], env, body, next_ssa)?;
+        env.push((outvars[0].clone(), src));
+        return Ok(());
+    }
+
     let out_name = format!("%v{}", *next_ssa);
     *next_ssa += 1;
     let out_ty = aval_to_ir_type(&outvars[0].aval())?;

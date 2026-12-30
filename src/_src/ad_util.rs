@@ -8,7 +8,7 @@ use std::sync::{Arc, LazyLock, Once, RwLock};
 
 use super::core::{
     self, AbstractValueRef, CoreIrError, CoreIrValue, JaxprParams, Primitive, PrimitiveCallback,
-    SourceError, SourceErrorClass,
+    PrimitiveRef, SourceError, SourceErrorClass,
 };
 use super::traceback_util;
 use super::tree_util::{self, RustTreeAuxValue};
@@ -206,6 +206,14 @@ static STOP_GRADIENT_P: LazyLock<Primitive> = LazyLock::new(|| {
 
 pub fn stop_gradient_p() -> &'static Primitive {
     &STOP_GRADIENT_P
+}
+
+static STOP_GRADIENT_PRIM: LazyLock<PrimitiveRef> =
+    LazyLock::new(|| PrimitiveRef::new(STOP_GRADIENT_P.clone()));
+
+/// Shared `PrimitiveRef` handle for `stop_gradient_p` (`jax._src.ad_util.stop_gradient_p`).
+pub fn stop_gradient_prim() -> &'static PrimitiveRef {
+    &STOP_GRADIENT_PRIM
 }
 
 static ZEROS_LIKE_P: LazyLock<Primitive> = LazyLock::new(|| Primitive::new("zeros_like"));

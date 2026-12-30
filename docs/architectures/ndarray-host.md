@@ -54,10 +54,10 @@ it is never reached when a native/StableHLO lowering is missing.
   host kernel, and a missing backend is an explicit `RuntimeError`
   ("requires a StableHLO/PJRT backend"), never a host evaluation. None of
   these reference the Pallas interpreter.
-* Remaining host-evaluator callers: the eager host-value wrappers for
-  `bitcast_convert_type` (`src/lax/mod.rs:225`), `dynamic_slice` (`:838`),
-  `dynamic_update_slice` (`:861`), and `stop_gradient` (`:1052`). Each
-  evaluates its own primitive on host values; none routes through Pallas.
+* Remaining host-evaluator callers: none in `src/lax/`. (`bitcast_convert_type`,
+  `dynamic_slice`, `dynamic_update_slice`, and `stop_gradient` were migrated
+  onto `lax_numpy::apply` / StableHLO lowering / `ad_util::stop_gradient_prim`
+  under #957.)
 * Enforcement: `tests/pallas_hlo_interpreter_boundary_test.rs` fails when
   `eval_primitive_host` appears in production code outside the layers above,
   when the pinned per-file call-site counts change, or when a public execution

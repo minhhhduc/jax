@@ -25,10 +25,7 @@ pub fn bitcast_convert_type<A: NumpyOperand + ?Sized>(
                 .into_iter()
                 .collect(),
         ));
-        single_result(
-            core_eval::eval_primitive_host(core_lax::bitcast_convert_type_p(), &[v], params)?,
-            "bitcast_convert_type",
-        )
+        crate::_src::numpy::lax_numpy::apply(core_lax::bitcast_convert_type_p(), &[v], params)
     }))
 }
 
@@ -638,10 +635,7 @@ pub fn dynamic_slice<A: NumpyOperand + ?Sized, I: DynamicIndex>(
                 .into_iter()
                 .collect(),
         ));
-        single_result(
-            core_eval::eval_primitive_host(core_lax::dynamic_slice_p(), &args, params)?,
-            "dynamic_slice",
-        )
+        crate::_src::numpy::lax_numpy::apply(core_lax::dynamic_slice_p(), &args, params)
     })())
 }
 
@@ -661,13 +655,10 @@ pub fn dynamic_update_slice<
         for idx in start_indices {
             args.push(idx.index_core_value()?);
         }
-        single_result(
-            core_eval::eval_primitive_host(
-                core_lax::dynamic_update_slice_p(),
-                &args,
-                JaxprParams::default(),
-            )?,
-            "dynamic_update_slice",
+        crate::_src::numpy::lax_numpy::apply(
+            core_lax::dynamic_update_slice_p(),
+            &args,
+            JaxprParams::default(),
         )
     })())
 }
@@ -829,32 +820,13 @@ pub fn concatenate<A: NumpyOperand>(operands: &[A], dimension: usize) -> A::Outp
     )
 }
 
-fn stop_gradient_host_p() -> &'static PrimitiveRef {
-    static STOP_GRADIENT_HOST_P: LazyLock<PrimitiveRef> = LazyLock::new(|| {
-        // Reuse host eval's identity `"name"` lowering while attaching a unique
-        // primitive identity with zero-tangent AD and vectorized batching rules.
-        let prim = Primitive::new("name");
-        prim.def_abstract_eval(Arc::new(|args, _| {
-            args.first().cloned().ok_or_else(|| {
-                CoreIrError::Source(SourceError::new(
-                    SourceErrorClass::TypeError,
-                    "stop_gradient expects 1 argument",
-                ))
-            })
-        }));
-        ad::defjvp_zero(&prim);
-        batching::defvectorized(&prim);
-        PrimitiveRef::new(prim)
-    });
-    &STOP_GRADIENT_HOST_P
-}
-
 /// Identity in the primal pass whose derivative is zero.
 pub fn stop_gradient<A: NumpyOperand + ?Sized>(operand: &A) -> A::Output {
     A::finish(operand.core_value().and_then(|v| {
-        single_result(
-            core_eval::eval_primitive_host(stop_gradient_host_p(), &[v], JaxprParams::default())?,
-            "stop_gradient",
+        crate::_src::numpy::lax_numpy::apply(
+            crate::_src::ad_util::stop_gradient_prim(),
+            &[v],
+            JaxprParams::default(),
         )
     }))
 }

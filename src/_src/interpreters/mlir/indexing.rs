@@ -254,6 +254,59 @@ pub(super) fn lower(
                 .join(", ");
             format!("    {out_name} = stablehlo.slice {arg} [{spec}] : ({aty}) -> {out_ty}")
         }
+        "dynamic_slice" => {
+            if invars.len() < 2 {
+                return Err(value_error("dynamic_slice expects an operand and start indices"));
+            }
+            let (operand, oty) = resolve_atom(&invars[0], env, body, next_ssa)?;
+            let slice_sizes = extract_int_list(eqn, "slice_sizes")?;
+            if slice_sizes.len() != invars.len() - 1 {
+                return Err(value_error(
+                    "dynamic_slice start_indices length must match slice_sizes length",
+                ));
+            }
+            let mut starts = Vec::with_capacity(invars.len() - 1);
+            let mut start_tys = Vec::with_capacity(invars.len() - 1);
+            for invar in &invars[1..] {
+                let (s, sty) = resolve_atom(invar, env, body, next_ssa)?;
+                starts.push(s);
+                start_tys.push(sty);
+            }
+            let sizes_str = format!(
+                "[{}]",
+                slice_sizes
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            format!(
+                "    {out_name} = stablehlo.dynamic_slice {operand}, {}, sizes = {sizes_str} : ({oty}, {}) -> {out_ty}",
+                starts.join(", "),
+                start_tys.join(", "),
+            )
+        }
+        "dynamic_update_slice" => {
+            if invars.len() < 3 {
+                return Err(value_error(
+                    "dynamic_update_slice expects operand, update, and start indices",
+                ));
+            }
+            let (operand, oty) = resolve_atom(&invars[0], env, body, next_ssa)?;
+            let (update, uty) = resolve_atom(&invars[1], env, body, next_ssa)?;
+            let mut starts = Vec::with_capacity(invars.len() - 2);
+            let mut start_tys = Vec::with_capacity(invars.len() - 2);
+            for invar in &invars[2..] {
+                let (s, sty) = resolve_atom(invar, env, body, next_ssa)?;
+                starts.push(s);
+                start_tys.push(sty);
+            }
+            format!(
+                "    {out_name} = stablehlo.dynamic_update_slice {operand}, {update}, {} : ({oty}, {uty}, {}) -> {out_ty}",
+                starts.join(", "),
+                start_tys.join(", "),
+            )
+        }
         "exp2" => {
             if invars.len() != 1 {
                 return Err(value_error("exp2 expects 1 operand"));
