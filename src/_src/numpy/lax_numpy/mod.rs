@@ -230,38 +230,23 @@ pub(crate) fn value_dtype(value: &CoreIrValue) -> Result<DType, CoreIrError> {
     )))
 }
 
-/// Source `_dtype_and_weaktype` at the promotion boundary
-/// (`jax/_src/dtypes.py:1028-1035`, `:1120-1130`).
-///
-/// `dtypes.dtype` canonicalizes host values by the x64 flag (host ndarrays and
-/// NumPy scalars are not in `_types_whose_dtype_should_not_be_canonicalized`),
-/// while `Array`/tracer avals keep their recorded dtype. `is_weakly_typed`
-/// reads the aval flag for arrays/tracers and is `False` for host ndarrays.
+/// Source `_dtype_and_weaktype` (`jax/_src/dtypes.py:726-728`): host inputs get
+/// the x64-canonicalized `dtypes.dtype`, JAX arrays/tracers their recorded one.
 pub(crate) fn promotion_dtype_and_weak(
     value: &CoreIrValue,
 ) -> Result<(DType, bool), CoreIrError> {
     let any = &**value as &dyn std::any::Any;
     if let Some(tracer) = any.downcast_ref::<DynamicJaxprTracer>() {
-        let aval = tracer.aval();
-        let cmp = aval.comparison().ok_or_else(|| {
+        let comparison = tracer.aval().comparison().ok_or_else(|| {
             CoreIrError::Source(SourceError::new(
                 SourceErrorClass::TypeError,
-                "numpy dtype promotion requires a shaped abstract value",
+                "numpy operations require a shaped abstract value",
             ))
         })?;
-        return Ok((cmp.dtype, cmp.weak_type));
+        return Ok((comparison.dtype, comparison.weak_type));
     }
-    if let Some(array) = any.downcast_ref::<crate::_src::array::Array>() {
-        return Ok((array.dtype(), false));
-    }
-    if let Some(array) = any.downcast_ref::<NdArrayValue>() {
-        return Ok((
-            crate::_src::dtypes::canonicalize_dtype(
-                &crate::_src::abstract_arrays::dtype_config(),
-                array.dtype(),
-            ),
-            false,
-        ));
+    if any.downcast_ref::<crate::_src::array::Array>().is_some() {
+        return Ok((value_dtype(value)?, false));
     }
     crate::_src::dtypes::dtype_and_weaktype(value).map_err(CoreIrError::Source)
 }
