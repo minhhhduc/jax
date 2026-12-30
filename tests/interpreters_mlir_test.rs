@@ -1420,3 +1420,32 @@ fn select_predicate_broadcasts_only_for_non_scalar_shape_mismatch() {
     assert!(vector.contains(": tensor<4xi1>, tensor<4xf32>"), "{vector}");
     assert!(!vector.contains(": tensor<i1>, tensor<4xf32>"), "{vector}");
 }
+
+/// `jax/_src/lax/lax.py:_exp2_lower`: `exp2_p` lowers to `hlo.exp2` for the
+/// pinned jaxlib (`xla_version >= 80`), so `lax.exp2` (and `jnp.logaddexp2`,
+/// which composes it) must emit `stablehlo.exp2`.
+#[test]
+fn lowers_exp2_to_stablehlo_exp2() {
+    let aval = AbstractValueRef::new(shaped(&[2], DType::Float32));
+    let x = Var::new(aval.clone());
+    let out = Var::new(aval);
+    let exp2_eqn = eqn(vec![Atom::Var(x.clone())], vec![out.clone()], "exp2");
+    let jaxpr = Jaxpr::new_normal(
+        &Ctx,
+        vec![],
+        vec![x],
+        vec![Atom::Var(out)],
+        vec![exp2_eqn],
+        Effects::new(),
+        None,
+        false,
+        None,
+    )
+    .unwrap();
+    let mlir = lower_jaxpr_to_stablehlo("exp2_fn", &jaxpr).unwrap();
+    assert!(
+        mlir.contains("stablehlo.exp2 %arg0 : tensor<2xf32>"),
+        "{mlir}"
+    );
+    assert!(mlir.contains("return %v0 : tensor<2xf32>"), "{mlir}");
+}

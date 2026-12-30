@@ -175,6 +175,10 @@ pub(super) fn lower(
         "neg"
         | "abs"
         | "exp"
+        // `jax/_src/lax/lax.py:_exp2_lower`: with the pinned jaxlib
+        // (`xla_version >= 80`, not forward-compat) the source lowers `exp2_p`
+        // through `hlo.exp2`, not the `exponential(multiply(log 2, x))` fallback.
+        | "exp2"
         | "log"
         | "sqrt"
         | "sin"
