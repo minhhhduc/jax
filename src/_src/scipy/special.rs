@@ -299,44 +299,108 @@ fn is_complex_dtype(dtype: crate::_src::dtypes::DType) -> bool {
     )
 }
 
-fn gammasgn_f64(value: f64) -> f64 {
-    if value.is_nan() || (value.is_infinite() && value.is_sign_negative()) {
-        return f64::NAN;
+/// `jax.scipy.special.gammasgn` via `lax` primitives (`jax/_src/scipy/special.py:91-133`).
+pub(crate) fn gammasgn_core(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    use crate::_src::dtypes::DType;
+    use crate::_src::lax::{eval::host_shape, lax};
+    use crate::_src::numpy::lax_numpy as jnp;
+    let dt = jnp::value_dtype(x)?;
+    if is_complex_dtype(dt) {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ValueError,
+            "gammasgn does not support complex-valued inputs.",
+        )));
     }
-    if value == 0.0 {
-        return if value.is_sign_negative() { -1.0 } else { 1.0 };
-    }
-    if value < 0.0 && value.fract() == 0.0 {
-        return f64::NAN;
-    }
-    if value < 0.0 && value.floor().rem_euclid(2.0) == 1.0 {
-        -1.0
-    } else {
-        1.0
-    }
+    let x = promote_inexact_core(x)?;
+    let dt = jnp::value_dtype(&x)?;
+    let shape = host_shape(&x)?;
+    let bcast = |v: f64| -> Result<CoreIrValue, CoreIrError> {
+        let s = scalar_like_dtype(dt, v)?;
+        if shape.is_empty() {
+            Ok(s)
+        } else {
+            lax::broadcast_in_dim(&s, &shape, &[])
+        }
+    };
+    let int_dt = match dt {
+        DType::Float64 => DType::Int64,
+        _ => DType::Int32,
+    };
+    let zero = bcast(0.0)?;
+    let one = bcast(1.0)?;
+    let neg_one = bcast(-1.0)?;
+    let two = bcast(2.0)?;
+    let nan = bcast(f64::NAN)?;
+    let zero_i = {
+        use crate::_src::ndarray_host::NdArrayStorage;
+        let storage = match int_dt {
+            DType::Int64 => NdArrayStorage::I64(vec![0]),
+            _ => NdArrayStorage::I32(vec![0]),
+        };
+        let s = wrap(NdArrayValue::from_storage(vec![], storage).map_err(host_error)?);
+        if shape.is_empty() {
+            s
+        } else {
+            lax::broadcast_in_dim(&s, &shape, &[])?
+        }
+    };
+
+    let floor_x = jnp::unary(lax::floor_p(), &x)?;
+    let x_neg = lax::lt(&x, &zero)?;
+    let is_nan = jnp::binary(lax::ne_p(), &x, &x)?;
+    let neg_int_or_nan = jnp::binary(
+        lax::or_p(),
+        &jnp::binary(lax::and_p(), &x_neg, &jnp::binary(lax::eq_p(), &x, &floor_x)?)?,
+        &is_nan,
+    )?;
+    let rem2 = jnp::binary(lax::rem_p(), &floor_x, &two)?;
+    let odd_neg = jnp::binary(lax::and_p(), &x_neg, &jnp::binary(lax::ne_p(), &rem2, &zero)?)?;
+    let bits = jnp::apply(
+        lax::bitcast_convert_type_p(),
+        std::slice::from_ref(&x),
+        crate::_src::lax::lax::host_params(vec![("new_dtype", Arc::new(int_dt) as CoreIrValue)]),
+    )?;
+    let signbit = lax::lt(&bits, &zero_i)?;
+    let neg_zero = jnp::binary(lax::and_p(), &jnp::binary(lax::eq_p(), &x, &zero)?, &signbit)?;
+    let is_neg = jnp::binary(lax::or_p(), &odd_neg, &neg_zero)?;
+    let signed = lax::select(&is_neg, &neg_one, &one)?;
+    lax::select(&neg_int_or_nan, &nan, &signed)
 }
 
 /// `jax.scipy.special.beta` for real operands (`gammasgn(a)*gammasgn(b)*gammasgn(a+b)*exp(betaln(a, b))`).
 fn beta_core(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let lhs = value_as_ndarray_host(a)?;
-    let rhs = value_as_ndarray_host(b)?;
-    if is_complex_dtype(lhs.dtype()) || is_complex_dtype(rhs.dtype()) {
+    use crate::_src::lax::{eval::host_shape, lax};
+    use crate::_src::numpy::lax_numpy as jnp;
+    let dt_a = jnp::value_dtype(a)?;
+    let dt_b = jnp::value_dtype(b)?;
+    if is_complex_dtype(dt_a) || is_complex_dtype(dt_b) {
         return Err(CoreIrError::Source(SourceError::new(
             SourceErrorClass::ValueError,
             "beta does not support complex-valued inputs.",
         )));
     }
-    // `promote_dtypes_inexact` widens int64/uint64 to float64.
-    let dtype = crate::_src::dtypes::to_inexact_dtype(lhs.dtype().max(rhs.dtype()));
-    let lhs = lhs.cast(dtype).map_err(host_error)?;
-    let rhs = rhs.cast(dtype).map_err(host_error)?;
-    let result = lhs
-        .zip_float(&rhs, |av, bv| {
-            let sign = gammasgn_f64(av) * gammasgn_f64(bv) * gammasgn_f64(av + bv);
-            sign * crate::_src::scipy::betaln::scalar_betaln(av, bv).exp()
-        })
-        .map_err(host_error)?;
-    Ok(wrap(result))
+    let dtype = crate::_src::dtypes::to_inexact_dtype(dt_a.max(dt_b));
+    let a = if dt_a == dtype { Arc::clone(a) } else { jnp::astype(a, dtype)? };
+    let b = if dt_b == dtype { Arc::clone(b) } else { jnp::astype(b, dtype)? };
+    let sa = host_shape(&a)?;
+    let sb = host_shape(&b)?;
+    let target = jnp::broadcast_shapes(&[&sa, &sb])?;
+    let bcast_to = |v: &CoreIrValue, s: &[usize]| -> Result<CoreIrValue, CoreIrError> {
+        if s == target {
+            Ok(Arc::clone(v))
+        } else {
+            let dims: Vec<usize> = (target.len() - s.len()..target.len()).collect();
+            lax::broadcast_in_dim(v, &target, &dims)
+        }
+    };
+    let a = bcast_to(&a, &sa)?;
+    let b = bcast_to(&b, &sb)?;
+    let sign = lax::mul(
+        &lax::mul(&gammasgn_core(&a)?, &gammasgn_core(&b)?)?,
+        &gammasgn_core(&lax::add(&a, &b)?)?,
+    )?;
+    let bl = crate::_src::scipy::betaln::betaln(&a, &b)?;
+    lax::mul(&sign, &lax::exp(&bl)?)
 }
 pub fn beta<A: NumpyOperand + ?Sized, B: NumpyOperand + ?Sized>(a: &A, b: &B) -> A::Output {
     A::finish((|| beta_core(&a.core_value()?, &b.core_value()?))())
@@ -347,9 +411,12 @@ pub fn bessel_i0e<X: NumpyOperand + ?Sized>(x: &X) -> X::Output {
     X::finish(x.core_value().and_then(|v| unary(&v, reference::bessel_i0e)))
 }
 
-/// `jax.scipy.special.bessel_i1e`.
+/// `jax.scipy.special.bessel_i1e` (`chlo.bessel_i1e`, `jax/_src/scipy/special.py:2626`).
 pub fn bessel_i1e<X: NumpyOperand + ?Sized>(x: &X) -> X::Output {
-    X::finish(x.core_value().and_then(|v| unary(&v, reference::bessel_i1e)))
+    X::finish(
+        x.core_value()
+            .and_then(|v| unary_prim(&v, crate::_src::lax::lax::bessel_i1e_p())),
+    )
 }
 
 // ---------------------------------------------------------------------------
