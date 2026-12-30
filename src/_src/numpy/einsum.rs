@@ -1,11 +1,8 @@
-//! Port of `jax/_src/numpy/einsum.py` backed by `ndarray-einsum`.
+//! Port of `jax/_src/numpy/einsum.py` over `lax` primitives.
 
 use std::collections::HashMap;
 
-use ndarray::{ArrayD, IxDyn};
-
 use crate::_src::core::{value_error, CoreIrError};
-use crate::_src::ndarray_host::row_major_strides;
 
 
 fn expand_ellipsis_shapes(
@@ -99,152 +96,31 @@ fn expand_ellipsis_shapes(
     Ok((expanded_inputs, output_spec))
 }
 
-fn expand_ellipsis(
-    subscripts: &str,
-    operands: &[(&[usize], &[f64])],
-) -> Result<(Vec<String>, String), CoreIrError> {
-    let shapes: Vec<&[usize]> = operands.iter().map(|&(s, _)| s).collect();
-    expand_ellipsis_shapes(subscripts, &shapes)
-}
-
-fn eval_general_einsum(
-    in_specs: &[String],
-    out_spec: &str,
-    operands: &[(&[usize], &[f64])],
-) -> Result<(Vec<usize>, Vec<f64>), CoreIrError> {
-    let mut dim_sizes: HashMap<char, usize> = HashMap::new();
-    for (spec, &(shape, _)) in in_specs.iter().zip(operands.iter()) {
-        if spec.len() != shape.len() {
-            return Err(value_error(format!(
-                "einsum operand shape {shape:?} does not match subscripts {spec:?}"
-            )));
-        }
-        for (ch, &size) in spec.chars().zip(shape.iter()) {
-            let entry = dim_sizes.entry(ch).or_insert(size);
-            if *entry == 1 {
-                *entry = size;
-            } else if size != 1 && size != *entry {
-                return Err(value_error(format!(
-                    "einsum dimension mismatch for '{ch}': {} vs {}",
-                    *entry, size
-                )));
-            }
-        }
-    }
-    let out_chars: Vec<char> = out_spec.chars().collect();
-    let out_shape: Vec<usize> = out_chars
-        .iter()
-        .map(|c| {
-            dim_sizes
-                .get(c)
-                .copied()
-                .ok_or_else(|| value_error(format!("output label '{c}' not in inputs")))
-        })
-        .collect::<Result<_, _>>()?;
-    let mut all_labels: Vec<char> = out_chars.clone();
-    for spec in in_specs {
-        for ch in spec.chars() {
-            if !all_labels.contains(&ch) {
-                all_labels.push(ch);
-            }
-        }
-    }
-    let label_idx: HashMap<char, usize> = all_labels
-        .iter()
-        .enumerate()
-        .map(|(i, &c)| (c, i))
-        .collect();
-    let label_extents: Vec<usize> = all_labels.iter().map(|c| dim_sizes[c]).collect();
-    let strides: Vec<Vec<usize>> = operands.iter().map(|&(s, _)| row_major_strides(s)).collect();
-    let spec_indices: Vec<Vec<usize>> = in_specs
-        .iter()
-        .map(|s| s.chars().map(|c| label_idx[&c]).collect())
-        .collect();
-    let out_strides = row_major_strides(&out_shape);
-    let out_size: usize = out_shape.iter().product();
-    let mut out = vec![0.0_f64; out_size];
-    let total_iters: usize = label_extents.iter().product();
-    let mut coords = vec![0usize; all_labels.len()];
-    for _ in 0..total_iters {
-        let mut prod = 1.0_f64;
-        for (op_i, &(_, data)) in operands.iter().enumerate() {
-            let shape = operands[op_i].0;
-            let mut offset = 0usize;
-            for (axis, &li) in spec_indices[op_i].iter().enumerate() {
-                let c = if shape[axis] == 1 { 0 } else { coords[li] };
-                offset += c * strides[op_i][axis];
-            }
-            prod *= data[offset];
-        }
-        let mut out_off = 0usize;
-        for (axis, _) in out_chars.iter().enumerate() {
-            out_off += coords[axis] * out_strides[axis];
-        }
-        out[out_off] += prod;
-        for d in (0..coords.len()).rev() {
-            coords[d] += 1;
-            if coords[d] < label_extents[d] {
-                break;
-            }
-            coords[d] = 0;
-        }
-    }
-    Ok((out_shape, out))
-}
-
-/// Evaluate an Einstein summation over `f64` arrays.
+/// Evaluate an Einstein summation over `f64` arrays by delegating to `einsum_values`.
 pub fn einsum(
     subscripts: &str,
     operands: &[(&[usize], &[f64])],
 ) -> Result<(Vec<usize>, Vec<f64>), CoreIrError> {
+    use crate::_src::core::CoreIrValue;
+    use crate::_src::ndarray_host::{num_to_f64, storage_to_nums, NdArrayStorage, NdArrayValue};
+    use std::sync::Arc;
+
     if operands.is_empty() {
         return Err(value_error("einsum requires at least one operand"));
     }
-    let cleaned: String = subscripts.chars().filter(|c| !c.is_whitespace()).collect();
-    if cleaned.is_empty() {
-        if operands.len() == 1 && operands[0].0.is_empty() {
-            return Ok((vec![], operands[0].1.to_vec()));
-        }
-        return Err(value_error("einsum subscripts must not be empty"));
-    }
-    let (in_specs, out_spec) = expand_ellipsis(&cleaned, operands)?;
-    let needs_general = cleaned.contains("...")
-        || !cleaned.contains("->")
-        || in_specs.iter().any(|s| {
-            let mut chars: Vec<char> = s.chars().collect();
-            chars.sort();
-            chars.windows(2).any(|w| w[0] == w[1])
-        })
-        || {
-            let mut dims: HashMap<char, usize> = HashMap::new();
-            in_specs.iter().zip(operands.iter()).any(|(s, &(sh, _))| {
-                s.chars().zip(sh.iter()).any(|(c, &sz)| {
-                    if let Some(&prev) = dims.get(&c) {
-                        prev != sz
-                    } else {
-                        dims.insert(c, sz);
-                        false
-                    }
-                })
-            })
-        };
-    if needs_general {
-        return eval_general_einsum(&in_specs, &out_spec, operands);
-    }
-    let mut arrays: Vec<ArrayD<f64>> = Vec::with_capacity(operands.len());
+    let mut core_ops: Vec<CoreIrValue> = Vec::with_capacity(operands.len());
     for &(shape, data) in operands {
-        let arr = ArrayD::from_shape_vec(IxDyn(shape), data.to_vec())
+        let arr = NdArrayValue::from_storage(shape.to_vec(), NdArrayStorage::F64(data.to_vec()))
             .map_err(|e| value_error(format!("invalid operand shape {shape:?}: {e}")))?;
-        arrays.push(arr);
+        core_ops.push(Arc::new(arr) as CoreIrValue);
     }
-    let refs: Vec<&dyn ndarray_einsum::ArrayLike<f64>> = arrays
-        .iter()
-        .map(|a| a as &dyn ndarray_einsum::ArrayLike<f64>)
+    let out = einsum_values(subscripts, &core_ops)?;
+    let host = crate::_src::lax::eval::value_as_ndarray_host(&out)?;
+    let out_shape = host.shape().to_vec();
+    let out_data = storage_to_nums(host.storage())
+        .into_iter()
+        .map(num_to_f64)
         .collect();
-    let result = ndarray_einsum::einsum(&cleaned, &refs)
-        .map_err(|e| value_error(format!("einsum failed for {subscripts:?}: {e}")))?;
-    let out_shape = result.shape().to_vec();
-    let out_data: Vec<f64> = result.iter().copied().collect();
     Ok((out_shape, out_data))
 }
 
@@ -426,17 +302,10 @@ pub fn einsum_values(
     }
 
     // General path: collapse repeated labels via diagonal mask + reduce_sum, broadcast to unified
-    // label space, multiply, and reduce non-output axes.
+    // label space (surviving labels only, so dropped repeated labels aren't summed twice),
+    // multiply, and reduce non-output axes.
+    let mut reduced_ops: Vec<(CoreIrValue, Vec<char>)> = Vec::with_capacity(cast_ops.len());
     let mut all_labels: Vec<char> = out_chars.clone();
-    for spec in &in_specs {
-        for ch in spec.chars() {
-            if !all_labels.contains(&ch) {
-                all_labels.push(ch);
-            }
-        }
-    }
-    let full_shape: Vec<usize> = all_labels.iter().map(|c| dim_sizes[c]).collect();
-    let mut acc: Option<CoreIrValue> = None;
     for (op, (spec, shape)) in cast_ops.into_iter().zip(in_specs.iter().zip(shapes.iter())) {
         let mut cur = op;
         let mut cur_labels: Vec<char> = spec.chars().collect();
@@ -478,6 +347,16 @@ pub fn einsum_values(
             }
             i += 1;
         }
+        for &c in &cur_labels {
+            if !all_labels.contains(&c) {
+                all_labels.push(c);
+            }
+        }
+        reduced_ops.push((cur, cur_labels));
+    }
+    let full_shape: Vec<usize> = all_labels.iter().map(|c| dim_sizes[c]).collect();
+    let mut acc: Option<CoreIrValue> = None;
+    for (cur, cur_labels) in reduced_ops {
         let bcast_dims: Vec<usize> = cur_labels
             .iter()
             .map(|c| all_labels.iter().position(|x| x == c).expect("label present"))
