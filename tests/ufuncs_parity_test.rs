@@ -193,3 +193,29 @@ fn fmin_and_fmax_choose_second_when_zeros_equal() {
         }
     }
 }
+#[test]
+fn isfinite_complex_requires_both_parts_finite() {
+    // ufuncs.py:3735-3736: is_finite(real(x)) & is_finite(imag(x)).
+    let re = np::array_from_f32(&[1.5, f32::INFINITY, 0.0, f32::NEG_INFINITY], &[4]).unwrap();
+    let im = np::array_from_f32(&[-2.5, 0.0, f32::NAN, 2.0], &[4]).unwrap();
+    let x = jax::_src::lax::complex(&re, &im).unwrap();
+    assert_eq!(
+        jax::numpy::try_array(u::isfinite(&x).unwrap())
+            .unwrap()
+            .as_bool_vec()
+            .unwrap(),
+        [true, false, false, false]
+    );
+}
+#[test]
+fn isfinite_bool_input_is_true() {
+    // ufuncs.py:3738: lax.full_like(x, True, dtype=bool).
+    let x = np::asarray(vec![false, true]).unwrap();
+    assert_eq!(
+        jax::numpy::try_array(u::isfinite(&x).unwrap())
+            .unwrap()
+            .as_bool_vec()
+            .unwrap(),
+        [true, true]
+    );
+}
