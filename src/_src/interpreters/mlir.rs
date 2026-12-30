@@ -201,7 +201,7 @@ fn format_int_for_dtype(value: &BigInt, dtype: DType) -> Result<String, CoreIrEr
     Ok(value.to_string())
 }
 
-fn format_host_splat(storage: &NdArrayStorage) -> Result<Option<String>, CoreIrError> {
+pub(super) fn format_host_splat(storage: &NdArrayStorage) -> Result<Option<String>, CoreIrError> {
     fn all_same<T: Copy>(slice: &[T], eq: impl Fn(T, T) -> bool) -> bool {
         let first = slice[0];
         slice[1..].iter().all(|&v| eq(first, v))

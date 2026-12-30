@@ -122,15 +122,15 @@ fn scatter_modes_clip_and_drop() {
         assert_eq!(f32_data(&result), vec![0.0, 0.0, 0.0]);
     }
 
-    // promise_in_bounds rejects out-of-range indices instead of scrambling.
-    assert!(
-        scatter(
-            &operand,
-            &indices,
-            &updates,
-            &numbers,
-            GatherScatterMode::PromiseInBounds
-        )
-        .is_err()
-    );
+    // Source `jax/_src/lax/slicing.py:297-302`: `PROMISE_IN_BOUNDS` performs
+    // no bounds checking; on XLA, out-of-bounds scatters are discarded.
+    let promised = scatter(
+        &operand,
+        &indices,
+        &updates,
+        &numbers,
+        GatherScatterMode::PromiseInBounds,
+    )
+    .unwrap();
+    assert_eq!(f32_data(&promised), vec![0.0, 0.0, 0.0]);
 }
