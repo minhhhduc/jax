@@ -958,10 +958,14 @@ fn emit_eqn(
     }
 
     if matches!(name.as_str(), "cond" | "while") {
-            return conditionals::lower_cond_or_while(
-                eqn, &name, &invars, &outvars, env, body, next_ssa, platform,
-            );
-        }
+        return conditionals::lower_cond_or_while(
+            eqn, &name, &invars, &outvars, env, body, next_ssa, platform,
+        );
+    }
+
+    if name == "reduce_window" {
+        return indexing::lower_reduce_window(eqn, &invars, &outvars, env, body, next_ssa, platform);
+    }
 
     if outvars.len() != 1 {
         return Err(not_implemented(format!(

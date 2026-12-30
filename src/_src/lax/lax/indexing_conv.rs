@@ -682,15 +682,50 @@ pub fn reduce_window_p() -> &'static PrimitiveRef {
         let primitive = Primitive::new("reduce_window");
         primitive.set_multiple_results(true);
         configure_variadic_abstract_eval(&primitive, |args, params| {
-            let _ = args;
+            use crate::_src::lax::windowed_reductions as wr;
             let jaxpr = read_jaxpr_param(params, "jaxpr")?;
-            Ok(jaxpr
+            let out_avals: Vec<_> = jaxpr
                 .outvars()
                 .read()
                 .expect("jaxpr outvars lock poisoned")
                 .iter()
                 .map(|atom| atom.aval())
-                .collect::<Vec<_>>())
+                .collect();
+            let n = out_avals.len();
+            if args.len() != 2 * n {
+                return Err(SourceError::new(
+                    crate::_src::core::SourceErrorClass::TypeError,
+                    "reduce_window expects equal operand and init counts",
+                ));
+            }
+            let window_dimensions = wr::read_vec(params, "window_dimensions")?;
+            let window_strides = wr::read_vec(params, "window_strides")?;
+            let padding = wr::read_padding(params)?;
+            let mut result = Vec::with_capacity(n);
+            let to_source = |error: CoreIrError| match error {
+                CoreIrError::Source(error) => error,
+                other => SourceError::new(
+                    crate::_src::core::SourceErrorClass::TypeError,
+                    other.to_string(),
+                ),
+            };
+            for (op_aval, out_aval) in args[..n].iter().zip(out_avals.iter()) {
+                let shape = wr::comparison_shape(&value_as_aval(op_aval).map_err(to_source)?)?;
+                let base_dilation = wr::read_dilation(params, "base_dilation", shape.len())?;
+                let window_dilation = wr::read_dilation(params, "window_dilation", shape.len())?;
+                let out_shape = wr::common_reduce_window_shape_rule(
+                    &shape,
+                    &window_dimensions,
+                    &window_strides,
+                    &padding,
+                    &base_dilation,
+                    &window_dilation,
+                )
+                .map_err(to_source)?;
+                let dtype = wr::input_dtype(out_aval)?;
+                result.push(wr::shaped_like(out_shape, dtype));
+            }
+            Ok(result)
         });
         PrimitiveRef::new(primitive)
     });

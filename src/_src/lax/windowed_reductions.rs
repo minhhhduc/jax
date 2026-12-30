@@ -34,7 +34,7 @@ fn dtype_of(value: &CoreIrValue) -> Result<DType, CoreIrError> {
     crate::_src::numpy::lax_numpy::value_dtype(value)
 }
 
-fn bigints(values: &[usize]) -> Vec<BigInt> {
+pub(super) fn bigints(values: &[usize]) -> Vec<BigInt> {
     values.iter().map(|&value| BigInt::from(value)).collect()
 }
 
@@ -207,7 +207,7 @@ pub fn common_reduce_window_shape_rule(
     )
 }
 
-fn read_vec(params: &JaxprParams, key: &str) -> Result<Vec<usize>, SourceError> {
+pub(super) fn read_vec(params: &JaxprParams, key: &str) -> Result<Vec<usize>, SourceError> {
     match lax::param_ints(params, key)? {
         Some(values) => Ok(values
             .iter()
@@ -220,7 +220,7 @@ fn read_vec(params: &JaxprParams, key: &str) -> Result<Vec<usize>, SourceError> 
     }
 }
 
-fn read_dilation(params: &JaxprParams, key: &str, rank: usize) -> Result<Vec<usize>, SourceError> {
+pub(super) fn read_dilation(params: &JaxprParams, key: &str, rank: usize) -> Result<Vec<usize>, SourceError> {
     Ok(match lax::param_ints(params, key)? {
         Some(values) => values
             .iter()
@@ -230,7 +230,7 @@ fn read_dilation(params: &JaxprParams, key: &str, rank: usize) -> Result<Vec<usi
     })
 }
 
-fn read_padding(params: &JaxprParams) -> Result<Vec<(isize, isize)>, SourceError> {
+pub(super) fn read_padding(params: &JaxprParams) -> Result<Vec<(isize, isize)>, SourceError> {
     let config = lax::param_padding_config(params, "padding")?;
     Ok(config
         .unwrap_or_default()
@@ -244,7 +244,7 @@ fn read_padding(params: &JaxprParams) -> Result<Vec<(isize, isize)>, SourceError
         .collect())
 }
 
-fn comparison_shape(aval: &AbstractValueRef) -> Result<Vec<usize>, SourceError> {
+pub(super) fn comparison_shape(aval: &AbstractValueRef) -> Result<Vec<usize>, SourceError> {
     aval.comparison()
         .map(|comparison| {
             comparison
@@ -256,13 +256,13 @@ fn comparison_shape(aval: &AbstractValueRef) -> Result<Vec<usize>, SourceError> 
         .ok_or_else(|| SourceError::new(SourceErrorClass::TypeError, "expected a shaped aval"))
 }
 
-fn input_dtype(aval: &AbstractValueRef) -> Result<DType, SourceError> {
+pub(super) fn input_dtype(aval: &AbstractValueRef) -> Result<DType, SourceError> {
     aval.comparison()
         .map(|comparison| comparison.dtype)
         .ok_or_else(|| SourceError::new(SourceErrorClass::TypeError, "expected a shaped aval"))
 }
 
-fn shaped_like(shape: Vec<usize>, dtype: DType) -> AbstractValueRef {
+pub(super) fn shaped_like(shape: Vec<usize>, dtype: DType) -> AbstractValueRef {
     AbstractValueRef::new(ShapedArray::new(bigints(&shape), dtype, false))
 }
 
