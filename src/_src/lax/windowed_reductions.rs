@@ -45,20 +45,7 @@ fn usize_shape(values: &[BigInt]) -> Vec<usize> {
         .collect()
 }
 
-fn python_tuple<T: std::fmt::Display>(values: &[T]) -> String {
-    match values {
-        [] => "()".to_owned(),
-        [single] => format!("({single},)"),
-        values => format!(
-            "({})",
-            values
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-    }
-}
+use crate::_src::mesh::python_tuple;
 
 /// Source `padtype_to_pads` adapter over host-sized shapes.
 pub fn padtype_to_pads(

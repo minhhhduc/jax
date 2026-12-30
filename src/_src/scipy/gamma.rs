@@ -11,7 +11,7 @@ use num_complex::{Complex32, Complex64};
 
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
-use crate::_src::ndarray_host::{NdArrayValue, NdArrayValueError, NdArrayStorage};
+use crate::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use crate::_src::lax::eval::value_as_ndarray_host;
 
 pub use crate::scipy::special::{beta, betainc, betaln, gammainc, gammaincc, gammaln};
@@ -29,12 +29,7 @@ const LANCZOS_COEFFS: [f64; 9] = [
     1.5056327351493116e-7,
 ];
 
-fn host_error(error: NdArrayValueError) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(
-        SourceErrorClass::ValueError,
-        error.to_string(),
-    ))
-}
+use crate::_src::ndarray_host::host_error;
 
 fn real_gamma(value: f64) -> f64 {
     if value.is_nan() || (value.is_infinite() && value.is_sign_negative()) {

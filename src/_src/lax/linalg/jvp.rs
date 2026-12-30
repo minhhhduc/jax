@@ -7,9 +7,7 @@ use super::*;
 // definition; the primitive initializers below do the same.
 // ---------------------------------------------------------------------------
 
-fn is_complex_dtype(dtype: DType) -> bool {
-    matches!(dtype, DType::Complex64 | DType::Complex128)
-}
+use crate::_src::ndarray_host::is_complex_dtype;
 
 fn diff_params(entries: Vec<(&str, CoreIrValue)>) -> JaxprParams {
     Arc::new(std::sync::RwLock::new(
