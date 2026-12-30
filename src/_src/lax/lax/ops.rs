@@ -408,6 +408,18 @@ lax_unary!(
     logistic => logistic_p,
 );
 
+/// `lax.round(x, rounding_method)` (`AwayFromZero` or `ToNearestEven`).
+pub fn round_with_method(
+    x: &crate::_src::core::CoreIrValue,
+    method: RoundingMethod,
+) -> Result<crate::_src::core::CoreIrValue, crate::_src::core::CoreIrError> {
+    let params = host_params(vec![(
+        "rounding_method",
+        Arc::new(BigInt::from(method as i64)) as crate::_src::core::CoreIrValue,
+    )]);
+    crate::_src::numpy::lax_numpy::apply(round_p(), std::slice::from_ref(x), params)
+}
+
 lax_binary!(
     add => add_p,
     sub => sub_p,
