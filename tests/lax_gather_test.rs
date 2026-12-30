@@ -151,16 +151,17 @@ fn gather_modes_clip_fill_and_bounds() {
     )
     .unwrap();
     assert_eq!(f32_data(&clipped), vec![10.0]);
-    assert!(
-        gather(
-            &vector,
-            &negative,
-            numbers.clone(),
-            &[1],
-            GatherScatterMode::PromiseInBounds
-        )
-        .is_err()
-    );
+    // Source `jax/_src/lax/slicing.py:297-302`: `PROMISE_IN_BOUNDS` performs
+    // no bounds checking; on XLA, out-of-bounds gathers clamp.
+    let promised = gather(
+        &vector,
+        &negative,
+        numbers.clone(),
+        &[1],
+        GatherScatterMode::PromiseInBounds,
+    )
+    .unwrap();
+    assert_eq!(f32_data(&promised), vec![10.0]);
 
     // Slice sizes must match the operand rank.
     assert!(
