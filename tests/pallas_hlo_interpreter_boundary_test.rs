@@ -30,13 +30,9 @@ const HOST_EVALUATOR: &str = "eval_primitive_host";
 /// - `src/_src/lax/eval.rs`: the evaluator definition itself (port seam).
 /// - `src/_src/pallas/hlo_interpreter.rs`: the Pallas reference interpreter
 ///   (`dynamic_slice`/`dynamic_update_slice` block-body interpretation).
-/// - `src/lax/mod.rs`: eager host-value wrappers that evaluate their own
-///   primitive (`bitcast_convert_type`, `dynamic_slice`,
-///   `dynamic_update_slice`, `stop_gradient`).
 const HOST_EVALUATOR_CALL_SITES: &[(&str, usize)] = &[
     ("src/_src/lax/eval.rs", 1),
     ("src/_src/pallas/hlo_interpreter.rs", 2),
-    ("src/lax/mod.rs", 4),
 ];
 
 /// Public execution modules: public eager arrays, `jax.numpy`, `jax.jit`
@@ -44,7 +40,11 @@ const HOST_EVALUATOR_CALL_SITES: &[(&str, usize)] = &[
 const PUBLIC_EXECUTION_FILES: &[&str] = &[
     "src/array.rs",
     "src/numpy/mod.rs",
-    "src/numpy/array_api.rs",
+    "src/numpy/array_api/mod.rs",
+    "src/numpy/array_api/aliases.rs",
+    "src/numpy/array_api/elementwise.rs",
+    "src/numpy/array_api/operands.rs",
+    "src/numpy/array_api/ops.rs",
     "src/numpy/lax_numpy.rs",
     "src/numpy/linalg.rs",
     "src/numpy/fft.rs",
@@ -152,7 +152,10 @@ fn host_evaluator_stays_out_of_public_execution() {
             }
             continue;
         }
-        // Test-only modules appended to a source file may use the evaluator.
+        // Test-only modules appended to a source file or split into `tests.rs` may use the evaluator.
+        if rel.ends_with("/tests.rs") {
+            continue;
+        }
         if let Some(cfg) = cfg_test_line(&text) {
             if lines[0] >= cfg {
                 continue;

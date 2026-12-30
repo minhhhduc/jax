@@ -47,6 +47,7 @@ pub(super) fn register_standard_batching_rules() {
     ] {
         batching::defvectorized(&prim.as_primitive().expect("unary prim"));
     }
+    batching::defvectorized(ad_util::stop_gradient_p());
 
     // reduce_sum / reduce_max / reduce_min / reduce_prod batching
     for prim in [

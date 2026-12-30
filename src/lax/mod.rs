@@ -5,15 +5,13 @@
 //! `exp_log`/`trig`, which stay available under `_src::lax` until their array
 //! primitives are translated.
 
-use std::sync::{Arc, LazyLock, RwLock};
+use std::sync::{Arc, RwLock};
 
 use crate::_src::core::{
-    CoreIrError, CoreIrValue, Jaxpr, JaxprParams, Primitive, PrimitiveRef, SourceError,
-    SourceErrorClass,
+    CoreIrError, CoreIrValue, Jaxpr, JaxprParams, SourceError, SourceErrorClass,
 };
 use crate::_src::dtypes::DType;
 use crate::_src::ndarray_host::{NdArrayValue, NdArrayScalar};
-use crate::_src::interpreters::{ad, batching};
 use crate::_src::lax::convolution as core_conv;
 use crate::_src::lax::eval as core_eval;
 use crate::_src::lax::fft as core_fft;
