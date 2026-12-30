@@ -442,6 +442,7 @@ lax_binary!(
     shift_right_arithmetic => shift_right_arithmetic_p,
     shift_right_logical => shift_right_logical_p,
     atan2 => atan2_p,
+    nextafter => nextafter_p,
 );
 
 /// Source `_complex_dtype`: `(zeros(dtype) + zeros(complex64)).dtype`.

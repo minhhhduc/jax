@@ -78,6 +78,55 @@ pub(super) fn eval_lax_primitive(
             require_args(arrays, 2, name)?;
             single(reference::atan2(&arrays[0], &arrays[1]).map_err(host_error)?)
         }
+        "nextafter" => {
+            use crate::_src::ndarray_host::{NdArrayStorage, broadcast_shapes};
+            require_args(arrays, 2, name)?;
+            let shape = broadcast_shapes(arrays[0].shape(), arrays[1].shape()).map_err(host_error)?;
+            let lhs = arrays[0].broadcast_to(&shape).map_err(host_error)?;
+            let rhs = arrays[1].broadcast_to(&shape).map_err(host_error)?;
+            let storage = match (lhs.storage(), rhs.storage()) {
+                (NdArrayStorage::F32(a), NdArrayStorage::F32(b)) => NdArrayStorage::F32(
+                    a.iter()
+                        .zip(b.iter())
+                        .map(|(&x, &y)| {
+                            if x.is_nan() || y.is_nan() {
+                                f32::NAN
+                            } else if x == y {
+                                y
+                            } else if y > x {
+                                x.next_up()
+                            } else {
+                                x.next_down()
+                            }
+                        })
+                        .collect(),
+                ),
+                (NdArrayStorage::F64(a), NdArrayStorage::F64(b)) => NdArrayStorage::F64(
+                    a.iter()
+                        .zip(b.iter())
+                        .map(|(&x, &y)| {
+                            if x.is_nan() || y.is_nan() {
+                                f64::NAN
+                            } else if x == y {
+                                y
+                            } else if y > x {
+                                x.next_up()
+                            } else {
+                                x.next_down()
+                            }
+                        })
+                        .collect(),
+                ),
+                _ => {
+                    return Err(type_error(format!(
+                        "nextafter requires matching float32/float64 dtypes, got {:?} and {:?}",
+                        lhs.dtype(),
+                        rhs.dtype()
+                    )))
+                }
+            };
+            single(NdArrayValue::from_storage(shape, storage).map_err(host_error)?)
+        }
         "shift_left" | "shift_right_arithmetic" | "shift_right_logical" => {
             use crate::_src::ndarray_host::{NdArrayStorage, broadcast_shapes};
             require_args(arrays, 2, name)?;

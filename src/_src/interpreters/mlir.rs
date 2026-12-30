@@ -613,7 +613,11 @@ fn emit_binary_dialect(
     rhs: &str,
     ty: &str,
 ) -> String {
-    format!("    {out} = {dialect}.{op} {lhs}, {rhs} : {ty}")
+    if dialect == "stablehlo" {
+        format!("    {out} = {dialect}.{op} {lhs}, {rhs} : {ty}")
+    } else {
+        format!("    {out} = \"{dialect}.{op}\"({lhs}, {rhs}) : ({ty}, {ty}) -> {ty}")
+    }
 }
 
 fn emit_unary_same_type(op: &str, out: &str, arg: &str, ty: &str) -> String {
