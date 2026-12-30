@@ -27,11 +27,11 @@ const HOST_EVALUATOR: &str = "eval_primitive_host";
 /// Files whose production code may reach the host reference evaluator, with
 /// the exact number of code lines that reference it.
 ///
-/// - `src/_src/lax/eval.rs`: the evaluator definition itself (port seam).
+/// - `src/_src/lax/eval/mod.rs`: the evaluator definition itself (port seam).
 /// - `src/_src/pallas/hlo_interpreter.rs`: the Pallas reference interpreter
 ///   (`dynamic_slice`/`dynamic_update_slice` block-body interpretation).
 const HOST_EVALUATOR_CALL_SITES: &[(&str, usize)] = &[
-    ("src/_src/lax/eval.rs", 1),
+    ("src/_src/lax/eval/mod.rs", 1),
     ("src/_src/pallas/hlo_interpreter.rs", 2),
 ];
 
