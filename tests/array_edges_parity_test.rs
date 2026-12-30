@@ -832,3 +832,460 @@ mod shapes_and_values {
         check(np::around(&ints(&[123]), 2), &[1], &[123]);
     }
 }
+
+/// Source-derived regression tests for #991: dtype promotion, Float64/Int/Complex
+/// preservation, and validation parity against pinned `jax/jax/_src/numpy/{lax_numpy,ufuncs}.py`.
+mod dtype_promotion_and_validation_parity {
+    use super::*;
+    use num_complex::{Complex32, Complex64};
+
+    fn f64s(v: &[f64]) -> CoreIrValue {
+        Arc::new(NdArrayValue::from_vec_f64(v.to_vec()))
+    }
+    fn i64s(v: &[i64]) -> CoreIrValue {
+        Arc::new(NdArrayValue::from_vec_i64(v.to_vec()))
+    }
+    fn bools(v: &[bool]) -> CoreIrValue {
+        Arc::new(NdArrayValue::from_vec_bool(v.to_vec()))
+    }
+    fn c64s(v: &[Complex32]) -> CoreIrValue {
+        Arc::new(NdArrayValue::from_vec_c64(v.to_vec()))
+    }
+    fn c128s(v: &[Complex64]) -> CoreIrValue {
+        Arc::new(NdArrayValue::from_vec_c128(v.to_vec()))
+    }
+
+    #[test]
+    fn interp_preserves_f64_promotes_mixed_and_supports_complex_fp() {
+        // Float64 precision beyond Float32 (1.0 + 1e-12 would collapse to 1.0 in f32).
+        let y = array(np::interp(
+            &f64s(&[0.5]),
+            &f64s(&[0.0, 1.0]),
+            &f64s(&[1.0, 1.0 + 2e-12]),
+            None,
+            None,
+        ));
+        let NdArrayStorage::F64(vals) = y.storage() else {
+            panic!("expected Float64, got {:?}", y.storage());
+        };
+        assert!((vals[0] - (1.0 + 1e-12)).abs() < 1e-15, "got {:?}", vals);
+
+        // Mixed x (Float32) + fp (Float64) promotes output to Float64.
+        let mixed = array(np::interp(
+            &floats(&[0.5]),
+            &floats(&[0.0, 1.0]),
+            &f64s(&[1.0, 3.0]),
+            None,
+            None,
+        ));
+        assert_eq!(mixed.storage(), &NdArrayStorage::F64(vec![2.0]));
+
+        // Empty x preserves promoted dtype.
+        let empty = array(np::interp(
+            &f64s(&[]),
+            &f64s(&[0.0, 1.0]),
+            &f64s(&[1.0, 2.0]),
+            None,
+            None,
+        ));
+        assert_eq!(empty.storage(), &NdArrayStorage::F64(vec![]));
+
+        // Complex fp interpolates real & imag separately and zeros imag when x is NaN.
+        let cy = array(np::interp(
+            &floats(&[0.5, f32::NAN]),
+            &floats(&[0.0, 1.0]),
+            &c64s(&[Complex32::new(1.0, 2.0), Complex32::new(3.0, 6.0)]),
+            None,
+            None,
+        ));
+        let NdArrayStorage::C64(cvals) = cy.storage() else {
+            panic!("expected Complex64, got {:?}", cy.storage());
+        };
+        assert_eq!(cvals[0], Complex32::new(2.0, 4.0));
+        assert!(cvals[1].re.is_nan() && cvals[1].im == 0.0);
+
+        // Complex x is rejected per `lax_numpy.py:2667`.
+        diagnostic(
+            np::interp(
+                &c64s(&[Complex32::new(0.5, 0.0)]),
+                &floats(&[0.0, 1.0]),
+                &floats(&[0.0, 1.0]),
+                None,
+                None,
+            ),
+            SourceErrorClass::ValueError,
+            "jnp.interp: complex x values not supported.",
+        );
+    }
+
+    #[test]
+    fn unwrap_preserves_f64_checks_discont_boundary_and_rejects_complex() {
+        let period = 2.0 * std::f64::consts::PI;
+        let y = array(np::unwrap(&f64s(&[0.0, 3.0, -3.0]), None, period));
+        let NdArrayStorage::F64(vals) = y.storage() else {
+            panic!("expected Float64, got {:?}", y.storage());
+        };
+        assert!((vals[2] - (-3.0 + period)).abs() < 1e-14, "got {:?}", vals);
+
+        // `lax_numpy.py:3937`: `abs(dd) < discont` keeps 0; `abs(dd) == discont` unwraps.
+        let edge = array(np::unwrap(&f64s(&[0.0, 4.0]), Some(4.0), period));
+        let NdArrayStorage::F64(evals) = edge.storage() else {
+            panic!("expected Float64, got {:?}", edge.storage());
+        };
+        assert!((evals[1] - (4.0 - period)).abs() < 1e-14, "got {:?}", evals);
+
+        // Empty input returns promoted dtype (`Float64` stays `Float64`, `Int32` promotes).
+        assert_eq!(
+            array(np::unwrap(&f64s(&[]), None, period)).storage(),
+            &NdArrayStorage::F64(vec![])
+        );
+        assert_eq!(
+            array(np::unwrap(&ints(&[]), None, period)).storage(),
+            &NdArrayStorage::F32(vec![])
+        );
+
+        // Complex input rejected per `lax_numpy.py:3926`.
+        diagnostic(
+            np::unwrap(&c64s(&[Complex32::new(0.0, 1.0)]), None, period),
+            SourceErrorClass::ValueError,
+            "jnp.unwrap does not support complex inputs.",
+        );
+    }
+
+    #[test]
+    fn convolve_preserves_f64_promotes_and_validates_inputs() {
+        // Float64 precision and asymmetric `same` mode (`len(a) < len(v)`).
+        let y = array(np::convolve(
+            &f64s(&[4.0, 5.0]),
+            &f64s(&[1.0, 2.0, 3.0]),
+            "same",
+        ));
+        assert_eq!(y.storage(), &NdArrayStorage::F64(vec![4.0, 13.0, 22.0]));
+
+        // Mixed Float32 + Float64 promotes to Float64; Int64 + Int64 promotes to Float64.
+        assert_eq!(
+            array(np::convolve(&floats(&[1.0, 2.0]), &f64s(&[3.0, 4.0]), "full")).storage(),
+            &NdArrayStorage::F64(vec![3.0, 10.0, 8.0])
+        );
+        assert_eq!(
+            array(np::convolve(&i64s(&[1, 2]), &i64s(&[3, 4]), "valid")).storage(),
+            &NdArrayStorage::F64(vec![10.0])
+        );
+
+        // Validation per `lax_numpy.py:555-583`.
+        let m2 = np::array_from_f64(&[1.0, 2.0], &[1, 2]).unwrap();
+        diagnostic(
+            np::convolve(&m2, &f64s(&[1.0]), "full"),
+            SourceErrorClass::ValueError,
+            "convolve() only support 1-dimensional inputs.",
+        );
+        diagnostic(
+            np::convolve(&f64s(&[]), &f64s(&[1.0]), "full"),
+            SourceErrorClass::ValueError,
+            "convolve: inputs cannot be empty",
+        );
+        diagnostic(
+            np::convolve(&f64s(&[1.0]), &f64s(&[1.0]), "invalid"),
+            SourceErrorClass::ValueError,
+            "mode must be one of ['full', 'same', 'valid']",
+        );
+    }
+
+    #[test]
+    fn histogram_preserves_f64_and_i64_inexact_dtype() {
+        let (counts, edges) = np::histogram(&f64s(&[0.0, 0.5, 1.5, 2.0]), 2, Some((0.0, 2.0))).unwrap();
+        assert_eq!(
+            value_as_ndarray_host(&counts).unwrap().storage(),
+            &NdArrayStorage::F64(vec![2.0, 2.0])
+        );
+        assert_eq!(
+            value_as_ndarray_host(&edges).unwrap().storage(),
+            &NdArrayStorage::F64(vec![0.0, 1.0, 2.0])
+        );
+
+        // Int64 promotes to Float64 per `dtypes.to_inexact_dtype`.
+        let (icounts, iedges) = np::histogram(&i64s(&[-1, 0, 1, 2, 3]), 2, Some((0.0, 2.0))).unwrap();
+        assert_eq!(
+            value_as_ndarray_host(&icounts).unwrap().storage(),
+            &NdArrayStorage::F64(vec![1.0, 2.0])
+        );
+        assert_eq!(
+            value_as_ndarray_host(&iedges).unwrap().storage(),
+            &NdArrayStorage::F64(vec![0.0, 1.0, 2.0])
+        );
+
+        // Empty Float64 preserves Float64.
+        let (ec, ee) = np::histogram(&f64s(&[]), 2, None).unwrap();
+        assert_eq!(
+            value_as_ndarray_host(&ec).unwrap().storage(),
+            &NdArrayStorage::F64(vec![0.0, 0.0])
+        );
+        assert_eq!(
+            value_as_ndarray_host(&ee).unwrap().storage(),
+            &NdArrayStorage::F64(vec![0.0, 0.5, 1.0])
+        );
+
+        diagnostic(
+            np::histogram(&f64s(&[1.0]), 0, None).map(|(c, _)| c),
+            SourceErrorClass::ValueError,
+            "bins must be positive",
+        );
+    }
+
+    #[test]
+    fn gradient_preserves_f64_precision_and_complex_dtype() {
+        let g = array(np::gradient(&f64s(&[1.0, 1.0 + 1e-10, 1.0 + 3e-10]), 1.0));
+        let NdArrayStorage::F64(vals) = g.storage() else {
+            panic!("expected Float64, got {:?}", g.storage());
+        };
+        assert!((vals[0] - 1e-10).abs() < 1e-15, "got {:?}", vals);
+        assert!((vals[1] - 1.5e-10).abs() < 1e-15, "got {:?}", vals);
+        assert!((vals[2] - 2e-10).abs() < 1e-15, "got {:?}", vals);
+
+        let cg = array(np::gradient(
+            &c64s(&[
+                Complex32::new(1.0, 2.0),
+                Complex32::new(3.0, 6.0),
+                Complex32::new(7.0, 14.0),
+            ]),
+            1.0,
+        ));
+        assert_eq!(
+            cg.storage(),
+            &NdArrayStorage::C64(vec![
+                Complex32::new(2.0, 4.0),
+                Complex32::new(3.0, 6.0),
+                Complex32::new(4.0, 8.0),
+            ])
+        );
+    }
+
+    #[test]
+    fn cov_preserves_f64_accepts_scalar_and_uses_complex_conjugate() {
+        let y = array(np::cov(&f64s(&[1.0, 2.0, 3.0]), 1.0));
+        assert!(y.shape().is_empty());
+        assert_eq!(y.storage(), &NdArrayStorage::F64(vec![1.0]));
+
+        let yi = array(np::cov(&i64s(&[1, 2, 3]), 1.0));
+        assert_eq!(yi.storage(), &NdArrayStorage::F64(vec![1.0]));
+
+        // Empty observations preserve Float64 NaN.
+        let empty = np::array_from_f64(&[], &[2, 0]).unwrap();
+        let ye = array(np::cov(&empty, 1.0));
+        let NdArrayStorage::F64(ev) = ye.storage() else {
+            panic!("expected Float64, got {:?}", ye.storage());
+        };
+        assert_eq!(ye.shape(), &[2, 2]);
+        assert!(ev.iter().all(|v| v.is_nan()));
+
+        // 0-D scalar input is allowed (`atleast_2d` -> (1, 1)), not rejected as > 2D.
+        let ys = array(np::cov(&np::scalar_f64(5.0), 0.0));
+        assert!(ys.shape().is_empty());
+        assert_eq!(ys.storage(), &NdArrayStorage::F64(vec![0.0]));
+
+        // Complex covariance uses `X_T.conj()` per `lax_numpy.py:9362`.
+        let yc = array(np::cov(
+            &c64s(&[
+                Complex32::new(1.0, 1.0),
+                Complex32::new(2.0, 0.0),
+                Complex32::new(3.0, -1.0),
+            ]),
+            1.0,
+        ));
+        assert_eq!(yc.storage(), &NdArrayStorage::C64(vec![Complex32::new(2.0, 0.0)]));
+
+        let yc128 = array(np::cov(
+            &c128s(&[
+                Complex64::new(1.0, 1.0),
+                Complex64::new(2.0, 0.0),
+                Complex64::new(3.0, -1.0),
+            ]),
+            1.0,
+        ));
+        assert_eq!(yc128.storage(), &NdArrayStorage::C128(vec![Complex64::new(2.0, 0.0)]));
+    }
+
+    #[test]
+    fn vander_preserves_numeric_dtypes_and_validates_rank() {
+        // Exact `lax_numpy.py:8231-8236` docstring example: Int32 stays Int32.
+        let vi = array(np::vander(&ints(&[1, 2, 3, 4]), None, false));
+        assert_eq!(vi.shape(), &[4, 4]);
+        assert_eq!(
+            vi.storage(),
+            &NdArrayStorage::I32(vec![1, 1, 1, 1, 8, 4, 2, 1, 27, 9, 3, 1, 64, 16, 4, 1])
+        );
+
+        // Int64 stays Int64; Bool promotes to Int32; Float64 stays Float64.
+        assert_eq!(
+            array(np::vander(&i64s(&[2, 3]), Some(3), true)).storage(),
+            &NdArrayStorage::I64(vec![1, 2, 4, 1, 3, 9])
+        );
+        assert_eq!(
+            array(np::vander(&bools(&[false, true]), Some(2), true)).storage(),
+            &NdArrayStorage::I32(vec![1, 0, 1, 1])
+        );
+        assert_eq!(
+            array(np::vander(&f64s(&[2.0, 3.0]), Some(3), true)).storage(),
+            &NdArrayStorage::F64(vec![1.0, 2.0, 4.0, 1.0, 3.0, 9.0])
+        );
+        let empty = array(np::vander(&f64s(&[]), Some(3), true));
+        assert_eq!(empty.shape(), &[0, 3]);
+        assert_eq!(empty.storage(), &NdArrayStorage::F64(vec![]));
+
+        // Non-1D rejected per `lax_numpy.py:8258`.
+        let m2 = np::array_from_i32(&[1, 2, 3, 4], &[2, 2]).unwrap();
+        diagnostic(
+            np::vander(&m2, None, false),
+            SourceErrorClass::ValueError,
+            "x must be a one-dimensional array",
+        );
+    }
+
+    #[test]
+    fn modf_preserves_f64_handles_inf_signed_zero_and_rejects_complex() {
+        let (frac, integ) = np::modf(&f64s(&[
+            2.75,
+            -1.5,
+            1.0 + 1e-12,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ]))
+        .unwrap();
+        let fh = value_as_ndarray_host(&frac).unwrap();
+        let ih = value_as_ndarray_host(&integ).unwrap();
+        let (NdArrayStorage::F64(fv), NdArrayStorage::F64(iv)) = (fh.storage(), ih.storage()) else {
+            panic!("expected Float64, got {:?} / {:?}", fh.storage(), ih.storage());
+        };
+        assert_eq!(fv[0], 0.75);
+        assert_eq!(fv[1], -0.5);
+        assert!((fv[2] - 1e-12).abs() < 1e-15);
+        assert!(fv[3] == 0.0 && fv[3].is_sign_positive());
+        assert!(fv[4] == 0.0 && fv[4].is_sign_negative());
+        assert_eq!(iv, &vec![2.0, -1.0, 1.0, f64::INFINITY, f64::NEG_INFINITY]);
+
+        // Int64 promotes to Float64.
+        let (ifrac, iinteg) = np::modf(&i64s(&[3, -4])).unwrap();
+        assert_eq!(
+            value_as_ndarray_host(&ifrac).unwrap().storage(),
+            &NdArrayStorage::F64(vec![0.0, 0.0])
+        );
+        assert_eq!(
+            value_as_ndarray_host(&iinteg).unwrap().storage(),
+            &NdArrayStorage::F64(vec![3.0, -4.0])
+        );
+
+        diagnostic(
+            np::modf(&c64s(&[Complex32::new(1.0, 2.0)])).map(|(frac, _)| frac),
+            SourceErrorClass::TypeError,
+            "floor does not accept dtype complex64. Accepted dtypes are subtypes of floating.",
+        );
+    }
+
+    #[test]
+    fn frexp_preserves_f64_handles_specials_and_rejects_complex() {
+        let (m, e) = np::frexp(&f64s(&[
+            8.0,
+            -3.0,
+            0.0,
+            -0.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            f64::from_bits(1),
+        ]))
+        .unwrap();
+        let mh = value_as_ndarray_host(&m).unwrap();
+        let eh = value_as_ndarray_host(&e).unwrap();
+        let NdArrayStorage::F64(mv) = mh.storage() else {
+            panic!("expected Float64 mantissa, got {:?}", mh.storage());
+        };
+        assert_eq!(eh.storage(), &NdArrayStorage::I32(vec![4, 2, 0, 0, 0, 0, 0, 0]));
+        assert_eq!(mv[0], 0.5);
+        assert_eq!(mv[1], -0.75);
+        assert!(mv[2] == 0.0 && mv[2].is_sign_positive());
+        assert!(mv[3] == 0.0 && mv[3].is_sign_negative());
+        assert_eq!(mv[4], f64::INFINITY);
+        assert_eq!(mv[5], f64::NEG_INFINITY);
+        assert!(mv[6].is_nan());
+        // Subnormal flushed to +0.0 per `ufuncs.py:3206-3252`.
+        assert!(mv[7] == 0.0 && mv[7].is_sign_positive());
+
+        let (im, ie) = np::frexp(&i64s(&[8])).unwrap();
+        assert_eq!(
+            value_as_ndarray_host(&im).unwrap().storage(),
+            &NdArrayStorage::F64(vec![0.5])
+        );
+        assert_eq!(
+            value_as_ndarray_host(&ie).unwrap().storage(),
+            &NdArrayStorage::I32(vec![4])
+        );
+
+        let err = np::frexp(&c64s(&[Complex32::new(1.0, 2.0)])).unwrap_err();
+        assert_eq!(err.source_class(), Some(SourceErrorClass::TypeError));
+        assert!(err.to_string().contains("frexp does not support complex-valued inputs"));
+    }
+
+    #[test]
+    fn nextafter_preserves_f64_promotes_mixed_and_rejects_complex() {
+        let y = array(np::nextafter(&f64s(&[1.0, 1.0]), &f64s(&[0.0, 2.0])));
+        assert_eq!(
+            y.storage(),
+            &NdArrayStorage::F64(vec![1.0_f64.next_down(), 1.0_f64.next_up()])
+        );
+
+        // Mixed Float32 + Float64 promotes to Float64; Int64 + Int64 promotes to Float64.
+        assert_eq!(
+            array(np::nextafter(&floats(&[1.0]), &f64s(&[0.0]))).storage(),
+            &NdArrayStorage::F64(vec![1.0_f64.next_down()])
+        );
+        assert_eq!(
+            array(np::nextafter(&i64s(&[1]), &i64s(&[2]))).storage(),
+            &NdArrayStorage::F64(vec![1.0_f64.next_up()])
+        );
+
+        diagnostic(
+            np::nextafter(
+                &c64s(&[Complex32::new(1.0, 0.0)]),
+                &c64s(&[Complex32::new(2.0, 0.0)]),
+            ),
+            SourceErrorClass::TypeError,
+            "nextafter does not accept dtype complex64 at position 0. Accepted dtypes at position 0 are subtypes of floating.",
+        );
+    }
+
+    #[test]
+    fn spacing_preserves_f64_sign_on_negative_and_rejects_complex() {
+        let y = array(np::spacing(&f64s(&[
+            1.0,
+            -1.0,
+            0.0,
+            -0.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ])));
+        let NdArrayStorage::F64(vals) = y.storage() else {
+            panic!("expected Float64, got {:?}", y.storage());
+        };
+        assert_eq!(vals[0], f64::EPSILON);
+        assert_eq!(vals[1], -f64::EPSILON);
+        assert_eq!(vals[2], f64::from_bits(1));
+        assert_eq!(vals[3], -f64::from_bits(1));
+        assert!(vals[4].is_nan());
+        assert!(vals[5].is_nan());
+
+        assert_eq!(
+            array(np::spacing(&floats(&[-1.0]))).storage(),
+            &NdArrayStorage::F32(vec![-f32::EPSILON])
+        );
+        assert_eq!(
+            array(np::spacing(&i64s(&[1]))).storage(),
+            &NdArrayStorage::F64(vec![f64::EPSILON])
+        );
+
+        diagnostic(
+            np::spacing(&c64s(&[Complex32::new(1.0, 2.0)])),
+            SourceErrorClass::ValueError,
+            "jnp.spacing is not defined for complex inputs.",
+        );
+    }
+}

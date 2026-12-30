@@ -639,7 +639,160 @@ pub fn digitize(
     where_(&is_inc_b, &inc, &dec)
 }
 
-/// `jnp.interp`: one-dimensional linear interpolation.
+pub(super) fn is_complex_dtype(dtype: DType) -> bool {
+    matches!(
+        dtype,
+        DType::Complex32 | DType::Bcomplex32 | DType::Complex64 | DType::Complex128
+    )
+}
+
+pub(super) fn promote_result_dtype(dts: &[DType]) -> Result<DType, CoreIrError> {
+    let cfg = crate::_src::abstract_arrays::dtype_config();
+    let inputs: Vec<crate::_src::dtypes::DTypeInput> = dts
+        .iter()
+        .map(|&dt| {
+            crate::_src::dtypes::DTypeInput::Array(crate::_src::dtypes::ArrayDType::strong(dt))
+        })
+        .collect();
+    let (dt, _) = crate::_src::dtypes::lattice_builtin_result_type(&cfg, &inputs).map_err(|e| {
+        CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, e.to_string()))
+    })?;
+    Ok(dt)
+}
+
+pub(super) fn promote_inexact_dtype(fun_name: &str, dts: &[DType]) -> Result<DType, CoreIrError> {
+    super::super::util::check_no_float0s(fun_name, dts)?;
+    Ok(crate::_src::dtypes::to_inexact_dtype(promote_result_dtype(dts)?))
+}
+
+pub(super) fn promote_with_weak_float(fun_name: &str, dts: &[DType]) -> Result<DType, CoreIrError> {
+    super::super::util::check_no_float0s(fun_name, dts)?;
+    let cfg = crate::_src::abstract_arrays::dtype_config();
+    let mut inputs: Vec<crate::_src::dtypes::DTypeInput> = dts
+        .iter()
+        .map(|&dt| {
+            crate::_src::dtypes::DTypeInput::Array(crate::_src::dtypes::ArrayDType::strong(dt))
+        })
+        .collect();
+    inputs.push(crate::_src::dtypes::DTypeInput::Weak(
+        crate::_src::dtypes::WeakScalar::Float,
+    ));
+    let (dt, _) = crate::_src::dtypes::lattice_builtin_result_type(&cfg, &inputs).map_err(|e| {
+        CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, e.to_string()))
+    })?;
+    Ok(dt)
+}
+
+pub(super) fn promote_inexact_with_weak_float(
+    fun_name: &str,
+    dts: &[DType],
+) -> Result<DType, CoreIrError> {
+    Ok(crate::_src::dtypes::to_inexact_dtype(
+        promote_with_weak_float(fun_name, dts)?,
+    ))
+}
+
+pub(super) fn promote_numeric_dtype(fun_name: &str, dts: &[DType]) -> Result<DType, CoreIrError> {
+    super::super::util::check_no_float0s(fun_name, dts)?;
+    Ok(crate::_src::dtypes::to_numeric_dtype(promote_result_dtype(dts)?))
+}
+
+pub(super) fn cast_if_needed(x: &CoreIrValue, target: DType) -> Result<CoreIrValue, CoreIrError> {
+    if value_dtype(x)? == target {
+        Ok(std::sync::Arc::clone(x))
+    } else {
+        astype(x, target)
+    }
+}
+
+pub(super) fn scalar_const(dtype: DType, value: f64) -> Result<CoreIrValue, CoreIrError> {
+    use crate::_src::ndarray_host::NdArrayStorage;
+    if matches!(dtype, DType::Complex64 | DType::Complex128) {
+        let real_dt = if dtype == DType::Complex128 {
+            DType::Float64
+        } else {
+            DType::Float32
+        };
+        return crate::_src::lax::lax::complex(
+            &scalar_const(real_dt, value)?,
+            &scalar_const(real_dt, 0.0)?,
+        );
+    }
+    let storage = match dtype {
+        DType::Float64 => NdArrayStorage::F64(vec![value]),
+        DType::Float32 => NdArrayStorage::F32(vec![value as f32]),
+        DType::Int64 => NdArrayStorage::I64(vec![value as i64]),
+        DType::Int32 => NdArrayStorage::I32(vec![value as i32]),
+        DType::Int16 => NdArrayStorage::I16(vec![value as i16]),
+        DType::Int8 => NdArrayStorage::I8(vec![value as i8]),
+        DType::Uint64 => NdArrayStorage::U64(vec![if value >= 0.0 {
+            value as u64
+        } else {
+            (value as i128).rem_euclid(1i128 << 64) as u64
+        }]),
+        DType::Uint32 => NdArrayStorage::U32(vec![(value as i128).rem_euclid(1i128 << 32) as u32]),
+        DType::Uint16 => NdArrayStorage::U16(vec![(value as i128).rem_euclid(1i128 << 16) as u16]),
+        DType::Uint8 => NdArrayStorage::U8(vec![(value as i128).rem_euclid(1i128 << 8) as u8]),
+        DType::Bool => NdArrayStorage::Bool(vec![value != 0.0]),
+        other => {
+            let f32_s = std::sync::Arc::new(
+                NdArrayValue::from_storage(vec![], NdArrayStorage::F32(vec![value as f32]))
+                    .map_err(|e| shape_error(e.to_string()))?,
+            ) as CoreIrValue;
+            return astype(&f32_s, other);
+        }
+    };
+    let arr = NdArrayValue::from_storage(vec![], storage).map_err(|e| shape_error(e.to_string()))?;
+    Ok(std::sync::Arc::new(arr) as CoreIrValue)
+}
+
+pub(super) fn scalar_const_bcast(
+    dtype: DType,
+    shape: &[usize],
+    value: f64,
+) -> Result<CoreIrValue, CoreIrError> {
+    let s = scalar_const(dtype, value)?;
+    if shape.is_empty() {
+        Ok(s)
+    } else {
+        crate::_src::lax::lax::broadcast_in_dim(&s, shape, &[])
+    }
+}
+
+pub(super) fn scalar_uint_bcast(
+    dtype: DType,
+    shape: &[usize],
+    value: u64,
+) -> Result<CoreIrValue, CoreIrError> {
+    use crate::_src::ndarray_host::NdArrayStorage;
+    let storage = match dtype {
+        DType::Uint64 => NdArrayStorage::U64(vec![value]),
+        DType::Uint32 => NdArrayStorage::U32(vec![value as u32]),
+        DType::Uint16 => NdArrayStorage::U16(vec![value as u16]),
+        DType::Uint8 => NdArrayStorage::U8(vec![value as u8]),
+        other => {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::TypeError,
+                format!("expected unsigned integer dtype, got {other}"),
+            )));
+        }
+    };
+    let s = std::sync::Arc::new(
+        NdArrayValue::from_storage(vec![], storage).map_err(|e| shape_error(e.to_string()))?,
+    ) as CoreIrValue;
+    if shape.is_empty() {
+        Ok(s)
+    } else {
+        crate::_src::lax::lax::broadcast_in_dim(&s, shape, &[])
+    }
+}
+
+pub(super) fn zeros_for_dtype(shape: &[usize], dtype: DType) -> Result<CoreIrValue, CoreIrError> {
+    scalar_const_bcast(dtype, shape, 0.0)
+}
+
+/// `jnp.interp`: one-dimensional linear interpolation
+/// (upstream `jax/_src/numpy/lax_numpy.py:2640-2745`).
 pub fn interp(
     x: &CoreIrValue,
     xp: &CoreIrValue,
@@ -655,24 +808,44 @@ pub fn interp(
             "xp and fp must be one-dimensional arrays of equal size",
         ));
     }
+    let x_dt = promote_inexact_dtype("interp", &[value_dtype(x)?, value_dtype(xp)?])?;
+    let fp_dt = promote_inexact_dtype("interp", &[value_dtype(fp)?])?;
+    if is_complex_dtype(x_dt) {
+        return Err(shape_error("jnp.interp: complex x values not supported."));
+    }
+    if is_complex_dtype(fp_dt) {
+        let x_arr = cast_if_needed(x, x_dt)?;
+        let xp_arr = cast_if_needed(xp, x_dt)?;
+        let fp_arr = cast_if_needed(fp, fp_dt)?;
+        let f_re = interp(&x_arr, &xp_arr, &lax::real(&fp_arr)?, left, right)?;
+        let f_im = interp(
+            &x_arr,
+            &xp_arr,
+            &lax::imag(&fp_arr)?,
+            left.map(|_| 0.0),
+            right.map(|_| 0.0),
+        )?;
+        let real_dt = value_dtype(&f_im)?;
+        let x_shape = host_shape(&x_arr)?;
+        let zero_im = scalar_const_bcast(real_dt, &x_shape, 0.0)?;
+        let is_nan = lax::ne(&x_arr, &x_arr)?;
+        return lax::complex(&f_re, &where_(&is_nan, &zero_im, &f_im)?);
+    }
     let n_pts = xp_shape[0];
     if n_pts == 0 {
         return Err(shape_error(
             "xp and fp must be non-empty and have the same length",
         ));
     }
+    let out_dt = promote_result_dtype(&[x_dt, fp_dt])?;
     let x_shape = host_shape(x)?;
     let n_x: usize = x_shape.iter().product();
     if n_x == 0 {
-        return array_creation::zeros(&x_shape, DType::Float32);
+        return zeros_for_dtype(&x_shape, out_dt);
     }
-    let x_flat = astype(&ravel(x)?, DType::Float32)?;
-    let xp_f = astype(xp, DType::Float32)?;
-    let fp_f = astype(fp, DType::Float32)?;
-    let f32_n = |v: f32| -> Result<CoreIrValue, CoreIrError> {
-        let s = array_creation::full(&[], crate::_src::ndarray_host::NdArrayScalar::F32(v))?;
-        lax::broadcast_in_dim(&s, &[n_x], &[])
-    };
+    let x_flat = cast_if_needed(&ravel(x)?, x_dt)?;
+    let xp_f = cast_if_needed(xp, x_dt)?;
+    let fp_f = cast_if_needed(fp, fp_dt)?;
     let xp_first = lax::broadcast_in_dim(
         &reshape(&lax::slice(&xp_f, &[0], &[1], None)?, &[])?,
         &[n_x],
@@ -683,36 +856,37 @@ pub fn interp(
         &[n_x],
         &[],
     )?;
-    let fp_first = lax::broadcast_in_dim(
-        &reshape(&lax::slice(&fp_f, &[0], &[1], None)?, &[])?,
-        &[n_x],
-        &[],
+    let fp_first = cast_if_needed(
+        &lax::broadcast_in_dim(
+            &reshape(&lax::slice(&fp_f, &[0], &[1], None)?, &[])?,
+            &[n_x],
+            &[],
+        )?,
+        out_dt,
     )?;
-    let fp_last = lax::broadcast_in_dim(
-        &reshape(&lax::slice(&fp_f, &[n_pts - 1], &[n_pts], None)?, &[])?,
-        &[n_x],
-        &[],
+    let fp_last = cast_if_needed(
+        &lax::broadcast_in_dim(
+            &reshape(&lax::slice(&fp_f, &[n_pts - 1], &[n_pts], None)?, &[])?,
+            &[n_x],
+            &[],
+        )?,
+        out_dt,
     )?;
     let lval = match left {
-        Some(v) => f32_n(v as f32)?,
+        Some(v) => scalar_const_bcast(out_dt, &[n_x], v)?,
         None => std::sync::Arc::clone(&fp_first),
     };
     let rval = match right {
-        Some(v) => f32_n(v as f32)?,
+        Some(v) => scalar_const_bcast(out_dt, &[n_x], v)?,
         None => std::sync::Arc::clone(&fp_last),
     };
+    let x_is_nan = lax::ne(&x_flat, &x_flat)?;
+    let nan_out = scalar_const_bcast(out_dt, &[n_x], f64::NAN)?;
     let body = if n_pts == 1 {
-        fp_first
+        where_(&x_is_nan, &nan_out, &fp_first)?
     } else {
         let i32_n = |v: i32| -> Result<CoreIrValue, CoreIrError> {
-            let s = std::sync::Arc::new(
-                NdArrayValue::from_storage(
-                    vec![],
-                    crate::_src::ndarray_host::NdArrayStorage::I32(vec![v]),
-                )
-                .map_err(|e| shape_error(e.to_string()))?,
-            ) as CoreIrValue;
-            lax::broadcast_in_dim(&s, &[n_x], &[])
+            scalar_const_bcast(DType::Int32, &[n_x], f64::from(v))
         };
         let pos_raw = crate::_src::numpy::sorting::searchsorted(&xp_f, &x_flat, "right", None)?;
         let pos1 = lax::clamp(&i32_n(1)?, &pos_raw, &i32_n((n_pts - 1) as i32)?)?;
@@ -733,63 +907,133 @@ pub fn interp(
         let f0 = gather1d(&fp_f, &pos0)?;
         let f1 = gather1d(&fp_f, &pos1)?;
         let dx = lax::sub(&x1, &x0)?;
-        let zero = f32_n(0.0)?;
-        let one = f32_n(1.0)?;
-        let zero_dx = lax::eq(&dx, &zero)?;
-        let safe_dx = where_(&zero_dx, &one, &dx)?;
-        let t = where_(&zero_dx, &zero, &lax::div(&lax::sub(&x_flat, &x0)?, &safe_dx)?)?;
-        let interp_v = lax::add(&lax::mul(&lax::sub(&one, &t)?, &f0)?, &lax::mul(&t, &f1)?)?;
-        where_(
+        let df = lax::sub(&f1, &f0)?;
+        let x_clamped = where_(
+            &lax::lt(&x_flat, &xp_first)?,
+            &xp_first,
+            &where_(&lax::gt(&x_flat, &xp_last)?, &xp_last, &x_flat)?,
+        )?;
+        let x_zero = scalar_const_bcast(x_dt, &[n_x], 0.0)?;
+        let x_one = scalar_const_bcast(x_dt, &[n_x], 1.0)?;
+        let fp_zero = scalar_const_bcast(fp_dt, &[n_x], 0.0)?;
+        let dx0 = lax::eq(&dx, &x_zero)?;
+        let dx_safe = where_(&dx0, &x_one, &dx)?;
+        let df_safe = where_(&dx0, &fp_zero, &df)?;
+        let tiny = match x_dt {
+            DType::Float64 => f64::MIN_POSITIVE,
+            DType::Float16 => 2.0_f64.powi(-14),
+            DType::Bfloat16 => 2.0_f64.powi(-126),
+            _ => f64::from(f32::MIN_POSITIVE),
+        };
+        let subnormal_dx = lax::lt(&lax::abs(&dx_safe)?, &scalar_const_bcast(x_dt, &[n_x], tiny)?)?;
+        let stop_grad = |v: &CoreIrValue| -> Result<CoreIrValue, CoreIrError> {
+            apply(
+                crate::_src::ad_util::stop_gradient_prim(),
+                std::slice::from_ref(v),
+                JaxprParams::default(),
+            )
+        };
+        let interp_from = |x_ref: &CoreIrValue, fp_ref: &CoreIrValue| -> Result<CoreIrValue, CoreIrError> {
+            let delta_ref = lax::sub(&x_clamped, x_ref)?;
+            let dx_denom = where_(
+                &lax::bitwise_and(&subnormal_dx, &lax::eq(&delta_ref, &x_zero)?)?,
+                &stop_grad(&dx_safe)?,
+                &dx_safe,
+            )?;
+            let t_raw = lax::div(&delta_ref, &dx_denom)?;
+            let t = where_(
+                &lax::bitwise_and(&subnormal_dx, &lax::eq(&df_safe, &fp_zero)?)?,
+                &stop_grad(&t_raw)?,
+                &t_raw,
+            )?;
+            let t_out = cast_if_needed(&t, out_dt)?;
+            let fp_ref_out = cast_if_needed(fp_ref, out_dt)?;
+            let df_out = cast_if_needed(&df_safe, out_dt)?;
+            lax::add(&fp_ref_out, &lax::mul(&t_out, &df_out)?)
+        };
+        let f0_out = cast_if_needed(&f0, out_dt)?;
+        let f1_out = cast_if_needed(&f1, out_dt)?;
+        let f = where_(
+            &dx0,
+            &where_(
+                &x_is_nan,
+                &nan_out,
+                &where_(&lax::ge(&x_flat, &x1)?, &f1_out, &f0_out)?,
+            )?,
+            &interp_from(&x0, &f0)?,
+        )?;
+        let other = interp_from(&x1, &f1)?;
+        let other = where_(
+            &lax::bitwise_and(&lax::ne(&other, &other)?, &lax::eq(&f0_out, &f1_out)?)?,
+            &f0_out,
+            &other,
+        )?;
+        let f_alt = where_(
             &lax::eq(&x_flat, &x1)?,
-            &f1,
-            &where_(&lax::eq(&x_flat, &x0)?, &f0, &interp_v)?,
-        )?
+            &f1_out,
+            &where_(&lax::eq(&x_flat, &x0)?, &f0_out, &other)?,
+        )?;
+        let replace_nan = lax::bitwise_and(
+            &lax::bitwise_and(&lax::ne(&f, &f)?, &lax::not(&x_is_nan)?)?,
+            &lax::not(&dx0)?,
+        )?;
+        where_(&replace_nan, &f_alt, &f)?
     };
-    let clamped = where_(
+    let res = where_(
         &lax::lt(&x_flat, &xp_first)?,
         &lval,
         &where_(&lax::gt(&x_flat, &xp_last)?, &rval, &body)?,
     )?;
-    let is_nan = lax::ne(&x_flat, &x_flat)?;
-    let res = where_(&is_nan, &f32_n(f32::NAN)?, &clamped)?;
     let out_dims: Vec<isize> = x_shape.iter().map(|&d| d as isize).collect();
     reshape(&res, &out_dims)
 }
 
-/// `jnp.unwrap`: unwrap a 1-D phase array by changing deltas between values to their `period` complement.
+/// `jnp.unwrap`: unwrap a phase array by changing deltas between values to their `period` complement
+/// (upstream `jax/_src/numpy/lax_numpy.py:3860-3945`).
 pub fn unwrap(p: &CoreIrValue, discont: Option<f64>, period: f64) -> Result<CoreIrValue, CoreIrError> {
     use crate::_src::lax::lax;
+    let dt = promote_with_weak_float("unwrap", &[value_dtype(p)?])?;
+    if is_complex_dtype(dt) {
+        return Err(shape_error("jnp.unwrap does not support complex inputs."));
+    }
     let shape = host_shape(p)?;
     let n: usize = shape.iter().product();
     if n == 0 {
-        return Ok(p.clone());
+        return cast_if_needed(p, dt);
     }
-    let flat = astype(&ravel(p)?, DType::Float32)?;
+    let flat = cast_if_needed(&ravel(p)?, dt)?;
     if n == 1 {
         let out_dims: Vec<isize> = shape.iter().map(|&d| d as isize).collect();
         return reshape(&flat, &out_dims);
     }
-    let d = discont.unwrap_or(period * 0.5) as f32;
-    let half = (period * 0.5) as f32;
-    let period_f = period as f32;
+    let d = discont.unwrap_or(period * 0.5);
+    let half = period * 0.5;
     let m = n - 1;
-    let f32_m = |v: f32| -> Result<CoreIrValue, CoreIrError> {
-        let s = array_creation::full(&[], crate::_src::ndarray_host::NdArrayScalar::F32(v))?;
-        lax::broadcast_in_dim(&s, &[m], &[])
-    };
+    let val_m = |v: f64| -> Result<CoreIrValue, CoreIrError> { scalar_const_bcast(dt, &[m], v) };
     let head = lax::slice(&flat, &[0], &[1], None)?;
     let tail = lax::slice(&flat, &[1], &[n], None)?;
     let prev = lax::slice(&flat, &[0], &[m], None)?;
     let dd = lax::sub(&tail, &prev)?;
-    let half_v = f32_m(half)?;
-    let neg_half_v = f32_m(-half)?;
-    let period_v = f32_m(period_f)?;
-    let zero_v = f32_m(0.0)?;
-    let wrapped = lax::sub(&ufuncs::remainder(&lax::add(&dd, &half_v)?, &period_v)?, &half_v)?;
-    let is_neg_half_pos = lax::bitwise_and(&lax::eq(&wrapped, &neg_half_v)?, &lax::gt(&dd, &zero_v)?)?;
+    let half_v = val_m(half)?;
+    let neg_half_v = val_m(-half)?;
+    let period_v = val_m(period)?;
+    let zero_v = val_m(0.0)?;
+    // `ufuncs.mod(dd + interval, period) - interval` directly in `dt` to avoid Float32 truncation.
+    let trunc_mod = lax::rem(&lax::add(&dd, &half_v)?, &period_v)?;
+    let do_plus = lax::bitwise_and(
+        &lax::ne(&lax::lt(&trunc_mod, &zero_v)?, &lax::lt(&period_v, &zero_v)?)?,
+        &lax::ne(&trunc_mod, &zero_v)?,
+    )?;
+    let modded = lax::select(&do_plus, &lax::add(&trunc_mod, &period_v)?, &trunc_mod)?;
+    let wrapped = lax::sub(&modded, &half_v)?;
+    let is_neg_half_pos =
+        lax::bitwise_and(&lax::eq(&wrapped, &neg_half_v)?, &lax::gt(&dd, &zero_v)?)?;
     let adj = where_(&is_neg_half_pos, &half_v, &wrapped)?;
-    let needs_fix = lax::gt(&lax::abs(&dd)?, &f32_m(d)?)?;
-    let correction = where_(&needs_fix, &lax::sub(&adj, &dd)?, &zero_v)?;
+    let correction = where_(
+        &lax::lt(&lax::abs(&dd)?, &val_m(d)?)?,
+        &zero_v,
+        &lax::sub(&adj, &dd)?,
+    )?;
     let cum_corr = reductions::cumsum(&correction, Some(0), None)?;
     let unwrapped_tail = lax::add(&tail, &cum_corr)?;
     let out = lax::concatenate(&[head, unwrapped_tail], 0)?;
@@ -797,29 +1041,59 @@ pub fn unwrap(p: &CoreIrValue, discont: Option<f64>, period: f64) -> Result<Core
     reshape(&out, &out_dims)
 }
 
-/// `jnp.convolve`: discrete, linear convolution of two 1-D sequences (`mode`: "full", "same", "valid").
-pub fn convolve(a: &CoreIrValue, v: &CoreIrValue, mode: &str) -> Result<CoreIrValue, CoreIrError> {
-    use crate::_src::lax::{convolution, lax};
+fn conv_1d(
+    a: &CoreIrValue,
+    v: &CoreIrValue,
+    mode: &str,
+    op: &str,
+) -> Result<CoreIrValue, CoreIrError> {
+    use crate::_src::lax::convolution;
     let a_shape = host_shape(a)?;
     let v_shape = host_shape(v)?;
-    let n: usize = a_shape.iter().product();
-    let m: usize = v_shape.iter().product();
+    if a_shape.len() != 1 || v_shape.len() != 1 {
+        return Err(shape_error(format!("{op}() only support 1-dimensional inputs.")));
+    }
+    let dt = promote_inexact_dtype(op, &[value_dtype(a)?, value_dtype(v)?])?;
+    let n = a_shape[0];
+    let m = v_shape[0];
     if n == 0 || m == 0 {
-        return Err(shape_error("convolve inputs cannot be empty"));
+        return Err(shape_error(format!(
+            "{op}: inputs cannot be empty, got shapes ({n},) and ({m},)."
+        )));
     }
-    if !matches!(mode, "full" | "same" | "valid") {
-        return Err(shape_error(format!("unsupported convolve mode: {mode}")));
+    let mut x = cast_if_needed(a, dt)?;
+    let mut y = cast_if_needed(v, dt)?;
+    let mut reverse_out = false;
+    if op == "correlate" {
+        y = ufuncs::conj(&y)?;
+        if n < m {
+            std::mem::swap(&mut x, &mut y);
+            reverse_out = true;
+        }
+    } else {
+        if n < m {
+            std::mem::swap(&mut x, &mut y);
+        }
+        y = indexing::flip(&y, None)?;
     }
-    let a_f = astype(&ravel(a)?, DType::Float32)?;
-    let v_rev = indexing::flip(&astype(&ravel(v)?, DType::Float32)?, None)?;
-    let lhs = reshape(&a_f, &[1, 1, n as isize])?;
-    let rhs = reshape(&v_rev, &[1, 1, m as isize])?;
-    let pad = (m - 1) as isize;
+    let x_len = host_shape(&x)?[0];
+    let y_len = host_shape(&y)?[0];
+    let pad = match mode {
+        "valid" => (0isize, 0isize),
+        "same" => {
+            let half = y_len / 2;
+            (half as isize, (y_len - half - 1) as isize)
+        }
+        "full" => ((y_len - 1) as isize, (y_len - 1) as isize),
+        _ => return Err(shape_error("mode must be one of ['full', 'same', 'valid']")),
+    };
+    let lhs = reshape(&x, &[1, 1, x_len as isize])?;
+    let rhs = reshape(&y, &[1, 1, y_len as isize])?;
     let conv = convolution::conv_general_dilated(
         &lhs,
         &rhs,
         &[1],
-        &convolution::PaddingSpec::Explicit(&[(pad, pad)]),
+        &convolution::PaddingSpec::Explicit(&[pad]),
         None,
         None,
         None,
@@ -827,28 +1101,25 @@ pub fn convolve(a: &CoreIrValue, v: &CoreIrValue, mode: &str) -> Result<CoreIrVa
         1,
         None,
     )?;
-    let full_len = n + m - 1;
-    let full = reshape(&conv, &[full_len as isize])?;
-    match mode {
-        "full" => Ok(full),
-        "same" => {
-            let out_len = n.max(m);
-            let start = (full_len - out_len) / 2;
-            lax::slice(&full, &[start], &[start + out_len], None)
-        }
-        "valid" => {
-            let out_len = n.max(m) - n.min(m) + 1;
-            let start = n.min(m) - 1;
-            lax::slice(&full, &[start], &[start + out_len], None)
-        }
-        _ => unreachable!(),
+    let out_len = host_shape(&conv)?[2];
+    let out = reshape(&conv, &[out_len as isize])?;
+    if reverse_out {
+        indexing::flip(&out, None)
+    } else {
+        Ok(out)
     }
 }
 
-/// `jnp.correlate`: cross-correlation of two 1-D sequences (`mode`: "full", "same", "valid").
+/// `jnp.convolve`: discrete, linear convolution of two 1-D sequences (`mode`: "full", "same", "valid")
+/// (upstream `jax/_src/numpy/lax_numpy.py:553-670`).
+pub fn convolve(a: &CoreIrValue, v: &CoreIrValue, mode: &str) -> Result<CoreIrValue, CoreIrError> {
+    conv_1d(a, v, mode, "convolve")
+}
+
+/// `jnp.correlate`: cross-correlation of two 1-D sequences (`mode`: "full", "same", "valid")
+/// (upstream `jax/_src/numpy/lax_numpy.py:553-746`).
 pub fn correlate(a: &CoreIrValue, v: &CoreIrValue, mode: &str) -> Result<CoreIrValue, CoreIrError> {
-    let v_rev = indexing::flip(v, None)?;
-    convolve(a, &v_rev, mode)
+    conv_1d(a, v, mode, "correlate")
 }
 
 /// `jnp.cross`: cross product of two 3-D vectors (broadcast across leading batch dimensions).
@@ -942,7 +1213,8 @@ pub fn bincount(
     }
 }
 
-/// `jnp.histogram`: compute the histogram of a dataset.
+/// `jnp.histogram`: compute the histogram of a dataset
+/// (upstream `jax/_src/numpy/lax_numpy.py:813-922`).
 pub fn histogram(
     a: &CoreIrValue,
     bins: usize,
@@ -952,74 +1224,76 @@ pub fn histogram(
     if bins == 0 {
         return Err(shape_error("bins must be positive"));
     }
-    let flat = astype(&ravel(a)?, DType::Float32)?;
+    let dt = promote_inexact_dtype("histogram", &[value_dtype(a)?])?;
+    if is_complex_dtype(dt) {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::TypeError,
+            "histogram does not support complex inputs",
+        )));
+    }
+    let flat = cast_if_needed(&ravel(a)?, dt)?;
     let n = host_shape(&flat)?[0];
-    let f32_s = |v: f32| -> Result<CoreIrValue, CoreIrError> {
-        array_creation::full(&[], crate::_src::ndarray_host::NdArrayScalar::F32(v))
-    };
+    let s_dt = |v: f64| -> Result<CoreIrValue, CoreIrError> { scalar_const(dt, v) };
     let (lo, hi) = match range {
         Some((lo_v, hi_v)) => {
-            if lo_v == hi_v {
-                (f32_s((lo_v - 0.5) as f32)?, f32_s((hi_v + 0.5) as f32)?)
-            } else {
-                (f32_s(lo_v as f32)?, f32_s(hi_v as f32)?)
-            }
+            let lo_s = s_dt(lo_v)?;
+            let hi_s = s_dt(hi_v)?;
+            let same = lax::eq(&lo_s, &hi_s)?;
+            let half = s_dt(0.5)?;
+            (
+                where_(&same, &lax::sub(&lo_s, &half)?, &lo_s)?,
+                where_(&same, &lax::add(&hi_s, &half)?, &hi_s)?,
+            )
         }
-        None if n == 0 => (f32_s(0.0)?, f32_s(1.0)?),
+        None if n == 0 => (s_dt(0.0)?, s_dt(1.0)?),
         None => {
             let min_v = reductions::nanmin(&flat, None, false)?;
             let max_v = reductions::nanmax(&flat, None, false)?;
             let both_fin = lax::bitwise_and(&lax::is_finite(&min_v)?, &lax::is_finite(&max_v)?)?;
             let same = lax::eq(&min_v, &max_v)?;
-            let half = f32_s(0.5)?;
+            let half = s_dt(0.5)?;
             let lo_s = where_(
                 &both_fin,
                 &where_(&same, &lax::sub(&min_v, &half)?, &min_v)?,
-                &f32_s(0.0)?,
+                &s_dt(0.0)?,
             )?;
             let hi_s = where_(
                 &both_fin,
                 &where_(&same, &lax::add(&max_v, &half)?, &max_v)?,
-                &f32_s(1.0)?,
+                &s_dt(1.0)?,
             )?;
             (lo_s, hi_s)
         }
     };
-    let width = lax::div(&lax::sub(&hi, &lo)?, &f32_s(bins as f32)?)?;
+    let width = lax::div(&lax::sub(&hi, &lo)?, &s_dt(bins as f64)?)?;
     let lo_e = lax::broadcast_in_dim(&lo, &[bins + 1], &[])?;
+    let hi_e = lax::broadcast_in_dim(&hi, &[bins + 1], &[])?;
     let width_e = lax::broadcast_in_dim(&width, &[bins + 1], &[])?;
-    let edges = lax::add(&lo_e, &lax::mul(&lax::iota(DType::Float32, &[bins + 1], 0)?, &width_e)?)?;
-    if n == 0 {
-        return Ok((array_creation::zeros(&[bins], DType::Float32)?, edges));
-    }
-    let lo_n = lax::broadcast_in_dim(&lo, &[n], &[])?;
-    let hi_n = lax::broadcast_in_dim(&hi, &[n], &[])?;
-    let width_n = lax::broadcast_in_dim(&width, &[n], &[])?;
-    let in_range = lax::bitwise_and(
-        &lax::is_finite(&flat)?,
-        &lax::bitwise_and(&lax::ge(&flat, &lo_n)?, &lax::le(&flat, &hi_n)?)?,
+    let raw_edges = lax::add(&lo_e, &lax::mul(&lax::iota(dt, &[bins + 1], 0)?, &width_e)?)?;
+    let is_last = lax::eq(
+        &lax::iota(DType::Int32, &[bins + 1], 0)?,
+        &scalar_const_bcast(DType::Int32, &[bins + 1], bins as f64)?,
     )?;
-    let raw_idx = astype(&lax::floor(&lax::div(&lax::sub(&flat, &lo_n)?, &width_n)?)?, DType::Int32)?;
-    let i32_n = |v: i32| -> Result<CoreIrValue, CoreIrError> {
-        let s = std::sync::Arc::new(
-            NdArrayValue::from_storage(
-                vec![],
-                crate::_src::ndarray_host::NdArrayStorage::I32(vec![v]),
-            )
-            .map_err(|e| shape_error(e.to_string()))?,
-        ) as CoreIrValue;
-        lax::broadcast_in_dim(&s, &[n], &[])
-    };
-    let last_bin = i32_n((bins - 1) as i32)?;
-    let clamped = lax::clamp(&i32_n(0)?, &raw_idx, &last_bin)?;
-    let idx = where_(&lax::eq(&flat, &hi_n)?, &last_bin, &clamped)?;
-    let ones_n = array_creation::full(&[n], crate::_src::ndarray_host::NdArrayScalar::F32(1.0))?;
-    let zeros_n = array_creation::zeros(&[n], DType::Float32)?;
-    let updates = where_(&in_range, &ones_n, &zeros_n)?;
-    let counts = lax::scatter_add(
-        &array_creation::zeros(&[bins], DType::Float32)?,
-        &reshape(&idx, &[n as isize, 1])?,
-        &updates,
+    let edges = where_(&is_last, &hi_e, &raw_edges)?;
+    if n == 0 {
+        return Ok((zeros_for_dtype(&[bins], dt)?, edges));
+    }
+    let bin_idx_raw = crate::_src::numpy::sorting::searchsorted(&edges, &flat, "right", None)?;
+    let last_edge = lax::broadcast_in_dim(
+        &reshape(&lax::slice(&edges, &[bins], &[bins + 1], None)?, &[])?,
+        &[n],
+        &[],
+    )?;
+    let bin_idx = where_(
+        &lax::eq(&flat, &last_edge)?,
+        &scalar_const_bcast(DType::Int32, &[n], bins as f64)?,
+        &bin_idx_raw,
+    )?;
+    let ones_n = scalar_const_bcast(dt, &[n], 1.0)?;
+    let counts_full = lax::scatter_add(
+        &zeros_for_dtype(&[bins + 1], dt)?,
+        &reshape(&bin_idx, &[n as isize, 1])?,
+        &ones_n,
         &lax::ScatterDimensionNumbers {
             update_window_dims: vec![],
             inserted_window_dims: vec![0],
@@ -1027,8 +1301,9 @@ pub fn histogram(
             operand_batching_dims: vec![],
             scatter_indices_batching_dims: vec![],
         },
-        lax::GatherScatterMode::Clip,
+        lax::GatherScatterMode::Drop,
     )?;
+    let counts = lax::slice(&counts_full, &[1], &[bins + 1], None)?;
     Ok((counts, edges))
 }
 
