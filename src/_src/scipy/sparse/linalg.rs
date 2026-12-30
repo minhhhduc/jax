@@ -7,11 +7,9 @@
 
 use std::sync::Arc;
 
-use ndarray::{ArrayView1, ArrayView2};
-
 use crate::_src::dtypes::DType;
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue};
-use crate::_src::ndarray_host::{NdArrayValue, Num, num_to_f64, nums_to_storage, storage_to_nums};
+use crate::_src::ndarray_host::NdArrayValue;
 
 
 /// GMRES's source-level solver selection.
@@ -75,34 +73,6 @@ impl IterativeSolveOptions {
         }
         Ok(self.restart.min(size))
     }
-}
-
-fn host(array: &CoreIrValue) -> Result<&NdArrayValue, CoreIrError> {
-    (&**array as &dyn std::any::Any)
-        .downcast_ref::<NdArrayValue>()
-        .ok_or_else(|| value_error("expected a host array"))
-}
-
-fn values(array: &NdArrayValue) -> Vec<f64> {
-    storage_to_nums(array.storage())
-        .into_iter()
-        .map(num_to_f64)
-        .collect()
-}
-
-fn matvec(matrix: &[f64], vector: &[f64], n: usize) -> Vec<f64> {
-    ArrayView2::from_shape((n, n), matrix)
-        .expect("validated square matrix storage")
-        .dot(&ArrayView1::from(vector))
-        .to_vec()
-}
-
-fn dot(left: &[f64], right: &[f64]) -> f64 {
-    ArrayView1::from(left).dot(&ArrayView1::from(right))
-}
-
-fn norm(vector: &[f64]) -> f64 {
-    dot(vector, vector).sqrt()
 }
 
 #[doc(hidden)]
@@ -595,23 +565,11 @@ pub fn bicgstab_with_options<
     bicgstab(a, b, options.tol, options.atol, options.maxiter)
 }
 
-fn solve_upper_triangular(r: &[Vec<f64>], rhs: &[f64], k: usize) -> Vec<f64> {
-    let mut y = vec![0.0; k];
-    for row in (0..k).rev() {
-        let mut sum = rhs[row];
-        for col in (row + 1)..k {
-            sum -= r[row][col] * y[col];
-        }
-        let diag = r[row][row];
-        y[row] = if diag == 0.0 { 0.0 } else { sum / diag };
-    }
-    y
-}
-
 /// `jax.scipy.sparse.linalg.gmres`: restarted generalized minimal residual method.
 ///
-/// Matches the dense host-matrix operator seam used by [`cg`] and [`bicgstab`].
-/// Returns `(x, info)` with `info = None`.
+/// Port of `jax/_src/scipy/sparse/linalg.py::_gmres_solve` / `_gmres_batched` over
+/// `lax::while_loop`, `lax::dynamic_slice`, `lax::dynamic_update_slice`, and
+/// `lax::linalg::solve_matrix`. Returns `(x, info)` with `info = None`.
 pub fn gmres<A: SparseLinalgOperand + ?Sized, B: crate::numpy::NumpyOperand + ?Sized>(
     a: &A,
     b: &B,
@@ -623,6 +581,58 @@ pub fn gmres<A: SparseLinalgOperand + ?Sized, B: crate::numpy::NumpyOperand + ?S
     A::finish_solve((|| gmres_core(&a.core_value()?, &b.core_value()?, tol, atol, restart, maxiter))())
 }
 
+fn gmres_dynamic_slice(
+    operand: &CoreIrValue,
+    starts: &[&CoreIrValue],
+    slice_sizes: &[usize],
+) -> Result<CoreIrValue, CoreIrError> {
+    use crate::_src::lax::lax;
+    let mut args = Vec::with_capacity(1 + starts.len());
+    args.push(Arc::clone(operand));
+    for &s in starts {
+        args.push(Arc::clone(s));
+    }
+    let params = lax::host_params(vec![("slice_sizes", lax::usizes(slice_sizes))]);
+    crate::_src::numpy::lax_numpy::apply(lax::dynamic_slice_p(), &args, params)
+}
+
+fn gmres_dynamic_update_slice(
+    operand: &CoreIrValue,
+    update: &CoreIrValue,
+    starts: &[&CoreIrValue],
+) -> Result<CoreIrValue, CoreIrError> {
+    use crate::_src::lax::lax;
+    let mut args = Vec::with_capacity(2 + starts.len());
+    args.push(Arc::clone(operand));
+    args.push(Arc::clone(update));
+    for &s in starts {
+        args.push(Arc::clone(s));
+    }
+    crate::_src::numpy::lax_numpy::apply(lax::dynamic_update_slice_p(), &args, lax::host_params(vec![]))
+}
+
+fn gmres_safe_normalize(
+    v: &CoreIrValue,
+    thresh: &CoreIrValue,
+    n: usize,
+    dtype: DType,
+) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
+    use crate::_src::lax::lax;
+    use crate::_src::numpy::lax_numpy as jnp;
+    let sq = crate::_src::numpy::reductions::sum(&jnp::binary(lax::mul_p(), v, v)?, None, false)?;
+    let v_norm = lax::sqrt(&sq)?;
+    let use_norm = lax::gt(&v_norm, thresh)?;
+    let zero = cg_scalar(0.0, dtype)?;
+    let one = cg_scalar(1.0, dtype)?;
+    let safe_norm = lax::select(&use_norm, &v_norm, &one)?;
+    let safe_norm_b = lax::broadcast_in_dim(&safe_norm, &[n], &[])?;
+    let use_norm_b = lax::broadcast_in_dim(&use_norm, &[n], &[])?;
+    let zero_v = lax::broadcast_in_dim(&zero, &[n], &[])?;
+    let unit = lax::select(&use_norm_b, &lax::div(v, &safe_norm_b)?, &zero_v)?;
+    let out_norm = lax::select(&use_norm, &v_norm, &zero)?;
+    Ok((unit, out_norm))
+}
+
 fn gmres_core(
     a: &CoreIrValue,
     b: &CoreIrValue,
@@ -631,10 +641,10 @@ fn gmres_core(
     restart: Option<usize>,
     maxiter: Option<usize>,
 ) -> Result<(CoreIrValue, Option<CoreIrValue>), CoreIrError> {
-    let matrix_host = host(a)?;
-    let rhs_host = host(b)?;
-    let matrix_shape = matrix_host.shape().to_vec();
-    let rhs_shape = rhs_host.shape().to_vec();
+    use crate::_src::lax::lax;
+    use crate::_src::numpy::lax_numpy as jnp;
+    let matrix_shape = crate::_src::lax::eval::host_shape(a)?;
+    let rhs_shape = crate::_src::lax::eval::host_shape(b)?;
     if matrix_shape.len() != 2 || matrix_shape[0] != matrix_shape[1] {
         return Err(value_error("gmres requires a square matrix operator"));
     }
@@ -649,109 +659,213 @@ fn gmres_core(
     if m == 0 {
         return Err(value_error("gmres restart must be positive"));
     }
-    let matrix = values(matrix_host);
-    let b_values = values(rhs_host);
-    let iterations = maxiter.unwrap_or(10 * n);
-    let b_norm = norm(&b_values);
-    let stop = (tol * b_norm).max(atol);
-
-    let mut x = vec![0.0; n];
-    if n == 0 || b_norm == 0.0 {
-        let dtype = if matches!(rhs_host.dtype(), crate::_src::dtypes::DType::Float64) {
-            crate::_src::dtypes::DType::Float64
-        } else {
-            crate::_src::dtypes::DType::Float32
-        };
-        let result: Vec<Num> = x.iter().map(|&value| Num::F(value)).collect();
-        let x_array = Arc::new(
-            NdArrayValue::from_storage(rhs_shape, nums_to_storage(&result, dtype))
-                .expect("gmres result shape matches the buffer"),
-        ) as CoreIrValue;
-        return Ok((x_array, None));
+    let dtype = crate::_src::dtypes::to_inexact_dtype(
+        jnp::value_dtype(a)?.max(jnp::value_dtype(b)?),
+    );
+    if n == 0 {
+        return Ok((crate::_src::numpy::array_creation::zeros(&rhs_shape, dtype)?, None));
     }
 
-    for _ in 0..iterations {
-        let ax = matvec(&matrix, &x, n);
-        let r: Vec<f64> = b_values.iter().zip(ax.iter()).map(|(bi, axi)| bi - axi).collect();
-        let beta = norm(&r);
-        if beta <= stop {
-            break;
-        }
-
-        let mut basis: Vec<Vec<f64>> = Vec::with_capacity(m + 1);
-        basis.push(r.iter().map(|ri| ri / beta).collect());
-        let mut h = vec![vec![0.0; m]; m + 1];
-        let mut cs = vec![0.0; m];
-        let mut sn = vec![0.0; m];
-        let mut g = vec![0.0; m + 1];
-        g[0] = beta;
-
-        let mut steps = 0;
-        for j in 0..m {
-            let mut w = matvec(&matrix, &basis[j], n);
-            for (i, v) in basis.iter().enumerate().take(j + 1) {
-                let hij = dot(&w, v);
-                h[i][j] = hij;
-                for idx in 0..n {
-                    w[idx] -= hij * v[idx];
-                }
-            }
-            let h_next = norm(&w);
-            h[j + 1][j] = h_next;
-            if h_next != 0.0 {
-                basis.push(w.iter().map(|wi| wi / h_next).collect());
-            } else {
-                basis.push(vec![0.0; n]);
-            }
-
-            for i in 0..j {
-                let temp = cs[i] * h[i][j] + sn[i] * h[i + 1][j];
-                h[i + 1][j] = -sn[i] * h[i][j] + cs[i] * h[i + 1][j];
-                h[i][j] = temp;
-            }
-            let denom = h[j][j].hypot(h[j + 1][j]);
-            if denom == 0.0 {
-                cs[j] = 1.0;
-                sn[j] = 0.0;
-            } else {
-                cs[j] = h[j][j] / denom;
-                sn[j] = h[j + 1][j] / denom;
-            }
-            h[j][j] = cs[j] * h[j][j] + sn[j] * h[j + 1][j];
-            h[j + 1][j] = 0.0;
-
-            let g_next = -sn[j] * g[j];
-            g[j] = cs[j] * g[j];
-            g[j + 1] = g_next;
-            steps = j + 1;
-
-            if g[j + 1].abs() <= stop || h_next == 0.0 {
-                break;
-            }
-        }
-
-        let y = solve_upper_triangular(&h, &g, steps);
-        for (j, &yj) in y.iter().enumerate() {
-            for idx in 0..n {
-                x[idx] += yj * basis[j][idx];
-            }
-        }
-        if g[steps].abs() <= stop {
-            break;
-        }
-    }
-
-    let result: Vec<Num> = x.iter().map(|&value| Num::F(value)).collect();
-    let dtype = if matches!(rhs_host.dtype(), crate::_src::dtypes::DType::Float64) {
-        crate::_src::dtypes::DType::Float64
+    let matrix = jnp::astype(a, dtype)?;
+    let rhs = jnp::reshape(&jnp::astype(b, dtype)?, &[n as isize])?;
+    let iterations = maxiter.unwrap_or(10 * n) as i64;
+    let eps_val = if dtype == DType::Float64 {
+        f64::EPSILON
     } else {
-        crate::_src::dtypes::DType::Float32
+        f32::EPSILON as f64
     };
-    let x_array = Arc::new(
-        NdArrayValue::from_storage(rhs_shape, nums_to_storage(&result, dtype))
-            .expect("gmres result shape matches the buffer"),
-    ) as CoreIrValue;
-    Ok((x_array, None))
+    let eps_s = cg_scalar(eps_val, dtype)?;
+    let zero_s = cg_scalar(0.0, dtype)?;
+    let x0 = lax::broadcast_in_dim(&zero_s, &[n], &[])?;
+    let (unit_r0, r_norm0) = gmres_safe_normalize(&rhs, &eps_s, n, dtype)?;
+    let stop = crate::_src::numpy::ufuncs::maximum(
+        &lax::mul(&cg_scalar(tol, dtype)?, &r_norm0)?,
+        &cg_scalar(atol, dtype)?,
+    )?;
+    let k0 = cg_scalar(0.0, DType::Int32)?;
+
+    let aval = |shape: &[usize], dt: DType| {
+        crate::_src::core::ShapedArray::new(
+            shape.iter().map(|&dim| num_bigint::BigInt::from(dim)).collect(),
+            dt,
+            false,
+        )
+    };
+    // Inner Arnoldi carry: (V[n, m+1], H[m, m+1], breakdown(bool[]), j(i32[]), A[n, n]).
+    let arnoldi_avals = vec![
+        aval(&[n, m + 1], dtype),
+        aval(&[m, m + 1], dtype),
+        aval(&[], DType::Bool),
+        aval(&[], DType::Int32),
+        aval(&[n, n], dtype),
+    ];
+    let (arnoldi_cond, _) = crate::_src::api::trace_to_jaxpr(
+        move |args| {
+            let j_lt = lax::lt(&args[3], &cg_scalar(m as f64, DType::Int32)?)?;
+            let alive = lax::not(&args[2])?;
+            Ok(vec![lax::bitwise_and(&j_lt, &alive)?])
+        },
+        &arnoldi_avals,
+    )?;
+    let (arnoldi_body, _) = crate::_src::api::trace_to_jaxpr(
+        move |args| {
+            let (v_mat, h_mat, _bd, j, a_mat) = (&args[0], &args[1], &args[2], &args[3], &args[4]);
+            let i0 = cg_scalar(0.0, DType::Int32)?;
+            let i1 = cg_scalar(1.0, DType::Int32)?;
+            let eps = cg_scalar(eps_val, dtype)?;
+            let zero = cg_scalar(0.0, dtype)?;
+            let inv_sqrt2 = cg_scalar(std::f64::consts::FRAC_1_SQRT_2, dtype)?;
+
+            let v_col = gmres_dynamic_slice(v_mat, &[&i0, j], &[n, 1])?;
+            let v_j = jnp::reshape(&v_col, &[n as isize])?;
+            let w0 = lax::dot(a_mat, &v_j, None)?;
+            let (_, w_norm0) = gmres_safe_normalize(&w0, &eps, n, dtype)?;
+
+            // Two-pass Classical Gram-Schmidt (`_iterative_classical_gram_schmidt`, max_iterations=2).
+            let vt = jnp::transpose(v_mat, Some(&[1, 0]))?;
+            let h1 = lax::dot(&vt, &w0, None)?;
+            let w1 = lax::sub(&w0, &lax::dot(v_mat, &h1, None)?)?;
+            let (_, r_norm1) = gmres_safe_normalize(&h1, &eps, m + 1, dtype)?;
+            let need_reorth = lax::lt(&r_norm1, &lax::mul(&w_norm0, &inv_sqrt2)?)?;
+            let h_corr = lax::dot(&vt, &w1, None)?;
+            let w2 = lax::sub(&w1, &lax::dot(v_mat, &h_corr, None)?)?;
+            let h2 = lax::add(&h1, &h_corr)?;
+            let w = lax::select(&lax::broadcast_in_dim(&need_reorth, &[n], &[])?, &w2, &w1)?;
+            let h_vec = lax::select(&lax::broadcast_in_dim(&need_reorth, &[m + 1], &[])?, &h2, &h1)?;
+
+            let tol_v = lax::mul(&eps, &w_norm0)?;
+            let (unit_w, w_norm1) = gmres_safe_normalize(&w, &tol_v, n, dtype)?;
+            let j_plus_1 = lax::add(j, &i1)?;
+            let next_v = gmres_dynamic_update_slice(
+                v_mat,
+                &jnp::reshape(&unit_w, &[n as isize, 1])?,
+                &[&i0, &j_plus_1],
+            )?;
+            let h_row_vec = gmres_dynamic_update_slice(
+                &h_vec,
+                &jnp::reshape(&w_norm1, &[1])?,
+                &[&j_plus_1],
+            )?;
+            let next_h = gmres_dynamic_update_slice(
+                h_mat,
+                &jnp::reshape(&h_row_vec, &[1, (m + 1) as isize])?,
+                &[j, &i0],
+            )?;
+            let breakdown = lax::eq(&w_norm1, &zero)?;
+            Ok(vec![next_v, next_h, breakdown, j_plus_1, Arc::clone(a_mat)])
+        },
+        &arnoldi_avals,
+    )?;
+
+    // Outer restart carry: (x[n], k(i32[]), unit_r[n], r_norm([]), A[n,n], b[n], stop([])).
+    let outer_avals = vec![
+        aval(&[n], dtype),
+        aval(&[], DType::Int32),
+        aval(&[n], dtype),
+        aval(&[], dtype),
+        aval(&[n, n], dtype),
+        aval(&[n], dtype),
+        aval(&[], dtype),
+    ];
+    let (outer_cond, _) = crate::_src::api::trace_to_jaxpr(
+        move |args| {
+            let within = lax::lt(&args[1], &cg_scalar(iterations as f64, DType::Int32)?)?;
+            let above = lax::gt(&args[3], &args[6])?;
+            Ok(vec![lax::bitwise_and(&within, &above)?])
+        },
+        &outer_avals,
+    )?;
+    let (outer_body, _) = crate::_src::api::trace_to_jaxpr(
+        move |args| {
+            let (x, k, unit_r, r_norm, a_mat, b_vec, stop_v) = (
+                &args[0], &args[1], &args[2], &args[3], &args[4], &args[5], &args[6],
+            );
+            let zero = cg_scalar(0.0, dtype)?;
+            let one = cg_scalar(1.0, dtype)?;
+            let i0 = cg_scalar(0.0, DType::Int32)?;
+            let i1 = cg_scalar(1.0, DType::Int32)?;
+            let eps = cg_scalar(eps_val, dtype)?;
+
+            let v_init = lax::pad(
+                &jnp::reshape(unit_r, &[n as isize, 1])?,
+                &zero,
+                &[(0, 0, 0), (0, m as isize, 0)],
+            )?;
+            let h_rows = lax::iota(DType::Int32, &[m, m + 1], 0)?;
+            let h_cols = lax::iota(DType::Int32, &[m, m + 1], 1)?;
+            let h_init = lax::select(
+                &lax::eq(&h_rows, &h_cols)?,
+                &lax::broadcast_in_dim(&one, &[m, m + 1], &[])?,
+                &lax::broadcast_in_dim(&zero, &[m, m + 1], &[])?,
+            )?;
+            let bd_init = Arc::new(
+                NdArrayValue::from_storage(
+                    Vec::new(),
+                    crate::_src::ndarray_host::NdArrayStorage::Bool(vec![false]),
+                )
+                .map_err(|e| value_error(e.to_string()))?,
+            ) as CoreIrValue;
+            let arnoldi_outs = lax::while_loop(
+                &arnoldi_cond,
+                &arnoldi_body,
+                0,
+                0,
+                &[v_init, h_init, bd_init, Arc::clone(&i0), Arc::clone(a_mat)],
+            )?;
+            let v_final = &arnoldi_outs[0];
+            let h_final = &arnoldi_outs[1];
+
+            // Least-squares solve `H^T y ≈ beta_vec` via normal equations (`_lstsq`).
+            let beta_zeros = lax::broadcast_in_dim(&zero, &[m + 1], &[])?;
+            let beta_vec = gmres_dynamic_update_slice(
+                &beta_zeros,
+                &jnp::reshape(r_norm, &[1])?,
+                &[&i0],
+            )?;
+            let h_t = jnp::transpose(h_final, Some(&[1, 0]))?;
+            let a2 = lax::dot(h_final, &h_t, None)?;
+            let b2 = lax::dot(h_final, &beta_vec, None)?;
+            let y_col = crate::_src::lax::linalg::solve_matrix(
+                &a2,
+                &jnp::reshape(&b2, &[m as isize, 1])?,
+                false,
+            )?;
+            let y = jnp::reshape(&y_col, &[m as isize])?;
+            let v_m = lax::slice(v_final, &[0, 0], &[n, m], None)?;
+            let dx = lax::dot(&v_m, &y, None)?;
+            let next_x = lax::add(x, &dx)?;
+            let next_r = lax::sub(b_vec, &lax::dot(a_mat, &next_x, None)?)?;
+            let (next_unit_r, next_r_norm) = gmres_safe_normalize(&next_r, &eps, n, dtype)?;
+            let next_k = lax::add(k, &i1)?;
+            Ok(vec![
+                next_x,
+                next_k,
+                next_unit_r,
+                next_r_norm,
+                Arc::clone(a_mat),
+                Arc::clone(b_vec),
+                Arc::clone(stop_v),
+            ])
+        },
+        &outer_avals,
+    )?;
+
+    let outs = lax::while_loop(
+        &outer_cond,
+        &outer_body,
+        0,
+        0,
+        &[x0, k0, unit_r0, r_norm0, matrix, rhs, stop],
+    )?;
+    let x = outs
+        .into_iter()
+        .next()
+        .ok_or_else(|| value_error("gmres loop lost its solution"))?;
+    let solution = jnp::reshape(
+        &x,
+        &rhs_shape.iter().map(|&d| d as isize).collect::<Vec<_>>(),
+    )?;
+    Ok((solution, None))
 }
 
 /// Contract-shaped `gmres` entry point. The dense host seam uses the existing

@@ -3,7 +3,7 @@
 use crate::_src::core::{type_error};
 use std::sync::Arc;
 
-use super::lax_numpy::{binary, ndarray_host, shape_error, unary, value_dtype};
+use super::lax_numpy::{binary, host_shape, shape_error, unary, value_dtype};
 use crate::_src::abstract_arrays::dtype_config;
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::{self, ArrayDType, DType, DTypeInput};
@@ -363,27 +363,48 @@ fn scalar_of_dtype(dtype: DType, val: f64) -> Result<CoreIrValue, CoreIrError> {
     Ok(Arc::new(arr) as CoreIrValue)
 }
 
-/// `jnp.logaddexp` over the host reference seam.
+fn broadcast_pair(
+    x: &CoreIrValue,
+    y: &CoreIrValue,
+) -> Result<(CoreIrValue, CoreIrValue, Vec<usize>), CoreIrError> {
+    let sx = host_shape(x)?;
+    let sy = host_shape(y)?;
+    let target = super::lax_numpy::broadcast_shapes(&[&sx, &sy])?;
+    let bcast = |v: &CoreIrValue, s: &[usize]| -> Result<CoreIrValue, CoreIrError> {
+        if s == target {
+            Ok(Arc::clone(v))
+        } else {
+            let dims: Vec<usize> = (target.len() - s.len()..target.len()).collect();
+            lax::broadcast_in_dim(v, &target, &dims)
+        }
+    };
+    Ok((bcast(x, &sx)?, bcast(y, &sy)?, target))
+}
+
+fn scalar_bcast_ufunc(
+    dt: DType,
+    shape: &[usize],
+    value: f64,
+) -> Result<CoreIrValue, CoreIrError> {
+    let storage = match dt {
+        DType::Float64 => NdArrayStorage::F64(vec![value]),
+        _ => NdArrayStorage::F32(vec![value as f32]),
+    };
+    let s = Arc::new(
+        NdArrayValue::from_storage(vec![], storage).map_err(|e| shape_error(e.to_string()))?,
+    ) as CoreIrValue;
+    if shape.is_empty() {
+        Ok(s)
+    } else {
+        lax::broadcast_in_dim(&s, shape, &[])
+    }
+}
+
+/// `jnp.logaddexp`: `jax/_src/numpy/ufuncs.py:2827-2828` (`lax_other.logaddexp`).
 pub fn logaddexp(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let left = ndarray_host(x)?;
-    let right = ndarray_host(y)?;
-    let inputs = [
-        DTypeInput::Array(ArrayDType::strong(left.dtype())),
-        DTypeInput::Array(ArrayDType::strong(right.dtype())),
-    ];
-    let config = dtype_config();
-    let (dtype, _) = dtypes::lattice_builtin_result_type(&config, &inputs)
-        .map_err(|error| type_error(error.to_string()))?;
-    let dtype = dtypes::canonicalize_dtype(&config, dtypes::to_inexact_dtype(dtype));
-    let left = left
-        .cast(dtype)
-        .map_err(|error| shape_error(error.to_string()))?;
-    let right = right
-        .cast(dtype)
-        .map_err(|error| shape_error(error.to_string()))?;
-    let result = crate::_src::lax_reference::logaddexp(&left, &right)
-        .map_err(|error| shape_error(error.to_string()))?;
-    Ok(std::sync::Arc::new(result) as CoreIrValue)
+    let (lhs, rhs) = promote_pair_inexact(x, y)?;
+    let (lhs, rhs, _) = broadcast_pair(&lhs, &rhs)?;
+    crate::_src::lax::other::logaddexp(&lhs, &rhs)
 }
 
 pub fn square(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
@@ -452,171 +473,50 @@ pub fn degrees(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     rad2deg(x)
 }
 
-/// `jnp.hypot`: element-wise `sqrt(x^2 + y^2)`.
+/// `jnp.hypot`: element-wise `sqrt(x^2 + y^2)` (`jax/_src/lax/lax.py:5474-5513`).
 pub fn hypot(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let left = ndarray_host(x)?;
-    let right = ndarray_host(y)?;
-    if is_complex_dtype(left.dtype()) || is_complex_dtype(right.dtype()) {
+    let dt_x = value_dtype(x)?;
+    let dt_y = value_dtype(y)?;
+    if is_complex_dtype(dt_x) || is_complex_dtype(dt_y) {
         return Err(CoreIrError::Source(SourceError::new(
             SourceErrorClass::ValueError,
             "jnp.hypot is not well defined for complex-valued inputs. Please convert to real values first, such as by using abs(x)",
         )));
     }
     // `hypot` promotes with `to_inexact_dtype`, so int64/uint64 widen to float64.
-    let dtype = dtypes::to_inexact_dtype(left.dtype().max(right.dtype()));
-    let shape = crate::_src::ndarray_host::broadcast_shapes(left.shape(), right.shape())
-        .map_err(|error| shape_error(error.to_string()))?;
-    let left = left
-        .cast(dtype)
-        .map_err(|error| shape_error(error.to_string()))?
-        .broadcast_to(&shape)
-        .map_err(|error| shape_error(error.to_string()))?;
-    let right = right
-        .cast(dtype)
-        .map_err(|error| shape_error(error.to_string()))?
-        .broadcast_to(&shape)
-        .map_err(|error| shape_error(error.to_string()))?;
-    let values = crate::_src::ndarray_host::storage_to_nums(left.storage())
-        .into_iter()
-        .zip(crate::_src::ndarray_host::storage_to_nums(right.storage()))
-        .map(|(x, y)| crate::_src::ndarray_host::Num::F(
-            crate::_src::ndarray_host::num_to_f64(x).hypot(crate::_src::ndarray_host::num_to_f64(y)),
-        ))
-        .collect::<Vec<_>>();
-    let result = crate::_src::ndarray_host::NdArrayValue::from_storage(
-        shape,
-        crate::_src::ndarray_host::nums_to_storage(&values, dtype),
-    )
-    .map_err(|error| shape_error(error.to_string()))?;
-    Ok(std::sync::Arc::new(result) as CoreIrValue)
-}
-
-fn wrap_between_f32(x: f32, half_period: f32) -> f32 {
-    if !x.is_finite() {
-        return x;
-    }
-    let period = 2.0 * half_period;
-    let mut m = (x + half_period) % period;
-    if m < 0.0 {
-        m += period;
-    }
-    m - half_period
-}
-
-fn wrap_between_f64(x: f64, half_period: f64) -> f64 {
-    if !x.is_finite() {
-        return x;
-    }
-    let period = 2.0 * half_period;
-    let mut m = (x + half_period) % period;
-    if m < 0.0 {
-        m += period;
-    }
-    m - half_period
-}
-
-fn complex_logaddexp2_f32(
-    a: num_complex::Complex32,
-    b: num_complex::Complex32,
-) -> num_complex::Complex32 {
-    use num_complex::Complex32;
-    if a.re.is_nan() || a.im.is_nan() || b.re.is_nan() || b.im.is_nan() {
-        return Complex32::new(f32::NAN, f32::NAN);
-    }
-    let amax = if (a.re, a.im) >= (b.re, b.im) { a } else { b };
-    let delta = (a + b) - amax * Complex32::new(2.0, 0.0);
-    let ln2 = std::f32::consts::LN_2;
-    let exp2_delta = (delta * Complex32::new(ln2, 0.0)).exp();
-    let res = amax + (Complex32::new(1.0, 0.0) + exp2_delta).ln() / ln2;
-    Complex32::new(res.re, wrap_between_f32(res.im, std::f32::consts::PI / ln2))
-}
-
-fn complex_logaddexp2_f64(
-    a: num_complex::Complex64,
-    b: num_complex::Complex64,
-) -> num_complex::Complex64 {
-    use num_complex::Complex64;
-    if a.re.is_nan() || a.im.is_nan() || b.re.is_nan() || b.im.is_nan() {
-        return Complex64::new(f64::NAN, f64::NAN);
-    }
-    let amax = if (a.re, a.im) >= (b.re, b.im) { a } else { b };
-    let delta = (a + b) - amax * Complex64::new(2.0, 0.0);
-    let ln2 = std::f64::consts::LN_2;
-    let exp2_delta = (delta * Complex64::new(ln2, 0.0)).exp();
-    let res = amax + (Complex64::new(1.0, 0.0) + exp2_delta).ln() / ln2;
-    Complex64::new(res.re, wrap_between_f64(res.im, std::f64::consts::PI / ln2))
-}
-
-/// `jnp.logaddexp2`: numerically stable `log2(2^x + 2^y)`.
-pub fn logaddexp2(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    if super::lax_numpy::is_dynamic_tracer(x) || super::lax_numpy::is_dynamic_tracer(y) {
-        let m = maximum(x, y)?;
-        let dx = subtract(x, &m)?;
-        let dy = subtract(y, &m)?;
-        let sum_exp = add(&exp2(&dx)?, &exp2(&dy)?)?;
-        return add(&m, &log2(&sum_exp)?);
-    }
-    use crate::_src::ndarray_host::{NdArrayValue, Num, broadcast_shapes, num_to_f64, nums_to_storage, storage_to_nums};
-    let left = ndarray_host(x)?;
-    let right = ndarray_host(y)?;
-    let inputs = [
-        DTypeInput::Array(ArrayDType::strong(left.dtype())),
-        DTypeInput::Array(ArrayDType::strong(right.dtype())),
-    ];
-    let config = dtype_config();
-    let (dtype, _) = dtypes::lattice_builtin_result_type(&config, &inputs)
-        .map_err(|error| type_error(error.to_string()))?;
-    let dtype = dtypes::canonicalize_dtype(&config, dtypes::to_inexact_dtype(dtype));
-    let shape = broadcast_shapes(left.shape(), right.shape())
-        .map_err(|error| shape_error(error.to_string()))?;
-    let left = left
-        .cast(dtype)
-        .map_err(|error| shape_error(error.to_string()))?
-        .broadcast_to(&shape)
-        .map_err(|error| shape_error(error.to_string()))?;
-    let right = right
-        .cast(dtype)
-        .map_err(|error| shape_error(error.to_string()))?
-        .broadcast_to(&shape)
-        .map_err(|error| shape_error(error.to_string()))?;
-    let storage = match (left.storage(), right.storage()) {
-        (NdArrayStorage::C64(lv), NdArrayStorage::C64(rv)) => NdArrayStorage::C64(
-            lv.iter()
-                .zip(rv.iter())
-                .map(|(&a, &b)| complex_logaddexp2_f32(a, b))
-                .collect(),
-        ),
-        (NdArrayStorage::C128(lv), NdArrayStorage::C128(rv)) => NdArrayStorage::C128(
-            lv.iter()
-                .zip(rv.iter())
-                .map(|(&a, &b)| complex_logaddexp2_f64(a, b))
-                .collect(),
-        ),
-        _ => {
-            let values: Vec<Num> = storage_to_nums(left.storage())
-                .into_iter()
-                .zip(storage_to_nums(right.storage()))
-                .map(|(a, b)| {
-                    let af = num_to_f64(a);
-                    let bf = num_to_f64(b);
-                    let out = if af.is_nan() || bf.is_nan() {
-                        f64::NAN
-                    } else if af == bf && af.is_infinite() {
-                        af
-                    } else {
-                        let m = af.max(bf);
-                        let d = af.min(bf) - m;
-                        m + d.exp2().ln_1p() / std::f64::consts::LN_2
-                    };
-                    Num::F(out)
-                })
-                .collect();
-            nums_to_storage(&values, dtype)
-        }
+    let dtype = dtypes::to_inexact_dtype(dt_x.max(dt_y));
+    let x1 = if dt_x == dtype { Arc::clone(x) } else { super::lax_numpy::astype(x, dtype)? };
+    let x2 = if dt_y == dtype { Arc::clone(y) } else { super::lax_numpy::astype(y, dtype)? };
+    let (x1, x2, shape) = broadcast_pair(&x1, &x2)?;
+    let a1 = lax::abs(&x1)?;
+    let a2 = lax::abs(&x2)?;
+    let m = lax::max(&a1, &a2)?;
+    let (k, e_hi) = if dtype == DType::Float64 {
+        (537_i32, 511_i32)
+    } else {
+        (75_i32, 63_i32)
     };
-    let result = NdArrayValue::from_storage(shape, storage)
-        .map_err(|error| shape_error(error.to_string()))?;
-    Ok(std::sync::Arc::new(result) as CoreIrValue)
+    let hi = lax::ge(&m, &scalar_bcast_ufunc(dtype, &shape, 2.0_f64.powi(e_hi))?)?;
+    let lo = lax::le(&m, &scalar_bcast_ufunc(dtype, &shape, 2.0_f64.powi(e_hi - k))?)?;
+    let s_down = scalar_bcast_ufunc(dtype, &shape, 2.0_f64.powi(-k))?;
+    let s_up = scalar_bcast_ufunc(dtype, &shape, 2.0_f64.powi(k))?;
+    let one = scalar_bcast_ufunc(dtype, &shape, 1.0)?;
+    let inv_scale = lax::select(&hi, &s_up, &lax::select(&lo, &s_down, &one)?)?;
+    let scale = lax::select(&hi, &s_down, &lax::select(&lo, &s_up, &one)?)?;
+    let y1 = lax::mul(&x1, &scale)?;
+    let y2 = lax::mul(&x2, &scale)?;
+    let r_scaled = lax::sqrt(&lax::add(&lax::square(&y1)?, &lax::square(&y2)?)?)?;
+    let r = lax::mul(&r_scaled, &inv_scale)?;
+    let inf = scalar_bcast_ufunc(dtype, &shape, f64::INFINITY)?;
+    let any_inf = lax::bitwise_or(&lax::eq(&a1, &inf)?, &lax::eq(&a2, &inf)?)?;
+    lax::select(&any_inf, &inf, &r)
+}
+
+/// `jnp.logaddexp2`: `jax/_src/numpy/ufuncs.py:2858-2859` (`lax_other.logaddexp2`).
+pub fn logaddexp2(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let (lhs, rhs) = promote_pair_inexact(x, y)?;
+    let (lhs, rhs, _) = broadcast_pair(&lhs, &rhs)?;
+    crate::_src::lax::other::logaddexp2(&lhs, &rhs)
 }
 
 /// `jnp.absolute` / `jnp.fabs`: element-wise absolute value.
@@ -644,91 +544,16 @@ pub fn logical_xor(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, Core
     logical_and(&or_xy, &logical_not(&and_xy)?)
 }
 
-fn fminmax_host(
-    x: &CoreIrValue,
-    y: &CoreIrValue,
-    is_max: bool,
-) -> Result<CoreIrValue, CoreIrError> {
-    use crate::_src::ndarray_host::{NdArrayValue, Num, broadcast_shapes, nums_to_storage, storage_to_nums};
-    let left = ndarray_host(x)?;
-    let right = ndarray_host(y)?;
-    let inputs = [
-        DTypeInput::Array(ArrayDType::strong(left.dtype())),
-        DTypeInput::Array(ArrayDType::strong(right.dtype())),
-    ];
-    let config = dtype_config();
-    let (dtype, _) = dtypes::lattice_builtin_result_type(&config, &inputs)
-        .map_err(|error| type_error(error.to_string()))?;
-    let dtype = dtypes::canonicalize_dtype(&config, dtype);
-    let shape = broadcast_shapes(left.shape(), right.shape())
-        .map_err(|error| shape_error(error.to_string()))?;
-    let left = left
-        .cast(dtype)
-        .map_err(|error| shape_error(error.to_string()))?
-        .broadcast_to(&shape)
-        .map_err(|error| shape_error(error.to_string()))?;
-    let right = right
-        .cast(dtype)
-        .map_err(|error| shape_error(error.to_string()))?
-        .broadcast_to(&shape)
-        .map_err(|error| shape_error(error.to_string()))?;
-    let values: Vec<Num> = storage_to_nums(left.storage())
-        .into_iter()
-        .zip(storage_to_nums(right.storage()))
-        .map(|(a, b)| match (a, b) {
-            // Return the non-NaN operand; for equal signed zeros, return the second operand.
-            (Num::F(a), Num::F(b)) => Num::F(if a.is_nan() {
-                b
-            } else if b.is_nan() || (a == 0.0 && b == 0.0) {
-                if b.is_nan() { a } else { b }
-            } else if is_max {
-                if a > b { a } else { b }
-            } else if a < b {
-                a
-            } else {
-                b
-            }),
-            (Num::I(a), Num::I(b)) => Num::I(if is_max { a.max(b) } else { a.min(b) }),
-            (Num::U(a), Num::U(b)) => Num::U(if is_max { a.max(b) } else { a.min(b) }),
-            (Num::C(ar, ai), Num::C(br, bi)) => {
-                let a_nan = ar.is_nan() || ai.is_nan();
-                let b_nan = br.is_nan() || bi.is_nan();
-                if a_nan {
-                    Num::C(br, bi)
-                } else if b_nan {
-                    Num::C(ar, ai)
-                } else if is_max {
-                    if (ar, ai) >= (br, bi) {
-                        Num::C(ar, ai)
-                    } else {
-                        Num::C(br, bi)
-                    }
-                } else if (ar, ai) <= (br, bi) {
-                    Num::C(ar, ai)
-                } else {
-                    Num::C(br, bi)
-                }
-            }
-            (a, b) => {
-                let af = crate::_src::ndarray_host::num_to_f64(a);
-                let bf = crate::_src::ndarray_host::num_to_f64(b);
-                Num::F(if is_max { af.max(bf) } else { af.min(bf) })
-            }
-        })
-        .collect();
-    let result = NdArrayValue::from_storage(shape, nums_to_storage(&values, dtype))
-        .map_err(|error| shape_error(error.to_string()))?;
-    Ok(std::sync::Arc::new(result) as CoreIrValue)
-}
-
-/// `jnp.fmax`: element-wise maximum ignoring NaNs.
+/// `jnp.fmax`: element-wise maximum ignoring NaNs (`jax/_src/numpy/lax_numpy.py:320-321`).
 pub fn fmax(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    fminmax_host(x, y, true)
+    let mask = logical_or(&greater(x, y)?, &isnan(y)?)?;
+    super::lax_numpy::where_(&mask, x, y)
 }
 
-/// `jnp.fmin`: element-wise minimum ignoring NaNs.
+/// `jnp.fmin`: element-wise minimum ignoring NaNs (`jax/_src/numpy/lax_numpy.py`).
 pub fn fmin(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    fminmax_host(x, y, false)
+    let mask = logical_or(&less(x, y)?, &isnan(y)?)?;
+    super::lax_numpy::where_(&mask, x, y)
 }
 
 /// `jnp.isposinf`: element-wise `True` where `x == +inf`.
@@ -887,40 +712,10 @@ pub fn divmod(
     Ok((floor_divide(x, y)?, mod_(x, y)?))
 }
 
-fn f64_ldexp(mut x: f64, exp: f64) -> f64 {
-    if exp.is_nan() {
-        return f64::NAN;
-    }
-    if x == 0.0 || !x.is_finite() {
-        return x;
-    }
-    if exp.is_infinite() {
-        return if exp.is_sign_positive() {
-            f64::INFINITY.copysign(x)
-        } else {
-            0.0_f64.copysign(x)
-        };
-    }
-    let mut rem = exp;
-    while rem > 512.0 {
-        x *= 2.0_f64.powi(512);
-        rem -= 512.0;
-    }
-    while rem < -512.0 {
-        x *= 2.0_f64.powi(-512);
-        rem += 512.0;
-    }
-    x * rem.exp2()
-}
-
-/// `jnp.ldexp`: return `x1 * 2**x2`, element-wise.
+/// `jnp.ldexp`: return `x1 * 2**x2`, element-wise (`jax/_src/numpy/ufuncs.py:3046-3204`).
 pub fn ldexp(x1: &CoreIrValue, x2: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    if super::lax_numpy::is_dynamic_tracer(x1) || super::lax_numpy::is_dynamic_tracer(x2) {
-        return multiply(x1, &exp2(x2)?);
-    }
-    use crate::_src::ndarray_host::{NdArrayValue, Num, broadcast_shapes, num_to_f64, nums_to_storage, storage_to_nums};
-    let left = ndarray_host(x1)?;
-    let right = ndarray_host(x2)?;
+    let dt1 = value_dtype(x1)?;
+    let dt2 = value_dtype(x2)?;
     let is_int_or_bool = |dt: DType| {
         matches!(
             dt.kind(),
@@ -929,64 +724,146 @@ pub fn ldexp(x1: &CoreIrValue, x2: &CoreIrValue) -> Result<CoreIrValue, CoreIrEr
                 | dtypes::DTypeKind::UnsignedInteger
         )
     };
-    if is_complex_dtype(left.dtype()) || !is_int_or_bool(right.dtype()) {
+    if is_complex_dtype(dt1) || !is_int_or_bool(dt2) {
         return Err(CoreIrError::Source(SourceError::new(
             SourceErrorClass::ValueError,
             format!(
                 "ldexp not supported for input types (dtype('{}'), dtype('{}'))",
-                left.dtype(),
-                right.dtype()
+                dt1, dt2
             ),
         )));
     }
-    let dtype = if left.dtype() == dtypes::DType::Float64 || right.dtype() == dtypes::DType::Float64 {
-        dtypes::DType::Float64
+    let dtype = if dt1 == DType::Float64 || dt2 == DType::Float64 {
+        DType::Float64
     } else {
-        dtypes::DType::Float32
+        DType::Float32
     };
-    let shape = broadcast_shapes(left.shape(), right.shape())
-        .map_err(|error| shape_error(error.to_string()))?;
-    let left = left
-        .broadcast_to(&shape)
-        .map_err(|error| shape_error(error.to_string()))?;
-    let right = right
-        .broadcast_to(&shape)
-        .map_err(|error| shape_error(error.to_string()))?;
-    let values: Vec<Num> = storage_to_nums(left.storage())
-        .into_iter()
-        .zip(storage_to_nums(right.storage()))
-        .map(|(a, b)| Num::F(f64_ldexp(num_to_f64(a), num_to_f64(b))))
-        .collect();
-    let out = NdArrayValue::from_storage(shape, nums_to_storage(&values, dtype))
-        .map_err(|error| shape_error(error.to_string()))?;
-    Ok(std::sync::Arc::new(out) as CoreIrValue)
+    let x1_c = if dt1 == dtype {
+        Arc::clone(x1)
+    } else {
+        super::lax_numpy::astype(x1, dtype)?
+    };
+    let x2_c = if dt2 == DType::Bool {
+        super::lax_numpy::astype(x2, DType::Int32)?
+    } else {
+        Arc::clone(x2)
+    };
+    let (x1_b, x2_b, shape) = broadcast_pair(&x1_c, &x2_c)?;
+
+    let (uint_dt, nexp, nmant, bits): (DType, u32, u32, u32) = if dtype == DType::Float64 {
+        (DType::Uint64, 11, 52, 64)
+    } else {
+        (DType::Uint32, 8, 23, 32)
+    };
+    let uconst = |v: u64| -> Result<CoreIrValue, CoreIrError> {
+        let storage = match uint_dt {
+            DType::Uint64 => NdArrayStorage::U64(vec![v]),
+            _ => NdArrayStorage::U32(vec![v as u32]),
+        };
+        let s = Arc::new(
+            NdArrayValue::from_storage(vec![], storage).map_err(|e| shape_error(e.to_string()))?,
+        ) as CoreIrValue;
+        if shape.is_empty() {
+            Ok(s)
+        } else {
+            lax::broadcast_in_dim(&s, &shape, &[])
+        }
+    };
+    let i32const = |v: i32| -> Result<CoreIrValue, CoreIrError> {
+        let s = Arc::new(
+            NdArrayValue::from_storage(vec![], NdArrayStorage::I32(vec![v]))
+                .map_err(|e| shape_error(e.to_string()))?,
+        ) as CoreIrValue;
+        if shape.is_empty() {
+            Ok(s)
+        } else {
+            lax::broadcast_in_dim(&s, &shape, &[])
+        }
+    };
+    let bitcast = |v: &CoreIrValue, target: DType| -> Result<CoreIrValue, CoreIrError> {
+        super::lax_numpy::apply(
+            lax::bitcast_convert_type_p(),
+            std::slice::from_ref(v),
+            lax::host_params(vec![("new_dtype", Arc::new(target) as CoreIrValue)]),
+        )
+    };
+
+    let u = bitcast(&x1_b, uint_dt)?;
+    let exp_mask_val: u64 = (1_u64 << nexp) - 1;
+    let mant_mask_val: u64 = (1_u64 << nmant) - 1;
+    let sign_mask_val: u64 = 1_u64 << (bits - 1);
+    let exp_mask = uconst(exp_mask_val)?;
+    let mant_mask = uconst(mant_mask_val)?;
+    let sign_mask = uconst(sign_mask_val)?;
+    let nmant_u = uconst(nmant as u64)?;
+
+    let sign = lax::bitwise_and(&u, &sign_mask)?;
+    let exp = lax::bitwise_and(&lax::shift_right_logical(&u, &nmant_u)?, &exp_mask)?;
+    let mant = lax::bitwise_and(&u, &mant_mask)?;
+
+    let is_zero_or_sub = lax::eq(&exp, &uconst(0)?)?;
+    let is_inf_or_nan = lax::eq(&exp, &exp_mask)?;
+
+    let max_shift: i64 = 1_i64 << (nexp + 1);
+    let n_dt = value_dtype(&x2_b)?;
+    let is_signed = matches!(n_dt.kind(), dtypes::DTypeKind::SignedInteger);
+    let n_widen = match n_dt {
+        DType::Int8 | DType::Int16 => super::lax_numpy::astype(&x2_b, DType::Int32)?,
+        DType::Uint8 | DType::Uint16 => super::lax_numpy::astype(&x2_b, DType::Uint32)?,
+        _ => x2_b,
+    };
+    let nw_dt = value_dtype(&n_widen)?;
+    let n_const = |val: i64| -> Result<CoreIrValue, CoreIrError> {
+        let storage = match nw_dt {
+            DType::Int64 => NdArrayStorage::I64(vec![val]),
+            DType::Uint64 => NdArrayStorage::U64(vec![val as u64]),
+            DType::Uint32 => NdArrayStorage::U32(vec![val as u32]),
+            _ => NdArrayStorage::I32(vec![val as i32]),
+        };
+        let s = Arc::new(
+            NdArrayValue::from_storage(vec![], storage).map_err(|e| shape_error(e.to_string()))?,
+        ) as CoreIrValue;
+        if shape.is_empty() {
+            Ok(s)
+        } else {
+            lax::broadcast_in_dim(&s, &shape, &[])
+        }
+    };
+    let low = n_const(if is_signed { -max_shift } else { 0 })?;
+    let high = n_const(max_shift)?;
+    let n_i32 = lax::convert_element_type(&lax::clamp(&low, &n_widen, &high)?, DType::Int32)?;
+    let new_exp = lax::add(&lax::convert_element_type(&exp, DType::Int32)?, &n_i32)?;
+
+    let inf_bits = lax::bitwise_or(&sign, &lax::shift_left(&exp_mask, &nmant_u)?)?;
+    let norm_exp_bits = lax::shift_left(&lax::convert_element_type(&new_exp, uint_dt)?, &nmant_u)?;
+    let norm_bits = lax::bitwise_or(&lax::bitwise_or(&sign, &norm_exp_bits)?, &mant)?;
+
+    let res_bits = lax::select(
+        &lax::le(&new_exp, &i32const(0)?)?,
+        &sign,
+        &lax::select(&lax::ge(&new_exp, &i32const(exp_mask_val as i32)?)?, &inf_bits, &norm_bits)?,
+    )?;
+    let out_bits = lax::select(&is_inf_or_nan, &u, &lax::select(&is_zero_or_sub, &sign, &res_bits)?)?;
+    bitcast(&out_bits, dtype)
 }
 
-/// `jnp.rint`: round elements of the array to the nearest integer (ties to even).
+/// `jnp.rint`: round elements to nearest even integer (`jax/_src/numpy/ufuncs.py:2455-2461`).
 pub fn rint(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    use crate::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
-    use num_complex::{Complex32, Complex64};
-    let promoted = promote_to_inexact(x)?;
-    let arr = ndarray_host(&promoted)?;
-    let shape = arr.shape().to_vec();
-    let storage = match arr.storage() {
-        NdArrayStorage::F32(v) => NdArrayStorage::F32(v.iter().map(|a| a.round_ties_even()).collect()),
-        NdArrayStorage::F64(v) => NdArrayStorage::F64(v.iter().map(|a| a.round_ties_even()).collect()),
-        NdArrayStorage::C64(v) => NdArrayStorage::C64(
-            v.iter()
-                .map(|c| Complex32::new(c.re.round_ties_even(), c.im.round_ties_even()))
-                .collect(),
-        ),
-        NdArrayStorage::C128(v) => NdArrayStorage::C128(
-            v.iter()
-                .map(|c| Complex64::new(c.re.round_ties_even(), c.im.round_ties_even()))
-                .collect(),
-        ),
-        other => other.clone(),
-    };
-    let out = NdArrayValue::from_storage(shape, storage)
-        .map_err(|error| shape_error(error.to_string()))?;
-    Ok(std::sync::Arc::new(out) as CoreIrValue)
+    let dt = value_dtype(x)?;
+    if matches!(
+        dt.kind(),
+        dtypes::DTypeKind::Bool
+            | dtypes::DTypeKind::SignedInteger
+            | dtypes::DTypeKind::UnsignedInteger
+    ) {
+        return promote_to_inexact(x);
+    }
+    if is_complex_dtype(dt) {
+        let re = rint(&real(x)?)?;
+        let im = rint(&imag(x)?)?;
+        return lax::complex(&re, &im);
+    }
+    lax::round_with_method(x, lax::RoundingMethod::ToNearestEven)
 }
 
 /// `jnp.bitwise_not` / `jnp.bitwise_invert`: aliases for `invert`.
@@ -1034,6 +911,7 @@ pub fn conjugate(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::lax_numpy::ndarray_host;
     use super::*;
     use crate::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 

@@ -1145,21 +1145,35 @@ pub fn cholesky(
 }
 
 /// `(x + x^H) / 2` over the last two axes.
+/// Symmetrize a matrix over its last two axes (`(x + x^H) / 2`) preserving exact dtype.
 pub fn symmetrize(
     x: &crate::_src::core::CoreIrValue,
 ) -> Result<crate::_src::core::CoreIrValue, crate::_src::core::CoreIrError> {
     let hermitian = conj_last_two(x)?;
-    let sum = crate::_src::numpy::ufuncs::add(x, &hermitian)?;
+    let sum = crate::_src::lax::lax::add(x, &hermitian)?;
     let dtype = crate::_src::numpy::lax_numpy::value_dtype(x)?;
-    let real = crate::_src::dtypes::to_inexact_dtype(dtype);
+    let real = match dtype {
+        crate::_src::dtypes::DType::Float64 | crate::_src::dtypes::DType::Complex128 => {
+            crate::_src::dtypes::DType::Float64
+        }
+        _ => crate::_src::dtypes::DType::Float32,
+    };
     let real_two = linalg_scalar(2.0, real)?;
-    let two = if matches!(dtype, crate::_src::dtypes::DType::Complex64 | crate::_src::dtypes::DType::Complex128)
-    {
+    let two = if matches!(
+        dtype,
+        crate::_src::dtypes::DType::Complex64 | crate::_src::dtypes::DType::Complex128
+    ) {
         crate::_src::lax::lax::complex(&real_two, &linalg_scalar(0.0, real)?)?
     } else {
         real_two
     };
-    crate::_src::numpy::lax_numpy::binary(crate::_src::lax::lax::div_p(), &sum, &two)
+    let shape = crate::_src::numpy::lax_numpy::host_shape(&sum)?;
+    let two_b = if shape.is_empty() {
+        two
+    } else {
+        crate::_src::lax::lax::broadcast_in_dim(&two, &shape, &[])?
+    };
+    crate::_src::lax::lax::div(&sum, &two_b)
 }
 
 /// Conjugate transpose of the last two axes (`_H` in `jax/_src/lax/linalg.py`).

@@ -393,7 +393,12 @@ pub(super) fn lower(
             if !matches!(elem_ty, "f16" | "bf16" | "f32" | "f64") {
                 format!("    {out_name} = stablehlo.convert {arg} : ({aty}) -> {out_ty}")
             } else {
-                emit_unary_same_type("round_nearest_afz", &out_name, &arg, &aty)
+                let op = if extract_int(eqn, "rounding_method").ok() == Some(1) {
+                    "round_nearest_even"
+                } else {
+                    "round_nearest_afz"
+                };
+                emit_unary_same_type(op, &out_name, &arg, &aty)
             }
         }
         "reduce_precision" => {

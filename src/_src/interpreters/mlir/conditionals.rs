@@ -172,17 +172,28 @@ pub(super) fn lower_cond_or_while(
                 "while operand count is smaller than its const counts",
             ));
         }
-        let state_args: Vec<(String, String)> = operands
+        let cond_state_args: Vec<(String, String)> = operands
             .iter()
-            .enumerate()
-            .map(|(index, (_, ty))| (format!("%w{index}"), ty.clone()))
+            .map(|(_, ty)| {
+                let name = format!("%w{}", *next_ssa);
+                *next_ssa += 1;
+                (name, ty.clone())
+            })
             .collect();
-        let cond_args: Vec<(String, String)> = state_args[..cond_nconsts]
+        let body_state_args: Vec<(String, String)> = operands
+            .iter()
+            .map(|(_, ty)| {
+                let name = format!("%w{}", *next_ssa);
+                *next_ssa += 1;
+                (name, ty.clone())
+            })
+            .collect();
+        let cond_args: Vec<(String, String)> = cond_state_args[..cond_nconsts]
             .iter()
             .cloned()
-            .chain(state_args[carry_start..].iter().cloned())
+            .chain(cond_state_args[carry_start..].iter().cloned())
             .collect();
-        let body_args: Vec<(String, String)> = state_args[cond_nconsts..].to_vec();
+        let body_args: Vec<(String, String)> = body_state_args[cond_nconsts..].to_vec();
         let mut cond_lines = Vec::new();
         let cond_result = lower_region(
             &cond_jaxpr,

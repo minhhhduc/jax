@@ -235,18 +235,41 @@ pub(super) fn eval_lax_primitive(
             require_args(arrays, 1, name)?;
             use crate::_src::ndarray_host::NdArrayStorage;
             use num_complex::{Complex32, Complex64};
+            let to_even = param_int(params, "rounding_method")
+                .map_err(CoreIrError::Source)?
+                .is_some_and(|v| v == BigInt::from(1));
             let arr = &arrays[0];
             let storage = match arr.storage() {
-                NdArrayStorage::F32(v) => NdArrayStorage::F32(v.iter().map(|a: &f32| a.round()).collect()),
-                NdArrayStorage::F64(v) => NdArrayStorage::F64(v.iter().map(|a: &f64| a.round()).collect()),
+                NdArrayStorage::F32(v) => NdArrayStorage::F32(
+                    v.iter()
+                        .map(|a: &f32| if to_even { a.round_ties_even() } else { a.round() })
+                        .collect(),
+                ),
+                NdArrayStorage::F64(v) => NdArrayStorage::F64(
+                    v.iter()
+                        .map(|a: &f64| if to_even { a.round_ties_even() } else { a.round() })
+                        .collect(),
+                ),
                 NdArrayStorage::C64(v) => NdArrayStorage::C64(
                     v.iter()
-                        .map(|c| Complex32::new(c.re.round(), c.im.round()))
+                        .map(|c| {
+                            if to_even {
+                                Complex32::new(c.re.round_ties_even(), c.im.round_ties_even())
+                            } else {
+                                Complex32::new(c.re.round(), c.im.round())
+                            }
+                        })
                         .collect(),
                 ),
                 NdArrayStorage::C128(v) => NdArrayStorage::C128(
                     v.iter()
-                        .map(|c| Complex64::new(c.re.round_ties_even(), c.im.round_ties_even()))
+                        .map(|c| {
+                            if to_even {
+                                Complex64::new(c.re.round_ties_even(), c.im.round_ties_even())
+                            } else {
+                                Complex64::new(c.re.round(), c.im.round())
+                            }
+                        })
                         .collect(),
                 ),
                 other => other.clone(),
