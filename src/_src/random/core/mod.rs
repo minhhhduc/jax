@@ -3,6 +3,7 @@
 use crate::_src::api::{jit, JaxCallable};
 use crate::_src::core::type_error;
 use crate::_src::lax::lax;
+use crate::_src::lax::other::scalar_of_dtype;
 use crate::_src::numpy::lax_numpy as jnp;
 use std::sync::Arc;
 
@@ -56,7 +57,7 @@ pub fn uniform(
         };
         let mantissa = lax::shift_right_logical(&bits, &shift)?;
         let encoded = lax::bitwise_or(&mantissa, &one)?;
-        let scalar = |v: f64| if nbits == 32 { jnp::asarray(v as f32) } else { jnp::asarray(v) };
+        let scalar = |v| scalar_of_dtype(v, dtype);
         let floats = lax::sub(&crate::lax::bitcast_convert_type(&encoded, dtype)?, &scalar(1.0)?)?;
         let min = scalar(minval)?;
         let range = lax::sub(&scalar(maxval)?, &min)?;
@@ -176,7 +177,7 @@ fn float_array(values: Vec<f64>, dtype: DType) -> NdArrayValue {
 }
 
 fn float_storage_bits(dtype: DType) -> Option<(u32, u32, f64, f64)> {
-    // (bits, nmant, tiny, epsneg)
+    // (bits, nmant, tiny, eps)
     Some(match dtype {
         DType::Float32 => (32, 23, f32::MIN_POSITIVE as f64, f32::EPSILON as f64),
         DType::Float64 => (64, 52, f64::MIN_POSITIVE, f64::EPSILON),
@@ -200,11 +201,8 @@ pub fn exponential(
     dtype: DType,
 ) -> Result<CoreIrValue, CoreIrError> {
     check_float("exponential", dtype)?;
-    let values = uniform_values(key, 0.0, 1.0, shape, dtype)?
-        .into_iter()
-        .map(|value| -f64::ln_1p(-value))
-        .collect();
-    reshape(float_array(values, dtype), shape)
+    let u = uniform(key, 0.0, 1.0, shape, dtype)?;
+    lax::neg(&lax::log1p(&lax::neg(&u)?)?)
 }
 
 /// `random.laplace`: `sign(u) * log1p(-|u|)` with `u ~ U(-1 + epsneg, 1)`.
@@ -213,12 +211,9 @@ pub fn laplace(
     shape: &[usize],
     dtype: DType,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let (_, _, _, epsneg) = check_float("laplace", dtype)?;
-    let values = uniform_values(key, -1.0 + epsneg, 1.0, shape, dtype)?
-        .into_iter()
-        .map(|value| value.signum() * f64::ln_1p(-value.abs()))
-        .collect();
-    reshape(float_array(values, dtype), shape)
+    let (_, _, _, eps) = check_float("laplace", dtype)?;
+    let u = uniform(key, -1.0 + eps / 2.0, 1.0, shape, dtype)?;
+    lax::mul(&lax::sign(&u)?, &lax::log1p(&lax::neg(&lax::abs(&u)?)?)?)
 }
 
 /// `random.logistic`: `log(x) - log1p(-x)` with `x ~ U(tiny, 1)`.
@@ -228,11 +223,8 @@ pub fn logistic(
     dtype: DType,
 ) -> Result<CoreIrValue, CoreIrError> {
     let (_, _, tiny, _) = check_float("logistic", dtype)?;
-    let values = uniform_values(key, tiny, 1.0, shape, dtype)?
-        .into_iter()
-        .map(|value| value.ln() - f64::ln_1p(-value))
-        .collect();
-    reshape(float_array(values, dtype), shape)
+    let x = uniform(key, tiny, 1.0, shape, dtype)?;
+    lax::sub(&lax::log(&x)?, &lax::log1p(&lax::neg(&x)?)?)
 }
 
 /// `random.cauchy`: `tan(pi * (u - 0.5))` with `u ~ U(eps, 1)`.
@@ -242,11 +234,9 @@ pub fn cauchy(
     dtype: DType,
 ) -> Result<CoreIrValue, CoreIrError> {
     let (_, _, _, eps) = check_float("cauchy", dtype)?;
-    let values = uniform_values(key, eps, 1.0, shape, dtype)?
-        .into_iter()
-        .map(|value| (std::f64::consts::PI * (value - 0.5)).tan())
-        .collect();
-    reshape(float_array(values, dtype), shape)
+    let u = uniform(key, eps, 1.0, shape, dtype)?;
+    let centered = lax::sub(&u, &scalar_of_dtype(0.5, dtype)?)?;
+    lax::tan(&lax::mul(&scalar_of_dtype(std::f64::consts::PI, dtype)?, &centered)?)
 }
 
 /// `random.gumbel`.
@@ -264,31 +254,22 @@ pub fn gumbel(
     let (_, nmant, tiny, _) = check_float("gumbel", dtype)?;
     match mode {
         "low" => {
-            let values = uniform_values(key, tiny, 1.0, shape, dtype)?
-                .into_iter()
-                .map(|value| -(-value.ln()).ln())
-                .collect();
-            reshape(float_array(values, dtype), shape)
+            let u = uniform(key, tiny, 1.0, shape, dtype)?;
+            lax::neg(&lax::log(&lax::neg(&lax::log(&u)?)?)?)
         }
         "high" => {
-            let mut doubled = vec![2usize];
+            let mut doubled = vec![2];
             doubled.extend_from_slice(shape);
-            let samples = uniform_values(key, 0.0, 1.0, &doubled, dtype)?;
-            let size: usize = shape.iter().product();
-            let n_bits = nmant as f64;
-            let mut values = Vec::with_capacity(size);
-            for index in 0..size {
-                let high = samples[index];
-                let low = samples[size + index];
-                let x = if high >= 0.5 {
-                    high
-                } else {
-                    high + 2f64.powf(-n_bits) * low
-                        + f64::max(2f64.powf(-(2.0 * n_bits + 1.0)), tiny)
-                };
-                values.push(-(-f64::ln_1p(-x)).ln());
-            }
-            reshape(float_array(values, dtype), shape)
+            let samples = uniform(key, 0.0, 1.0, &doubled, dtype)?;
+            let parts = jnp::unstack(&samples, 0)?;
+            let (high, low) = (&parts[0], &parts[1]);
+            let scalar = |v| scalar_of_dtype(v, dtype);
+            let n = nmant as i32;
+            let correction = lax::mul(&scalar(2f64.powi(-n))?, low)?;
+            let floor = scalar(2f64.powi(-2 * n - 1).max(tiny))?;
+            let adjusted = lax::add(&lax::add(high, &correction)?, &floor)?;
+            let x = lax::select(&lax::ge(high, &scalar(0.5)?)?, high, &adjusted)?;
+            lax::neg(&lax::log(&lax::neg(&lax::log1p(&lax::neg(&x)?)?)?)?)
         }
         other => Err(CoreIrError::Source(SourceError::new(
             SourceErrorClass::ValueError,
@@ -306,14 +287,7 @@ pub fn pareto(
 ) -> Result<CoreIrValue, CoreIrError> {
     check_float("pareto", dtype)?;
     let exponential = exponential(key, shape, dtype)?;
-    let host = host(&exponential)?;
-    let values: Vec<f64> = match host.storage() {
-        NdArrayStorage::F32(values) => values.iter().map(|&value| value as f64).collect(),
-        NdArrayStorage::F64(values) => values.clone(),
-        other => panic!("exponential returned unexpected storage {other:?}"),
-    };
-    let values = values.into_iter().map(|value| (value / b).exp()).collect();
-    reshape(float_array(values, dtype), shape)
+    lax::exp(&lax::div(&exponential, &scalar_of_dtype(b, dtype)?)?)
 }
 
 /// `random.bernoulli` in the default `mode="low"`: `uniform(key) < p`.
@@ -330,12 +304,8 @@ pub fn bernoulli(
         check_float("bernoulli", dtype)?;
         dtype
     };
-    let values = uniform_values(key, 0.0, 1.0, shape, uniform_dtype)?
-        .into_iter()
-        .map(|value| value < p)
-        .collect();
-    let array = NdArrayValue::from_vec_bool(values);
-    reshape(array, shape)
+    let u = uniform(key, 0.0, 1.0, shape, uniform_dtype)?;
+    lax::lt(&u, &scalar_of_dtype(p, uniform_dtype)?)
 }
 
 /// `random.rademacher`: `2 * bernoulli(0.5) - 1` in the output dtype.
@@ -344,29 +314,15 @@ pub fn rademacher(
     shape: &[usize],
     dtype: DType,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let samples = bernoulli(key, 0.5, shape, DType::Float64)?;
-    let host = host(&samples)?;
-    let values: Vec<bool> = match host.storage() {
-        NdArrayStorage::Bool(values) => values.clone(),
-        other => panic!("bernoulli returned unexpected storage {other:?}"),
-    };
-    let ints: Vec<i64> = values
-        .into_iter()
-        .map(|value| if value { 1 } else { -1 })
-        .collect();
-    let array = match dtype {
-        DType::Int8 => NdArrayValue::from_vec_i8(ints.iter().map(|&v| v as i8).collect()),
-        DType::Int16 => NdArrayValue::from_vec_i16(ints.iter().map(|&v| v as i16).collect()),
-        DType::Int32 => NdArrayValue::from_vec_i32(ints.iter().map(|&v| v as i32).collect()),
-        DType::Int64 => NdArrayValue::from_vec_i64(ints),
-        other => {
-            return Err(CoreIrError::Source(SourceError::new(
-                SourceErrorClass::ValueError,
-                format!("dtype argument to `rademacher` must be an int dtype, got {other}"),
-            )));
-        }
-    };
-    reshape(array, shape)
+    if !matches!(dtype, DType::Int8 | DType::Int16 | DType::Int32 | DType::Int64) {
+        return Err(value_error(format!(
+            "dtype argument to `rademacher` must be an int dtype, got {dtype}"
+        )));
+    }
+    let draws = bernoulli(key, 0.5, shape, DType::Bool)?;
+    let values = lax::convert_element_type(&draws, dtype)?;
+    let doubled = lax::mul(&scalar_of_dtype(2.0, dtype)?, &values)?;
+    lax::sub(&doubled, &scalar_of_dtype(1.0, dtype)?)
 }
 
 /// `random.normal` in the default `mode="low"`:
@@ -383,41 +339,11 @@ pub fn normal(
         } else {
             DType::Float64
         };
-        let keys = crate::random::split(key, &[2])?;
-        let keys = host(&keys)?;
-        let kv: Vec<u32> = match keys.storage() {
-            NdArrayStorage::U32(values) => values.clone(),
-            other => panic!("split returned non-u32 storage {other:?}"),
-        };
-        let key_re = Arc::new(NdArrayValue::from_vec_u32(vec![kv[0], kv[1]])) as CoreIrValue;
-        let key_im = Arc::new(NdArrayValue::from_vec_u32(vec![kv[2], kv[3]])) as CoreIrValue;
-        let re = normal(&key_re, shape, real_dtype)?;
-        let im = normal(&key_im, shape, real_dtype)?;
-        let re_vals = f64_values_of(&re);
-        let im_vals = f64_values_of(&im);
-        let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
-        let storage = if dtype == DType::Complex64 {
-            NdArrayStorage::C64(
-                re_vals
-                    .into_iter()
-                    .zip(im_vals)
-                    .map(|(r, i)| {
-                        num_complex::Complex32::new((r * inv_sqrt2) as f32, (i * inv_sqrt2) as f32)
-                    })
-                    .collect(),
-            )
-        } else {
-            NdArrayStorage::C128(
-                re_vals
-                    .into_iter()
-                    .zip(im_vals)
-                    .map(|(r, i)| num_complex::Complex64::new(r * inv_sqrt2, i * inv_sqrt2))
-                    .collect(),
-            )
-        };
-        let array = NdArrayValue::from_storage(shape.to_vec(), storage)
-            .map_err(|error| value_error(error.to_string()))?;
-        return Ok(Arc::new(array) as CoreIrValue);
+        let keys = jnp::unstack(&fry::split(key, &[2])?, 0)?;
+        let re = normal(&keys[0], shape, real_dtype)?;
+        let im = normal(&keys[1], shape, real_dtype)?;
+        let sqrt2 = scalar_of_dtype(std::f64::consts::SQRT_2, dtype)?;
+        return lax::div(&lax::complex(&re, &im)?, &sqrt2);
     }
     float_storage_bits(dtype).ok_or_else(|| {
         CoreIrError::Source(SourceError::new(
@@ -429,22 +355,9 @@ pub fn normal(
         DType::Float32 => (-1.0f32).next_up() as f64,
         _ => (-1.0f64).next_up(),
     };
-    let values = uniform_values(key, lo, 1.0, shape, dtype)?;
-    let uniforms = std::sync::Arc::new(float_array(values, dtype)) as CoreIrValue;
-    let inverse = crate::scipy::special::erfinv(&uniforms)?;
-    let host = host(&inverse)?;
-    let normals = match host.storage() {
-        NdArrayStorage::F32(values) => values
-            .iter()
-            .map(|&value| std::f64::consts::SQRT_2 * value as f64)
-            .collect(),
-        NdArrayStorage::F64(values) => values
-            .iter()
-            .map(|&value| std::f64::consts::SQRT_2 * value)
-            .collect(),
-        other => panic!("erfinv returned unexpected storage {other:?}"),
-    };
-    reshape(float_array(normals, dtype), shape)
+    let u = uniform(key, lo, 1.0, shape, dtype)?;
+    let inverse = crate::scipy::special::erfinv(&u)?;
+    lax::mul(&scalar_of_dtype(std::f64::consts::SQRT_2, dtype)?, &inverse)
 }
 
 /// `random.maxwell`: `norm(normal(key, shape + (3,)), axis=-1)`.
@@ -882,4 +795,3 @@ fn gamma_samples(
 mod distributions;
 
 pub use self::distributions::*;
-use self::distributions::f64_values_of;

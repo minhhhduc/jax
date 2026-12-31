@@ -267,6 +267,20 @@ mod tests {
     }
 
     #[test]
+    fn pjrt_distribution_transforms_use_the_same_key() {
+        let key = crate::random::key(0);
+        let dtype = DType::Float32;
+        let shape = &[4];
+        let u = crate::random::uniform(&key, 0.0, 1.0, shape, dtype).to_host::<f32>().unwrap();
+        let e = crate::random::exponential(&key, shape, dtype).to_host::<f32>().unwrap();
+        let b = crate::random::bernoulli(&key, 0.5, shape, dtype).to_host::<bool>().unwrap();
+        for i in 0..4 {
+            assert!((e[[i]] + (-u[[i]]).ln_1p()).abs() < 1e-6);
+            assert_eq!(b[[i]], u[[i]] < 0.5);
+        }
+    }
+
+    #[test]
     fn random_bits_scalar_shape_returns_rank_0() {
         let key = crate::random::key(0).to_core().unwrap();
         let out = random_bits(&key, 32, &[]).unwrap();
