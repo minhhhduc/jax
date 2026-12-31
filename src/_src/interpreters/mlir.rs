@@ -258,12 +258,17 @@ fn format_literal_dense(value: &CoreIrValue, aval: &AbstractValueRef) -> Result<
         .collect::<Result<_, _>>()?;
 
     let any = &**value as &dyn Any;
+    // _array_mlir_constant_handler forwards addressable buffers to the ndarray handler.
+    let device = any.downcast_ref::<crate::_src::array::Array>();
     macro_rules! lower_array {
         ($t:ty, $key:expr, $format:expr) => {
             if let Some(array) = any.downcast_ref::<ndarray::ArrayD<$t>>()
                 .or_else(|| any.downcast_ref::<TypedNdArray<$t>>().map(TypedNdArray::val))
             {
                 return ndarray_to_dense(array.view(), &shape, dtype, $key, $format);
+            }
+            if let Some(array) = device.filter(|_| dtype == <$t as crate::_src::array::PjrtElement>::DTYPE) {
+                return ndarray_to_dense(array.to_host::<$t>()?.view(), &shape, dtype, $key, $format);
             }
         };
         ($($t:ty),+) => { $(lower_array!($t, std::convert::identity, |v| v.to_string());)+ };
@@ -272,27 +277,10 @@ fn format_literal_dense(value: &CoreIrValue, aval: &AbstractValueRef) -> Result<
     lower_array!(f32, f32::to_bits, format_f32_mlir);
     lower_array!(f64, f64::to_bits, format_f64_mlir);
 
-    // JAX _array_mlir_constant_handler materializes scalar literals at lowering.
-    let scalar = if let Some(array) = any.downcast_ref::<crate::_src::array::Array>() {
-        if !array.shape().is_empty() {
-            return Err(not_implemented("non-scalar device constants require runtime operands"));
-        }
-        let index = ndarray::IxDyn(&[]);
-        match dtype {
-            DType::Bool => array.to_host::<bool>()?[index].to_string(),
-            DType::Int8 => array.to_host::<i8>()?[index].to_string(),
-            DType::Int16 => array.to_host::<i16>()?[index].to_string(),
-            DType::Int32 => array.to_host::<i32>()?[index].to_string(),
-            DType::Int64 => array.to_host::<i64>()?[index].to_string(),
-            DType::Uint8 => array.to_host::<u8>()?[index].to_string(),
-            DType::Uint16 => array.to_host::<u16>()?[index].to_string(),
-            DType::Uint32 => array.to_host::<u32>()?[index].to_string(),
-            DType::Uint64 => array.to_host::<u64>()?[index].to_string(),
-            DType::Float32 => format_f32_mlir(array.to_host::<f32>()?[index]),
-            DType::Float64 => format_f64_mlir(array.to_host::<f64>()?[index]),
-            _ => return Err(not_implemented(format!("unsupported scalar constant dtype {dtype:?}"))),
-        }
-    } else if let Some(&v) = any.downcast_ref::<bool>() {
+    if device.is_some() {
+        return Err(not_implemented(format!("unsupported array constant dtype {dtype:?}")));
+    }
+    let scalar = if let Some(&v) = any.downcast_ref::<bool>() {
         if dtype != DType::Bool {
             return Err(value_error(format!(
                 "mlir lowering: bool literal does not match abstract dtype {dtype:?}"

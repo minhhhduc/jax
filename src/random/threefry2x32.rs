@@ -7,7 +7,6 @@ use crate::_src::numpy::lax_numpy as jnp;
 use crate::_src::core::type_error;
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue};
 use crate::_src::dtypes::DType;
-use crate::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 
 /// The threefry rotation schedule from `_threefry2x32_lowering`.
 const ROTATIONS: [[u32; 4]; 2] = [[13, 15, 26, 6], [17, 29, 16, 24]];
@@ -53,21 +52,6 @@ pub fn hash_pair(key1: u32, key2: u32, x0: &[u32], x1: &[u32]) -> (Vec<u32>, Vec
     (out0, out1)
 }
 
-fn u32_values(array: &NdArrayValue) -> Result<Vec<u32>, CoreIrError> {
-    match array.storage() {
-        NdArrayStorage::U32(values) => Ok(values.clone()),
-        other => Err(type_error(format!(
-            "threefry2x32 requires uint32 arguments, got {other:?}"
-        ))),
-    }
-}
-
-fn host(array: &CoreIrValue) -> Result<&NdArrayValue, CoreIrError> {
-    (&**array as &dyn std::any::Any)
-        .downcast_ref::<NdArrayValue>()
-        .ok_or_else(|| type_error("threefry2x32 arguments must be host arrays"))
-}
-
 /// `_threefry_seed`: split an integer seed into its high/low 32-bit halves.
 pub fn threefry_seed(seed: u64) -> [u32; 2] {
     [(seed >> 32) as u32, seed as u32]
@@ -75,24 +59,6 @@ pub fn threefry_seed(seed: u64) -> [u32; 2] {
 
 fn is_key_shape(shape: &[usize]) -> bool {
     shape.last() == Some(&2)
-}
-
-/// Validate a key array: `uint32` with a trailing axis of size 2.
-pub fn check_key(key: &CoreIrValue) -> Result<Vec<u32>, CoreIrError> {
-    let key = host(key)?;
-    if key.dtype() != DType::Uint32 {
-        return Err(type_error(format!(
-            "threefry2x32 got invalid prng key dtype {}",
-            key.dtype()
-        )));
-    }
-    if !is_key_shape(key.shape()) {
-        return Err(type_error(format!(
-            "threefry2x32 got invalid prng key shape {:?}",
-            key.shape()
-        )));
-    }
-    u32_values(key)
 }
 
 /// `threefry_2x32(keypair, count)`: an odd-length count is padded with one

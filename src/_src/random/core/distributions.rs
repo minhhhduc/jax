@@ -75,7 +75,9 @@ pub fn dirichlet(
     check_float("dirichlet", dtype)?;
     let dims = jnp::shape(alpha)?;
     let Some(&last) = dims.last() else {
-        return Err(value_error("dirichlet requires alpha.ndim >= 1, got alpha.ndim == 0"));
+        return Err(value_error(
+            "dirichlet requires alpha.ndim >= 1, got alpha.ndim == 0",
+        ));
     };
     let mut out_shape = shape.to_vec();
     out_shape.push(last);
@@ -121,7 +123,14 @@ fn gamma_samples(
         let c = div(&f(1.0 / 3.0)?, &lax::sqrt(&d)?)?;
         let keys = fry::split_each(&fry::split(&args[0], &[n])?, 2)?;
         let result = sample_loop(
-            &[keys[0].clone(), zeros(&[n], dtype)?, fill(1.0)?, fill(2.0)?, d.clone(), c],
+            &[
+                keys[0].clone(),
+                zeros(&[n], dtype)?,
+                fill(1.0)?,
+                fill(2.0)?,
+                d.clone(),
+                c,
+            ],
             |s| Ok(vec![any(&retry(s)?, None, false)?]),
             |s| {
                 let active = retry(s)?;
@@ -132,20 +141,36 @@ fn gamma_samples(
                     |p| {
                         let pending = le(&p[2], &f(0.0)?)?;
                         let next = fry::split_each(&p[0], 2)?;
-                        let lo = if width == 32 { (-1.0f32).next_up() as f64 } else { (-1.0f64).next_up() };
+                        let lo = if width == 32 {
+                            (-1.0f32).next_up() as f64
+                        } else {
+                            (-1.0f64).next_up()
+                        };
                         let u = draw(&next[1], lo)?;
-                        let x = mul(&f(std::f64::consts::SQRT_2)?, &crate::scipy::special::erfinv(&u)?)?;
+                        let x = mul(
+                            &f(std::f64::consts::SQRT_2)?,
+                            &crate::scipy::special::erfinv(&u)?,
+                        )?;
                         let v = add(&f(1.0)?, &mul(&x, &p[3])?)?;
-                        Ok(vec![next[0].clone(), select(&pending, &x, &p[1])?,
-                            select(&pending, &v, &p[2])?, p[3].clone()])
+                        Ok(vec![
+                            next[0].clone(),
+                            select(&pending, &x, &p[1])?,
+                            select(&pending, &v, &p[2])?,
+                            p[3].clone(),
+                        ])
                     },
                 )?;
                 let x = mul(&probe[1], &probe[1])?;
                 let v = mul(&mul(&probe[2], &probe[2])?, &probe[2])?;
                 let u = draw(&split[2], 0.0)?;
-                Ok(vec![split[0].clone(), select(&active, &x, &s[1])?,
-                    select(&active, &v, &s[2])?, select(&active, &u, &s[3])?,
-                    s[4].clone(), s[5].clone()])
+                Ok(vec![
+                    split[0].clone(),
+                    select(&active, &x, &s[1])?,
+                    select(&active, &v, &s[2])?,
+                    select(&active, &u, &s[3])?,
+                    s[4].clone(),
+                    s[5].clone(),
+                ])
             },
         )?;
         let v = &result[2];
@@ -163,7 +188,9 @@ fn gamma_samples(
         };
         let dims = shape.iter().map(|&d| d as isize).collect::<Vec<_>>();
         Ok(vec![jnp::reshape(&samples, &dims)?])
-    }).call_values(&[key.clone(), alpha.clone()]).map(|mut out| out.remove(0))
+    })
+    .call_values(&[key.clone(), alpha.clone()])
+    .map(|mut out| out.remove(0))
 }
 
 /// Trace the carry of a random sampler through the native while primitive.
@@ -173,14 +200,21 @@ fn sample_loop(
     body: impl FnOnce(&[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError>,
 ) -> Result<Vec<CoreIrValue>, CoreIrError> {
     use crate::_src::{api::trace_to_jaxpr, core::ShapedArray};
-    let avals = init.iter().map(|x| {
-        let shape = jnp::shape(x)?.into_iter().map(Into::into).collect();
-        Ok(ShapedArray::new(shape, jnp::value_dtype(x)?, false))
-    }).collect::<Result<Vec<_>, CoreIrError>>()?;
+    let avals = init
+        .iter()
+        .map(|x| {
+            let shape = jnp::shape(x)?.into_iter().map(Into::into).collect();
+            Ok(ShapedArray::new(shape, jnp::value_dtype(x)?, false))
+        })
+        .collect::<Result<Vec<_>, CoreIrError>>()?;
     let (cond, cc) = trace_to_jaxpr(cond, &avals)?;
     let (body, bc) = trace_to_jaxpr(body, &avals)?;
-    let cond = cond.with_consts(cc).map_err(|e| value_error(format!("{e:?}")))?;
-    let body = body.with_consts(bc).map_err(|e| value_error(format!("{e:?}")))?;
+    let cond = cond
+        .with_consts(cc)
+        .map_err(|e| value_error(format!("{e:?}")))?;
+    let body = body
+        .with_consts(bc)
+        .map_err(|e| value_error(format!("{e:?}")))?;
     lax::while_loop(&cond, &body, 0, 0, init)
 }
 
@@ -191,10 +225,18 @@ pub fn poisson(
     shape: &[usize],
     dtype: DType,
 ) -> Result<CoreIrValue, CoreIrError> {
-    use crate::_src::numpy::{array_creation::{zeros, full}, reductions::any};
-    use lax::{abs, add, bitwise_and as and, bitwise_or as or, div, ge, gt, le, log, lt, mul, not, select, sub};
+    use crate::_src::numpy::{
+        array_creation::{full, zeros},
+        reductions::any,
+    };
+    use lax::{
+        abs, add, bitwise_and as and, bitwise_or as or, div, ge, gt, le, log, lt, mul, not, select,
+        sub,
+    };
     let Some((bits, true)) = dtype_bits(dtype) else {
-        return Err(type_error(format!("random_poisson requires an integer dtype, got {dtype}")));
+        return Err(type_error(format!(
+            "random_poisson requires an integer dtype, got {dtype}"
+        )));
     };
     if shape.contains(&0) {
         return zeros(shape, dtype);
@@ -204,7 +246,10 @@ pub fn poisson(
     let f = |x: f32| jnp::asarray(x);
     let draw = |key: &CoreIrValue| uniform(key, 0.0, 1.0, shape, DType::Float32);
     let pending = |i: &CoreIrValue, mask: &CoreIrValue| -> Result<_, CoreIrError> {
-        Ok(vec![and(&any(mask, None, false)?, &lt(i, &jnp::asarray(max_iters)?)?)?])
+        Ok(vec![and(
+            &any(mask, None, false)?,
+            &lt(i, &jnp::asarray(max_iters)?)?,
+        )?])
     };
     let increment = |i: &CoreIrValue| add(i, &jnp::asarray(1_i64)?);
     jit(|args: &[CoreIrValue]| {
@@ -215,7 +260,12 @@ pub fn poisson(
         let rate = if small { lam } else { 0.0 };
         let one = || lax::convert_element_type(&jnp::asarray(1_i32)?, dtype);
         let knuth = sample_loop(
-            &[jnp::asarray(0_i64)?, zero.clone(), key.clone(), zeros(shape, DType::Float32)?],
+            &[
+                jnp::asarray(0_i64)?,
+                zero.clone(),
+                key.clone(),
+                zeros(shape, DType::Float32)?,
+            ],
             |s| pending(&s[0], &gt(&s[3], &f(-rate)?)?),
             |s| {
                 let keys = jnp::unstack(&fry::split(&s[2], &[2])?, 0)?;
@@ -225,7 +275,12 @@ pub fn poisson(
             },
         )?;
         let rejection = sample_loop(
-            &[jnp::asarray(0_i64)?, full(shape, -1.0_f32)?, zeros(shape, DType::Bool)?, key.clone()],
+            &[
+                jnp::asarray(0_i64)?,
+                full(shape, -1.0_f32)?,
+                zeros(shape, DType::Bool)?,
+                key.clone(),
+            ],
             |s| pending(&s[0], &not(&s[2])?),
             |s| {
                 let lam = f(if use_knuth { 1e5 } else { lam })?;
@@ -244,16 +299,29 @@ pub fn poisson(
                 let gamma = crate::scipy::special::gammaln(&add(&k, &f(1.0)?)?)?;
                 let rhs = sub(&add(&lax::neg(&lam)?, &mul(&k, &log(&lam)?)?)?, &gamma)?;
                 let quick = and(&ge(&us, &f(0.07)?)?, &le(&v, &vr)?)?;
-                let reject = or(&lt(&k, &f(0.0)?)?, &and(&lt(&us, &f(0.013)?)?, &gt(&v, &us)?)?)?;
+                let reject = or(
+                    &lt(&k, &f(0.0)?)?,
+                    &and(&lt(&us, &f(0.013)?)?, &gt(&v, &us)?)?,
+                )?;
                 let accept = or(&quick, &and(&not(&reject)?, &le(&lhs, &rhs)?)?)?;
                 let out = select(&and(&accept, &not(&s[2])?)?, &k, &s[1])?;
-                Ok(vec![increment(&s[0])?, out, or(&s[2], &accept)?, keys[0].clone()])
+                Ok(vec![
+                    increment(&s[0])?,
+                    out,
+                    or(&s[2], &accept)?,
+                    keys[0].clone(),
+                ])
             },
         )?;
-        let result = select(&jnp::asarray(use_knuth)?, &sub(&knuth[1], &one()?)?,
-            &lax::convert_element_type(&rejection[1], dtype)?)?;
+        let result = select(
+            &jnp::asarray(use_knuth)?,
+            &sub(&knuth[1], &one()?)?,
+            &lax::convert_element_type(&rejection[1], dtype)?,
+        )?;
         Ok(vec![select(&jnp::asarray(lam == 0.0)?, &zero, &result)?])
-    }).call_values(std::slice::from_ref(key)).map(|mut out| out.remove(0))
+    })
+    .call_values(std::slice::from_ref(key))
+    .map(|mut out| out.remove(0))
 }
 
 /// `_shuffle`: repeated random-key stable sorts along `axis`, with
@@ -303,7 +371,11 @@ pub fn permutation(
     take_indices(x, &shuffled, axis)
 }
 
-fn take_indices(x: &CoreIrValue, indices: &CoreIrValue, axis: usize) -> Result<CoreIrValue, CoreIrError> {
+fn take_indices(
+    x: &CoreIrValue,
+    indices: &CoreIrValue,
+    axis: usize,
+) -> Result<CoreIrValue, CoreIrError> {
     let mut shape = jnp::shape(x)?;
     let ndim = shape.len();
     shape[axis] = 1;
@@ -321,14 +393,6 @@ fn take_indices(x: &CoreIrValue, indices: &CoreIrValue, axis: usize) -> Result<C
         &shape,
         lax::GatherScatterMode::Clip,
     )
-}
-
-fn i32_data(array: &NdArrayValue) -> Vec<i64> {
-    match array.storage() {
-        NdArrayStorage::I32(values) => values.iter().map(|&value| value as i64).collect(),
-        NdArrayStorage::I64(values) => values.clone(),
-        other => panic!("expected integer storage, got {other:?}"),
-    }
 }
 
 /// `random.choice` returning the drawn values (or indices when `population` is
@@ -353,7 +417,9 @@ pub fn choice(
     let n_inputs = if let Some(a) = population {
         let dims = jnp::shape(a)?;
         if dims.is_empty() {
-            return Err(value_error("choice expects an array population or an integer size"));
+            return Err(value_error(
+                "choice expects an array population or an integer size",
+            ));
         }
         out_shape.extend_from_slice(&dims[1..]);
         dims[0]
@@ -361,10 +427,18 @@ pub fn choice(
         n_inputs
     };
     if n_draws == 0 {
-        return zeros(&out_shape, population.map(jnp::value_dtype).transpose()?.unwrap_or(dtype));
+        return zeros(
+            &out_shape,
+            population
+                .map(jnp::value_dtype)
+                .transpose()?
+                .unwrap_or(dtype),
+        );
     }
     if n_inputs == 0 {
-        return Err(value_error("a must be greater than 0 unless no samples are taken"));
+        return Err(value_error(
+            "a must be greater than 0 unless no samples are taken",
+        ));
     }
     if !replace && n_draws > n_inputs {
         return Err(value_error(format!(
@@ -375,7 +449,8 @@ pub fn choice(
     let indices = if let Some(p) = p {
         if p.len() != n_inputs {
             return Err(value_error(format!(
-                "p must be None or a 1D vector with the same size as a.shape[axis]. p has shape ({},) and a.shape[axis] is {n_inputs}.", p.len()
+                "p must be None or a 1D vector with the same size as a.shape[axis]. p has shape ({},) and a.shape[axis] is {n_inputs}.",
+                p.len()
             )));
         }
         let weights = jnp::device_put_core(ndarray::ArrayView1::from(p).into_dyn())?;
@@ -383,7 +458,10 @@ pub fn choice(
             let cumulative = cumsum(&weights, None, None)?;
             let total = lax::slice(&cumulative, &[n_inputs - 1], &[n_inputs], None)?;
             let u = uniform(key, 0.0, 1.0, shape, DType::Float64)?;
-            let r = lax::mul(&jnp::squeeze(&total, None)?, &lax::sub(&jnp::asarray(1.0_f64)?, &u)?)?;
+            let r = lax::mul(
+                &jnp::squeeze(&total, None)?,
+                &lax::sub(&jnp::asarray(1.0_f64)?, &u)?,
+            )?;
             searchsorted(&cumulative, &r, "left", None)?
         } else {
             let g = gumbel(key, &[n_inputs], DType::Float64, mode)?;
@@ -407,39 +485,6 @@ pub fn choice(
         None => indices,
     };
     jnp::reshape(&result, &out_shape)
-}
-
-pub(super) fn f64_values_of(value: &CoreIrValue) -> Vec<f64> {
-    match host(value).map(|host| host.storage().clone()) {
-        Ok(NdArrayStorage::F32(values)) => values.iter().map(|&value| value as f64).collect(),
-        Ok(NdArrayStorage::F64(values)) => values,
-        other => panic!("expected float storage, got {other:?}"),
-    }
-}
-
-/// Flat index into an operand whose batch shape broadcasts against `batch`.
-fn broadcast_index(flat: usize, batch: &[usize], operand: &[usize]) -> usize {
-    if operand.is_empty() {
-        return 0;
-    }
-    let mut remaining = flat;
-    let mut indices = vec![0usize; batch.len()];
-    for position in (0..batch.len()).rev() {
-        let dim = batch[position];
-        indices[position] = if dim == 0 { 0 } else { remaining % dim };
-        remaining /= dim.max(1);
-    }
-    let mut operand_index = 0usize;
-    let offset = batch.len() - operand.len();
-    for (position, &dim) in operand.iter().enumerate() {
-        let index = if dim == 1 {
-            0
-        } else {
-            indices[offset + position]
-        };
-        operand_index = operand_index * dim.max(1) + index;
-    }
-    operand_index
 }
 
 /// `random.multivariate_normal` supporting `cholesky`, `svd`, and `eigh`.
@@ -484,7 +529,8 @@ pub fn multivariate_normal(
             SourceErrorClass::ValueError,
             format!(
                 "multivariate_normal requires cov.shape == (..., n, n) for n={n}, but got \
-                 cov.shape == {}.", linalg::py_shape(&cov_shape)
+                 cov.shape == {}.",
+                linalg::py_shape(&cov_shape)
             ),
         )));
     }
@@ -495,7 +541,8 @@ pub fn multivariate_normal(
         if result != shape {
             return Err(value_error(format!(
                 "normal parameter shapes must be broadcast-compatible with shape argument, and the result of broadcasting the shapes must equal the shape argument, but got result {} for shape argument {}.",
-                linalg::py_shape(&result), linalg::py_shape(shape)
+                linalg::py_shape(&result),
+                linalg::py_shape(shape)
             )));
         }
         result
@@ -506,7 +553,10 @@ pub fn multivariate_normal(
     let factor = match method {
         "svd" => {
             let (u, s, _) = linalg::svd(cov, true, true)?;
-            lax::mul(&u.expect("compute_uv"), &lax::sqrt(&jnp::expand_dims(&s, -2)?)?)?
+            lax::mul(
+                &u.expect("compute_uv"),
+                &lax::sqrt(&jnp::expand_dims(&s, -2)?)?,
+            )?
         }
         "eigh" => {
             let (w, v) = linalg::eigh(cov)?;
@@ -522,22 +572,6 @@ pub fn multivariate_normal(
     lax::add(&mean, &jnp::squeeze(&samples, Some(&[-1]))?)
 }
 
-fn int_or_float_array(values: Vec<f64>, dtype: DType, name: &str) -> Result<NdArrayValue, CoreIrError> {
-    Ok(match dtype {
-        DType::Float32 => NdArrayValue::from_vec_f32(values.into_iter().map(|v| v as f32).collect()),
-        DType::Float64 => NdArrayValue::from_vec_f64(values),
-        DType::Int8 => NdArrayValue::from_vec_i8(values.into_iter().map(|v| v as i8).collect()),
-        DType::Int16 => NdArrayValue::from_vec_i16(values.into_iter().map(|v| v as i16).collect()),
-        DType::Int32 => NdArrayValue::from_vec_i32(values.into_iter().map(|v| v as i32).collect()),
-        DType::Int64 => NdArrayValue::from_vec_i64(values.into_iter().map(|v| v as i64).collect()),
-        other => {
-            return Err(value_error(format!(
-                "dtype argument to `{name}` must be a float or signed int dtype, got {other}"
-            )));
-        }
-    })
-}
-
 /// `random.categorical`: Gumbel-max sampling along `axis` of `logits`.
 pub fn categorical(
     key: &CoreIrValue,
@@ -545,8 +579,7 @@ pub fn categorical(
     axis: isize,
     shape: Option<&[usize]>,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let logits_host = host(logits)?;
-    let logits_shape = logits_host.shape();
+    let logits_shape = jnp::shape(logits)?;
     let ndim = logits_shape.len();
     if ndim == 0 {
         return Err(value_error("categorical requires logits.ndim >= 1"));
@@ -564,63 +597,23 @@ pub fn categorical(
             "categorical requires a non-empty category axis",
         ));
     }
-    let mut batch_shape: Vec<usize> = logits_shape
-        .iter()
-        .enumerate()
-        .filter(|&(dim, _)| dim != ax)
-        .map(|(_, &size)| size)
-        .collect();
-    let out_shape = match shape {
-        None => batch_shape.clone(),
-        Some(requested) => {
-            let combined = crate::_src::ndarray_host::broadcast_shapes(requested, &batch_shape)
-                .map_err(|e| value_error(e.to_string()))?;
-            if combined != requested {
-                return Err(value_error(format!(
-                    "categorical got logits batch shape {batch_shape:?}, which cannot broadcast to requested shape {requested:?}"
-                )));
-            }
-            requested.to_vec()
-        }
-    };
-    let mut perm: Vec<usize> = (0..ndim).filter(|&dim| dim != ax).collect();
-    perm.push(ax);
-    let moved = logits_host
-        .transpose(Some(&perm))
-        .map_err(|e| value_error(e.to_string()))?;
-    let logits_vals: Vec<f64> = crate::_src::ndarray_host::storage_to_nums(moved.storage())
-        .into_iter()
-        .map(crate::_src::ndarray_host::num_to_f64)
-        .collect();
-    let mut gumbel_shape = out_shape.clone();
-    gumbel_shape.push(num_categories);
-    let g = gumbel(key, &gumbel_shape, DType::Float64, "low")?;
-    let g_vals = f64_values_of(&g);
-    let out_size: usize = out_shape.iter().product();
-    let mut indices = Vec::with_capacity(out_size);
-    if batch_shape.is_empty() {
-        batch_shape.push(1);
+    let mut batch = logits_shape;
+    batch.remove(ax);
+    let shape = shape.unwrap_or(&batch);
+    let result = jnp::broadcast_shapes(&[shape, &batch])?;
+    if result != shape {
+        return Err(value_error(format!(
+            "categorical parameter shapes must be broadcast-compatible with shape argument, and the result of broadcasting the shapes must equal the shape argument, but got result {} for shape argument {}.",
+            crate::_src::numpy::linalg::py_shape(&result),
+            crate::_src::numpy::linalg::py_shape(shape)
+        )));
     }
-    for flat in 0..out_size {
-        let b_idx = if logits_shape.len() == 1 {
-            0
-        } else {
-            broadcast_index(flat, &out_shape, &batch_shape)
-        };
-        let l_slice = &logits_vals[b_idx * num_categories..(b_idx + 1) * num_categories];
-        let g_slice = &g_vals[flat * num_categories..(flat + 1) * num_categories];
-        let mut best_idx = 0usize;
-        let mut best_val = f64::NEG_INFINITY;
-        for c in 0..num_categories {
-            let score = l_slice[c] + g_slice[c];
-            if score > best_val {
-                best_val = score;
-                best_idx = c;
-            }
-        }
-        indices.push(best_idx as i32);
-    }
-    reshape(NdArrayValue::from_vec_i32(indices), &out_shape)
+    let axis = shape.len() - batch.len() + ax;
+    let mut dims = shape.to_vec();
+    dims.insert(axis, num_categories);
+    let g = gumbel(key, &dims, jnp::value_dtype(logits)?, "low")?;
+    let scores = lax::add(&g, &jnp::broadcast_to(logits, &dims)?)?;
+    jnp::argmax(&scores, Some(axis as isize), DType::Int32)
 }
 
 /// `random.weibull_min`: `scale * (-ln(1 - U))^(1 / concentration)`.
@@ -632,15 +625,15 @@ pub fn weibull_min(
     dtype: DType,
 ) -> Result<CoreIrValue, CoreIrError> {
     check_float("weibull_min", dtype)?;
-    let inv_c = 1.0 / concentration;
-    let values = uniform_values(key, 0.0, 1.0, shape, dtype)?
-        .into_iter()
-        .map(|u| scale * (-f64::ln_1p(-u)).powf(inv_c))
-        .collect();
-    reshape(float_array(values, dtype), shape)
+    let inv_c = lax::div(
+        &scalar_of_dtype(1.0, dtype)?,
+        &scalar_of_dtype(concentration, dtype)?,
+    )?;
+    let e = exponential(key, shape, dtype)?;
+    lax::mul(&lax::pow(&e, &inv_c)?, &scalar_of_dtype(scale, dtype)?)
 }
 
-/// `random.rayleigh`: `scale * sqrt(-2 * ln(1 - U))`.
+/// `random.rayleigh`: `scale * sqrt(-2 * ln(U))`.
 pub fn rayleigh(
     key: &CoreIrValue,
     scale: f64,
@@ -648,11 +641,9 @@ pub fn rayleigh(
     dtype: DType,
 ) -> Result<CoreIrValue, CoreIrError> {
     check_float("rayleigh", dtype)?;
-    let values = uniform_values(key, 0.0, 1.0, shape, dtype)?
-        .into_iter()
-        .map(|u| scale * (-2.0 * f64::ln_1p(-u)).sqrt())
-        .collect();
-    reshape(float_array(values, dtype), shape)
+    let u = uniform(key, 0.0, 1.0, shape, dtype)?;
+    let x = lax::mul(&lax::log(&u)?, &scalar_of_dtype(-2.0, dtype)?)?;
+    lax::mul(&scalar_of_dtype(scale, dtype)?, &lax::sqrt(&x)?)
 }
 
 /// `random.lognormal`: `exp(sigma * normal(key, shape, dtype))`.
@@ -664,118 +655,218 @@ pub fn lognormal(
 ) -> Result<CoreIrValue, CoreIrError> {
     check_float("lognormal", dtype)?;
     let z = normal(key, shape, dtype)?;
-    let values = f64_values_of(&z)
-        .into_iter()
-        .map(|v| (sigma * v).exp())
-        .collect();
-    reshape(float_array(values, dtype), shape)
+    lax::exp(&lax::mul(&z, &scalar_of_dtype(sigma, dtype)?)?)
 }
 
-/// `random.geometric`: 1-based geometric trials via inverse CDF `floor(ln(1 - U) / ln(1 - p)) + 1`.
+/// `random.geometric`: 1-based geometric trials via inverse CDF `floor(ln(U) / ln(1 - p)) + 1`.
 pub fn geometric(
     key: &CoreIrValue,
     p: f64,
     shape: &[usize],
     dtype: DType,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let bits = dtype_bits(dtype).ok_or_else(|| {
-        type_error(format!(
-            "dtype argument to `geometric` must be an integer dtype, got {dtype}"
-        ))
-    })?;
-    if !bits.1 {
-        return Err(type_error(format!(
-            "dtype argument to `geometric` must be a signed integer dtype, got {dtype}"
-        )));
-    }
-    if !(p > 0.0 && p <= 1.0) {
+    if dtype_bits(dtype).is_none() {
         return Err(value_error(format!(
-            "geometric requires 0 < p <= 1, got p={p}"
+            "dtype argument to `geometric` must be an int dtype, got {dtype}"
         )));
     }
-    let size: usize = shape.iter().product();
-    let samples: Vec<i64> = if p == 1.0 {
-        let _ = single_key(key)?;
-        vec![1i64; size]
-    } else {
-        let denom = f64::ln_1p(-p);
-        uniform_values(key, 0.0, 1.0, shape, DType::Float64)?
-            .into_iter()
-            .map(|u| (f64::ln_1p(-u) / denom).floor() as i64 + 1)
-            .collect()
-    };
-    let array = match dtype {
-        DType::Int8 => NdArrayValue::from_vec_i8(samples.iter().map(|&v| v as i8).collect()),
-        DType::Int16 => NdArrayValue::from_vec_i16(samples.iter().map(|&v| v as i16).collect()),
-        DType::Int32 => NdArrayValue::from_vec_i32(samples.iter().map(|&v| v as i32).collect()),
-        _ => NdArrayValue::from_vec_i64(samples),
-    };
-    reshape(array, shape)
+    let u = uniform(key, 0.0, 1.0, shape, DType::Float64)?;
+    let one = jnp::asarray(1.0_f64)?;
+    let u = lax::select(
+        &lax::eq(&u, &jnp::asarray(0.0_f64)?)?,
+        &jnp::broadcast_to(&one, shape)?,
+        &u,
+    )?;
+    let ratio = lax::div(&lax::log(&u)?, &lax::log1p(&jnp::asarray(-p)?)?)?;
+    lax::convert_element_type(&lax::add(&lax::floor(&ratio)?, &one)?, dtype)
 }
 
-/// Exact single Binomial(n, p) draw: BINV for `n * p < 10`, Hormann BTRS for `n * p >= 10`.
-fn binomial_one(key: [u32; 2], n: f64, p: f64) -> f64 {
-    let n = n.floor();
-    if n <= 0.0 || p <= 0.0 {
-        return 0.0;
-    }
-    if p >= 1.0 {
-        return n;
-    }
-    let flipped = p > 0.5;
-    let p_eff = if flipped { 1.0 - p } else { p };
-    let draw = if n * p_eff < 10.0 {
-        let q = 1.0 - p_eff;
-        let r = p_eff / q;
-        let g = (n + 1.0) * r;
-        let mut u = uniform_scalar(key, DType::Float64);
-        let mut f = q.powf(n);
-        let mut k = 0.0_f64;
-        while u > f && k < n {
-            u -= f;
-            k += 1.0;
-            f *= g / k - r;
-            if f <= 0.0 {
-                break;
-            }
-        }
-        k
-    } else {
-        use statrs::function::gamma::ln_gamma;
-        let spq = (n * p_eff * (1.0 - p_eff)).sqrt();
-        let b = 1.15 + 2.53 * spq;
-        let a = -0.0873 + 0.0248 * b + 0.01 * p_eff;
-        let c = n * p_eff + 0.5;
-        let v_r = 0.92 - 4.2 / b;
-        let alpha = (2.83 + 5.1 / b) * spq;
-        let lpq = (p_eff / (1.0 - p_eff)).ln();
-        let m = ((n + 1.0) * p_eff).floor();
-        let h = ln_gamma(m + 1.0) + ln_gamma(n - m + 1.0);
-        let mut rng = key;
-        loop {
-            let (next_rng, k_u, k_v) = split_triple(rng);
-            rng = next_rng;
-            let u = uniform_scalar(k_u, DType::Float64) - 0.5;
-            let v = uniform_scalar(k_v, DType::Float64);
-            let us = 0.5 - u.abs();
-            let k = ((2.0 * a / us + b) * u + c).floor();
-            if k < 0.0 || k > n {
-                continue;
-            }
-            if us >= 0.07 && v <= v_r {
-                break k;
-            }
-            let lhs = (v * alpha / (a / (us * us) + b)).ln();
-            let rhs = h - ln_gamma(k + 1.0) - ln_gamma(n - k + 1.0) + (k - m) * lpq;
-            if lhs <= rhs {
-                break k;
-            }
-        }
-    };
-    if flipped { n - draw } else { draw }
+fn stirling_approx_tail(
+    table: &CoreIrValue,
+    k: &CoreIrValue,
+    dtype: DType,
+) -> Result<CoreIrValue, CoreIrError> {
+    use lax::{add, div, mul, sub};
+    let f = |v| scalar_of_dtype(v, dtype);
+    let small = lax::le(k, &f(9.0)?)?;
+    let k = lax::clamp(&f(0.0)?, k, &f(9.0)?)?;
+    let next = add(&k, &f(1.0)?)?;
+    let sq = mul(&next, &next)?;
+    let term = sub(&f(1.0 / 360.0)?, &div(&f(1.0 / 1260.0)?, &sq)?)?;
+    let approx = div(&sub(&f(1.0 / 12.0)?, &div(&term, &sq)?)?, &next)?;
+    let indices = lax::convert_element_type(&lax::floor(&k)?, DType::Int32)?;
+    let values = take_indices(table, &indices, 0)?;
+    let shape = jnp::shape(&k)?
+        .into_iter()
+        .map(|d| d as isize)
+        .collect::<Vec<_>>();
+    lax::select(&small, &jnp::reshape(&values, &shape)?, &approx)
 }
 
-/// `random.binomial`: exact Binomial(n, p) sampler (BINV + Hormann BTRS).
+/// _binomial_inversion and _btrs both consume the original key.
+fn binomial_draws(
+    key: &CoreIrValue,
+    count: &CoreIrValue,
+    prob: &CoreIrValue,
+    dtype: DType,
+) -> Result<CoreIrValue, CoreIrError> {
+    use crate::_src::numpy::reductions::any;
+    use lax::{
+        add, bitwise_and as and, bitwise_or as or, div, floor, ge, gt, le, log, lt, mul, not,
+        select, sub,
+    };
+    let shape = jnp::shape(prob)?;
+    let dt = jnp::value_dtype(prob)?;
+    let f = |v| scalar_of_dtype(v, dt);
+    let fill = |v| jnp::broadcast_to(&f(v)?, &shape);
+    let draw = |k: &CoreIrValue| uniform(k, 0.0, 1.0, &shape, dt);
+    let pending = |i: &CoreIrValue, mask: &CoreIrValue| -> Result<_, CoreIrError> {
+        let limit = if dtype == DType::Float64 {
+            f64::MAX
+        } else {
+            f32::MAX as f64
+        };
+        let within = lt(
+            &lax::convert_element_type(i, dtype)?,
+            &scalar_of_dtype(limit, dtype)?,
+        )?;
+        Ok(vec![and(&any(mask, None, false)?, &within)?])
+    };
+    let low = lt(prob, &f(0.5)?)?;
+    let q = select(&low, prob, &sub(&f(1.0)?, prob)?)?;
+    let bad_count = or(&not(&lax::eq(count, count)?)?, &lt(count, &f(0.0)?)?)?;
+    let infinite = lax::eq(&lax::abs(count)?, &f(f64::INFINITY)?)?;
+    let nan = not(&lax::eq(&q, &q)?)?;
+    let bad_q = or(&nan, &lt(&q, &f(0.0)?)?)?;
+    let q = select(&bad_q, &fill(0.01)?, &q)?;
+    let inversion = or(&bad_count, &le(&mul(count, &q)?, &f(10.0)?)?)?;
+    let count = floor(count)?;
+    let count_inv = select(&inversion, &count, &fill(0.0)?)?;
+    let inv = sample_loop(
+        &[
+            jnp::asarray(0_i32)?,
+            fill(0.0)?,
+            fill(0.0)?,
+            key.clone(),
+            count_inv,
+            lax::log1p(&lax::neg(&q)?)?,
+        ],
+        |s| pending(&s[0], &le(&s[2], &s[4])?),
+        |s| {
+            let keys = jnp::unstack(&fry::split(&s[3], &[2])?, 0)?;
+            let k = select(&le(&s[2], &s[4])?, &add(&s[1], &f(1.0)?)?, &s[1])?;
+            let geom = lax::ceil(&div(&log(&draw(&keys[0])?)?, &s[5])?)?;
+            Ok(vec![
+                add(&s[0], &jnp::asarray(1_i32)?)?,
+                k,
+                add(&s[2], &geom)?,
+                keys[1].clone(),
+                s[4].clone(),
+                s[5].clone(),
+            ])
+        },
+    )?;
+    let n = select(&inversion, &fill(1e4)?, &count)?;
+    let p = select(&inversion, &fill(0.5)?, &q)?;
+    let accepted = crate::_src::numpy::array_creation::zeros(&shape, DType::Bool)?;
+    let btrs = sample_loop(
+        &[
+            jnp::asarray(0_i32)?,
+            fill(-1.0)?,
+            accepted,
+            key.clone(),
+            n,
+            p,
+        ],
+        |s| pending(&s[0], &not(&s[2])?),
+        |s| {
+            let (n, p) = (&s[4], &s[5]);
+            let coefficients = ndarray::array![
+                0.0810614667953272_f64,
+                0.0413406959554092,
+                0.0276779256849983,
+                0.02079067210376509,
+                0.0166446911898211,
+                0.0138761288230707,
+                0.0118967099458917,
+                0.0104112652619720,
+                0.00925546218271273,
+                0.00833056343336287,
+            ]
+            .into_dyn();
+            let table = lax::convert_element_type(&jnp::asarray(coefficients)?, dt)?;
+            let one = f(1.0)?;
+            let half = f(0.5)?;
+            let complement = sub(&one, p)?;
+            let np = mul(n, p)?;
+            let stddev = lax::sqrt(&mul(&np, &complement)?)?;
+            let b = add(&f(1.15)?, &mul(&f(2.53)?, &stddev)?)?;
+            let a = add(
+                &add(&f(-0.0873)?, &mul(&f(0.0248)?, &b)?)?,
+                &mul(&f(0.01)?, p)?,
+            )?;
+            let c = add(&np, &half)?;
+            let vr = sub(&f(0.92)?, &div(&f(4.2)?, &b)?)?;
+            let r = div(p, &complement)?;
+            let alpha = mul(&add(&f(2.83)?, &div(&f(5.1)?, &b)?)?, &stddev)?;
+            let m = floor(&mul(&add(n, &one)?, p)?)?;
+            let keys = jnp::unstack(&fry::split(&s[3], &[3])?, 0)?;
+            let u = sub(&draw(&keys[1])?, &half)?;
+            let v = draw(&keys[2])?;
+            let us = sub(&half, &lax::abs(&u)?)?;
+            let quick = and(&ge(&us, &f(0.07)?)?, &le(&v, &vr)?)?;
+            let scale = add(&div(&mul(&f(2.0)?, &a)?, &us)?, &b)?;
+            let k = floor(&add(&mul(&scale, &u)?, &c)?)?;
+            let reject = or(&lt(&k, &f(0.0)?)?, &gt(&k, n)?)?;
+            let den = add(&div(&a, &mul(&us, &us)?)?, &b)?;
+            let v = log(&div(&mul(&v, &alpha)?, &den)?)?;
+            let nm = sub(n, &m)?;
+            let nk = sub(n, &k)?;
+            let nm1 = add(&nm, &one)?;
+            let nk1 = add(&nk, &one)?;
+            let first = div(&add(&m, &one)?, &mul(&r, &nm1)?)?;
+            let third = div(&mul(&r, &nk1)?, &add(&k, &one)?)?;
+            let ub = add(
+                &mul(&add(&m, &half)?, &log(&first)?)?,
+                &mul(&add(n, &one)?, &log(&div(&nm1, &nk1)?)?)?,
+            )?;
+            let ub = add(&ub, &mul(&add(&k, &half)?, &log(&third)?)?)?;
+            let ub = add(
+                &add(&ub, &stirling_approx_tail(&table, &m, dt)?)?,
+                &stirling_approx_tail(&table, &nm, dt)?,
+            )?;
+            let ub = sub(
+                &sub(&ub, &stirling_approx_tail(&table, &k, dt)?)?,
+                &stirling_approx_tail(&table, &nk, dt)?,
+            )?;
+            let accept = or(&quick, &and(&not(&reject)?, &le(&v, &ub)?)?)?;
+            Ok(vec![
+                add(&s[0], &jnp::asarray(1_i32)?)?,
+                select(&accept, &k, &s[1])?,
+                or(&s[2], &accept)?,
+                keys[0].clone(),
+                n.clone(),
+                p.clone(),
+            ])
+        },
+    )?;
+    let samples = select(&inversion, &sub(&inv[1], &f(1.0)?)?, &btrs[1])?;
+    let invalid = or(&bad_q, &bad_count)?;
+    let samples = select(&invalid, &fill(f64::NAN)?, &samples)?;
+    let samples = select(
+        &and(&infinite, &not(&invalid)?)?,
+        &fill(f64::INFINITY)?,
+        &samples,
+    )?;
+    let samples = lax::convert_element_type(&samples, dtype)?;
+    let keep = or(&or(&low, &bad_count)?, &or(&nan, &infinite)?)?;
+    select(
+        &keep,
+        &samples,
+        &sub(&lax::convert_element_type(&count, dtype)?, &samples)?,
+    )
+}
+
 pub fn binomial(
     key: &CoreIrValue,
     n: f64,
@@ -783,25 +874,17 @@ pub fn binomial(
     shape: &[usize],
     dtype: DType,
 ) -> Result<CoreIrValue, CoreIrError> {
-    if !(0.0..=1.0).contains(&p) || n < 0.0 || !n.is_finite() {
-        return Err(value_error(format!(
-            "binomial requires finite n >= 0 and 0 <= p <= 1, got n={n}, p={p}"
-        )));
-    }
-    let size: usize = shape.iter().product();
-    let keys = crate::random::split(key, &[size])?;
-    let key_values = fry::check_key(&keys)?;
-    let mut samples = Vec::with_capacity(size);
-    for index in 0..size {
-        let sk = [key_values[2 * index], key_values[2 * index + 1]];
-        samples.push(binomial_one(sk, n, p));
-    }
-    let array = int_or_float_array(samples, dtype, "binomial")?;
-    reshape(array, shape)
+    use crate::_src::numpy::array_creation::full;
+    check_float("binomial", dtype)?;
+    jit(|args: &[CoreIrValue]| {
+        let count = full(shape, n)?;
+        let prob = full(shape, p)?;
+        Ok(vec![binomial_draws(&args[0], &count, &prob, dtype)?])
+    })
+    .call_values(std::slice::from_ref(key))
+    .map(|mut out| out.remove(0))
 }
 
-/// `random.multinomial`: conditional binomial stick-breaking sampler.
-/// `shape` specifies the optional batch shape; output shape is `batch_shape + [k]`.
 pub fn multinomial(
     key: &CoreIrValue,
     n: i64,
@@ -809,68 +892,45 @@ pub fn multinomial(
     shape: Option<&[usize]>,
     dtype: DType,
 ) -> Result<CoreIrValue, CoreIrError> {
-    if n < 0 {
-        return Err(value_error(format!(
-            "multinomial requires n >= 0, got n={n}"
-        )));
-    }
-    let p_host = host(p)?;
-    let p_shape = p_host.shape();
-    if p_shape.is_empty() {
-        return Err(value_error("multinomial requires p.ndim >= 1"));
-    }
-    let k = *p_shape.last().expect("non-empty p shape");
-    if k == 0 {
-        return Err(value_error(
-            "multinomial requires a non-empty probability vector",
-        ));
-    }
-    let p_batch = &p_shape[..p_shape.len() - 1];
-    let batch_shape = match shape {
-        None => p_batch.to_vec(),
-        Some(requested) => {
-            let combined = crate::_src::ndarray_host::broadcast_shapes(requested, p_batch)
-                .map_err(|e| value_error(e.to_string()))?;
-            if combined != requested {
-                return Err(value_error(format!(
-                    "multinomial got p batch shape {p_batch:?}, which cannot broadcast to requested shape {requested:?}"
-                )));
-            }
-            requested.to_vec()
-        }
+    use crate::_src::numpy::{indexing::flip, reductions::cumsum};
+    let dims = jnp::shape(p)?;
+    let (&categories, batch) = dims
+        .split_last()
+        .ok_or_else(|| value_error("multinomial requires p.ndim >= 1"))?;
+    let shape = shape.unwrap_or(batch);
+    let mut out_shape = shape.to_vec();
+    out_shape.push(categories);
+    let dt = match jnp::value_dtype(p)? {
+        DType::Float32 => DType::Float32,
+        _ => DType::Float64,
     };
-    let p_vals: Vec<f64> = crate::_src::ndarray_host::storage_to_nums(p_host.storage())
-        .into_iter()
-        .map(crate::_src::ndarray_host::num_to_f64)
-        .collect();
-    let batch: usize = batch_shape.iter().product();
-    let mut out_shape = batch_shape.clone();
-    out_shape.push(k);
-    let keys = crate::random::split(key, &[batch])?;
-    let key_values = fry::check_key(&keys)?;
-    let mut out = Vec::with_capacity(batch * k);
-    for b in 0..batch {
-        let p_idx = broadcast_index(b, &batch_shape, p_batch);
-        let probs = &p_vals[p_idx * k..(p_idx + 1) * k];
-        let mut rng = [key_values[2 * b], key_values[2 * b + 1]];
-        let mut rem_n = n as f64;
-        for j in 0..k - 1 {
-            let rem_p: f64 = probs[j..].iter().sum();
-            let count = if rem_n <= 0.0 || rem_p <= 0.0 {
-                0.0
-            } else {
-                let (next_rng, sk) = split_pair(rng);
-                rng = next_rng;
-                let cond_p = (probs[j] / rem_p).clamp(0.0, 1.0);
-                binomial_one(sk, rem_n, cond_p)
-            };
-            out.push(count);
-            rem_n -= count;
-        }
-        out.push(rem_n.max(0.0));
+    let f = |v| scalar_of_dtype(v, dt);
+    let p = jnp::broadcast_to(&lax::convert_element_type(p, dt)?, &out_shape)?;
+    if categories == 0 {
+        return lax::convert_element_type(&p, dtype);
     }
-    let array = int_or_float_array(out, dtype, "multinomial")?;
-    reshape(array, &out_shape)
+    let reverse = |v: &CoreIrValue| flip(v, Some(&[-1]));
+    let remaining = reverse(&cumsum(&reverse(&p)?, Some(-1), None)?)?;
+    let den = lax::select(
+        &lax::eq(&remaining, &f(0.0)?)?,
+        &jnp::broadcast_to(&f(1.0)?, &out_shape)?,
+        &remaining,
+    )?;
+    let ratios = jnp::unstack(&lax::div(&p, &den)?, -1)?;
+    let keys = jnp::unstack(&fry::split(key, &[categories])?, 0)?;
+    let mut remainder = jnp::broadcast_to(&f(n as f64)?, shape)?;
+    let mut counts = Vec::with_capacity(categories);
+    let draw = jit(|args: &[CoreIrValue]| {
+        let ratio = lax::clamp(&f(0.0)?, &args[2], &f(1.0)?)?;
+        let count = binomial_draws(&args[0], &args[1], &ratio, dt)?;
+        Ok(vec![lax::sub(&args[1], &count)?, count])
+    });
+    for (key, ratio) in keys.into_iter().zip(ratios) {
+        let mut out = draw.call_values(&[key, remainder, ratio])?;
+        counts.push(out.pop().expect("count"));
+        remainder = out.pop().expect("remainder");
+    }
+    lax::convert_element_type(&jnp::stack(&counts, shape.len() as isize)?, dtype)
 }
 
 /// `random.orthogonal`: Haar-uniform orthogonal matrices via Mezzadri (2007) QR sign correction.
@@ -919,55 +979,20 @@ pub fn ball(
     dtype: DType,
 ) -> Result<CoreIrValue, CoreIrError> {
     check_float("ball", dtype)?;
-    if !(p > 0.0) {
-        return Err(value_error(format!("ball requires p > 0, got p={p}")));
-    }
     let mut out_shape = shape.to_vec();
     out_shape.push(d);
-    let batch: usize = shape.iter().product();
-    if batch == 0 || d == 0 {
-        let _ = single_key(key)?;
-        return reshape(float_array(Vec::new(), dtype), &out_shape);
-    }
-    if p.is_infinite() {
-        return uniform(key, -1.0, 1.0, &out_shape, dtype);
-    }
-    let k_pair = single_key(key)?;
-    let (key_g, key_r, key_s) = split_triple(k_pair);
-    let radii: Vec<f64> = uniform_values(&key_value(key_r), 0.0, 1.0, shape, DType::Float64)?
-        .into_iter()
-        .map(|u| u.powf(1.0 / d as f64))
-        .collect();
-    let mut out = Vec::with_capacity(batch * d);
-    if (p - 2.0).abs() <= f64::EPSILON {
-        let g = normal(&key_value(key_g), &out_shape, DType::Float64)?;
-        let g_vals = f64_values_of(&g);
-        for b in 0..batch {
-            let slice = &g_vals[b * d..(b + 1) * d];
-            let norm: f64 = slice.iter().map(|&v| v * v).sum::<f64>().sqrt();
-            let scale = if norm == 0.0 { 0.0 } else { radii[b] / norm };
-            for &v in slice {
-                out.push(v * scale);
-            }
-        }
-    } else {
-        let inv_p = 1.0 / p;
-        let alpha = Arc::new(float_array(vec![inv_p], DType::Float64)) as CoreIrValue;
-        let g_gamma = gamma(&key_value(key_g), &alpha, &out_shape, DType::Float64)?;
-        let g_vals = f64_values_of(&g_gamma);
-        let signs_arr = rademacher(&key_value(key_s), &out_shape, DType::Int32)?;
-        let signs = i32_data(host(&signs_arr)?);
-        for b in 0..batch {
-            let slice = &g_vals[b * d..(b + 1) * d];
-            let sign_slice = &signs[b * d..(b + 1) * d];
-            let norm_p = slice.iter().sum::<f64>().powf(inv_p);
-            let scale = if norm_p == 0.0 { 0.0 } else { radii[b] / norm_p };
-            for (&gv, &sv) in slice.iter().zip(sign_slice.iter()) {
-                out.push((sv as f64) * gv.powf(inv_p) * scale);
-            }
-        }
-    }
-    reshape(float_array(out, dtype), &out_shape)
+    let keys = jnp::unstack(&fry::split(key, &[2])?, 0)?;
+    let parts = jnp::unstack(&fry::split(&keys[0], &[2])?, 0)?;
+    let p = scalar_of_dtype(p, dtype)?;
+    let inv = lax::div(&scalar_of_dtype(1.0, dtype)?, &p)?;
+    let gamma = gamma(&parts[0], &inv, &out_shape, dtype)?;
+    let signs = rademacher(&parts[1], &out_shape, dtype)?;
+    let g = lax::mul(&signs, &lax::pow(&gamma, &inv)?)?;
+    let e = exponential(&keys[1], shape, dtype)?;
+    let powers = lax::pow(&lax::abs(&g)?, &p)?;
+    let total = crate::_src::numpy::reductions::sum(&powers, Some(&[-1]), false)?;
+    let denom = lax::pow(&lax::add(&total, &e)?, &inv)?;
+    lax::div(&g, &jnp::expand_dims(&denom, -1)?)
 }
 
 use super::super::prng::PrngKey;
@@ -979,11 +1004,17 @@ pub(crate) fn key_array(key: PrngKey) -> crate::Array {
 /// Generates `n` uniform `f64` samples in `[minval, maxval)`.
 pub fn uniform_f64(key: PrngKey, n: usize, minval: f64, maxval: f64) -> Vec<f64> {
     crate::random::uniform(&key_array(key), minval, maxval, &[n], DType::Float64)
-        .to_host::<f64>().expect("uniform samples").into_iter().collect()
+        .to_host::<f64>()
+        .expect("uniform samples")
+        .into_iter()
+        .collect()
 }
 
 /// Generates `n` Bernoulli booleans with probability `p`.
 pub fn bernoulli_f64(key: PrngKey, n: usize, p: f64) -> Vec<bool> {
     crate::random::bernoulli(&key_array(key), p, &[n], DType::Float64)
-        .to_host::<bool>().expect("bernoulli samples").into_iter().collect()
+        .to_host::<bool>()
+        .expect("bernoulli samples")
+        .into_iter()
+        .collect()
 }

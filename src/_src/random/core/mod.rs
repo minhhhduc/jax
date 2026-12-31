@@ -5,39 +5,11 @@ use crate::_src::core::type_error;
 use crate::_src::lax::lax;
 use crate::_src::lax::other::scalar_of_dtype;
 use crate::_src::numpy::lax_numpy as jnp;
-use std::sync::Arc;
 
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
-use crate::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 
 use crate::random::threefry2x32 as fry;
-
-
-
-fn host(array: &CoreIrValue) -> Result<&NdArrayValue, CoreIrError> {
-    (&**array as &dyn std::any::Any)
-        .downcast_ref::<NdArrayValue>()
-        .ok_or_else(|| type_error("random arguments must be host arrays"))
-}
-
-fn single_key(key: &CoreIrValue) -> Result<[u32; 2], CoreIrError> {
-    let values = fry::check_key(key)?;
-    if values.len() != 2 {
-        return Err(type_error(
-            "split accepts a single key, but was given a key array",
-        ));
-    }
-    Ok([values[0], values[1]])
-}
-
-fn reshape(array: NdArrayValue, shape: &[usize]) -> Result<CoreIrValue, CoreIrError> {
-    let target: Vec<isize> = shape.iter().map(|&dim| dim as isize).collect();
-    let array = array
-        .reshape(&target)
-        .map_err(|error| value_error(error.to_string()))?;
-    Ok(Arc::new(array) as CoreIrValue)
-}
 
 /// `random.uniform` with the legacy mantissa-bitcast sampling.
 pub fn uniform(
@@ -161,34 +133,6 @@ pub fn randint(
         let min = lax::convert_element_type(&unsigned(minval as u64)?, dtype)?;
         Ok(vec![lax::add(&min, &lax::convert_element_type(&offset, dtype)?)?])
     }).call_values(std::slice::from_ref(key)).map(|mut out| out.remove(0))
-}
-
-fn uniform_values(
-    key: &CoreIrValue,
-    minval: f64,
-    maxval: f64,
-    shape: &[usize],
-    dtype: DType,
-) -> Result<Vec<f64>, CoreIrError> {
-    let samples = uniform(key, minval, maxval, shape, dtype)?;
-    let host = host(&samples)?;
-    Ok(match host.storage() {
-        NdArrayStorage::F32(values) => values.iter().map(|&value| value as f64).collect(),
-        NdArrayStorage::F64(values) => values.clone(),
-        other => {
-            return Err(type_error(format!(
-                "uniform returned unexpected storage {other:?}"
-            )));
-        }
-    })
-}
-
-fn float_array(values: Vec<f64>, dtype: DType) -> NdArrayValue {
-    if dtype == DType::Float32 {
-        NdArrayValue::from_vec_f32(values.into_iter().map(|value| value as f32).collect())
-    } else {
-        NdArrayValue::from_vec_f64(values)
-    }
 }
 
 fn float_storage_bits(dtype: DType) -> Option<(u32, u32, f64, f64)> {
@@ -329,11 +273,6 @@ pub fn rademacher(
     shape: &[usize],
     dtype: DType,
 ) -> Result<CoreIrValue, CoreIrError> {
-    if !matches!(dtype, DType::Int8 | DType::Int16 | DType::Int32 | DType::Int64) {
-        return Err(value_error(format!(
-            "dtype argument to `rademacher` must be an int dtype, got {dtype}"
-        )));
-    }
     let draws = bernoulli(key, 0.5, shape, DType::Bool)?;
     let values = lax::convert_element_type(&draws, dtype)?;
     let doubled = lax::mul(&scalar_of_dtype(2.0, dtype)?, &values)?;
@@ -552,32 +491,6 @@ pub fn key_data(key: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
 pub fn wrap_key_data(data: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     fry::key_shape(data)?;
     Ok(std::sync::Arc::clone(data))
-}
-
-fn split_pair(key: [u32; 2]) -> ([u32; 2], [u32; 2]) {
-    let array = std::sync::Arc::new(NdArrayValue::from_vec_u32(vec![key[0], key[1]])) as CoreIrValue;
-    let split = crate::random::split(&array, &[2]).expect("split of a valid key");
-    let values = fry::check_key(&split).expect("split returns keys");
-    ([values[0], values[1]], [values[2], values[3]])
-}
-
-fn split_triple(key: [u32; 2]) -> ([u32; 2], [u32; 2], [u32; 2]) {
-    let array = std::sync::Arc::new(NdArrayValue::from_vec_u32(vec![key[0], key[1]])) as CoreIrValue;
-    let split = crate::random::split(&array, &[3]).expect("split of a valid key");
-    let values = fry::check_key(&split).expect("split returns keys");
-    (
-        [values[0], values[1]],
-        [values[2], values[3]],
-        [values[4], values[5]],
-    )
-}
-
-fn key_value(key: [u32; 2]) -> CoreIrValue {
-    std::sync::Arc::new(NdArrayValue::from_vec_u32(vec![key[0], key[1]])) as CoreIrValue
-}
-
-fn uniform_scalar(key: [u32; 2], dtype: DType) -> f64 {
-    uniform_values(&key_value(key), 0.0, 1.0, &[], dtype).expect("uniform scalar")[0]
 }
 
 mod distributions;

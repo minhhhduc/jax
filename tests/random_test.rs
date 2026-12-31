@@ -402,8 +402,14 @@ fn truncated_normal_stays_inside_its_bounds() {
     assert!(values.iter().all(|&x| x > 10.0 && x < 11.0));
     assert!(values.windows(2).any(|pair| pair[0] != pair[1]));
     let tail32 = jax::random::truncated_normal(
-        &key(0), -9.0, -8.0, &[64], jax::_src::dtypes::DType::Float32, "high",
-    ).unwrap();
+        &key(0),
+        -9.0,
+        -8.0,
+        &[64],
+        jax::_src::dtypes::DType::Float32,
+        "high",
+    )
+    .unwrap();
     let values = read::<f32>(&tail32);
     assert!(values.iter().all(|&x| x > -9.0 && x < -8.0));
     assert!(values.windows(2).any(|pair| pair[0] != pair[1]));
@@ -558,6 +564,61 @@ fn gamma_family_samplers_match_their_moments() {
 
 fn scalar_f64(value: f64) -> CoreIrValue {
     asarray(value).unwrap()
+}
+
+#[test]
+fn inverse_cdfs_and_ball_use_device_arrays() {
+    use jax::_src::dtypes::DType::{Float64, Int32};
+    use jax::random;
+    let k = key(17);
+    let shape = &[32];
+    let u = read::<f64>(&random::uniform(&k, 0.0, 1.0, shape, Float64).unwrap());
+    let ray = read::<f64>(&random::rayleigh(&k, 2.0, shape, Float64).unwrap());
+    let geo = read::<i32>(&random::geometric(&k, 0.25, shape, Int32).unwrap());
+    let wei = read::<f64>(&random::weibull_min(&k, 2.0, 3.0, shape, Float64).unwrap());
+    for (i, &v) in u.iter().enumerate() {
+        assert!((ray[i] - 2.0 * (-2.0 * v.ln()).sqrt()).abs() < 1e-12);
+        assert_eq!(geo[i], (v.ln() / 0.75_f64.ln()).floor() as i32 + 1);
+        assert!((wei[i] - 2.0 * (-(-v).ln_1p()).cbrt()).abs() < 1e-12);
+    }
+    let z = read::<f64>(&random::normal(&k, shape, Float64).unwrap());
+    let log = read::<f64>(&random::lognormal(&k, 0.5, shape, Float64).unwrap());
+    for (x, y) in z.iter().zip(log) {
+        assert!((y - (0.5 * x).exp()).abs() < 1e-12);
+    }
+    let ball = random::ball(&k, 3, 2.0, shape, Float64).unwrap();
+    assert_eq!(shape_of(&ball), [32, 3]);
+    for row in read::<f64>(&ball).chunks_exact(3) {
+        assert!(row.iter().map(|v| v * v).sum::<f64>() <= 1.0);
+    }
+}
+
+#[test]
+fn count_samplers_cover_inversion_rejection_and_category_axes() {
+    use jax::_src::dtypes::DType::Float64;
+    use jax::random;
+    let k = key(13);
+    for (n, p) in [(10.0, 0.25), (100.0, 0.4), (100.0, 0.75)] {
+        let samples = random::binomial(&k, n, p, &[4096], Float64).unwrap();
+        let values = read::<f64>(&samples);
+        assert!(
+            values
+                .iter()
+                .all(|&v| v.fract() == 0.0 && v >= 0.0 && v <= n)
+        );
+        assert!((mean(&values) - n * p).abs() < 0.4);
+    }
+    let p = asarray(ndarray::array![0.25_f64, 0.0, 0.75].into_dyn()).unwrap();
+    let counts = random::multinomial(&k, 20, &p, Some(&[32]), Float64).unwrap();
+    assert_eq!(shape_of(&counts), [32, 3]);
+    for row in read::<f64>(&counts).chunks_exact(3) {
+        assert_eq!(row[1], 0.0);
+        assert_eq!(row.iter().sum::<f64>(), 20.0);
+    }
+    let logits = asarray(ndarray::array![[0.0_f32, -1e6], [-1e6, 0.0]].into_dyn()).unwrap();
+    let indices = random::categorical(&k, &logits, 0, Some(&[4, 2])).unwrap();
+    assert_eq!(shape_of(&indices), [4, 2]);
+    assert_eq!(read::<i32>(&indices), [0, 1, 0, 1, 0, 1, 0, 1]);
 }
 
 #[test]
