@@ -5,19 +5,16 @@
 //! traces, compiles through StableHLO, and rounds like the Python path. Type 2 is the only
 //! type JAX implements, matching the source's `NotImplementedError`.
 
-use std::sync::Arc;
-
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
-use crate::_src::ndarray_host::NdArrayValue;
-use crate::_src::lax::eval::host_shape;
 use crate::_src::lax::fft::{fft as fft_prim, FftType};
 use crate::_src::lax::lax::{
     complex, concatenate, cos_p, div_p, eq_p, iota, mul_p, neg_p, select, sin_p, slice, sqrt_p,
     sub_p, transpose,
 };
 use crate::_src::numpy::lax_numpy::{
-    astype, binary, broadcast_to, canonicalize_axis, expand_dims, reshape, unary, value_dtype,
+    astype, binary, broadcast_to, canonicalize_axis, expand_dims, reshape, scalar_f32,
+    scalar_f64, shape, unary, value_dtype,
 };
 use crate::_src::numpy::ufuncs::{imag, real};
 use crate::numpy::NumpyOperand;
@@ -48,11 +45,11 @@ fn real_dtype(dtype: DType) -> DType {
 
 /// A constant array of `value` with `shape` (Python array literals such as `2`).
 fn constant(dtype: DType, value: f64, shape: &[usize]) -> Result<CoreIrValue, CoreIrError> {
-    let scalar: CoreIrValue = match real_dtype(dtype) {
-        DType::Float64 => Arc::new(NdArrayValue::from_vec_f64(vec![value])) as CoreIrValue,
-        _ => Arc::new(NdArrayValue::from_vec_f32(vec![value as f32])) as CoreIrValue,
+    let scalar = match real_dtype(dtype) {
+        DType::Float64 => scalar_f64(value)?,
+        _ => scalar_f32(value as f32)?,
     };
-    broadcast_to(&astype(&scalar, real_dtype(dtype))?, shape)
+    broadcast_to(&scalar, shape)
 }
 
 /// A zero array of `shape` in `dtype`; `v - v` folds on any backend.
@@ -75,7 +72,7 @@ fn slice_axis(
     limit: usize,
     stride: usize,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let shape = host_shape(x)?;
+    let shape = shape(x)?;
     let mut starts = vec![0usize; shape.len()];
     let mut limits = shape.clone();
     let mut strides = vec![1usize; shape.len()];
@@ -96,7 +93,7 @@ fn pad_axis(
     if low == 0 && high == 0 {
         return Ok(CoreIrValue::clone(x));
     }
-    let shape = host_shape(x)?;
+    let shape = shape(x)?;
     let mut parts: Vec<CoreIrValue> = Vec::new();
     if low > 0 {
         let mut padded = shape.clone();
@@ -114,7 +111,7 @@ fn pad_axis(
 
 /// Resize along one axis: truncate (slice) or zero-pad to `length`, as `n`/`s` do upstream.
 fn resize_axis(x: &CoreIrValue, axis: usize, length: usize) -> Result<CoreIrValue, CoreIrError> {
-    let shape = host_shape(x)?;
+    let shape = shape(x)?;
     match length.cmp(&shape[axis]) {
         std::cmp::Ordering::Equal => Ok(CoreIrValue::clone(x)),
         std::cmp::Ordering::Less => {
@@ -138,7 +135,7 @@ fn to_fft_dtype(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
 
 /// `_dct_interleave`: `concat([x[..., ::2], rev(x[..., 1::2])], axis)`.
 fn dct_interleave(x: &CoreIrValue, axis: usize) -> Result<CoreIrValue, CoreIrError> {
-    let n = host_shape(x)?[axis];
+    let n = shape(x)?[axis];
     let v0 = slice_axis(x, axis, 0, n, 2)?;
     let v1 = slice_axis(x, axis, 1, n, 2)?;
     let v1 = crate::_src::lax::lax::rev(&v1, &[axis])?;
@@ -147,7 +144,7 @@ fn dct_interleave(x: &CoreIrValue, axis: usize) -> Result<CoreIrValue, CoreIrErr
 
 /// `_dct_deinterleave`: the inverse of [`dct_interleave`].
 fn dct_deinterleave(x: &CoreIrValue, axis: usize) -> Result<CoreIrValue, CoreIrError> {
-    let shape = host_shape(x)?;
+    let shape = shape(x)?;
     let n = shape[axis];
     let num_even = (n + 1) / 2;
     let v0 = slice_axis(x, axis, 0, num_even, 1)?;
@@ -180,7 +177,7 @@ fn fft_along_axis(
     fft_type: FftType,
     length: usize,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let rank = host_shape(x)?.len();
+    let rank = shape(x)?.len();
     let mut perm: Vec<usize> = (0..rank).filter(|&dim| dim != axis).collect();
     perm.push(axis);
     let mut inverse = vec![0usize; rank];
@@ -194,7 +191,7 @@ fn fft_along_axis(
 
 /// `_W4(N, k) = exp(-i*pi*k/N)` as `cos(theta) + i*sin(theta)`.
 fn w4(k: &CoreIrValue, n: usize, sign: f64) -> Result<CoreIrValue, CoreIrError> {
-    let shape = host_shape(k)?;
+    let shape = shape(k)?;
     let dtype = value_dtype(k)?;
     let theta = binary(
         mul_p(),
@@ -210,7 +207,7 @@ fn w4(k: &CoreIrValue, n: usize, sign: f64) -> Result<CoreIrValue, CoreIrError> 
 
 /// `_dct_ortho_norm`: divide by `sqrt(factor * N)` with `factor = [4, 2, 2, ...]`.
 fn dct_ortho_norm(out: &CoreIrValue, axis: usize) -> Result<CoreIrValue, CoreIrError> {
-    let shape = host_shape(out)?;
+    let shape = shape(out)?;
     let length = shape[axis];
     let dtype = value_dtype(out)?;
     let mut factor_shape = vec![1usize; shape.len()];
@@ -242,7 +239,7 @@ fn dct_like(
     axis: isize,
     norm: &str,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let shape = host_shape(x)?;
+    let shape = shape(x)?;
     if shape.is_empty() {
         return Err(value_error("dct requires an array with at least one axis"));
     }
@@ -252,12 +249,12 @@ fn dct_like(
         None => CoreIrValue::clone(x),
     };
     let x = to_fft_dtype(&resized)?;
-    let n_len = host_shape(&x)?[axis];
+    let n_len = crate::_src::numpy::lax_numpy::shape(&x)?[axis];
     let v = dct_interleave(&x, axis)?;
     let spectrum = fft_along_axis(&v, axis, FftType::RFFT, n_len)?;
     let dtype = value_dtype(&spectrum)?;
     let bins = n_len / 2 + 1;
-    let mut k_shape = vec![1usize; host_shape(&spectrum)?.len()];
+    let mut k_shape = vec![1usize; crate::_src::numpy::lax_numpy::shape(&spectrum)?.len()];
     k_shape[axis] = bins;
     let k = iota(real_dtype(dtype), &k_shape, axis)?;
     let twiddled = binary(mul_p(), &spectrum, &w4(&k, n_len, -1.0)?)?;
@@ -268,7 +265,7 @@ fn dct_like(
     let out = binary(
         mul_p(),
         &combined,
-        &constant(dtype, 2.0, &host_shape(&combined)?)?,
+        &constant(dtype, 2.0, &crate::_src::numpy::lax_numpy::shape(&combined)?)?,
     )?;
     if norm == "ortho" {
         dct_ortho_norm(&out, axis)
@@ -283,7 +280,7 @@ fn idct_like(
     axis: isize,
     norm: &str,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let shape = host_shape(x)?;
+    let shape = shape(x)?;
     if shape.is_empty() {
         return Err(value_error("idct requires an array with at least one axis"));
     }
@@ -294,9 +291,9 @@ fn idct_like(
     };
     let x = to_fft_dtype(&resized)?;
     let dtype = value_dtype(&x)?;
-    let n_len = host_shape(&x)?[axis];
+    let n_len = crate::_src::numpy::lax_numpy::shape(&x)?[axis];
     let x = if norm == "ortho" {
-        let mut k_shape = vec![1usize; host_shape(&x)?.len()];
+        let mut k_shape = vec![1usize; crate::_src::numpy::lax_numpy::shape(&x)?.len()];
         k_shape[axis] = n_len;
         let is_first = binary(
             eq_p(),
@@ -317,7 +314,7 @@ fn idct_like(
     let im = slice_axis(&x, axis, (n_len + 1) / 2, n_len, 1)?;
     let im = crate::_src::lax::lax::rev(&im, &[axis])?;
     let im = pad_axis(&im, axis, 1, 0, dtype)?;
-    let mut k_shape = vec![1usize; host_shape(&re)?.len()];
+    let mut k_shape = vec![1usize; crate::_src::numpy::lax_numpy::shape(&re)?.len()];
     k_shape[axis] = num_bins;
     let k = iota(real_dtype(dtype), &k_shape, axis)?;
     let twiddle = binary(
@@ -451,7 +448,7 @@ fn transform_nd(
     if type_ != 2 {
         return Err(not_implemented_type());
     }
-    let rank = host_shape(x)?.len();
+    let rank = shape(x)?.len();
     if let Some(sizes) = s
         && sizes.len() > rank
     {

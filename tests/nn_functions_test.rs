@@ -1,20 +1,15 @@
-use std::any::Any;
-use std::sync::Arc;
-
 use jax::_src::core::CoreIrValue;
-use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
+use jax::_src::numpy::lax_numpy::asarray;
+use jax::Array;
+use ndarray::array;
 use jax::nn;
 
 fn arr(data: Vec<f32>) -> CoreIrValue {
-    Arc::new(NdArrayValue::from_vec_f32(data)) as CoreIrValue
+    asarray(data).unwrap()
 }
 
 fn data(value: &CoreIrValue) -> Vec<f32> {
-    let h = (&**value as &dyn Any).downcast_ref::<NdArrayValue>().unwrap();
-    match h.storage() {
-        NdArrayStorage::F32(v) => v.clone(),
-        other => panic!("expected f32 storage, got {other:?}"),
-    }
+    Array::from_core(value.clone()).unwrap().to_host::<f32>().unwrap().into_iter().collect()
 }
 
 #[test]
@@ -64,27 +59,25 @@ fn core_nn_activations_match_expected_values() {
     assert_eq!(m, vec![0.0]);
     let lse = data(&nn::logsumexp(&arr(vec![0.0, 0.0])).unwrap());
     assert!((lse[0] - std::f32::consts::LN_2).abs() < 1e-6);
-    let z2x2 = Arc::new(
-        NdArrayValue::from_storage(vec![2, 2], NdArrayStorage::F32(vec![0.0, 0.0, 0.0, 0.0])).unwrap(),
-    ) as CoreIrValue;
+    let z2x2 = asarray(ndarray::ArrayD::<f32>::zeros(vec![2, 2])).unwrap();
     let lse_2x2 = nn::logsumexp(&z2x2).unwrap();
-    let lse_2x2_h = (&*lse_2x2 as &dyn Any).downcast_ref::<NdArrayValue>().unwrap();
+    let lse_2x2_h = Array::from_core(lse_2x2.clone()).unwrap();
     assert_eq!(lse_2x2_h.shape(), &[] as &[usize]);
     assert!((data(&lse_2x2)[0] - 4.0_f32.ln()).abs() < 1e-5);
     let lme_2x2 = nn::logmeanexp(&z2x2).unwrap();
-    let lme_2x2_h = (&*lme_2x2 as &dyn Any).downcast_ref::<NdArrayValue>().unwrap();
+    let lme_2x2_h = Array::from_core(lme_2x2.clone()).unwrap();
     assert_eq!(lme_2x2_h.shape(), &[] as &[usize]);
     assert!(data(&lme_2x2)[0].abs() < 1e-5);
-    let scalar0 = Arc::new(NdArrayValue::from_storage(vec![], NdArrayStorage::F32(vec![2.5])).unwrap()) as CoreIrValue;
+    let scalar0 = asarray(ndarray::arr0(2.5_f32).into_dyn()).unwrap();
     assert_eq!(data(&nn::logsumexp(&scalar0).unwrap()), vec![2.5]);
     assert_eq!(data(&nn::logmeanexp(&scalar0).unwrap()), vec![2.5]);
 
     let oh = nn::one_hot(&arr(vec![0.0, 2.0, -1.0]), 3).unwrap();
-    let oh_h = (&*oh as &dyn Any).downcast_ref::<NdArrayValue>().unwrap();
+    let oh_h = Array::from_core(oh.clone()).unwrap();
     assert_eq!(oh_h.shape(), &[3, 3]);
     assert_eq!(
-        oh_h.storage(),
-        &NdArrayStorage::F32(vec![1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0])
+        data(&oh),
+        vec![1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
     );
 }
 
@@ -113,31 +106,28 @@ fn batch_extra_nn_activations() {
 fn nn_shape_and_dtype_contracts_preserve_float64_and_empty_axes() {
     use jax::_src::nn::functions as nnf;
 
-    let input = Arc::new(NdArrayValue::from_vec_f64(vec![2.0, 4.0, 0.0, 0.0])) as CoreIrValue;
+    let input = asarray(array![2.0_f64, 4.0, 0.0, 0.0].into_dyn()).unwrap();
     let gated = nnf::glu(&input).unwrap();
-    let gated_host = (&*gated as &dyn Any).downcast_ref::<NdArrayValue>().unwrap();
+    let gated_host = Array::from_core(gated).unwrap();
     assert_eq!(gated_host.dtype(), jax::_src::dtypes::DType::Float64);
     assert_eq!(gated_host.shape(), &[2]);
 
-    let empty = Arc::new(
-        NdArrayValue::from_storage(vec![2, 0], NdArrayStorage::F32(Vec::new())).unwrap(),
-    ) as CoreIrValue;
+    let empty = asarray(ndarray::ArrayD::<f32>::zeros(vec![2, 0])).unwrap();
     let standardized = nnf::standardize(&empty, 1e-5).unwrap();
-    let standardized_host = (&*standardized as &dyn Any)
-        .downcast_ref::<NdArrayValue>()
-        .unwrap();
+    let standardized_host = Array::from_core(standardized).unwrap();
     assert_eq!(standardized_host.shape(), &[2, 0]);
-    assert_eq!(standardized_host.storage(), &NdArrayStorage::F32(Vec::new()));
+    assert!(standardized_host.to_host::<f32>().unwrap().is_empty());
 }
 
 #[test]
 fn dot_product_attention_causal_and_full() {
     use jax::_src::nn::functions::{dot_product_attention, get_causal_mask};
 
-    assert_eq!(get_causal_mask(2, 2), vec![true, false, true, true]);
-    let q = Arc::new(NdArrayValue::from_storage(vec![2, 2], NdArrayStorage::F32(vec![1.0, 0.0, 0.0, 1.0])).unwrap()) as CoreIrValue;
-    let k = Arc::clone(&q);
-    let v = Arc::new(NdArrayValue::from_storage(vec![2, 2], NdArrayStorage::F32(vec![10.0, 0.0, 0.0, 20.0])).unwrap()) as CoreIrValue;
+    let mask = Array::from_core(get_causal_mask(2, 2).unwrap()).unwrap();
+    assert_eq!(mask.to_host::<bool>().unwrap(), array![[true, false], [true, true]].into_dyn());
+    let q = asarray(array![[1.0_f32, 0.0], [0.0, 1.0]].into_dyn()).unwrap();
+    let k = q.clone();
+    let v = asarray(array![[10.0_f32, 0.0], [0.0, 20.0]].into_dyn()).unwrap();
     let causal = data(&dot_product_attention(&q, &k, &v, true, Some(1.0)).unwrap());
     // Row 0 sees only position 0 -> [10, 0]
     assert!((causal[0] - 10.0).abs() < 1e-5 && causal[1].abs() < 1e-5);

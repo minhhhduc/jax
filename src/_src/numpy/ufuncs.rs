@@ -1,14 +1,22 @@
 //! Ufunc wrappers from jax/_src/numpy/ufuncs.py.
 
-use crate::_src::core::{type_error};
+use crate::_src::core::type_error;
 use std::sync::Arc;
 
-use super::lax_numpy::{binary, host_shape, promotion_dtype_and_weak, shape_error, unary, value_dtype};
+use super::lax_numpy::{
+    binary, promotion_dtype_and_weak, scalar_const, scalar_f32, scalar_f64,
+    scalar_i32_val, scalar_i64, shape, unary, value_dtype,
+};
 use crate::_src::abstract_arrays::dtype_config;
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::{self, ArrayDType, DType, DTypeInput};
-use crate::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use crate::_src::lax::lax;
+use crate::_src::literals::TypedInt;
+use num_bigint::BigInt;
+
+fn is_complex_dtype(dtype: DType) -> bool {
+    dtype.kind() == dtypes::DTypeKind::ComplexFloating
+}
 
 
 macro_rules! unary_op {
@@ -341,32 +349,61 @@ pub fn remainder(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIr
 }
 
 fn scalar_of_dtype(dtype: DType, val: f64) -> Result<CoreIrValue, CoreIrError> {
-    let storage = match dtype {
-        DType::Bool => NdArrayStorage::Bool(vec![val != 0.0]),
-        DType::Float64 => NdArrayStorage::F64(vec![val]),
-        DType::Float32 => NdArrayStorage::F32(vec![val as f32]),
-        DType::Int64 => NdArrayStorage::I64(vec![val as i64]),
-        DType::Int32 => NdArrayStorage::I32(vec![val as i32]),
-        DType::Int16 => NdArrayStorage::I16(vec![val as i16]),
-        DType::Int8 => NdArrayStorage::I8(vec![val as i8]),
+    match dtype {
+        DType::Bool => scalar_const(val != 0.0, || Arc::new(val != 0.0) as CoreIrValue),
+        DType::Float64 => scalar_f64(val),
+        DType::Float32 => scalar_f32(val as f32),
+        DType::Float16 | DType::Bfloat16 => super::lax_numpy::astype(&scalar_f32(val as f32)?, dtype),
+        DType::Int64 => scalar_i64(val as i64),
+        DType::Int32 => scalar_i32_val(val as i32),
+        DType::Int16 => {
+            let v = val as i16;
+            scalar_const(v, || {
+                Arc::new(TypedInt::new(BigInt::from(v), DType::Int16)) as CoreIrValue
+            })
+        }
+        DType::Int8 => {
+            let v = val as i8;
+            scalar_const(v, || {
+                Arc::new(TypedInt::new(BigInt::from(v), DType::Int8)) as CoreIrValue
+            })
+        }
         // Unsigned scalars wrap like numpy (`-1` -> 255 for uint8), so negative literals keep
         // their two's-complement pattern instead of saturating to zero.
-        DType::Uint64 => NdArrayStorage::U64(vec![(val as i128).rem_euclid(1i128 << 64) as u64]),
-        DType::Uint32 => NdArrayStorage::U32(vec![(val as i128).rem_euclid(1i128 << 32) as u32]),
-        DType::Uint16 => NdArrayStorage::U16(vec![(val as i128).rem_euclid(1i128 << 16) as u16]),
-        DType::Uint8 => NdArrayStorage::U8(vec![(val as i128).rem_euclid(1i128 << 8) as u8]),
-        _ => NdArrayStorage::F32(vec![val as f32]),
-    };
-    let arr = NdArrayValue::from_storage(vec![], storage).map_err(|e| shape_error(e.to_string()))?;
-    Ok(Arc::new(arr) as CoreIrValue)
+        DType::Uint64 => {
+            let v = (val as i128).rem_euclid(1i128 << 64) as u64;
+            scalar_const(v, || {
+                Arc::new(TypedInt::new(BigInt::from(v), DType::Uint64)) as CoreIrValue
+            })
+        }
+        DType::Uint32 => {
+            let v = (val as i128).rem_euclid(1i128 << 32) as u32;
+            scalar_const(v, || {
+                Arc::new(TypedInt::new(BigInt::from(v), DType::Uint32)) as CoreIrValue
+            })
+        }
+        DType::Uint16 => {
+            let v = (val as i128).rem_euclid(1i128 << 16) as u16;
+            scalar_const(v, || {
+                Arc::new(TypedInt::new(BigInt::from(v), DType::Uint16)) as CoreIrValue
+            })
+        }
+        DType::Uint8 => {
+            let v = (val as i128).rem_euclid(1i128 << 8) as u8;
+            scalar_const(v, || {
+                Arc::new(TypedInt::new(BigInt::from(v), DType::Uint8)) as CoreIrValue
+            })
+        }
+        _ => scalar_f32(val as f32),
+    }
 }
 
 fn broadcast_pair(
     x: &CoreIrValue,
     y: &CoreIrValue,
 ) -> Result<(CoreIrValue, CoreIrValue, Vec<usize>), CoreIrError> {
-    let sx = host_shape(x)?;
-    let sy = host_shape(y)?;
+    let sx = shape(x)?;
+    let sy = shape(y)?;
     let target = super::lax_numpy::broadcast_shapes(&[&sx, &sy])?;
     let bcast = |v: &CoreIrValue, s: &[usize]| -> Result<CoreIrValue, CoreIrError> {
         if s == target {
@@ -384,13 +421,11 @@ fn scalar_bcast_ufunc(
     shape: &[usize],
     value: f64,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let storage = match dt {
-        DType::Float64 => NdArrayStorage::F64(vec![value]),
-        _ => NdArrayStorage::F32(vec![value as f32]),
+    let s = if dt == DType::Float64 {
+        scalar_f64(value)?
+    } else {
+        scalar_f32(value as f32)?
     };
-    let s = Arc::new(
-        NdArrayValue::from_storage(vec![], storage).map_err(|e| shape_error(e.to_string()))?,
-    ) as CoreIrValue;
     if shape.is_empty() {
         Ok(s)
     } else {
@@ -428,7 +463,7 @@ pub fn isfinite(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
         binary(lax::and_p(), &re_finite, &im_finite)
     } else {
         // `lax.full_like(x, True, dtype=bool)`: broadcast the bool scalar to x's shape.
-        lax::broadcast_in_dim(&super::lax_numpy::asarray(true)?, &host_shape(x)?, &[])
+        lax::broadcast_in_dim(&super::lax_numpy::asarray(true)?, &shape(x)?, &[])
     }
 }
 
@@ -451,18 +486,17 @@ pub fn isinf(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
         let im_inf = super::lax_numpy::binary(lax::eq_p(), &abs(&im)?, &inf)?;
         super::lax_numpy::binary(lax::or_p(), &re_inf, &im_inf)
     } else {
-        let shape = super::lax_numpy::host_shape(x)?;
-        super::array_creation::full(&shape, crate::_src::ndarray_host::NdArrayScalar::Bool(false))
+        let shape = super::lax_numpy::shape(x)?;
+        super::array_creation::full(&shape, false)
     }
 }
 
 fn float_scalar_for(x: &CoreIrValue, value: f64) -> Result<CoreIrValue, CoreIrError> {
-    let scalar = if super::lax_numpy::value_dtype(x)? == dtypes::DType::Float64 {
-        crate::_src::ndarray_host::NdArrayScalar::F64(value)
+    if super::lax_numpy::value_dtype(x)? == dtypes::DType::Float64 {
+        scalar_f64(value)
     } else {
-        crate::_src::ndarray_host::NdArrayScalar::F32(value as f32)
-    };
-    super::array_creation::full(&[], scalar)
+        scalar_f32(value as f32)
+    }
 }
 
 /// `jnp.deg2rad` / `jnp.radians`: convert angles from degrees to radians.
@@ -768,13 +802,17 @@ pub fn ldexp(x1: &CoreIrValue, x2: &CoreIrValue) -> Result<CoreIrValue, CoreIrEr
         (DType::Uint32, 8, 23, 32)
     };
     let uconst = |v: u64| -> Result<CoreIrValue, CoreIrError> {
-        let storage = match uint_dt {
-            DType::Uint64 => NdArrayStorage::U64(vec![v]),
-            _ => NdArrayStorage::U32(vec![v as u32]),
+        let s = match uint_dt {
+            DType::Uint64 => scalar_const(v, || {
+                Arc::new(TypedInt::new(BigInt::from(v), DType::Uint64)) as CoreIrValue
+            })?,
+            _ => {
+                let u = v as u32;
+                scalar_const(u, || {
+                    Arc::new(TypedInt::new(BigInt::from(u), DType::Uint32)) as CoreIrValue
+                })?
+            }
         };
-        let s = Arc::new(
-            NdArrayValue::from_storage(vec![], storage).map_err(|e| shape_error(e.to_string()))?,
-        ) as CoreIrValue;
         if shape.is_empty() {
             Ok(s)
         } else {
@@ -782,10 +820,7 @@ pub fn ldexp(x1: &CoreIrValue, x2: &CoreIrValue) -> Result<CoreIrValue, CoreIrEr
         }
     };
     let i32const = |v: i32| -> Result<CoreIrValue, CoreIrError> {
-        let s = Arc::new(
-            NdArrayValue::from_storage(vec![], NdArrayStorage::I32(vec![v]))
-                .map_err(|e| shape_error(e.to_string()))?,
-        ) as CoreIrValue;
+        let s = scalar_i32_val(v)?;
         if shape.is_empty() {
             Ok(s)
         } else {
@@ -826,15 +861,22 @@ pub fn ldexp(x1: &CoreIrValue, x2: &CoreIrValue) -> Result<CoreIrValue, CoreIrEr
     };
     let nw_dt = value_dtype(&n_widen)?;
     let n_const = |val: i64| -> Result<CoreIrValue, CoreIrError> {
-        let storage = match nw_dt {
-            DType::Int64 => NdArrayStorage::I64(vec![val]),
-            DType::Uint64 => NdArrayStorage::U64(vec![val as u64]),
-            DType::Uint32 => NdArrayStorage::U32(vec![val as u32]),
-            _ => NdArrayStorage::I32(vec![val as i32]),
+        let s = match nw_dt {
+            DType::Int64 => scalar_i64(val)?,
+            DType::Uint64 => {
+                let u = val as u64;
+                scalar_const(u, || {
+                    Arc::new(TypedInt::new(BigInt::from(u), DType::Uint64)) as CoreIrValue
+                })?
+            }
+            DType::Uint32 => {
+                let u = val as u32;
+                scalar_const(u, || {
+                    Arc::new(TypedInt::new(BigInt::from(u), DType::Uint32)) as CoreIrValue
+                })?
+            }
+            _ => scalar_i32_val(val as i32)?,
         };
-        let s = Arc::new(
-            NdArrayValue::from_storage(vec![], storage).map_err(|e| shape_error(e.to_string()))?,
-        ) as CoreIrValue;
         if shape.is_empty() {
             Ok(s)
         } else {
@@ -887,8 +929,6 @@ pub fn bitwise_invert(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     invert(x)
 }
 
-use crate::_src::ndarray_host::is_complex_dtype;
-
 /// `jnp.real`: return the real part of the complex argument (identity for real dtypes).
 pub fn real(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     if is_complex_dtype(super::lax_numpy::value_dtype(x)?) {
@@ -923,20 +963,26 @@ pub fn conjugate(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::lax_numpy::ndarray_host;
+    use super::super::lax_numpy::{device_put_core, device_to_ndarray};
     use super::*;
-    use crate::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
+    use ndarray::ArrayView1;
 
     #[test]
     fn fmax_fmin_floor_divide_ldexp_and_f64_precision() {
-        let a = std::sync::Arc::new(NdArrayValue::from_vec_f32(vec![f32::NAN, 1.0, f32::NAN])) as CoreIrValue;
-        let b = std::sync::Arc::new(NdArrayValue::from_vec_f32(vec![1.0, f32::NAN, f32::NAN])) as CoreIrValue;
+        let a = device_put_core(ArrayView1::from(&[f32::NAN, 1.0, f32::NAN][..]).into_dyn()).unwrap();
+        let b = device_put_core(ArrayView1::from(&[1.0, f32::NAN, f32::NAN][..]).into_dyn()).unwrap();
         let mx_out = fmax(&a, &b).unwrap();
-        let mx_h = ndarray_host(&mx_out).unwrap();
-        let NdArrayStorage::F32(mx) = mx_h.storage() else { panic!() };
+        let mx: Vec<f32> = device_to_ndarray::<f32>(&mx_out)
+            .unwrap()
+            .iter()
+            .copied()
+            .collect();
         let mn_out = fmin(&a, &b).unwrap();
-        let mn_h = ndarray_host(&mn_out).unwrap();
-        let NdArrayStorage::F32(mn) = mn_h.storage() else { panic!() };
+        let mn: Vec<f32> = device_to_ndarray::<f32>(&mn_out)
+            .unwrap()
+            .iter()
+            .copied()
+            .collect();
         assert_eq!(mx[0], 1.0);
         assert_eq!(mx[1], 1.0);
         assert!(mx[2].is_nan());
@@ -944,60 +990,84 @@ mod tests {
         assert_eq!(mn[1], 1.0);
         assert!(mn[2].is_nan());
 
-        let i1 = std::sync::Arc::new(NdArrayValue::from_vec_i32(vec![-3, 3, -4])) as CoreIrValue;
-        let i2 = std::sync::Arc::new(NdArrayValue::from_vec_i32(vec![2, -2, 2])) as CoreIrValue;
+        let i1 = device_put_core(ArrayView1::from(&[-3_i32, 3, -4][..]).into_dyn()).unwrap();
+        let i2 = device_put_core(ArrayView1::from(&[2_i32, -2, 2][..]).into_dyn()).unwrap();
         let fd_out = floor_divide(&i1, &i2).unwrap();
-        let fd_h = ndarray_host(&fd_out).unwrap();
-        let NdArrayStorage::I32(fd) = fd_h.storage() else { panic!() };
-        assert_eq!(fd, &[-2, -2, -2]);
+        let fd: Vec<i32> = device_to_ndarray::<i32>(&fd_out)
+            .unwrap()
+            .iter()
+            .copied()
+            .collect();
+        assert_eq!(fd, vec![-2, -2, -2]);
 
-        let lx = std::sync::Arc::new(NdArrayValue::from_vec_f64(vec![0.0, 1e-300])) as CoreIrValue;
-        let le = std::sync::Arc::new(NdArrayValue::from_vec_i32(vec![1000, 1000])) as CoreIrValue;
+        let lx = device_put_core(ArrayView1::from(&[0.0_f64, 1e-300][..]).into_dyn()).unwrap();
+        let le = device_put_core(ArrayView1::from(&[1000_i32, 1000][..]).into_dyn()).unwrap();
         let ld_out = ldexp(&lx, &le).unwrap();
-        let ld_h = ndarray_host(&ld_out).unwrap();
-        let NdArrayStorage::F64(ld) = ld_h.storage() else { panic!() };
+        let ld: Vec<f64> = device_to_ndarray::<f64>(&ld_out)
+            .unwrap()
+            .iter()
+            .copied()
+            .collect();
         assert_eq!(ld[0], 0.0);
         assert!((ld[1] - 1e-300 * 2.0_f64.powi(512) * 2.0_f64.powi(488)).abs() < 1e-12);
 
-        let deg = std::sync::Arc::new(NdArrayValue::from_vec_f64(vec![180.0])) as CoreIrValue;
+        let deg = device_put_core(ArrayView1::from(&[180.0_f64][..]).into_dyn()).unwrap();
         let rad_out = deg2rad(&deg).unwrap();
-        let rad_h = ndarray_host(&rad_out).unwrap();
-        let NdArrayStorage::F64(rad) = rad_h.storage() else { panic!() };
+        let rad: Vec<f64> = device_to_ndarray::<f64>(&rad_out)
+            .unwrap()
+            .iter()
+            .copied()
+            .collect();
         assert!((rad[0] - std::f64::consts::PI).abs() < 1e-15);
     }
 
     #[test]
     fn bool_numeric_promotion_and_complex_logaddexp2() {
-        let a = Arc::new(NdArrayValue::from_vec_bool(vec![false, true, false, true])) as CoreIrValue;
-        let b = Arc::new(NdArrayValue::from_vec_bool(vec![false, false, true, true])) as CoreIrValue;
+        let a = device_put_core(ArrayView1::from(&[false, true, false, true][..]).into_dyn()).unwrap();
+        let b = device_put_core(ArrayView1::from(&[false, false, true, true][..]).into_dyn()).unwrap();
 
         let sq_out = square(&a).unwrap();
-        let sq_h = ndarray_host(&sq_out).unwrap();
-        assert_eq!(sq_h.storage(), &NdArrayStorage::I32(vec![0, 1, 0, 1]));
+        let sq: Vec<i32> = device_to_ndarray::<i32>(&sq_out)
+            .unwrap()
+            .iter()
+            .copied()
+            .collect();
+        assert_eq!(sq, vec![0, 1, 0, 1]);
 
         let pow_out = power(&a, &b).unwrap();
-        let pow_h = ndarray_host(&pow_out).unwrap();
-        assert_eq!(pow_h.storage(), &NdArrayStorage::I32(vec![1, 1, 0, 1]));
+        let pw: Vec<i32> = device_to_ndarray::<i32>(&pow_out)
+            .unwrap()
+            .iter()
+            .copied()
+            .collect();
+        assert_eq!(pw, vec![1, 1, 0, 1]);
 
         let rem_out = remainder(&a, &b).unwrap();
-        let rem_h = ndarray_host(&rem_out).unwrap();
-        assert_eq!(rem_h.storage(), &NdArrayStorage::I32(vec![0, 0, 0, 0]));
+        let rm: Vec<i32> = device_to_ndarray::<i32>(&rem_out)
+            .unwrap()
+            .iter()
+            .copied()
+            .collect();
+        assert_eq!(rm, vec![0, 0, 0, 0]);
 
         let fmod_out = fmod(&a, &b).unwrap();
-        let fmod_h = ndarray_host(&fmod_out).unwrap();
-        assert_eq!(fmod_h.storage(), &NdArrayStorage::I32(vec![0, 1, 0, 0]));
+        let fm: Vec<i32> = device_to_ndarray::<i32>(&fmod_out)
+            .unwrap()
+            .iter()
+            .copied()
+            .collect();
+        assert_eq!(fm, vec![0, 1, 0, 0]);
 
-        let c1 = Arc::new(NdArrayValue::from_vec_c64(vec![num_complex::Complex32::new(
-            -0.5882836, -0.11578881,
-        )])) as CoreIrValue;
-        let c2 = Arc::new(NdArrayValue::from_vec_c64(vec![num_complex::Complex32::new(
-            -0.7944583, 0.35446978,
-        )])) as CoreIrValue;
+        let c1_data = [num_complex::Complex32::new(-0.5882836, -0.11578881)];
+        let c1 = device_put_core(ArrayView1::from(&c1_data[..]).into_dyn()).unwrap();
+        let c2_data = [num_complex::Complex32::new(-0.7944583, 0.35446978)];
+        let c2 = device_put_core(ArrayView1::from(&c2_data[..]).into_dyn()).unwrap();
         let lae2_out = logaddexp2(&c1, &c2).unwrap();
-        let lae2_h = ndarray_host(&lae2_out).unwrap();
-        let NdArrayStorage::C64(lae2) = lae2_h.storage() else {
-            panic!("expected c64")
-        };
+        let lae2: Vec<num_complex::Complex32> = device_to_ndarray::<num_complex::Complex32>(&lae2_out)
+            .unwrap()
+            .iter()
+            .copied()
+            .collect();
         assert!((lae2[0].re - 0.2931621).abs() < 1e-5, "re={}", lae2[0].re);
         assert!((lae2[0].im - 0.10241842).abs() < 1e-5, "im={}", lae2[0].im);
     }

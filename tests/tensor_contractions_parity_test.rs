@@ -2,9 +2,9 @@
 use jax::_src::{
     core::{CoreIrError, CoreIrValue, SourceErrorClass},
     ndarray_host::{NdArrayValue, NdArrayStorage as S},
-    lax::eval::value_as_ndarray_host,
     numpy::{einsum::einsum, lax_numpy::array_from_f32, linalg, tensor_contractions as t},
 };
+use jax::Array;
 use num_complex::Complex32;
 use std::sync::Arc;
 fn a(shape: &[usize], xs: &[f32]) -> CoreIrValue {
@@ -22,7 +22,7 @@ fn scalar() -> CoreIrValue {
 type Output = Result<CoreIrValue, CoreIrError>;
 #[track_caller]
 fn check(y: Output, shape: &[usize], xs: &[f32]) {
-    let h = value_as_ndarray_host(&y.unwrap()).unwrap();
+    let h = Array::from_core(y.unwrap()).unwrap().to_host().unwrap();
     assert_eq!(h.shape(), shape);
     assert_eq!(h.storage(), &S::F32(xs.to_vec()));
 }
@@ -124,7 +124,7 @@ fn linalg_vecdot_pairs_rows() {
 #[test]
 fn linalg_vecdot_conjugates_first_argument() {
     let x: CoreIrValue = Arc::new(NdArrayValue::from_vec_c64(vec![Complex32::new(1., 2.)]));
-    let h = value_as_ndarray_host(&linalg::vecdot(&x, &x).unwrap()).unwrap();
+    let h = Array::from_core(linalg::vecdot(&x, &x).unwrap()).unwrap().to_host().unwrap();
     assert_eq!(h.storage(), &S::C64(vec![Complex32::new(5., 0.)]));
 }
 #[test]
@@ -281,7 +281,7 @@ mod numpy_linalg {
     fn matrix_power_complex() {
         let x = la::matrix_power(&imaginary(), 2).unwrap();
         assert_eq!(
-            value_as_ndarray_host(&x).unwrap().storage(),
+            Array::from_core(x).unwrap().to_host().unwrap().storage(),
             &S::C64(vec![Complex32::new(-1., 0.)])
         );
     }
@@ -356,7 +356,7 @@ mod numpy_linalg {
     #[test]
     fn eigvalsh_default_symmetrizes() {
         let x = la::eigvalsh(&a(&[2, 2], &[2., 2., 0., 2.])).unwrap();
-        let y = value_as_ndarray_host(&x).unwrap();
+        let y = Array::from_core(x).unwrap().to_host().unwrap();
         let S::F32(v) = y.storage() else {
             panic!("expected float32")
         };
@@ -388,7 +388,7 @@ mod numpy_linalg {
     fn slogdet_complex_phase() {
         let (sign, log) = la::slogdet(&imaginary()).unwrap();
         assert_eq!(
-            value_as_ndarray_host(&sign).unwrap().storage(),
+            Array::from_core(sign).unwrap().to_host().unwrap().storage(),
             &S::C64(vec![Complex32::new(0., 1.)])
         );
         check(Ok(log), &[], &[0.]);
@@ -398,7 +398,7 @@ mod numpy_linalg {
         let (sign, log) =
             la::slogdet(&a(&[3, 3], &[1e20, 0., 0., 0., 1e20, 0., 0., 0., 1e20])).unwrap();
         check(Ok(sign), &[], &[1.]);
-        let y = value_as_ndarray_host(&log).unwrap();
+        let y = Array::from_core(log).unwrap().to_host().unwrap();
         let S::F32(v) = y.storage() else {
             panic!("expected float32")
         };
@@ -426,14 +426,14 @@ mod numpy_linalg {
     #[test]
     fn qr_full_alias_means_reduced() {
         let (q, r) = la::qr(&rect(), "full").unwrap();
-        assert_eq!(value_as_ndarray_host(&q.unwrap()).unwrap().shape(), &[3, 2]);
-        assert_eq!(value_as_ndarray_host(&r).unwrap().shape(), &[2, 2]);
+        assert_eq!(Array::from_core(q.unwrap()).unwrap().to_host().unwrap().shape(), &[3, 2]);
+        assert_eq!(Array::from_core(r).unwrap().to_host().unwrap().shape(), &[2, 2]);
     }
     #[test]
     fn qr_raw_returns_transposed_factors_and_tau() {
         let (h, tau) = la::qr(&rect(), "raw").unwrap();
-        assert_eq!(value_as_ndarray_host(&h.unwrap()).unwrap().shape(), &[2, 3]);
-        assert_eq!(value_as_ndarray_host(&tau).unwrap().shape(), &[2]);
+        assert_eq!(Array::from_core(h.unwrap()).unwrap().to_host().unwrap().shape(), &[2, 3]);
+        assert_eq!(Array::from_core(tau).unwrap().to_host().unwrap().shape(), &[2]);
     }
     #[test]
     fn qr_invalid_mode() {

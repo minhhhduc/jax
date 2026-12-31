@@ -1,23 +1,32 @@
 //! JAX 0.12.1 indexing, packing and array manipulation edge cases.
+use jax::Array;
+use jax::_src::array::PjrtElement;
 use jax::_src::core::{CoreIrError, CoreIrValue, SourceErrorClass};
-use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
-use jax::_src::lax::eval::value_as_ndarray_host;
 use jax::numpy::lax_numpy as np;
-use std::sync::Arc;
+use ndarray::{ArrayD, IxDyn};
 
+fn put<T: PjrtElement>(v: &[T], shape: &[usize]) -> CoreIrValue {
+    let host = ArrayD::from_shape_vec(IxDyn(shape), v.to_vec()).unwrap();
+    np::asarray(jax::device_put_default(host.view()).unwrap()).unwrap()
+}
 fn ints(v: &[i32]) -> CoreIrValue {
-    Arc::new(NdArrayValue::from_vec_i32(v.to_vec()))
+    np::asarray(v).unwrap()
 }
 fn bytes(v: &[u8]) -> CoreIrValue {
-    Arc::new(NdArrayValue::from_vec_u8(v.to_vec()))
+    put(v, &[v.len()])
 }
 fn floats(v: &[f32]) -> CoreIrValue {
-    Arc::new(NdArrayValue::from_vec_f32(v.to_vec()))
+    np::asarray(v).unwrap()
 }
 
 #[track_caller]
-fn array(result: Result<CoreIrValue, CoreIrError>) -> NdArrayValue {
-    value_as_ndarray_host(&result.unwrap()).unwrap()
+fn to_host<T: PjrtElement>(result: Result<CoreIrValue, CoreIrError>) -> ArrayD<T> {
+    Array::from_core(result.unwrap()).unwrap().to_host::<T>().unwrap()
+}
+
+#[track_caller]
+fn values<T: PjrtElement>(result: Result<CoreIrValue, CoreIrError>) -> Vec<T> {
+    to_host::<T>(result).iter().copied().collect()
 }
 
 #[track_caller]
@@ -32,16 +41,13 @@ fn digitize_decreasing_bins_respects_equal_edges() {
     let bins = ints(&[3, 2, 1]);
     let x = ints(&[0, 1, 2, 3, 4]);
     for (right, expected) in [(false, vec![3, 2, 1, 0, 0]), (true, vec![3, 3, 2, 1, 0])] {
-        assert_eq!(
-            array(np::digitize(&x, &bins, right)).storage(),
-            &NdArrayStorage::I32(expected)
-        );
+        assert_eq!(values::<i32>(np::digitize(&x, &bins, right)), expected);
     }
 }
 
 #[test]
 fn digitize_requires_vector_bins() {
-    let bins = np::array_from_i32(&[1, 2], &[1, 2]).unwrap();
+    let bins = put(&[1_i32, 2], &[1, 2]);
     diagnostic(
         np::digitize(&ints(&[1]), &bins, false),
         SourceErrorClass::ValueError,
@@ -53,52 +59,47 @@ fn digitize_requires_vector_bins() {
 fn unravel_negative_and_out_of_range_indices() {
     let coords = np::unravel_index(&ints(&[-7, -6, -1, 0, 5, 6, 7]), &[2, 3]).unwrap();
     assert_eq!(
-        value_as_ndarray_host(&coords[0]).unwrap().storage(),
-        &NdArrayStorage::I32(vec![0, 0, 1, 0, 1, 1, 1])
+        Array::from_core(coords[0].clone()).unwrap().as_i32_vec().unwrap(),
+        vec![0, 0, 1, 0, 1, 1, 1]
     );
     assert_eq!(
-        value_as_ndarray_host(&coords[1]).unwrap().storage(),
-        &NdArrayStorage::I32(vec![0, 0, 2, 0, 2, 2, 2])
+        Array::from_core(coords[1].clone()).unwrap().as_i32_vec().unwrap(),
+        vec![0, 0, 2, 0, 2, 2, 2]
     );
 }
 
 #[test]
 fn take_default_fills_missing_float_values() {
-    let out = array(np::take(&floats(&[1., 2.]), &[-3, -1, 0, 2], None));
-    let NdArrayStorage::F32(v) = out.storage() else {
-        panic!("expected float32")
-    };
+    let v = values::<f32>(np::take(&floats(&[1., 2.]), &[-3, -1, 0, 2], None));
     assert!(v[0].is_nan() && v[3].is_nan());
     assert_eq!(&v[1..3], &[2., 1.]);
 }
 
 #[test]
 fn take_default_fills_missing_signed_integers() {
-    let out = array(np::take(&ints(&[1, 2]), &[-3, -1, 0, 2], None));
     assert_eq!(
-        out.storage(),
-        &NdArrayStorage::I32(vec![i32::MIN, 2, 1, i32::MIN])
+        values::<i32>(np::take(&ints(&[1, 2]), &[-3, -1, 0, 2], None)),
+        vec![i32::MIN, 2, 1, i32::MIN]
     );
 }
 
 #[test]
 fn bincount_clips_negatives_to_zero() {
     assert_eq!(
-        array(np::bincount(&ints(&[-2, 0, 2]), None, 4)).storage(),
-        &NdArrayStorage::I32(vec![2, 0, 1, 0])
+        values::<i32>(np::bincount(&ints(&[-2, 0, 2]), None, 4)),
+        vec![2, 0, 1, 0]
     );
 }
 
 #[test]
 fn weighted_bincount_clips_negatives_to_zero() {
     assert_eq!(
-        array(np::bincount(
+        values::<f32>(np::bincount(
             &ints(&[-2, 0, 2]),
             Some(&floats(&[1., 3., 5.])),
             0
-        ))
-        .storage(),
-        &NdArrayStorage::F32(vec![4., 0., 5.])
+        )),
+        vec![4., 0., 5.]
     );
 }
 
@@ -113,7 +114,7 @@ fn bincount_rejects_float() {
 
 #[test]
 fn bincount_rejects_matrix() {
-    let x = np::array_from_i32(&[1, 2], &[1, 2]).unwrap();
+    let x = put(&[1_i32, 2], &[1, 2]);
     diagnostic(
         np::bincount(&x, None, 0),
         SourceErrorClass::ValueError,
@@ -132,12 +133,12 @@ fn choose_rejects_negative_indices() {
 
 #[test]
 fn choose_broadcasts_scalar_selector_to_choice_shape() {
-    let x = array(np::choose(
-        &np::scalar_i32_val(1),
+    let x = to_host::<i32>(np::choose(
+        &np::scalar_i32_val(1).unwrap(),
         &[ints(&[1, 2]), ints(&[3, 4])],
     ));
     assert_eq!(x.shape(), &[2]);
-    assert_eq!(x.storage(), &NdArrayStorage::I32(vec![3, 4]));
+    assert_eq!(x.iter().copied().collect::<Vec<_>>(), vec![3, 4]);
 }
 
 #[test]
@@ -152,13 +153,13 @@ fn meshgrid_invalid_indexing() {
 
 #[test]
 fn meshgrid_disallows_matrix_coordinates() {
-    let x = np::array_from_i32(&[1, 2], &[1, 2]).unwrap();
+    let x = put(&[1_i32, 2], &[1, 2]);
     assert!(np::meshgrid(&[x], "xy").is_err());
 }
 
 #[test]
 fn compress_requires_flat_mask() {
-    let mask = np::array_from_i32(&[1, 0], &[1, 2]).unwrap();
+    let mask = put(&[1_i32, 0], &[1, 2]);
     diagnostic(
         np::compress(&mask, &ints(&[7, 8]), None),
         SourceErrorClass::ValueError,
@@ -177,10 +178,10 @@ fn compress_checks_extra_true_entries() {
 
 #[test]
 fn packbits_zero_pads_partial_byte() {
-    for (order, expected) in [("big", 160), ("little", 5)] {
+    for (order, expected) in [("big", 160_u8), ("little", 5)] {
         assert_eq!(
-            array(np::packbits(&ints(&[1, 0, -1]), order)).storage(),
-            &NdArrayStorage::U8(vec![expected])
+            values::<u8>(np::packbits(&ints(&[1, 0, -1]), order)),
+            vec![expected]
         );
     }
 }
@@ -188,8 +189,8 @@ fn packbits_zero_pads_partial_byte() {
 #[test]
 fn unpackbits_preserves_unsigned_byte_type() {
     assert_eq!(
-        array(np::unpackbits(&bytes(&[160]), "big")).storage(),
-        &NdArrayStorage::U8(vec![1, 0, 1, 0, 0, 0, 0, 0])
+        values::<u8>(np::unpackbits(&bytes(&[160]), "big")),
+        vec![1, 0, 1, 0, 0, 0, 0, 0]
     );
 }
 
@@ -233,57 +234,56 @@ fn unpackbits_rejects_invalid_bitorder() {
 fn integer_extract_preserves_precision() {
     let x = ints(&[16777217, 1, 3]);
     assert_eq!(
-        array(np::extract(&ints(&[1, 0, 1]), &x)).storage(),
-        &NdArrayStorage::I32(vec![16777217, 3])
+        values::<i32>(np::extract(&ints(&[1, 0, 1]), &x)),
+        vec![16777217, 3]
     );
 }
 
 #[test]
 fn integer_resize_cycles_without_float_conversion() {
     assert_eq!(
-        array(np::resize(&ints(&[16777217, 2]), &[3])).storage(),
-        &NdArrayStorage::I32(vec![16777217, 2, 16777217])
+        values::<i32>(np::resize(&ints(&[16777217, 2]), &[3])),
+        vec![16777217, 2, 16777217]
     );
 }
 
 #[test]
 fn ediff1d_preserves_integer_dtype() {
-    assert_eq!(
-        array(np::ediff1d(&ints(&[3, 5, 4]))).storage(),
-        &NdArrayStorage::I32(vec![2, -1])
-    );
+    assert_eq!(values::<i32>(np::ediff1d(&ints(&[3, 5, 4]))), vec![2, -1]);
 }
 
 #[test]
 fn delete_preserves_integer_dtype() {
     assert_eq!(
-        array(np::delete(&ints(&[1, 2, 3]), &[-1])).storage(),
-        &NdArrayStorage::I32(vec![1, 2])
+        values::<i32>(np::delete(&ints(&[1, 2, 3]), &[-1])),
+        vec![1, 2]
     );
 }
 
 #[test]
 fn insert_preserves_integer_dtype() {
     assert_eq!(
-        array(np::insert(&ints(&[1, 3]), 1, &ints(&[2]))).storage(),
-        &NdArrayStorage::I32(vec![1, 2, 3])
+        values::<i32>(np::insert(&ints(&[1, 3]), 1, &ints(&[2]))),
+        vec![1, 2, 3]
     );
 }
 
 #[test]
 fn nextafter_broadcasts_both_operands() {
-    let out = array(np::nextafter(&np::scalar_f32(1.), &floats(&[0., 2.])));
+    let out = to_host::<f32>(np::nextafter(&np::scalar_f32(1.).unwrap(), &floats(&[0., 2.])));
     assert_eq!(out.shape(), &[2]);
     assert_eq!(
-        out.storage(),
-        &NdArrayStorage::F32(vec![1f32.next_down(), 1f32.next_up()])
+        out.iter().copied().collect::<Vec<_>>(),
+        vec![1f32.next_down(), 1f32.next_up()]
     );
 }
 
 #[test]
 fn nextafter_empty_target_produces_empty_result() {
     assert_eq!(
-        array(np::nextafter(&np::scalar_f32(1.), &floats(&[]))).shape(),
+        Array::from_core(np::nextafter(&np::scalar_f32(1.).unwrap(), &floats(&[])).unwrap())
+            .unwrap()
+            .shape(),
         &[0]
     );
 }
@@ -306,23 +306,20 @@ fn all_nan_argmin_uses_negative_sentinel() {
 
 #[test]
 fn conjugate_gradient_scales_relative_tolerance_with_small_rhs() {
-    let a = np::array_from_f32(&[2.], &[1, 1]).unwrap();
+    let a = put(&[2.0_f32], &[1, 1]);
     let (x, info) = jax::scipy::sparse::linalg::cg(&a, &floats(&[1e-7]), 1e-5, 0., None).unwrap();
     assert!(info.is_none());
-    assert_eq!(
-        value_as_ndarray_host(&x).unwrap().storage(),
-        &NdArrayStorage::F32(vec![5e-8])
-    );
+    assert_eq!(Array::from_core(x).unwrap().as_f32_vec().unwrap(), vec![5e-8]);
 }
 
 #[test]
 fn conjugate_gradient_uses_larger_of_relative_and_absolute_tolerance() {
-    let a = np::array_from_f32(&[1., 0., 0., 2.], &[2, 2]).unwrap();
+    let a = put(&[1.0_f32, 0., 0., 2.], &[2, 2]);
     let (x, _) = jax::scipy::sparse::linalg::cg(&a, &floats(&[1., 1.]), 0.5, 0.01, None).unwrap();
     // The first step has relative residual 1/3, already below 0.5.
     assert_eq!(
-        value_as_ndarray_host(&x).unwrap().storage(),
-        &NdArrayStorage::F32(vec![2. / 3.; 2])
+        Array::from_core(x).unwrap().as_f32_vec().unwrap(),
+        vec![2. / 3.; 2]
     );
 }
 
@@ -335,7 +332,7 @@ fn truncated_initializer_excludes_endpoints() {
 
 #[test]
 fn interp_requires_matching_vector_shapes() {
-    let knots = np::array_from_f32(&[0., 1.], &[1, 2]).unwrap();
+    let knots = put(&[0.0_f32, 1.], &[1, 2]);
     diagnostic(
         np::interp(&floats(&[0.]), &knots, &knots, None, None),
         SourceErrorClass::ValueError,
@@ -344,69 +341,63 @@ fn interp_requires_matching_vector_shapes() {
 }
 #[test]
 fn interp_infinite_knot_uses_exact_value_and_other_endpoint() {
-    let y = array(np::interp(
+    let y = values::<f32>(np::interp(
         &floats(&[0., 0.5, 1.]),
         &floats(&[0., 1.]),
         &floats(&[f32::INFINITY, 3.]),
         None,
         None,
     ));
-    assert_eq!(
-        y.storage(),
-        &NdArrayStorage::F32(vec![f32::INFINITY, f32::INFINITY, 3.])
-    );
+    assert_eq!(y, vec![f32::INFINITY, f32::INFINITY, 3.]);
 }
 #[test]
 fn interp_nan_query_with_single_knot() {
-    let y = array(np::interp(
+    let v = values::<f32>(np::interp(
         &floats(&[f32::NAN]),
         &floats(&[0.]),
         &floats(&[2.]),
         None,
         None,
     ));
-    let NdArrayStorage::F32(v) = y.storage() else {
-        panic!("expected float32")
-    };
     assert!(v[0].is_nan());
 }
 #[test]
 fn interp_repeated_final_knot_is_right_continuous() {
-    let y = array(np::interp(
+    let y = values::<f32>(np::interp(
         &floats(&[-1., 1., 2.]),
         &floats(&[0., 1., 1.]),
         &floats(&[2., 3., 4.]),
         Some(7.),
         Some(8.),
     ));
-    assert_eq!(y.storage(), &NdArrayStorage::F32(vec![7., 4., 8.]));
+    assert_eq!(y, vec![7., 4., 8.]);
 }
 #[test]
 fn histogram_inexact_weights_and_inclusive_right_endpoint() {
     let (counts, _) = np::histogram(&ints(&[-1, 0, 1, 2, 3]), 2, Some((0., 2.))).unwrap();
     assert_eq!(
-        value_as_ndarray_host(&counts).unwrap().storage(),
-        &NdArrayStorage::F32(vec![1., 2.])
+        Array::from_core(counts).unwrap().as_f32_vec().unwrap(),
+        vec![1., 2.]
     );
 }
 #[test]
 fn histogram_nan_outside_finite_range_is_dropped() {
     let (counts, _) = np::histogram(&floats(&[f32::NAN, 0.5]), 2, Some((0., 1.))).unwrap();
     assert_eq!(
-        value_as_ndarray_host(&counts).unwrap().storage(),
-        &NdArrayStorage::F32(vec![0., 1.])
+        Array::from_core(counts).unwrap().as_f32_vec().unwrap(),
+        vec![0., 1.]
     );
 }
 #[test]
 fn histogram_expands_equal_explicit_bounds() {
-    let e = array(np::histogram_bin_edges(&ints(&[2]), 2, Some((2., 2.))));
-    assert_eq!(e.storage(), &NdArrayStorage::F32(vec![1.5, 2., 2.5]));
+    let e = values::<f32>(np::histogram_bin_edges(&ints(&[2]), 2, Some((2., 2.))));
+    assert_eq!(e, vec![1.5, 2., 2.5]);
 }
 #[test]
 fn histogram_empty_and_constant_default_ranges() {
     for (xs, expected) in [(vec![], vec![0., 0.5, 1.]), (vec![3.], vec![2.5, 3., 3.5])] {
-        let e = array(np::histogram_bin_edges(&floats(&xs), 2, None));
-        assert_eq!(e.storage(), &NdArrayStorage::F32(expected));
+        let e = values::<f32>(np::histogram_bin_edges(&floats(&xs), 2, None));
+        assert_eq!(e, expected);
     }
 }
 #[test]
@@ -420,20 +411,23 @@ fn gradient_short_input_error() {
 #[test]
 fn gradient_uses_one_sided_edges() {
     assert_eq!(
-        array(np::gradient(&ints(&[0, 1, 4, 9]), 2.)).storage(),
-        &NdArrayStorage::F32(vec![0.5, 1., 2., 2.5])
+        values::<f32>(np::gradient(&ints(&[0, 1, 4, 9]), 2.)),
+        vec![0.5, 1., 2., 2.5]
     );
 }
 #[test]
 fn cross_last_axis_broadcast() {
-    let a = np::array_from_i32(&[1, 0, 0, 0, 1, 0], &[2, 3]).unwrap();
-    let y = array(np::cross(&a, &ints(&[0, 0, 1])));
+    let a = put(&[1_i32, 0, 0, 0, 1, 0], &[2, 3]);
+    let y = to_host::<i32>(np::cross(&a, &ints(&[0, 0, 1])));
     assert_eq!(y.shape(), &[2, 3]);
-    assert_eq!(y.storage(), &NdArrayStorage::I32(vec![0, -1, 0, 1, 0, 0]));
+    assert_eq!(
+        y.iter().copied().collect::<Vec<_>>(),
+        vec![0, -1, 0, 1, 0, 0]
+    );
 }
 #[test]
 fn cross_rejects_wrong_minor_dimension() {
-    let a = np::array_from_i32(&[1, 0, 0], &[3, 1]).unwrap();
+    let a = put(&[1_i32, 0, 0], &[3, 1]);
     diagnostic(
         np::cross(&a, &a),
         SourceErrorClass::ValueError,
@@ -442,20 +436,20 @@ fn cross_rejects_wrong_minor_dimension() {
 }
 #[test]
 fn ravel_indices_broadcast_trailing_scalar() {
-    let v = array(np::ravel_multi_index(
-        &[ints(&[0, 1]), np::scalar_i32_val(2)],
+    let v = values::<i32>(np::ravel_multi_index(
+        &[ints(&[0, 1]), np::scalar_i32_val(2).unwrap()],
         &[2, 3],
     ));
-    assert_eq!(v.storage(), &NdArrayStorage::I32(vec![2, 5]));
+    assert_eq!(v, vec![2, 5]);
 }
 #[test]
 fn ravel_indices_broadcast_leading_scalar() {
-    let v = array(np::ravel_multi_index(
-        &[np::scalar_i32_val(1), ints(&[0, 1, 2])],
+    let v = to_host::<i32>(np::ravel_multi_index(
+        &[np::scalar_i32_val(1).unwrap(), ints(&[0, 1, 2])],
         &[2, 3],
     ));
     assert_eq!(v.shape(), &[3]);
-    assert_eq!(v.storage(), &NdArrayStorage::I32(vec![3, 4, 5]));
+    assert_eq!(v.iter().copied().collect::<Vec<_>>(), vec![3, 4, 5]);
 }
 #[test]
 fn ravel_default_mode_checks_both_bounds() {
@@ -477,25 +471,28 @@ fn ravel_checks_flat_index_capacity() {
 }
 #[test]
 fn trim_zeros_crops_each_axis() {
-    let a = np::array_from_i32(&[0, 0, 0, 0, 2, 3, 0, 0, 0], &[3, 3]).unwrap();
-    let y = array(np::trim_zeros(&a, "FB"));
+    let a = put(&[0_i32, 0, 0, 0, 2, 3, 0, 0, 0], &[3, 3]);
+    let y = to_host::<i32>(np::trim_zeros(&a, "FB"));
     assert_eq!(y.shape(), &[1, 2]);
-    assert_eq!(y.storage(), &NdArrayStorage::I32(vec![2, 3]));
+    assert_eq!(y.iter().copied().collect::<Vec<_>>(), vec![2, 3]);
 }
 #[test]
 fn trim_all_zero_matrix_preserves_rank() {
-    let x = np::array_from_i32(&[0; 6], &[2, 3]).unwrap();
-    assert_eq!(array(np::trim_zeros(&x, "fb")).shape(), &[0, 0]);
+    let x = put(&[0_i32; 6], &[2, 3]);
+    assert_eq!(
+        Array::from_core(np::trim_zeros(&x, "fb").unwrap()).unwrap().shape(),
+        &[0, 0]
+    );
 }
 #[test]
 fn cov_squeezes_one_variable() {
-    let y = array(np::cov(&ints(&[1, 2, 3]), 1.));
+    let y = to_host::<f32>(np::cov(&ints(&[1, 2, 3]), 1.));
     assert!(y.shape().is_empty());
-    assert_eq!(y.storage(), &NdArrayStorage::F32(vec![1.]));
+    assert_eq!(y.iter().copied().collect::<Vec<_>>(), vec![1.]);
 }
 #[test]
 fn cov_rejects_rank_three() {
-    let x = np::array_from_i32(&[1], &[1, 1, 1]).unwrap();
+    let x = put(&[1_i32], &[1, 1, 1]);
     diagnostic(
         np::cov(&x, 1.),
         SourceErrorClass::ValueError,
@@ -504,31 +501,28 @@ fn cov_rejects_rank_three() {
 }
 #[test]
 fn cov_without_observations_is_nan_even_at_nonzero_ddof() {
-    let x = np::array_from_f32(&[], &[2, 0]).unwrap();
-    let y = array(np::cov(&x, 1.));
+    let x = put::<f32>(&[], &[2, 0]);
+    let y = to_host::<f32>(np::cov(&x, 1.));
     assert_eq!(y.shape(), &[2, 2]);
-    let NdArrayStorage::F32(v) = y.storage() else {
-        panic!("expected float32")
-    };
-    assert!(v.iter().all(|x| x.is_nan()));
+    assert!(y.iter().all(|x| x.is_nan()));
 }
 #[test]
 fn corrcoef_single_variable_returns_scalar() {
-    let y = array(np::corrcoef(&ints(&[1, 3, 5])));
+    let y = to_host::<f32>(np::corrcoef(&ints(&[1, 3, 5])));
     assert!(y.shape().is_empty());
-    assert_eq!(y.storage(), &NdArrayStorage::F32(vec![1.]));
+    assert_eq!(y.iter().copied().collect::<Vec<_>>(), vec![1.]);
 }
 
 mod shapes_and_values {
     use super::*;
     fn matrix() -> CoreIrValue {
-        np::array_from_i32(&[1, 2, 3, 4, 5, 6], &[2, 3]).unwrap()
+        put(&[1_i32, 2, 3, 4, 5, 6], &[2, 3])
     }
     #[track_caller]
     fn check(y: Result<CoreIrValue, CoreIrError>, s: &[usize], v: &[i32]) {
-        let h = array(y);
+        let h = to_host::<i32>(y);
         assert_eq!(h.shape(), s);
-        assert_eq!(h.storage(), &NdArrayStorage::I32(v.to_vec()));
+        assert_eq!(h.iter().copied().collect::<Vec<_>>(), v);
     }
     #[test]
     fn moveaxis_negative() {
@@ -637,7 +631,7 @@ mod shapes_and_values {
     #[test]
     fn stack_scalar_columns() {
         check(
-            np::column_stack(&[np::scalar_i32_val(1), np::scalar_i32_val(2)]),
+            np::column_stack(&[np::scalar_i32_val(1).unwrap(), np::scalar_i32_val(2).unwrap()]),
             &[1, 2],
             &[1, 2],
         );
@@ -645,19 +639,19 @@ mod shapes_and_values {
     #[test]
     fn append_flattens_inputs() {
         check(
-            np::append(&matrix(), &np::scalar_i32_val(7), None),
+            np::append(&matrix(), &np::scalar_i32_val(7).unwrap(), None),
             &[7],
             &[1, 2, 3, 4, 5, 6, 7],
         );
     }
     #[test]
     fn triu_batch() {
-        let x = np::array_from_i32(&[1, 2, 3, 4, 5, 6, 7, 8], &[2, 2, 2]).unwrap();
+        let x = put(&[1_i32, 2, 3, 4, 5, 6, 7, 8], &[2, 2, 2]);
         check(np::triu(&x, 0), &[2, 2, 2], &[1, 2, 0, 4, 5, 6, 0, 8]);
     }
     #[test]
     fn tril_batch() {
-        let x = np::array_from_i32(&[1, 2, 3, 4, 5, 6, 7, 8], &[2, 2, 2]).unwrap();
+        let x = put(&[1_i32, 2, 3, 4, 5, 6, 7, 8], &[2, 2, 2]);
         check(np::tril(&x, 0), &[2, 2, 2], &[1, 0, 3, 4, 5, 0, 7, 8]);
     }
     #[test]
@@ -727,8 +721,8 @@ mod shapes_and_values {
         check(
             np::clip(
                 &ints(&[1, 2, 3]),
-                Some(&np::scalar_i32_val(5)),
-                Some(&np::scalar_i32_val(0)),
+                Some(&np::scalar_i32_val(5).unwrap()),
+                Some(&np::scalar_i32_val(0).unwrap()),
             ),
             &[3],
             &[0; 3],
@@ -737,7 +731,7 @@ mod shapes_and_values {
     #[test]
     fn empty_select() {
         diagnostic(
-            np::select(&[], &[], &np::scalar_i32_val(0)),
+            np::select(&[], &[], &np::scalar_i32_val(0).unwrap()),
             SourceErrorClass::ValueError,
             "condlist must be non-empty",
         );
@@ -745,20 +739,20 @@ mod shapes_and_values {
     #[test]
     fn select_lengths() {
         diagnostic(
-            np::select(&[], &[ints(&[1])], &np::scalar_i32_val(0)),
+            np::select(&[], &[ints(&[1])], &np::scalar_i32_val(0).unwrap()),
             SourceErrorClass::ValueError,
             "condlist must have length equal to choicelist (0 vs 1)",
         );
     }
     #[test]
     fn average_aligns_weights_to_axis() {
-        let out = array(np::average(
+        let out = values::<f32>(np::average(
             &matrix(),
             Some(&[0]),
             Some(&ints(&[1, 2])),
             false,
         ));
-        assert_eq!(out.storage(), &NdArrayStorage::F32(vec![3., 4., 5.]));
+        assert_eq!(out, vec![3., 4., 5.]);
     }
     #[test]
     fn average_requires_axis_when_shapes_differ() {
@@ -771,52 +765,43 @@ mod shapes_and_values {
     #[test]
     fn isclose_infinities() {
         let p = f32::INFINITY;
-        let y = array(np::isclose(
+        let y = values::<bool>(np::isclose(
             &floats(&[p, -p, 1., p]),
             &floats(&[p, -p, p, -p]),
             1e-5,
             1e-8,
         ));
-        assert_eq!(
-            y.storage(),
-            &NdArrayStorage::Bool(vec![true, true, false, false])
-        );
+        assert_eq!(y, vec![true, true, false, false]);
     }
     #[test]
     fn allclose_same_infinite_vector() {
         let x = floats(&[f32::INFINITY, 0.]);
-        assert_eq!(
-            array(np::allclose(&x, &x, 1e-5, 1e-8)).storage(),
-            &NdArrayStorage::Bool(vec![true])
-        );
+        assert_eq!(values::<bool>(np::allclose(&x, &x, 1e-5, 1e-8)), vec![true]);
     }
     #[test]
     fn signbit_negative_zero_and_signed_nan() {
         assert_eq!(
-            array(np::signbit(&floats(&[-0., 0., -f32::NAN, f32::NAN]))).storage(),
-            &NdArrayStorage::Bool(vec![true, false, true, false])
+            values::<bool>(np::signbit(&floats(&[-0., 0., -f32::NAN, f32::NAN]))),
+            vec![true, false, true, false]
         );
     }
     #[test]
     fn copysign_promotes_and_reads_negative_zero() {
         assert_eq!(
-            array(np::copysign(&ints(&[3, -2]), &floats(&[-0., 0.]))).storage(),
-            &NdArrayStorage::F32(vec![-3., 2.])
+            values::<f32>(np::copysign(&ints(&[3, -2]), &floats(&[-0., 0.]))),
+            vec![-3., 2.]
         );
     }
     #[test]
     fn heaviside_nan_propagates() {
-        let y = array(np::heaviside(&floats(&[f32::NAN]), &floats(&[0.5])));
-        let NdArrayStorage::F32(v) = y.storage() else {
-            panic!("expected float32")
-        };
+        let v = values::<f32>(np::heaviside(&floats(&[f32::NAN]), &floats(&[0.5])));
         assert!(v[0].is_nan());
     }
     #[test]
     fn sinc_integer_zeros() {
         assert_eq!(
-            array(np::sinc(&floats(&[-2., -1., 0., 1., 2.]))).storage(),
-            &NdArrayStorage::F32(vec![0., 0., 1., 0., 0.])
+            values::<f32>(np::sinc(&floats(&[-2., -1., 0., 1., 2.]))),
+            vec![0., 0., 1., 0., 0.]
         );
     }
     #[test]

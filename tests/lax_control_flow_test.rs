@@ -1,4 +1,4 @@
-//! `lax.cond` and `lax.while_loop` over the host execution provider.
+//! `lax.cond`, `lax.while_loop`, and `lax.reduce_window` via StableHLO/PJRT.
 
 use std::sync::Arc;
 
@@ -11,8 +11,9 @@ use jax::_src::core::{
     new_jaxpr_eqn, primitive,
 };
 use jax::_src::dtypes::DType;
-use jax::_src::ndarray_host::{NdArrayValue, NdArrayScalar};
 use jax::_src::lax::lax;
+use jax::_src::literals::TypedFloat;
+use jax::_src::numpy::lax_numpy::asarray;
 
 struct EmptyCtxProvider;
 
@@ -45,7 +46,7 @@ fn primitive_ref(name: &str) -> PrimitiveRef {
 
 fn f32_literal(value: f32) -> Atom {
     Atom::Literal(Literal::new(
-        Arc::new(NdArrayValue::scalar(NdArrayScalar::F32(value)).unwrap()) as CoreIrValue,
+        Arc::new(TypedFloat::new(f64::from(value), DType::Float32)) as CoreIrValue,
         aval(DType::Float32),
     ))
 }
@@ -76,17 +77,17 @@ fn unary_binary_jaxpr(name: &str) -> Jaxpr {
 }
 
 fn scalar_input(value: f32) -> CoreIrValue {
-    Arc::new(NdArrayValue::scalar(NdArrayScalar::F32(value)).unwrap()) as CoreIrValue
+    asarray(ndarray::arr0(value).into_dyn().view()).unwrap()
 }
 
 fn scalar_output(value: &CoreIrValue) -> f32 {
-    let host = (&**value as &dyn std::any::Any)
-        .downcast_ref::<NdArrayValue>()
-        .expect("expected NdArrayValue");
-    match host.scalar_value().expect("expected a scalar") {
-        NdArrayScalar::F32(value) => value,
-        other => panic!("unexpected scalar {other:?}"),
-    }
+    let host = jax::Array::from_core(value.clone())
+        .expect("expected an array")
+        .to_host::<f32>()
+        .expect("expected an f32 array");
+    host.into_dimensionality::<ndarray::Ix0>()
+        .expect("expected a scalar")
+        .into_scalar()
 }
 
 #[test]
@@ -181,13 +182,16 @@ fn control_flow_runs_inside_a_larger_jaxpr() {
         None,
     )
     .unwrap();
-    let args = [
-        Arc::new(NdArrayValue::from_vec_i32(vec![1])) as CoreIrValue,
-        scalar_input(3.0),
-    ];
-    let mut provider = jax::_src::lax::eval::NdArrayEvalProvider;
-    let results = jax::_src::core::eval_jaxpr(&jaxpr, &[], &args, false, &mut provider).unwrap();
-    assert_eq!(scalar_output(&results[0]), 3.0);
+    let backend = jax::_src::api::default_cpu_backend().unwrap();
+    let compiled =
+        jax::_src::api::jit_compile_jaxpr(&backend.client, "cond_in_jaxpr", &jaxpr, &[]).unwrap();
+    let idx_dev =
+        jax::_src::api::device_put_default(ndarray::arr0(1_i32).into_dyn().view()).unwrap();
+    let x_dev =
+        jax::_src::api::device_put_default(ndarray::arr0(3.0_f32).into_dyn().view()).unwrap();
+    let results = compiled.call(&[&idx_dev, &x_dev], None).unwrap();
+    let out: Vec<f32> = results[0].to_host::<f32>().unwrap().into_iter().collect();
+    assert_eq!(out, vec![3.0]);
 }
 
 fn reducer_jaxpr(name: &str) -> Jaxpr {
@@ -217,17 +221,16 @@ fn reducer_jaxpr(name: &str) -> Jaxpr {
 }
 
 fn f32_vector(values: Vec<f32>) -> CoreIrValue {
-    Arc::new(NdArrayValue::from_vec_f32(values)) as CoreIrValue
+    asarray(ndarray::Array1::from_vec(values).into_dyn().view()).unwrap()
 }
 
 fn f32_values(value: &CoreIrValue) -> Vec<f32> {
-    let host = (&**value as &dyn std::any::Any)
-        .downcast_ref::<NdArrayValue>()
-        .expect("expected NdArrayValue");
-    match host.storage() {
-        jax::_src::ndarray_host::NdArrayStorage::F32(values) => values.clone(),
-        other => panic!("expected f32 storage, got {other:?}"),
-    }
+    jax::Array::from_core(value.clone())
+        .expect("expected an array")
+        .to_host::<f32>()
+        .expect("expected an f32 array")
+        .into_iter()
+        .collect()
 }
 
 #[test]

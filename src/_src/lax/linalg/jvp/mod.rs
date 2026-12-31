@@ -7,7 +7,8 @@ use super::*;
 // definition; the primitive initializers below do the same.
 // ---------------------------------------------------------------------------
 
-use crate::_src::ndarray_host::is_complex_dtype;
+use crate::_src::dtypes::DTypeKind;
+use crate::_src::lax::other::scalar_of_dtype as diff_scalar;
 
 fn diff_params(entries: Vec<(&str, CoreIrValue)>) -> JaxprParams {
     Arc::new(std::sync::RwLock::new(
@@ -23,7 +24,7 @@ fn diff_shape(
     value: &CoreIrValue,
 ) -> Result<Vec<usize>, CoreIrError> {
     let aval = ad::typeof_core(provider, value)?;
-    crate::_src::lax::eval::aval_shape(&aval)
+    crate::_src::core::aval_shape(&aval)
 }
 
 fn diff_dtype(provider: &dyn ad::AdProvider, value: &CoreIrValue) -> Result<DType, CoreIrError> {
@@ -67,28 +68,6 @@ fn diff_bind_multi(
 
 fn diff_pack(values: Vec<CoreIrValue>) -> CoreIrValue {
     Arc::new(JaxprTuple::new(values)) as CoreIrValue
-}
-
-/// Rank-0 constant of `dtype` (`lax._const` and the other scalar literals).
-///
-/// Constants are host scalars so rule bodies never need a device backend.
-fn diff_scalar(value: f64, dtype: DType) -> Result<CoreIrValue, CoreIrError> {
-    use crate::_src::ndarray_host::{NdArrayStorage, NdArrayValue};
-    let storage = match dtype {
-        DType::Complex64 => NdArrayStorage::C64(vec![num_complex::Complex32::new(
-            value as f32,
-            0.0,
-        )]),
-        DType::Complex128 => NdArrayStorage::C128(vec![num_complex::Complex64::new(value, 0.0)]),
-        other => return linalg_scalar(value, other),
-    };
-    let array = NdArrayValue::from_storage(Vec::new(), storage).map_err(|error| {
-        CoreIrError::Source(SourceError::new(
-            SourceErrorClass::ValueError,
-            error.to_string(),
-        ))
-    })?;
-    Ok(Arc::new(array) as CoreIrValue)
 }
 
 fn diff_iota(
@@ -213,7 +192,7 @@ fn diff_hermitian(
     provider: &dyn ad::AdProvider,
 ) -> Result<CoreIrValue, CoreIrError> {
     let transposed = diff_transpose_last_two(parent, x, provider)?;
-    if is_complex_dtype(diff_dtype(provider, x)?) {
+    if diff_dtype(provider, x)?.kind() == DTypeKind::ComplexFloating {
         diff_bind(
             parent,
             crate::_src::lax::lax::conj_p(),
@@ -231,7 +210,7 @@ fn diff_real(
     x: &CoreIrValue,
     provider: &dyn ad::AdProvider,
 ) -> Result<CoreIrValue, CoreIrError> {
-    if is_complex_dtype(diff_dtype(provider, x)?) {
+    if diff_dtype(provider, x)?.kind() == DTypeKind::ComplexFloating {
         diff_bind(
             parent,
             crate::_src::lax::lax::real_p(),
@@ -434,7 +413,7 @@ fn diff_tri_mask(
     let shifted = diff_bind(
         parent,
         crate::_src::lax::lax::add_p(),
-        &[row_index, scalar_i32(offset)],
+        &[row_index, scalar_i32_val(offset)?],
         provider,
     )?;
     diff_bind(parent, crate::_src::lax::lax::ge_p(), &[shifted, col_index], provider)
@@ -579,7 +558,7 @@ fn diff_take_columns(
     let batch_offset = diff_bind(
         parent,
         crate::_src::lax::lax::mul_p(),
-        &[batch_index, scalar_i32(cols as i32)],
+        &[batch_index, scalar_i32_val(cols as i32)?],
         provider,
     )?;
     let indices = diff_bind(parent, crate::_src::lax::lax::add_p(), &[batch_offset, permutation], provider)?;

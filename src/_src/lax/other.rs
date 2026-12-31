@@ -2,15 +2,11 @@
 //! `_wrap_between` and the overflow-free `logaddexp`/`logaddexp2` helpers with
 //! their source JVP rules.
 //!
-//! The convolution helpers compose the translated `lax` primitives over the
-//! host-array execution seam (`lax::conv_general_dilated`,
-//! `lax::dot_general`), mirroring the primitive composition in the source.
-
-use std::sync::Arc;
+//! Convolution helpers compose `lax::conv_general_dilated` and `lax::dot_general`.
 
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::{DType, DTypeKind, isdtype};
-use crate::_src::ndarray_host::{NdArrayValue, Num, nums_to_storage};
+use crate::_src::numpy::lax_numpy::{scalar_f32, scalar_f64};
 
 use super::convolution::{
     ConvDimensionNumbersSpec, PaddingSpec, conv_dimension_numbers, conv_general_dilated,
@@ -22,14 +18,8 @@ fn assertion_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::AssertionError, message))
 }
 
-use crate::_src::ndarray_host::host_error;
-
 fn dtype_of(value: &CoreIrValue) -> Result<DType, CoreIrError> {
     crate::_src::numpy::lax_numpy::value_dtype(value)
-}
-
-fn shape_of(value: &CoreIrValue) -> Result<Vec<usize>, CoreIrError> {
-    super::eval::host_shape(value)
 }
 
 fn canonicalize_axis(axis: isize, rank: usize) -> Result<usize, CoreIrError> {
@@ -44,11 +34,22 @@ fn canonicalize_axis(axis: isize, rank: usize) -> Result<usize, CoreIrError> {
 }
 
 /// Source `lax._const`: a scalar constant in `example`'s dtype.
-fn const_scalar(example: &CoreIrValue, value: f64) -> Result<CoreIrValue, CoreIrError> {
-    let dtype = dtype_of(example)?;
-    let storage = nums_to_storage(&[Num::F(value)], dtype);
-    let array = NdArrayValue::from_storage(Vec::new(), storage).map_err(host_error)?;
-    Ok(Arc::new(array) as CoreIrValue)
+pub(super) fn const_scalar(example: &CoreIrValue, value: f64) -> Result<CoreIrValue, CoreIrError> {
+    scalar_of_dtype(value, dtype_of(example)?)
+}
+
+pub(crate) fn scalar_of_dtype(value: f64, dtype: DType) -> Result<CoreIrValue, CoreIrError> {
+    use crate::_src::numpy::lax_numpy::{scalar_i32_val, scalar_i64};
+    match dtype {
+        DType::Float32 => scalar_f32(value as f32),
+        DType::Float64 => scalar_f64(value),
+        DType::Int32 => scalar_i32_val(value as i32),
+        DType::Int64 => scalar_i64(value as i64),
+        DType::Int8 | DType::Int16 | DType::Uint8 | DType::Uint16 | DType::Uint32 | DType::Uint64 =>
+            lax::convert_element_type(&scalar_i64(value as i128 as i64)?, dtype),
+        DType::Complex128 => lax::convert_element_type(&scalar_f64(value)?, dtype),
+        _ => lax::convert_element_type(&scalar_f32(value as f32)?, dtype),
+    }
 }
 
 /// Source `util.moveaxis` over translated arrays (`transpose` composition).
@@ -60,7 +61,7 @@ fn moveaxis_axes(
     if source == destination {
         return Ok(value.clone());
     }
-    let rank = shape_of(value)?.len();
+    let rank = crate::_src::numpy::lax_numpy::shape(value)?.len();
     let source: Vec<usize> = source
         .iter()
         .map(|&axis| canonicalize_axis(axis, rank))
@@ -97,10 +98,6 @@ fn eye(dtype: DType, size: usize) -> Result<CoreIrValue, CoreIrError> {
 
 /// `conv_general_dilated_patches`: unshared convolution patches in the output
 /// channel dimension.
-///
-/// `precision` is accepted for signature parity; the host-array kernel is
-/// exact `f64`, so CPU precision modes have no effect (as upstream documents
-/// for CPU backends).
 #[allow(clippy::too_many_arguments)]
 pub fn conv_general_dilated_patches(
     lhs: &CoreIrValue,
@@ -116,7 +113,7 @@ pub fn conv_general_dilated_patches(
     // Source normalizes `None` to `(precision, Precision.DEFAULT)`.
     let _ = lax::canonicalize_precision(precision).map_err(CoreIrError::Source)?;
     let lhs_array = lhs.clone();
-    let lhs_shape = shape_of(&lhs_array)?;
+    let lhs_shape = crate::_src::numpy::lax_numpy::shape(&lhs_array)?;
     let mut rhs_operand_shape = vec![1usize, 1];
     rhs_operand_shape.extend_from_slice(filter_shape);
     let numbers = conv_dimension_numbers(&lhs_shape, &rhs_operand_shape, dimension_numbers)?;
@@ -191,7 +188,7 @@ pub fn conv_general_dilated_local(
         None,
     )?;
 
-    let lhs_shape = shape_of(&lhs_array)?;
+    let lhs_shape = crate::_src::numpy::lax_numpy::shape(&lhs_array)?;
     let mut rhs_operand_shape = vec![1usize, 1];
     rhs_operand_shape.extend_from_slice(filter_shape);
     let numbers = conv_dimension_numbers(&lhs_shape, &rhs_operand_shape, dimension_numbers)?;

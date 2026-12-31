@@ -504,6 +504,21 @@ pub struct FlatTreeValues {
 #[derive(Clone)]
 pub struct AbstractValueRef(Arc<dyn AbstractValue>);
 
+/// Extract concrete host-sized dimensions from a shaped [`AbstractValueRef`].
+pub(crate) fn aval_shape(aval: &AbstractValueRef) -> Result<Vec<usize>, CoreIrError> {
+    let cmp = aval
+        .comparison()
+        .ok_or_else(|| type_error("expected a shaped abstract value"))?;
+    cmp.shape
+        .iter()
+        .map(|dim| {
+            usize::try_from(dim.clone()).map_err(|_| {
+                value_error("abstract shape dimension must be a non-negative host-sized integer")
+            })
+        })
+        .collect()
+}
+
 /// The static fields compared by the source `cmp_shape_shd_mat_memsp`.
 #[derive(Clone, Debug)]
 pub struct AvalComparison {

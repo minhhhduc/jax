@@ -4,16 +4,18 @@ use std::any::Any;
 use std::sync::{Arc, RwLock};
 
 use indexmap::IndexMap;
+use ndarray::{ArrayD, ArrayViewD, IxDyn};
 use num_bigint::BigInt;
 
+use jax::PjrtElement;
 use jax::_src::core::{
     AbstractValueRef, CoreIrError, CoreIrValue, Effects, Jaxpr, JaxprConstructionRuntime,
     JaxprEqnContext, JaxprEqnContextProvider, JaxprParams, ShapedArray, SourceError, Var,
     new_jaxpr_eqn, primitive, Atom,
 };
 use jax::_src::dtypes::DType;
-use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use jax::_src::lax::lax::PrecisionLike;
+use jax::_src::numpy::lax_numpy::{asarray, shape};
 use jax::_src::pallas::core::{self, GridAxis, MemorySpace, ScratchShape};
 use jax::_src::pallas::primitives::{
     NumPrograms, TransformsParam, check_debug_print_format, debug_print, dot, get_global_abstract_eval,
@@ -30,19 +32,21 @@ use jax::_src::state::types::Transform;
 use jax::_src::state::types::{ReadEffect, WriteEffect};
 
 fn f32_arr(shape: &[usize], data: Vec<f32>) -> CoreIrValue {
-    let dims: Vec<isize> = shape.iter().map(|dim| *dim as isize).collect();
-    Arc::new(NdArrayValue::from_vec_f32(data).reshape(&dims).unwrap()) as CoreIrValue
+    let view = ArrayViewD::from_shape(IxDyn(shape), data.as_slice()).expect("fixture shape");
+    asarray(view).expect("upload fixture")
 }
 
 fn i32_arr(shape: &[usize], data: Vec<i32>) -> CoreIrValue {
-    let dims: Vec<isize> = shape.iter().map(|dim| *dim as isize).collect();
-    Arc::new(NdArrayValue::from_vec_i32(data).reshape(&dims).unwrap()) as CoreIrValue
+    let view = ArrayViewD::from_shape(IxDyn(shape), data.as_slice()).expect("fixture shape");
+    asarray(view).expect("upload fixture")
 }
 
-fn host(value: &CoreIrValue) -> &NdArrayValue {
-    (&**value as &dyn Any)
-        .downcast_ref::<NdArrayValue>()
-        .expect("expected NdArrayValue")
+fn device(value: &CoreIrValue) -> jax::Array {
+    jax::Array::from_core(value.clone()).expect("expected a device array")
+}
+
+fn host<T: PjrtElement>(value: &CoreIrValue) -> ArrayD<T> {
+    device(value).to_host::<T>().expect("device-to-host transfer")
 }
 
 fn source_error(error: CoreIrError) -> SourceError {
@@ -139,29 +143,18 @@ fn multiple_of_is_the_identity_hint() {
 #[test]
 fn uninitialized_values_follow_the_dtype() {
     let value = uninitialized_value(&[2], DType::Float32).unwrap();
-    let NdArrayStorage::F32(values) = host(&value).storage() else {
-        panic!("expected f32 storage");
-    };
+    let values = host::<f32>(&value);
     assert!(values.iter().all(|value| value.is_nan()));
 
     let value = uninitialized_value(&[1], DType::Int8).unwrap();
-    let NdArrayStorage::I8(values) = host(&value).storage() else {
-        panic!("expected i8 storage");
-    };
-    assert_eq!(values, &[i8::MIN]);
+    assert_eq!(host::<i8>(&value).as_slice().unwrap(), &[i8::MIN]);
 
     let value = uninitialized_value(&[1], DType::Bool).unwrap();
-    let NdArrayStorage::Bool(values) = host(&value).storage() else {
-        panic!("expected bool storage");
-    };
-    assert_eq!(values, &[false]);
+    assert_eq!(host::<bool>(&value).as_slice().unwrap(), &[false]);
 
     // The semaphore interpret dtype gets zeros, not the integer minimum.
     let value = uninitialized_value(&[1], core::SEMAPHORE_INTERPRET_DTYPE).unwrap();
-    let NdArrayStorage::I16(values) = host(&value).storage() else {
-        panic!("expected i16 storage");
-    };
-    assert_eq!(values, &[0]);
+    assert_eq!(host::<i16>(&value).as_slice().unwrap(), &[0]);
 
 }
 
@@ -169,15 +162,14 @@ fn uninitialized_values_follow_the_dtype() {
 fn dynamic_slice_padding_adds_and_removes_uninitialized_tail() {
     let value = f32_arr(&[3], vec![1.0, 2.0, 3.0]);
     let padded = pad_values_to_avoid_dynamic_slice_oob_shift(&value, &[2], false).unwrap();
-    assert_eq!(host(&padded).shape(), &[5]);
-    let NdArrayStorage::F32(values) = host(&padded).storage() else {
-        panic!("expected f32 storage");
-    };
-    assert_eq!(&values[..3], &[1.0, 2.0, 3.0]);
-    assert!(values[3].is_nan() && values[4].is_nan());
+    assert_eq!(shape(&padded).unwrap(), vec![5]);
+    let values = host::<f32>(&padded);
+    let flat: Vec<f32> = values.iter().copied().collect();
+    assert_eq!(&flat[..3], &[1.0, 2.0, 3.0]);
+    assert!(flat[3].is_nan() && flat[4].is_nan());
 
     let unpadded = unpad_values_to_avoid_dynamic_slice_oob_shift(&padded, &[2]).unwrap();
-    assert_eq!(host(&unpadded).shape(), &[3]);
+    assert_eq!(shape(&unpadded).unwrap(), vec![3]);
 
     let overflow = pad_values_to_avoid_dynamic_slice_oob_shift(
         &value,
@@ -236,21 +228,17 @@ fn dot_and_reciprocal_compute_with_source_dtypes() {
     let a = i32_arr(&[2, 3], vec![1, 2, 3, 4, 5, 6]);
     let b = i32_arr(&[3, 2], vec![1, 0, 0, 1, 1, 1]);
     let out = dot(&a, &b, false, false, None, None).unwrap();
-    assert_eq!(host(&out).dtype(), DType::Int32);
-    let NdArrayStorage::I32(values) = host(&out).storage() else {
-        panic!("expected i32 storage");
-    };
+    assert_eq!(device(&out).dtype(), DType::Int32);
+    let values: Vec<i32> = host::<i32>(&out).iter().copied().collect();
     // [[1, 2, 3], [4, 5, 6]] @ [[1,0],[0,1],[1,1]] = [[4,5],[10,11]].
-    assert_eq!(values, &[4, 5, 10, 11]);
+    assert_eq!(values, vec![4, 5, 10, 11]);
 
     let a = f32_arr(&[1, 2], vec![1.0, 2.0]);
     let b = f32_arr(&[2, 1], vec![3.0, 4.0]);
     let out = dot(&a, &b, false, false, None, None).unwrap();
-    assert_eq!(host(&out).dtype(), DType::Float32);
-    let NdArrayStorage::F32(values) = host(&out).storage() else {
-        panic!("expected f32 storage");
-    };
-    assert_eq!(values, &[11.0]);
+    assert_eq!(device(&out).dtype(), DType::Float32);
+    let values: Vec<f32> = host::<f32>(&out).iter().copied().collect();
+    assert_eq!(values, vec![11.0]);
 
     let error = dot(&a, &b, false, false, Some(true), Some(&PrecisionLike::parse("high").unwrap()))
         .unwrap_err();
@@ -263,10 +251,8 @@ fn dot_and_reciprocal_compute_with_source_dtypes() {
         .contains("must be 2D arrays"));
 
     let out = reciprocal(&f32_arr(&[2], vec![2.0, 4.0]), false, true).unwrap();
-    let NdArrayStorage::F32(values) = host(&out).storage() else {
-        panic!("expected f32 storage");
-    };
-    assert_eq!(values, &[0.5, 0.25]);
+    let values: Vec<f32> = host::<f32>(&out).iter().copied().collect();
+    assert_eq!(values, vec![0.5, 0.25]);
 
     assert_eq!(handle_small(DType::Int4), DType::Int8);
     assert_eq!(handle_small(DType::Float8E4M3B11Fnuz), DType::Bfloat16);

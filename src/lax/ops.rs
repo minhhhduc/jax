@@ -32,7 +32,7 @@ pub fn bitcast_convert_type<A: NumpyOperand + ?Sized>(
 /// Broadcast `operand` by prepending leading dimensions `sizes` (`jax.lax.broadcast`).
 pub fn broadcast<A: NumpyOperand + ?Sized>(operand: &A, sizes: &[usize]) -> A::Output {
     A::finish(operand.core_value().and_then(|v| {
-        let in_shape = core_eval::host_shape(&v)?;
+        let in_shape = crate::_src::numpy::lax_numpy::shape(&v)?;
         let mut target = Vec::with_capacity(sizes.len() + in_shape.len());
         target.extend_from_slice(sizes);
         target.extend_from_slice(&in_shape);
@@ -59,8 +59,8 @@ pub fn batch_matmul<A: NumpyOperand + ?Sized, B: NumpyOperand + ?Sized>(
     A::finish((|| {
         let l = lhs.core_value()?;
         let r = rhs.core_value()?;
-        let l_shape = core_eval::host_shape(&l)?;
-        let r_shape = core_eval::host_shape(&r)?;
+        let l_shape = crate::_src::numpy::lax_numpy::shape(&l)?;
+        let r_shape = crate::_src::numpy::lax_numpy::shape(&r)?;
         if l_shape.len() != r_shape.len() || l_shape.len() < 2 {
             return Err(CoreIrError::Source(SourceError::new(
                 SourceErrorClass::TypeError,
@@ -91,8 +91,8 @@ pub fn conv_transpose<A: NumpyOperand + ?Sized, B: NumpyOperand + ?Sized>(
     A::finish((|| {
         let l = lhs.core_value()?;
         let mut r = rhs.core_value()?;
-        let l_shape = core_eval::host_shape(&l)?;
-        let r_shape = core_eval::host_shape(&r)?;
+        let l_shape = crate::_src::numpy::lax_numpy::shape(&l)?;
+        let r_shape = crate::_src::numpy::lax_numpy::shape(&r)?;
         let mut numbers = core_conv::conv_dimension_numbers(&l_shape, &r_shape, dimension_numbers)?;
         let spatial_rank = l_shape.len().saturating_sub(2);
         if strides.len() != spatial_rank {
@@ -173,9 +173,9 @@ fn scatter_extrema_core(
     mode: GatherScatterMode,
     is_min: bool,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let op_shape = core_eval::host_shape(operand)?;
-    let idx_shape = core_eval::host_shape(scatter_indices)?;
-    let upd_shape = core_eval::host_shape(updates)?;
+    let op_shape = crate::_src::numpy::lax_numpy::shape(operand)?;
+    let idx_shape = crate::_src::numpy::lax_numpy::shape(scatter_indices)?;
+    let upd_shape = crate::_src::numpy::lax_numpy::shape(updates)?;
     if idx_shape.is_empty() {
         return core_lax::scatter(operand, scatter_indices, updates, dimension_numbers, mode);
     }
@@ -347,7 +347,7 @@ impl LaxReducer for &ReduceComputation {
         init_value: &CoreIrValue,
         dimensions: &[usize],
     ) -> Result<CoreIrValue, CoreIrError> {
-        let shape = core_eval::host_shape(operand)?;
+        let shape = crate::_src::numpy::lax_numpy::shape(operand)?;
         let dims = validate_reduce_dims(shape.len(), dimensions)?;
         let out_shape: Vec<usize> = shape
             .iter()
@@ -428,7 +428,7 @@ impl LaxReducer for core_ref::ReduceComputation {
         init_value: &CoreIrValue,
         dimensions: &[usize],
     ) -> Result<CoreIrValue, CoreIrError> {
-        let shape = core_eval::host_shape(operand)?;
+        let shape = crate::_src::numpy::lax_numpy::shape(operand)?;
         let dims = validate_reduce_dims(shape.len(), dimensions)?;
         let out_shape: Vec<usize> = shape
             .iter()
@@ -484,7 +484,7 @@ where
         init_value: &CoreIrValue,
         dimensions: &[usize],
     ) -> Result<CoreIrValue, CoreIrError> {
-        let shape = core_eval::host_shape(operand)?;
+        let shape = crate::_src::numpy::lax_numpy::shape(operand)?;
         let dims = validate_reduce_dims(shape.len(), dimensions)?;
         let out_shape: Vec<usize> = shape
             .iter()
@@ -591,7 +591,7 @@ pub fn slice_in_dim<A: NumpyOperand + ?Sized>(
 ) -> A::Output {
     A::finish((|| {
         let op = operand.core_value()?;
-        let shape = core_eval::host_shape(&op)?;
+        let shape = crate::_src::numpy::lax_numpy::shape(&op)?;
         let rank = shape.len();
         let resolved = if axis < 0 { axis + rank as isize } else { axis };
         if resolved < 0 || resolved >= rank as isize {
@@ -631,14 +631,25 @@ impl<T: NumpyOperand + ?Sized> DynamicIndex for T {
 
 impl DynamicIndex for isize {
     fn index_core_value(&self) -> Result<CoreIrValue, CoreIrError> {
-        NdArrayValue::scalar(NdArrayScalar::I64(*self as i64))
-            .map(|a| Arc::new(a) as CoreIrValue)
-            .map_err(|e| {
-                CoreIrError::Source(SourceError::new(
-                    SourceErrorClass::ValueError,
-                    e.to_string(),
-                ))
-            })
+        // Source `_dynamic_slice_indices`: a Python int index uses the canonical
+        // default int dtype (`dtypes.scalar_type_to_dtype`), so x64 decides
+        // int32 vs int64 and an out-of-range value is an OverflowError.
+        let value = *self as i64;
+        let dtype = crate::_src::dtypes::scalar_type_to_dtype(
+            &crate::_src::abstract_arrays::dtype_config(),
+            crate::_src::dtypes::NdArrayScalarType::Int,
+            Some(&num_bigint::BigInt::from(value)),
+        )
+        .map_err(|error| {
+            CoreIrError::Source(SourceError::new(
+                SourceErrorClass::OverflowError,
+                error.to_string(),
+            ))
+        })?;
+        match dtype {
+            DType::Int32 => crate::_src::numpy::lax_numpy::scalar_i32_val(value as i32),
+            _ => crate::_src::numpy::lax_numpy::scalar_i64(value),
+        }
     }
 }
 

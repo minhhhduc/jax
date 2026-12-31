@@ -1,27 +1,9 @@
 //! `jax._src.scipy.stats.poisson` (logpmf, pmf, cdf, entropy).
 
-use std::sync::Arc;
-
-use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
-use crate::_src::ndarray_host::{NdArrayValue, NdArrayScalar};
-use crate::_src::scipy::stats::promote_args_inexact;
+use crate::_src::core::{CoreIrError, CoreIrValue};
+use crate::_src::scipy::stats::{promote_args_inexact, typed_scalar};
 use crate::numpy::lax_numpy as jnp;
 use crate::scipy::special;
-
-fn scalar(value: f32) -> Result<CoreIrValue, CoreIrError> {
-    Ok(
-        Arc::new(NdArrayValue::scalar(NdArrayScalar::F32(value)).map_err(|error| {
-            CoreIrError::Source(SourceError::new(
-                SourceErrorClass::ValueError,
-                error.to_string(),
-            ))
-        })?) as CoreIrValue,
-    )
-}
-
-fn typed(value: f32, dtype: crate::_src::dtypes::DType) -> Result<CoreIrValue, CoreIrError> {
-    jnp::astype(&scalar(value)?, dtype)
-}
 
 crate::scipy::stats::wrap_stats_ops! {
     /// `poisson.logpmf`.
@@ -47,8 +29,8 @@ fn logpmf_core(
     let mu = &promoted[1];
     let loc = &promoted[2];
     let dtype = crate::_src::numpy::lax_numpy::value_dtype(k)?;
-    let zero = typed(0.0, dtype)?;
-    let one = typed(1.0, dtype)?;
+    let zero = typed_scalar(0.0, dtype)?;
+    let one = typed_scalar(1.0, dtype)?;
     let x = jnp::subtract(k, loc)?;
     let log_probs = jnp::subtract(
         &jnp::subtract(
@@ -59,7 +41,7 @@ fn logpmf_core(
     )?;
     let integral = jnp::equal(&jnp::floor(&x)?, &x)?;
     let in_support = jnp::logical_and(&jnp::greater_equal(&x, &zero)?, &integral)?;
-    let neg_inf = typed(f32::NEG_INFINITY, dtype)?;
+    let neg_inf = typed_scalar(f64::NEG_INFINITY, dtype)?;
     jnp::where_(&in_support, &log_probs, &neg_inf)
 }
 
@@ -81,8 +63,8 @@ fn cdf_core(
     let mu = &promoted[1];
     let loc = &promoted[2];
     let dtype = crate::_src::numpy::lax_numpy::value_dtype(k)?;
-    let zero = typed(0.0, dtype)?;
-    let one = typed(1.0, dtype)?;
+    let zero = typed_scalar(0.0, dtype)?;
+    let one = typed_scalar(1.0, dtype)?;
     let x = jnp::subtract(k, loc)?;
     let shape = jnp::floor(&jnp::add(&one, &x)?)?;
     let p = special::gammaincc(&shape, mu)?;
@@ -97,13 +79,13 @@ fn entropy_sum(
     let dtype = crate::_src::numpy::lax_numpy::value_dtype(mu)?;
     let k = crate::_src::lax::lax::iota(crate::_src::dtypes::DType::Int32, &[max_k], 0)?;
     let k = jnp::astype(&jnp::reshape(&k, &[max_k as isize, 1])?, dtype)?;
-    let log_probs = logpmf(&k, mu, &typed(0.0, dtype)?)?;
+    let log_probs = logpmf(&k, mu, &typed_scalar(0.0, dtype)?)?;
     let terms = jnp::negative(&jnp::multiply(&jnp::exp(&log_probs)?, &log_probs)?)?;
     let upper_shape = jnp::shape(upper)?;
     let upper_cols: isize = upper_shape.iter().product::<usize>() as isize;
     let upper_2d = jnp::reshape(upper, &[1, upper_cols])?;
     let mask = jnp::less(&k, &upper_2d)?;
-    let zeros = jnp::broadcast_to(&typed(0.0, dtype)?, &jnp::shape(&terms)?)?;
+    let zeros = jnp::broadcast_to(&typed_scalar(0.0, dtype)?, &jnp::shape(&terms)?)?;
     let terms = jnp::where_(&mask, &terms, &zeros)?;
     crate::_src::numpy::reductions::sum(&terms, Some(&[0]), false)
 }
@@ -118,11 +100,11 @@ fn entropy_core(mu: &CoreIrValue, loc: &CoreIrValue) -> Result<CoreIrValue, Core
     let result_shape = jnp::broadcast_shapes(&[&mu_shape, &loc_shape])?;
     let mu_flat = jnp::ravel(mu)?;
     let flat_shape = jnp::shape(&mu_flat)?;
-    let zero = typed(0.0, dtype)?;
-    let one = typed(1.0, dtype)?;
-    let ten = typed(10.0, dtype)?;
-    let hundred = typed(100.0, dtype)?;
-    let twenty = typed(20.0, dtype)?;
+    let zero = typed_scalar(0.0, dtype)?;
+    let one = typed_scalar(1.0, dtype)?;
+    let ten = typed_scalar(10.0, dtype)?;
+    let hundred = typed_scalar(100.0, dtype)?;
+    let twenty = typed_scalar(20.0, dtype)?;
 
     let zero_result = jnp::broadcast_to(&zero, &flat_shape)?;
     let is_zero = jnp::equal(&mu_flat, &zero)?;
@@ -148,16 +130,16 @@ fn entropy_core(mu: &CoreIrValue, loc: &CoreIrValue) -> Result<CoreIrValue, Core
         &twenty,
     )?)?;
     let medium = entropy_sum(&medium_mu, 250, &medium_upper)?;
-    let two_pi_e = typed(
-        (2.0 * std::f64::consts::PI * std::f64::consts::E) as f32,
-        dtype,
-    )?;
+    let two_pi_e = typed_scalar(std::f64::consts::TAU * std::f64::consts::E, dtype)?;
     let large = jnp::subtract(
         &jnp::multiply(
-            &typed(0.5, dtype)?,
+            &typed_scalar(0.5, dtype)?,
             &jnp::log(&jnp::multiply(&two_pi_e, &large_mu)?)?,
         )?,
-        &jnp::divide(&one, &jnp::multiply(&typed(12.0, dtype)?, &large_mu)?)?,
+        &jnp::divide(
+            &one,
+            &jnp::multiply(&typed_scalar(12.0, dtype)?, &large_mu)?,
+        )?,
     )?;
     let result = jnp::where_(
         &is_zero,

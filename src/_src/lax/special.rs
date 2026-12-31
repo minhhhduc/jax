@@ -4,9 +4,9 @@ use std::sync::Arc;
 
 use crate::_src::api::trace_to_jaxpr;
 use crate::_src::core::{CoreIrError, CoreIrValue, ShapedArray, SourceError, SourceErrorClass};
-use crate::_src::dtypes::DType;
-use crate::_src::lax::{eval::host_shape, lax};
-use crate::_src::ndarray_host::{host_error, is_complex_dtype, NdArrayStorage, NdArrayValue};
+use crate::_src::dtypes::{DType, DTypeKind};
+use crate::_src::lax::lax;
+use crate::_src::lax::other::scalar_of_dtype;
 use crate::_src::numpy::lax_numpy as jnp;
 
 pub use crate::_src::lax::bessel::{bessel_i0, bessel_i0e, bessel_i1, bessel_i1e};
@@ -29,10 +29,6 @@ pub fn igammac(a: f64, x: f64) -> f64 {
     so_special::gammaincc(a, x)
 }
 
-fn wrap(array: NdArrayValue) -> CoreIrValue {
-    Arc::new(array) as CoreIrValue
-}
-
 fn promote_real_inexact_dtype(dtypes: &[DType]) -> DType {
     if dtypes.iter().any(|d| *d == DType::Float64) {
         DType::Float64
@@ -42,11 +38,7 @@ fn promote_real_inexact_dtype(dtypes: &[DType]) -> DType {
 }
 
 fn special_fconst(dt: DType, shape: &[usize], value: f64) -> Result<CoreIrValue, CoreIrError> {
-    let storage = match dt {
-        DType::Float64 => NdArrayStorage::F64(vec![value]),
-        _ => NdArrayStorage::F32(vec![value as f32]),
-    };
-    let s = wrap(NdArrayValue::from_storage(vec![], storage).map_err(host_error)?);
+    let s = scalar_of_dtype(value, dt)?;
     if shape.is_empty() {
         Ok(s)
     } else {
@@ -55,7 +47,7 @@ fn special_fconst(dt: DType, shape: &[usize], value: f64) -> Result<CoreIrValue,
 }
 
 fn special_iconst(shape: &[usize], value: i32) -> Result<CoreIrValue, CoreIrError> {
-    let s = wrap(NdArrayValue::from_storage(vec![], NdArrayStorage::I32(vec![value])).map_err(host_error)?);
+    let s = jnp::scalar_i32_val(value)?;
     if shape.is_empty() {
         Ok(s)
     } else {
@@ -64,7 +56,7 @@ fn special_iconst(shape: &[usize], value: i32) -> Result<CoreIrValue, CoreIrErro
 }
 
 fn special_bconst(shape: &[usize], value: bool) -> Result<CoreIrValue, CoreIrError> {
-    let s = wrap(NdArrayValue::from_storage(vec![], NdArrayStorage::Bool(vec![value])).map_err(host_error)?);
+    let s = jnp::scalar_const(value, || Arc::new(value) as CoreIrValue)?;
     if shape.is_empty() {
         Ok(s)
     } else {
@@ -94,14 +86,14 @@ fn special_promote_bcast_real(
     let mut shapes = Vec::with_capacity(operands.len());
     for &op in operands {
         let dt = jnp::value_dtype(op)?;
-        if is_complex_dtype(dt) {
+        if dt.kind() == DTypeKind::ComplexFloating {
             return Err(CoreIrError::Source(SourceError::new(
                 SourceErrorClass::ValueError,
                 format!("{op_name} does not support complex-valued inputs."),
             )));
         }
         dtypes.push(dt);
-        shapes.push(host_shape(op)?);
+        shapes.push(jnp::shape(op)?);
     }
     let dt = promote_real_inexact_dtype(&dtypes);
     let shape_refs: Vec<&[usize]> = shapes.iter().map(Vec::as_slice).collect();

@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use crate::_src::dtypes::DType;
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue};
-use crate::_src::ndarray_host::NdArrayValue;
+use crate::_src::lax::other::scalar_of_dtype as cg_scalar;
 
 
 /// GMRES's source-level solver selection.
@@ -131,6 +131,20 @@ pub fn cg<A: SparseLinalgOperand + ?Sized, B: crate::numpy::NumpyOperand + ?Size
     A::finish_solve((|| cg_core(&a.core_value()?, &b.core_value()?, tol, atol, maxiter))())
 }
 
+/// Source `partial_eval.separate_consts`: expose a staged loop jaxpr's constant
+/// binders as its leading `invars`, returning the jaxpr for `while_p`'s operand
+/// contract (constants first, then the carry).
+fn separate_loop_consts(
+    jaxpr: &crate::_src::core::Jaxpr,
+) -> Result<crate::_src::core::Jaxpr, CoreIrError> {
+    crate::_src::interpreters::partial_eval::convert_constvars_jaxpr(jaxpr).map_err(|error| {
+        CoreIrError::Source(crate::_src::core::SourceError::new(
+            crate::_src::core::SourceErrorClass::AssertionError,
+            error.to_string(),
+        ))
+    })
+}
+
 fn cg_core(
     a: &CoreIrValue,
     b: &CoreIrValue,
@@ -144,8 +158,8 @@ fn cg_core(
     // stops on `gamma <= atol2` or `k == maxiter`.
     use crate::_src::lax::lax;
     use crate::_src::numpy::lax_numpy as jnp;
-    let matrix_shape = crate::_src::lax::eval::host_shape(a)?;
-    let rhs_shape = crate::_src::lax::eval::host_shape(b)?;
+    let matrix_shape = crate::_src::numpy::lax_numpy::shape(a)?;
+    let rhs_shape = crate::_src::numpy::lax_numpy::shape(b)?;
     if matrix_shape.len() != 2 || matrix_shape[0] != matrix_shape[1] {
         return Err(value_error("cg requires a square matrix operator"));
     }
@@ -204,7 +218,7 @@ fn cg_core(
         vector.clone(),
         scalar_aval.clone(),
     ];
-    let (cond_jaxpr, _) = crate::_src::api::trace_to_jaxpr(
+    let (cond_jaxpr, cond_consts) = crate::_src::api::trace_to_jaxpr(
         move |args| {
             let bound = cg_scalar(iterations as f64, DType::Int32)?;
             let gamma_positive = jnp::binary(lax::gt_p(), &args[2], &args[7])?;
@@ -216,7 +230,7 @@ fn cg_core(
         },
         &avals,
     )?;
-    let (body_jaxpr, _) = crate::_src::api::trace_to_jaxpr(
+    let (body_jaxpr, body_consts) = crate::_src::api::trace_to_jaxpr(
         move |args| {
             let (x, r, gamma, p, k) = (&args[0], &args[1], &args[2], &args[3], &args[4]);
             let (matrix, atol2) = (&args[5], &args[7]);
@@ -270,12 +284,23 @@ fn cg_core(
         },
         &avals,
     )?;
+    // Source `_cg_solve` calls `lax.while_loop` directly, so `_initial_style_while`
+    // runs `pe.separate_consts` on both staged jaxprs and binds the detached
+    // constants as `while_p`'s leading operands. The values the closures close
+    // over therefore stay loop-carried operands instead of region literals.
+    let cond_jaxpr = separate_loop_consts(&cond_jaxpr)?;
+    let body_jaxpr = separate_loop_consts(&body_jaxpr)?;
+    let (cond_nconsts, body_nconsts) = (cond_consts.len(), body_consts.len());
+    let mut loop_operands = Vec::with_capacity(cond_nconsts + body_nconsts + 8);
+    loop_operands.extend(cond_consts);
+    loop_operands.extend(body_consts);
+    loop_operands.extend([x0, r0, gamma0, p0, k0, matrix, rhs, atol2]);
     let outs = lax::while_loop(
         &cond_jaxpr,
         &body_jaxpr,
-        0,
-        0,
-        &[x0, r0, gamma0, p0, k0, matrix, rhs, atol2],
+        cond_nconsts,
+        body_nconsts,
+        &loop_operands,
     )?;
     let x = outs
         .into_iter()
@@ -283,20 +308,6 @@ fn cg_core(
         .ok_or_else(|| value_error("cg loop lost its solution"))?;
     let solution = jnp::reshape(&x, &rhs_shape.iter().map(|&d| d as isize).collect::<Vec<_>>())?;
     Ok((solution, None))
-}
-
-/// Rank-0 constant of `dtype` (float or int32 counters).
-fn cg_scalar(value: f64, dtype: DType) -> Result<CoreIrValue, CoreIrError> {
-    use crate::_src::ndarray_host::NdArrayStorage;
-    let storage = match dtype {
-        DType::Float64 => NdArrayStorage::F64(vec![value]),
-        DType::Int32 => NdArrayStorage::I32(vec![value as i32]),
-        DType::Int64 => NdArrayStorage::I64(vec![value as i64]),
-        _ => NdArrayStorage::F32(vec![value as f32]),
-    };
-    let array = NdArrayValue::from_storage(Vec::new(), storage)
-        .map_err(|error| value_error(error.to_string()))?;
-    Ok(Arc::new(array) as CoreIrValue)
 }
 
 /// Contract-shaped `cg` entry point using the source keyword defaults.
@@ -330,8 +341,8 @@ fn bicgstab_core(
     // a `lax.while_loop`; breakdowns are signalled with the source's k = -10 / -11 sentinels.
     use crate::_src::lax::lax;
     use crate::_src::numpy::lax_numpy as jnp;
-    let matrix_shape = crate::_src::lax::eval::host_shape(a)?;
-    let rhs_shape = crate::_src::lax::eval::host_shape(b)?;
+    let matrix_shape = crate::_src::numpy::lax_numpy::shape(a)?;
+    let rhs_shape = crate::_src::numpy::lax_numpy::shape(b)?;
     if matrix_shape.len() != 2 || matrix_shape[0] != matrix_shape[1] {
         return Err(value_error("bicgstab requires a square matrix operator"));
     }
@@ -643,8 +654,8 @@ fn gmres_core(
 ) -> Result<(CoreIrValue, Option<CoreIrValue>), CoreIrError> {
     use crate::_src::lax::lax;
     use crate::_src::numpy::lax_numpy as jnp;
-    let matrix_shape = crate::_src::lax::eval::host_shape(a)?;
-    let rhs_shape = crate::_src::lax::eval::host_shape(b)?;
+    let matrix_shape = crate::_src::numpy::lax_numpy::shape(a)?;
+    let rhs_shape = crate::_src::numpy::lax_numpy::shape(b)?;
     if matrix_shape.len() != 2 || matrix_shape[0] != matrix_shape[1] {
         return Err(value_error("gmres requires a square matrix operator"));
     }
@@ -798,13 +809,7 @@ fn gmres_core(
                 &lax::broadcast_in_dim(&one, &[m, m + 1], &[])?,
                 &lax::broadcast_in_dim(&zero, &[m, m + 1], &[])?,
             )?;
-            let bd_init = Arc::new(
-                NdArrayValue::from_storage(
-                    Vec::new(),
-                    crate::_src::ndarray_host::NdArrayStorage::Bool(vec![false]),
-                )
-                .map_err(|e| value_error(e.to_string()))?,
-            ) as CoreIrValue;
+            let bd_init = crate::_src::numpy::lax_numpy::asarray(false)?;
             let arnoldi_outs = lax::while_loop(
                 &arnoldi_cond,
                 &arnoldi_body,
@@ -881,7 +886,7 @@ pub fn gmres_with_options<
     A::finish_solve((|| {
         let a_core = a.core_value()?;
         let b_core = b.core_value()?;
-        let n = crate::_src::lax::eval::host_shape(&b_core)?
+        let n = crate::_src::numpy::lax_numpy::shape(&b_core)?
             .iter()
             .product();
         let restart = options.restart_for(n)?;

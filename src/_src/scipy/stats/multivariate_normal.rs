@@ -1,59 +1,17 @@
 //! Port of `jax/_src/scipy/stats/multivariate_normal.py`.
 
-use std::f64::consts::PI;
+use std::f64::consts::TAU;
 use std::sync::Arc;
 
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
-use crate::_src::dtypes::DType;
-use crate::_src::ndarray_host::{
-    broadcast_shapes, num_to_f64, nums_to_storage, storage_to_nums, NdArrayValue, NdArrayScalar, Num,
-};
-use crate::_src::scipy::stats::promote_args_inexact;
+use crate::_src::scipy::stats::{promote_args_inexact, typed_scalar};
 use crate::numpy::lax_numpy as jnp;
-
 
 fn not_implemented(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(
         SourceErrorClass::NotImplementedError,
         message,
     ))
-}
-
-fn host(array: &CoreIrValue) -> Result<&NdArrayValue, CoreIrError> {
-    (&**array as &dyn std::any::Any)
-        .downcast_ref::<NdArrayValue>()
-        .ok_or_else(|| value_error("expected a host array"))
-}
-
-fn to_f64_vec(array: &NdArrayValue) -> Vec<f64> {
-    storage_to_nums(array.storage())
-        .into_iter()
-        .map(num_to_f64)
-        .collect()
-}
-
-fn typed(value: f32, dtype: DType) -> Result<CoreIrValue, CoreIrError> {
-    let scalar = NdArrayValue::scalar(NdArrayScalar::F32(value))
-        .map_err(|error| value_error(error.to_string()))?;
-    jnp::astype(&(Arc::new(scalar) as CoreIrValue), dtype)
-}
-
-fn array_output(values: Vec<f64>, shape: &[usize], dtype: DType) -> CoreIrValue {
-    let out_dtype = if matches!(dtype, DType::Float64) {
-        DType::Float64
-    } else {
-        DType::Float32
-    };
-    Arc::new(
-        NdArrayValue::from_storage(
-            shape.to_vec(),
-            nums_to_storage(
-                &values.into_iter().map(Num::F).collect::<Vec<_>>(),
-                out_dtype,
-            ),
-        )
-        .expect("scalar shape matches buffer"),
-    ) as CoreIrValue
 }
 
 crate::scipy::stats::wrap_stats_ops! {
@@ -78,91 +36,88 @@ fn logpdf_core(
     let x = &promoted[0];
     let mean = &promoted[1];
     let cov = &promoted[2];
-    let dtype = host(x)?.dtype();
-    let half = typed(0.5, dtype)?;
-    let log_two_pi = typed((2.0 * PI).ln() as f32, dtype)?;
-    let mean_shape = host(mean)?.shape().to_vec();
+    let dtype = crate::_src::numpy::lax_numpy::value_dtype(x)?;
+    let half = typed_scalar(0.5, dtype)?;
+    let log_two_pi = typed_scalar(TAU.ln(), dtype)?;
+    let mean_shape = jnp::shape(mean)?;
+    let cov_shape = jnp::shape(cov)?;
 
     if mean_shape.is_empty() {
-        let diff = crate::numpy::lax_numpy::subtract(x, mean)?;
-        let quadratic =
-            crate::numpy::lax_numpy::divide(&crate::numpy::lax_numpy::square(&diff)?, cov)?;
-        let log_norm =
-            crate::numpy::lax_numpy::add(&log_two_pi, &crate::numpy::lax_numpy::log(cov)?)?;
-        return crate::numpy::lax_numpy::negative(&crate::numpy::lax_numpy::multiply(
-            &half,
-            &crate::numpy::lax_numpy::add(&quadratic, &log_norm)?,
-        )?);
+        let diff = jnp::subtract(x, mean)?;
+        let quadratic = jnp::divide(&jnp::square(&diff)?, cov)?;
+        let log_norm = jnp::add(&log_two_pi, &jnp::log(cov)?)?;
+        return jnp::negative(&jnp::multiply(&half, &jnp::add(&quadratic, &log_norm)?)?);
     }
 
     let n = *mean_shape.last().unwrap();
-    let diff = crate::numpy::lax_numpy::subtract(x, mean)?;
-    let diff_h = host(&diff)?;
-    let diff_shape = diff_h.shape().to_vec();
+    if cov_shape.is_empty() {
+        let diff = jnp::subtract(x, mean)?;
+        let diff_shape = jnp::shape(&diff)?;
+        if diff_shape.last().copied() != Some(n) {
+            return Err(value_error(
+                "multivariate_normal.logpdf got incompatible shapes",
+            ));
+        }
+        let quadratic = jnp::divide(
+            &jnp::sum(&jnp::square(&diff)?, Some(&[-1]), false)?,
+            cov,
+        )?;
+        let log_norm = jnp::multiply(
+            &typed_scalar((n as f64) * 0.5, dtype)?,
+            &jnp::add(&log_two_pi, &jnp::log(cov)?)?,
+        )?;
+        return jnp::negative(&jnp::add(&jnp::multiply(&half, &quadratic)?, &log_norm)?);
+    }
+
+    if cov_shape.len() < 2 || cov_shape[cov_shape.len() - 2..] != [n, n] {
+        return Err(value_error(
+            "multivariate_normal.logpdf got incompatible shapes",
+        ));
+    }
+    let diff = jnp::subtract(x, mean)?;
+    let diff_shape = jnp::shape(&diff)?;
     if diff_shape.last().copied() != Some(n) {
         return Err(value_error(
             "multivariate_normal.logpdf got incompatible shapes",
         ));
     }
 
-    if host(cov)?.shape().is_empty() {
-        let last_axis = [diff_shape.len() as isize - 1];
-        let quadratic = crate::numpy::lax_numpy::divide(
-            &crate::numpy::lax_numpy::sum(
-                &crate::numpy::lax_numpy::square(&diff)?,
-                Some(&last_axis),
-                false,
-            )?,
-            cov,
-        )?;
-        let log_norm = crate::numpy::lax_numpy::multiply(
-            &typed((n as f32) * 0.5, dtype)?,
-            &crate::numpy::lax_numpy::add(&log_two_pi, &crate::numpy::lax_numpy::log(cov)?)?,
-        )?;
-        return crate::numpy::lax_numpy::negative(&crate::numpy::lax_numpy::add(
-            &crate::numpy::lax_numpy::multiply(&half, &quadratic)?,
-            &log_norm,
-        )?);
-    }
-
-    let cov_h = host(cov)?;
-    if cov_h.shape().len() < 2 || cov_h.shape()[cov_h.shape().len() - 2..] != [n, n] {
-        return Err(value_error(
-            "multivariate_normal.logpdf got incompatible shapes",
-        ));
-    }
+    // Source `jax/_src/scipy/stats/multivariate_normal.py:78-84`:
+    // `L = lax.linalg.cholesky(cov)`
+    // `y = solve(L, x - mean)` (`L y = diff`, equivalent to `y L^T = diff`)
+    // `-0.5 * sum(y^2, -1) - (n/2) * log(2*pi) - sum(log(diag(L)), -1)`
+    let l = crate::_src::lax::linalg::cholesky(cov, true)?;
     let diff_batch = &diff_shape[..diff_shape.len() - 1];
-    let cov_batch = &cov_h.shape()[..cov_h.shape().len() - 2];
-    let output_shape =
-        broadcast_shapes(diff_batch, cov_batch).map_err(|error| value_error(error.to_string()))?;
-    let mut diff_target = output_shape.clone();
+    let cov_batch = &cov_shape[..cov_shape.len() - 2];
+    let batch_shape = jnp::broadcast_shapes(&[diff_batch, cov_batch])?;
+    let mut l_target = batch_shape.clone();
+    l_target.extend([n, n]);
+    let mut diff_target = batch_shape;
     diff_target.push(n);
-    let mut cov_target = output_shape.clone();
-    cov_target.extend([n, n]);
-    let diff_h = diff_h
-        .broadcast_to(&diff_target)
-        .map_err(|error| value_error(error.to_string()))?;
-    let cov_h = cov_h
-        .broadcast_to(&cov_target)
-        .map_err(|error| value_error(error.to_string()))?;
-    let diff_values = to_f64_vec(&diff_h);
-    let cov_values = to_f64_vec(&cov_h);
-    let batch_size = output_shape.iter().product::<usize>().max(1);
-    let mut outputs = Vec::with_capacity(batch_size);
-    for batch in 0..batch_size {
-        let cov_slice = &cov_values[batch * n * n..(batch + 1) * n * n];
-        let diff_slice = &diff_values[batch * n..(batch + 1) * n];
-        let (solved, log_det_half) =
-            crate::_src::linalg_adapter::cholesky_solve_and_logdet_half(cov_slice, diff_slice, n)
-                .ok_or_else(|| value_error("covariance matrix must be positive definite"))?;
-        let quadratic: f64 = diff_slice
-            .iter()
-            .zip(solved.iter())
-            .map(|(&d, &s)| d * s)
-            .sum();
-        outputs.push(-0.5 * quadratic - (n as f64) * 0.5 * (2.0 * PI).ln() - log_det_half);
-    }
-    Ok(array_output(outputs, &output_shape, dtype))
+    let l_b = if cov_shape == l_target {
+        Arc::clone(&l)
+    } else {
+        jnp::broadcast_to(&l, &l_target)?
+    };
+    let diff_b = if diff_shape == diff_target {
+        diff
+    } else {
+        jnp::broadcast_to(&diff, &diff_target)?
+    };
+    let diff_col = jnp::expand_dims(&diff_b, -1)?;
+    let y_col = crate::_src::lax::linalg::triangular_solve_full(
+        &l_b, &diff_col, true, true, false, false, false,
+    )?;
+    let y_shape: Vec<isize> = diff_target.iter().map(|&d| d as isize).collect();
+    let y = jnp::reshape(&y_col, &y_shape)?;
+    let quadratic = jnp::sum(&jnp::square(&y)?, Some(&[-1]), false)?;
+    let diag = crate::_src::numpy::linalg::diagonal(&l, 0)?;
+    let log_det_half = jnp::sum(&jnp::log(&diag)?, Some(&[-1]), false)?;
+    let const_term = jnp::multiply(&typed_scalar((n as f64) * 0.5, dtype)?, &log_two_pi)?;
+    jnp::negative(&jnp::add(
+        &jnp::add(&jnp::multiply(&half, &quadratic)?, &const_term)?,
+        &log_det_half,
+    )?)
 }
 
 fn pdf_core(

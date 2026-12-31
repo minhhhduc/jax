@@ -313,7 +313,7 @@ fn remat_primitive_exposes_jaxpr_avals_and_runs_the_jaxpr() {
         Atom, Effects, Jaxpr, JaxprConstructionRuntime, JaxprEqnContext, JaxprEqnContextProvider,
         JaxprTuple, ShapedArray, Var, new_jaxpr_eqn, primitive_ref,
     };
-    use jax::_src::lax::eval::eval_primitive_host;
+    use jax::_src::interpreters::mlir::lower_jaxpr_to_stablehlo;
     use jax::_src::source_info_util::new_source_info;
 
     struct Ctx;
@@ -365,7 +365,7 @@ fn remat_primitive_exposes_jaxpr_avals_and_runs_the_jaxpr() {
     let out = remat_p()
         .as_primitive()
         .unwrap()
-        .abstract_eval(&[Arc::new(aval) as CoreIrValue], &remat_params)
+        .abstract_eval(&[Arc::new(aval.clone()) as CoreIrValue], &remat_params)
         .unwrap();
     let pair = out.downcast_ref::<JaxprTuple>().unwrap();
     let items = pair.items().to_vec();
@@ -375,21 +375,51 @@ fn remat_primitive_exposes_jaxpr_avals_and_runs_the_jaxpr() {
     let effects = items[1].downcast_ref::<Effects>().unwrap();
     assert!(effects.is_empty());
 
-    // Host execution evaluates the stored jaxpr.
-    let input: CoreIrValue = Arc::new(jax::_src::ndarray_host::NdArrayValue::from_vec_f32(vec![3.0]));
-    let outs = eval_primitive_host(
-        remat_p(),
-        std::slice::from_ref(&input),
-        remat_params.clone(),
+    // StableHLO lowering inlines the stored jaxpr (`jax/_src/ad_checkpoint.py:821-851`).
+    let outer_x = Var::new(aval.clone());
+    let outer_y = Var::new(aval.clone());
+    let outer_jaxpr = Jaxpr::new_normal(
+        &Ctx,
+        vec![],
+        vec![outer_x.clone()],
+        vec![Atom::Var(outer_y.clone())],
+        vec![new_jaxpr_eqn(
+            vec![Atom::Var(outer_x)],
+            vec![outer_y],
+            remat_p().clone(),
+            remat_params.read().unwrap().clone(),
+            Effects::new(),
+            Some(new_source_info()),
+            JaxprEqnContext::new(&Ctx).unwrap(),
+        )],
+        Effects::new(),
+        None,
+        false,
+        None,
     )
     .unwrap();
-    assert_eq!(outs.len(), 1);
-    let host = outs[0]
-        .downcast_ref::<jax::_src::ndarray_host::NdArrayValue>()
+    let mlir = lower_jaxpr_to_stablehlo("remat_eval", &outer_jaxpr).unwrap();
+    assert!(mlir.contains("stablehlo.multiply"), "{mlir}");
+
+    // When a PJRT backend is configured, execute through StableHLO/PJRT.
+    let plugin_configured = ["PJRT_CPU_PLUGIN_PATH", "JAX_PJRT_PLUGIN_PATH"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .any(|path| !path.is_empty() && std::path::Path::new(&path).exists());
+    if plugin_configured {
+        let backend = jax::_src::api::default_cpu_backend().unwrap();
+        let compiled =
+            jax::_src::api::jit_compile_jaxpr(&backend.client, "remat_eval", &outer_jaxpr, &[])
+                .unwrap();
+        let input = jax::_src::api::device_put_default(
+            &jax::numpy::array(3.0_f32).to_host().unwrap(),
+        )
         .unwrap();
-    match host.storage() {
-        jax::_src::ndarray_host::NdArrayStorage::F32(values) => assert_eq!(values, &vec![9.0]),
-        other => panic!("expected f32 storage, got {other:?}"),
+        let outs = compiled.call(&[&input], None).unwrap();
+        assert_eq!(outs.len(), 1);
+        assert_eq!(outs[0].as_f32_vec().unwrap(), vec![9.0]);
+    } else {
+        assert!(jax::_src::api::default_cpu_backend().is_err());
     }
 }
 

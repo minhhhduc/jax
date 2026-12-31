@@ -13,7 +13,7 @@ use jax::_src::abstract_arrays::{dtype_config, set_dtype_config};
 use jax::_src::core::CoreIrValue;
 use jax::_src::dtypes::DtypeConfig;
 use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
-use jax::_src::lax::eval::value_as_ndarray_host;
+use jax::Array;
 use jax::_src::numpy::{reductions as red, ufuncs};
 use jax::numpy::lax_numpy as jnp;
 use num_complex::{Complex32, Complex64};
@@ -714,7 +714,8 @@ fn run_dtype_suite(target_dtype: &str) {
         let label = format!("({target_dtype}, {op}, case#{idx}, shape={:?})", expected.shape());
 
         let eval_res = with_x64(x64, || {
-            eval_op(op, &inputs, params).and_then(|v| value_as_ndarray_host(&v).map_err(err_str))
+            eval_op(op, &inputs, params)
+                .and_then(|v| Array::from_core(v).and_then(|a| a.to_host()).map_err(err_str))
         });
         match eval_res {
             Ok(actual) => {

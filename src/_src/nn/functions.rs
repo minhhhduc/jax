@@ -2,37 +2,15 @@
 
 use std::sync::Arc;
 
-use num_complex::{Complex32, Complex64};
-
 use crate::_src::core::{CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::{self, DType};
-use crate::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use crate::_src::lax::lax;
-use crate::_src::numpy::lax_numpy::{host_shape, value_dtype};
+use crate::_src::numpy::lax_numpy::{shape, value_dtype};
 use crate::_src::numpy::util::broadcast_shapes;
 use crate::numpy::lax_numpy as jnp;
 
 fn scalar_of(dtype: DType, value: f64) -> Result<CoreIrValue, SourceError> {
-    let storage = match dtype {
-        DType::Float64 => NdArrayStorage::F64(vec![value]),
-        DType::Float32 => NdArrayStorage::F32(vec![value as f32]),
-        DType::Complex128 => NdArrayStorage::C128(vec![Complex64::new(value, 0.0)]),
-        DType::Complex64 => NdArrayStorage::C64(vec![Complex32::new(value as f32, 0.0)]),
-        DType::Int64 => NdArrayStorage::I64(vec![value as i64]),
-        DType::Int32 => NdArrayStorage::I32(vec![value as i32]),
-        DType::Int16 => NdArrayStorage::I16(vec![value as i16]),
-        DType::Int8 => NdArrayStorage::I8(vec![value as i8]),
-        // Unsigned literals wrap like numpy (`-1` -> 255 for uint8).
-        DType::Uint64 => NdArrayStorage::U64(vec![(value as i128).rem_euclid(1i128 << 64) as u64]),
-        DType::Uint32 => NdArrayStorage::U32(vec![(value as i128).rem_euclid(1i128 << 32) as u32]),
-        DType::Uint16 => NdArrayStorage::U16(vec![(value as i128).rem_euclid(1i128 << 16) as u16]),
-        DType::Uint8 => NdArrayStorage::U8(vec![(value as i128).rem_euclid(1i128 << 8) as u8]),
-        DType::Bool => NdArrayStorage::Bool(vec![value != 0.0]),
-        _ => NdArrayStorage::F32(vec![value as f32]),
-    };
-    let array = NdArrayValue::from_storage(vec![], storage)
-        .map_err(|error| SourceError::new(SourceErrorClass::ValueError, error.to_string()))?;
-    Ok(Arc::new(array) as CoreIrValue)
+    crate::_src::lax::other::scalar_of_dtype(value, dtype).map_err(source_error)
 }
 
 /// `promote_dtypes_inexact`: bool and the small ints widen to float32 even with x64 enabled
@@ -75,14 +53,13 @@ fn promote_default_inexact(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> 
     jnp::astype(x, target).map_err(source_error)
 }
 
-use crate::_src::ndarray_host::is_complex_dtype;
 
 /// Elementwise division via `lax::div` preserving exact inexact dtype (`f64`/`c128`
 /// without `x64=False` downcasting) and broadcasting operands cleanly for both host
 /// arrays and traced values.
 fn div_exact(lhs: &CoreIrValue, rhs: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
-    let ls = host_shape(lhs).map_err(source_error)?;
-    let rs = host_shape(rhs).map_err(source_error)?;
+    let ls = shape(lhs).map_err(source_error)?;
+    let rs = shape(rhs).map_err(source_error)?;
     if ls == rs {
         return lax::div(lhs, rhs).map_err(source_error);
     }
@@ -107,9 +84,9 @@ fn where_aligned(
     x: &CoreIrValue,
     y: &CoreIrValue,
 ) -> Result<CoreIrValue, SourceError> {
-    let cs = host_shape(cond).map_err(source_error)?;
-    let xs = host_shape(x).map_err(source_error)?;
-    let ys = host_shape(y).map_err(source_error)?;
+    let cs = shape(cond).map_err(source_error)?;
+    let xs = shape(x).map_err(source_error)?;
+    let ys = shape(y).map_err(source_error)?;
     let target =
         broadcast_shapes(&[cs.as_slice(), xs.as_slice(), ys.as_slice()]).map_err(source_error)?;
     let c = if cs == target {
@@ -196,7 +173,7 @@ pub fn sigmoid(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
     let x = promote_to_inexact(x)?;
     let dt = value_dtype(&x).map_err(source_error)?;
     let one = scalar_of(dt, 1.0)?;
-    if is_complex_dtype(dt) {
+    if dt.kind() == dtypes::DTypeKind::ComplexFloating {
         let neg_x = jnp::negative(&x).map_err(source_error)?;
         let denom = jnp::add(&one, &lax::exp(&neg_x).map_err(source_error)?)
             .map_err(source_error)?;
@@ -228,7 +205,7 @@ pub fn log_sigmoid(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
 pub fn softplus(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
     let x = promote_to_inexact(x)?;
     let dt = value_dtype(&x).map_err(source_error)?;
-    if is_complex_dtype(dt) {
+    if dt.kind() == dtypes::DTypeKind::ComplexFloating {
         return lax::log1p(&lax::exp(&x).map_err(source_error)?).map_err(source_error);
     }
     let zero = scalar_of(dt, 0.0)?;
@@ -275,7 +252,7 @@ pub fn gelu(x: &CoreIrValue, approximate: bool) -> Result<CoreIrValue, SourceErr
     } else {
         let x = promote_to_inexact(x)?;
         let dt = value_dtype(&x).map_err(source_error)?;
-        let shape = host_shape(&x).map_err(source_error)?;
+        let shape = shape(&x).map_err(source_error)?;
         let bcast = |v: f64| -> Result<CoreIrValue, SourceError> {
             let s = scalar_of(dt, v)?;
             if shape.is_empty() {
@@ -358,13 +335,13 @@ pub fn mish(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
 pub fn logsumexp(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
     let x = promote_to_inexact_dtype(x)?;
     let dt = value_dtype(&x).map_err(source_error)?;
-    let shape = host_shape(&x).map_err(source_error)?;
+    let shape = shape(&x).map_err(source_error)?;
     if shape.iter().product::<usize>() == 0 {
         return scalar_of(dt, f64::NEG_INFINITY);
     }
     let x_stop = crate::lax::stop_gradient(&x).map_err(source_error)?;
     let x_max = jnp::max(&x_stop, None, false).map_err(source_error)?;
-    if is_complex_dtype(dt) {
+    if dt.kind() == dtypes::DTypeKind::ComplexFloating {
         let shifted = jnp::subtract(&x, &x_max).map_err(source_error)?;
         let sum_exp =
             jnp::sum(&lax::exp(&shifted).map_err(source_error)?, None, false)
@@ -450,7 +427,7 @@ pub fn soft_sign(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
     let x = promote_to_inexact_dtype(x)?;
     let dt = value_dtype(&x).map_err(source_error)?;
     let one = scalar_of(dt, 1.0)?;
-    if is_complex_dtype(dt) {
+    if dt.kind() == dtypes::DTypeKind::ComplexFloating {
         let ax = jnp::abs(&x).map_err(source_error)?;
         let ax_c = jnp::astype(&ax, dt).map_err(source_error)?;
         let denom = jnp::add(&ax_c, &one).map_err(source_error)?;
@@ -532,7 +509,7 @@ pub fn hard_silu(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
 
 /// `jax.nn.glu`: Gated Linear Unit splitting along the last axis.
 pub fn glu(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
-    let shape = host_shape(x).map_err(source_error)?;
+    let shape = shape(x).map_err(source_error)?;
     let last = *shape
         .last()
         .ok_or_else(|| SourceError::new(SourceErrorClass::IndexError, "tuple index out of range"))?;
@@ -550,7 +527,7 @@ pub fn glu(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
 
 /// `jax.nn.logmeanexp`: `logsumexp(x) - log(size)` over all axes (upstream default `axis=None`).
 pub fn logmeanexp(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
-    let shape = host_shape(x).map_err(source_error)?;
+    let shape = shape(x).map_err(source_error)?;
     let n: usize = shape.iter().product();
     let lse = logsumexp(x)?;
     let dt = value_dtype(&lse).map_err(source_error)?;
@@ -560,7 +537,7 @@ pub fn logmeanexp(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
 
 /// `jax.nn.standardize`: zero-mean, unit-variance normalization along the last axis.
 pub fn standardize(x: &CoreIrValue, epsilon: f64) -> Result<CoreIrValue, SourceError> {
-    let shape = host_shape(x).map_err(source_error)?;
+    let shape = shape(x).map_err(source_error)?;
     let last = *shape.last().ok_or_else(|| {
         SourceError::new(
             SourceErrorClass::ValueError,
@@ -584,15 +561,10 @@ pub fn standardize(x: &CoreIrValue, epsilon: f64) -> Result<CoreIrValue, SourceE
     div_exact(&centered, &denom)
 }
 
-/// Upstream `_get_causal_mask`: boolean lower-triangular mask of shape `[t, s]`.
-pub fn get_causal_mask(t: usize, s: usize) -> Vec<bool> {
-    let mut mask = Vec::with_capacity(t * s);
-    for i in 0..t {
-        for j in 0..s {
-            mask.push(i >= j);
-        }
-    }
-    mask
+/// Lower triangular mask for the 2-D attention scores.
+pub fn get_causal_mask(t: usize, s: usize) -> Result<CoreIrValue, SourceError> {
+    let ones = crate::_src::numpy::array_creation::ones(&[t, s], DType::Bool).map_err(source_error)?;
+    crate::_src::numpy::lax_numpy::tril(&ones, 0).map_err(source_error)
 }
 
 /// `jax.nn.dot_product_attention`: scaled dot-product attention for 2-D `[T, D]` / `[S, D]` arrays.
@@ -603,9 +575,9 @@ pub fn dot_product_attention(
     is_causal: bool,
     scale: Option<f64>,
 ) -> Result<CoreIrValue, SourceError> {
-    let q_shape = host_shape(query).map_err(source_error)?;
-    let k_shape = host_shape(key).map_err(source_error)?;
-    let v_shape = host_shape(value).map_err(source_error)?;
+    let q_shape = shape(query).map_err(source_error)?;
+    let k_shape = shape(key).map_err(source_error)?;
+    let v_shape = shape(value).map_err(source_error)?;
     let (t, d) = match q_shape.as_slice() {
         [t, d] => (*t, *d),
         other => {
@@ -656,9 +628,7 @@ pub fn dot_product_attention(
     let sc = scalar_of(dt, scale.unwrap_or_else(|| 1.0 / (d.max(1) as f64).sqrt()))?;
     let mut logits = jnp::multiply(&scores, &sc).map_err(source_error)?;
     if is_causal {
-        let mask_arr = NdArrayValue::from_storage(vec![t, s], NdArrayStorage::Bool(get_causal_mask(t, s)))
-            .map_err(|e| SourceError::new(SourceErrorClass::ValueError, e.to_string()))?;
-        let mask = Arc::new(mask_arr) as CoreIrValue;
+        let mask = get_causal_mask(t, s)?;
         let neg_inf = scalar_of(dt, f64::NEG_INFINITY)?;
         logits = where_aligned(&mask, &logits, &neg_inf)?;
     }
@@ -679,37 +649,36 @@ fn source_error(error: crate::_src::core::CoreIrError) -> SourceError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
-    use std::sync::Arc;
+    use crate::_src::numpy::lax_numpy::{asarray, device_to_ndarray};
 
     #[test]
     fn nan_propagation_and_inf_stability() {
-        let x = Arc::new(NdArrayValue::from_vec_f32(vec![f32::NAN])) as CoreIrValue;
+        let x = asarray(&[f32::NAN][..]).unwrap();
         for f in [relu, sparse_sigmoid, hard_tanh, relu6, hard_sigmoid, hard_silu] {
             let out = f(&x).unwrap();
-            let NdArrayStorage::F32(v) = out.downcast_ref::<NdArrayValue>().unwrap().storage() else { panic!() };
+            let v = device_to_ndarray::<f32>(&out).unwrap();
             assert!(v[0].is_nan());
         }
         let c_out = celu(&x, 1.0).unwrap();
-        let NdArrayStorage::F32(cv) = c_out.downcast_ref::<NdArrayValue>().unwrap().storage() else { panic!() };
+        let cv = device_to_ndarray::<f32>(&c_out).unwrap();
         assert!(cv[0].is_nan());
 
-        let infs = Arc::new(NdArrayValue::from_vec_f32(vec![f32::NEG_INFINITY, f32::INFINITY])) as CoreIrValue;
+        let infs = asarray(&[f32::NEG_INFINITY, f32::INFINITY][..]).unwrap();
         let ss_out = soft_sign(&infs).unwrap();
-        let NdArrayStorage::F32(ss) = ss_out.downcast_ref::<NdArrayValue>().unwrap().storage() else { panic!() };
-        assert_eq!(ss, &[-1.0, 1.0]);
+        let ss = device_to_ndarray::<f32>(&ss_out).unwrap();
+        assert_eq!(ss.as_slice().unwrap(), &[-1.0, 1.0]);
         let sp_out = squareplus(&infs, 4.0).unwrap();
-        let NdArrayStorage::F32(sp) = sp_out.downcast_ref::<NdArrayValue>().unwrap().storage() else { panic!() };
+        let sp = device_to_ndarray::<f32>(&sp_out).unwrap();
         assert_eq!(sp[0], 0.0);
         assert!(sp[1].is_infinite() && sp[1].is_sign_positive());
 
-        let neginf = Arc::new(NdArrayValue::from_vec_f32(vec![f32::NEG_INFINITY, f32::NEG_INFINITY])) as CoreIrValue;
+        let neginf = asarray(&[f32::NEG_INFINITY, f32::NEG_INFINITY][..]).unwrap();
         let lse_out = logsumexp(&neginf).unwrap();
-        let NdArrayStorage::F32(lse) = lse_out.downcast_ref::<NdArrayValue>().unwrap().storage() else { panic!() };
-        assert_eq!(lse, &[f32::NEG_INFINITY]);
+        let lse = device_to_ndarray::<f32>(&lse_out).unwrap();
+        assert_eq!(lse.as_slice().unwrap(), &[f32::NEG_INFINITY]);
         // JAX 0.12.1 log_softmax([-inf, -inf]) produces [NaN, NaN] from (-inf) - (-inf).
         let lsm_out = log_softmax(&neginf).unwrap();
-        let NdArrayStorage::F32(lsm) = lsm_out.downcast_ref::<NdArrayValue>().unwrap().storage() else { panic!() };
+        let lsm = device_to_ndarray::<f32>(&lsm_out).unwrap();
         assert!(lsm.iter().all(|v| v.is_nan()));
     }
 
@@ -720,7 +689,7 @@ mod tests {
         use num_bigint::BigInt;
 
         let aval4 = ShapedArray::new(vec![BigInt::from(4)], DType::Float32, false);
-        let x = Arc::new(NdArrayValue::from_vec_f32(vec![-1.0, 0.5, 2.0, 1.0])) as CoreIrValue;
+        let x = asarray(&[-1.0_f32, 0.5, 2.0, 1.0][..]).unwrap();
         // Traceable activations + reductions under BOTH make_jaxpr and grad.
         for f in [
             sigmoid,
@@ -747,7 +716,7 @@ mod tests {
             assert!(!jaxpr.eqns().read().unwrap().is_empty());
             let g = grad(move |args: &[CoreIrValue]| {
                 let y = f(&args[0]).map_err(crate::_src::core::CoreIrError::Source)?;
-                let shape = host_shape(&y)?;
+                let shape = shape(&y)?;
                 if shape.is_empty() {
                     Ok(vec![y])
                 } else {
@@ -755,7 +724,7 @@ mod tests {
                 }
             });
             let gv = JaxCallable::call1(&g, &x).unwrap();
-            assert_eq!(gv.downcast_ref::<NdArrayValue>().unwrap().shape(), &[4]);
+            assert_eq!(shape(&gv).unwrap(), &[4]);
         }
 
         // Additional make_jaxpr-traceable functions (whose primitives don't all have AD rules yet).
@@ -775,11 +744,7 @@ mod tests {
             Ok(vec![jnp::sum(&y, None, false)?])
         });
         assert_eq!(
-            JaxCallable::call1(&std_g, &x)
-                .unwrap()
-                .downcast_ref::<NdArrayValue>()
-                .unwrap()
-                .shape(),
+            shape(&JaxCallable::call1(&std_g, &x).unwrap()).unwrap(),
             &[4]
         );
 

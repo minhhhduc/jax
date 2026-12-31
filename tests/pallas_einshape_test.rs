@@ -1,13 +1,12 @@
 //! Port checks for `jax/_src/pallas/einshape.py`.
 
-use std::any::Any;
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use jax::_src::core::{AbstractValueRef, CoreIrValue, ShapedArray, SourceError};
 use jax::_src::dtypes::DType;
-use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
+use jax::_src::numpy::lax_numpy::asarray;
 use jax::_src::pallas::einshape::{Transform, einshape, get_einshape_transforms};
+use ndarray::{ArrayD, IxDyn};
 
 fn source_error(error: jax::_src::core::CoreIrError) -> SourceError {
     match error {
@@ -19,26 +18,21 @@ fn source_error(error: jax::_src::core::CoreIrError) -> SourceError {
 fn f32_arr(shape: &[usize]) -> CoreIrValue {
     let size: usize = shape.iter().product();
     let data: Vec<f32> = (0..size).map(|index| index as f32).collect();
-    let dims: Vec<isize> = shape.iter().map(|&dim| dim as isize).collect();
-    Arc::new(NdArrayValue::from_vec_f32(data).reshape(&dims).unwrap()) as CoreIrValue
+    let host = ArrayD::from_shape_vec(IxDyn(shape), data).unwrap();
+    asarray(host.view()).unwrap()
 }
 
 fn f32_data(value: &CoreIrValue) -> Vec<f32> {
-    let host = (&**value as &dyn Any)
-        .downcast_ref::<NdArrayValue>()
-        .expect("host array");
-    match host.storage() {
-        NdArrayStorage::F32(values) => values.clone(),
-        other => panic!("expected f32 storage, got {other:?}"),
-    }
+    jax::Array::from_core(value.clone())
+        .expect("array")
+        .to_host::<f32>()
+        .expect("f32 host array")
+        .into_iter()
+        .collect()
 }
 
 fn shape_of(value: &CoreIrValue) -> Vec<usize> {
-    (&**value as &dyn Any)
-        .downcast_ref::<NdArrayValue>()
-        .expect("host array")
-        .shape()
-        .to_vec()
+    jax::_src::numpy::lax_numpy::shape(value).expect("shape metadata")
 }
 
 fn sizes(entries: &[(char, usize)]) -> BTreeMap<char, usize> {

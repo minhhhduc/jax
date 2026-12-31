@@ -5,7 +5,6 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use jax::{
@@ -17,10 +16,9 @@ use jax::{
 use jax::_src::api::make_jaxpr;
 use jax::_src::core::{CoreIrError, CoreIrValue, ShapedArray};
 use jax::_src::dtypes::DType;
-use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use jax::_src::interpreters::mlir::lower_jaxpr_to_stablehlo;
-use jax::_src::lax::eval::value_as_ndarray_host;
 use jax::numpy::{add, multiply};
+use ndarray::{ArrayD, IxDyn};
 use num_bigint::BigInt;
 
 fn shaped(dims: &[usize], dtype: DType) -> ShapedArray {
@@ -31,17 +29,16 @@ fn shaped(dims: &[usize], dtype: DType) -> ShapedArray {
     )
 }
 
-fn host_f32(dims: &[usize], data: Vec<f32>) -> CoreIrValue {
-    let arr = NdArrayValue::from_storage(dims.to_vec(), NdArrayStorage::F32(data)).unwrap();
-    Arc::new(arr) as CoreIrValue
+fn array_f32(dims: &[usize], data: Vec<f32>) -> CoreIrValue {
+    let host = ArrayD::from_shape_vec(IxDyn(dims), data).unwrap();
+    jax::numpy::lax_numpy::asarray(jax::device_put_default(host.view()).unwrap()).unwrap()
 }
 
 fn f32_values(val: &CoreIrValue) -> Vec<f32> {
-    let arr = value_as_ndarray_host(val).unwrap();
-    match arr.storage() {
-        NdArrayStorage::F32(v) => v.clone(),
-        other => panic!("expected F32 storage, got {other:?}"),
-    }
+    jax::Array::from_core(val.clone())
+        .unwrap()
+        .as_f32_vec()
+        .unwrap()
 }
 
 fn assert_close(actual: &[f32], expected: &[f32]) {
@@ -195,7 +192,7 @@ fn jit_three_forms_produce_identical_jaxpr_and_stablehlo() {
 
 #[test]
 fn grad_and_value_and_grad_three_forms_match() {
-    let x = host_f32(&[], vec![3.0]);
+    let x = array_f32(&[], vec![3.0]);
 
     let fn_out = grad(raw_square).call_values(std::slice::from_ref(&x)).unwrap();
     let macro_out = jax::macros::grad!(raw_square)
@@ -208,7 +205,7 @@ fn grad_and_value_and_grad_three_forms_match() {
     assert_close(&f32_values(&attr_out[0]), &[6.0]);
 
     // With argnums = 1 on f(x, y) = x*y + y^2 => df/dy = x + 2y = 3 + 10 = 13.
-    let y = host_f32(&[], vec![5.0]);
+    let y = array_f32(&[], vec![5.0]);
     let args = [x.clone(), y];
     let fn_y = grad_with_options(raw_xy_plus_y2, GradOptions::default().with_argnum(1))
         .call_values(&args)
@@ -250,7 +247,7 @@ fn grad_and_value_and_grad_three_forms_match() {
 
 #[test]
 fn vmap_remat_checkpoint_and_custom_derivatives_three_forms_match() {
-    let xs = host_f32(&[4], vec![1.0, 2.0, 3.0, 4.0]);
+    let xs = array_f32(&[4], vec![1.0, 2.0, 3.0, 4.0]);
 
     let vmap_fn = vmap(raw_square).call_values(std::slice::from_ref(&xs)).unwrap();
     let vmap_macro = jax::macros::vmap!(raw_square)
@@ -270,7 +267,7 @@ fn vmap_remat_checkpoint_and_custom_derivatives_three_forms_match() {
             .unwrap();
     assert_close(&f32_values(&vmap_opts_fn[0]), &f32_values(&vmap_opts_macro[0]));
 
-    let x = host_f32(&[], vec![4.0]);
+    let x = array_f32(&[], vec![4.0]);
 
     for out in [
         remat(raw_square).call_values(std::slice::from_ref(&x)).unwrap(),
@@ -344,7 +341,7 @@ fn stacked_jit_over_grad_matches_function_and_bang_forms() {
 
     // Concrete call parity across all 3 forms (succeeds identically when PJRT
     // CPU plugin is available, or returns matching error when absent).
-    let x = host_f32(&[], vec![3.0]);
+    let x = array_f32(&[], vec![3.0]);
     let res_fn = fn_composed.call_values(std::slice::from_ref(&x));
     let res_macro = macro_composed.call_values(std::slice::from_ref(&x));
     let res_attr = attr_jit_of_grad_square(std::slice::from_ref(&x));
@@ -364,7 +361,7 @@ fn stacked_jit_over_grad_matches_function_and_bang_forms() {
 
 #[test]
 fn stacked_vmap_grad_proves_non_commutative_decorator_order() {
-    let xs = host_f32(&[4], vec![1.0, 2.0, 3.0, 4.0]);
+    let xs = array_f32(&[4], vec![1.0, 2.0, 3.0, 4.0]);
 
     // vmap(grad(square)) on 1D vector: grad sees scalar per lane, vmap maps => [2, 4, 6, 8].
     let fn_vg = vmap(grad(raw_square))
@@ -415,7 +412,7 @@ fn stacked_vmap_grad_proves_non_commutative_decorator_order() {
     assert_eq!(mlir_fn, mlir_attr);
 
     // grad(checkpoint(square)) across all 3 forms.
-    let x = host_f32(&[], vec![5.0]);
+    let x = array_f32(&[], vec![5.0]);
     let fn_gc = grad(checkpoint(raw_square))
         .call_values(std::slice::from_ref(&x))
         .unwrap();

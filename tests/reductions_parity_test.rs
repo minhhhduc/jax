@@ -4,9 +4,9 @@ use jax::_src::dtypes::DType;
 use jax::_src::{
     core::{CoreIrError, CoreIrValue, SourceErrorClass},
     ndarray_host::{NdArrayValue, NdArrayStorage as S},
-    lax::eval::value_as_ndarray_host,
     numpy::{lax_numpy as np, reductions as r},
 };
+use jax::Array;
 use num_complex::Complex32;
 use std::sync::Arc;
 type Output = Result<CoreIrValue, CoreIrError>;
@@ -18,13 +18,13 @@ fn ints(xs: &[i32]) -> CoreIrValue {
 }
 #[track_caller]
 fn check(y: Output, shape: &[usize], expected: S) {
-    let a = value_as_ndarray_host(&y.unwrap()).unwrap();
+    let a = Array::from_core(y.unwrap()).unwrap().to_host().unwrap();
     assert_eq!(a.shape(), shape);
     assert_eq!(a.storage(), &expected);
 }
 #[track_caller]
 fn nan(y: Output) {
-    let a = value_as_ndarray_host(&y.unwrap()).unwrap();
+    let a = Array::from_core(y.unwrap()).unwrap().to_host().unwrap();
     assert!(a.shape().is_empty());
     let S::F32(v) = a.storage() else {
         panic!("expected float32, got {:?}", a.dtype())

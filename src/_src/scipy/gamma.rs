@@ -8,14 +8,13 @@
 use std::sync::Arc;
 
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
-use crate::_src::dtypes::DType;
+use crate::_src::dtypes::{DType, DTypeKind, issubdtype};
 use crate::_src::lax::double_word::{
     bitcast, exp_f2_mant_exp, f2_add, f2_div, f2_mul, f2_recip, f2_square, fast_two_sum, fconst,
     iconst, log_f2, nan_where, poly_hybrid, scale_f2_pow2, two_prod, Dw, HybridPoly,
 };
-use crate::_src::lax::{eval::host_shape, lax};
-use crate::_src::ndarray_host::is_complex_dtype;
-use crate::_src::numpy::lax_numpy as jnp;
+use crate::_src::lax::lax;
+use crate::_src::numpy::lax_numpy::{self as jnp, shape};
 
 pub use crate::scipy::special::{beta, betainc, betaln, gammainc, gammaincc, gammaln};
 
@@ -106,7 +105,7 @@ fn gamma_complex(z: &CoreIrValue, dt: DType) -> Result<CoreIrValue, CoreIrError>
         DType::Complex128 => DType::Float64,
         _ => DType::Float32,
     };
-    let shape = host_shape(z)?;
+    let shape = shape(z)?;
     let rconst = |v: f64| fconst(real_dt, &shape, v);
     let cconst = |re: f64, im: f64| -> Result<CoreIrValue, CoreIrError> {
         lax::complex(&rconst(re)?, &rconst(im)?)
@@ -171,7 +170,7 @@ fn gamma_complex(z: &CoreIrValue, dt: DType) -> Result<CoreIrValue, CoreIrError>
 /// Source `gamma_real`: double-word Stirling + Euler reflection over `lax` primitives.
 pub fn gamma_real(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let in_dt = jnp::value_dtype(x)?;
-    if is_complex_dtype(in_dt) || in_dt == DType::Complex128 {
+    if issubdtype(in_dt, DTypeKind::ComplexFloating) {
         return Err(CoreIrError::Source(SourceError::new(
             SourceErrorClass::TypeError,
             "gamma_real does not support complex-valued inputs.",
@@ -186,7 +185,7 @@ pub fn gamma_real(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     } else {
         jnp::astype(x, dt)?
     };
-    let shape = host_shape(&x)?;
+    let shape = shape(&x)?;
     let zero = fconst(dt, &shape, 0.0)?;
     let one = fconst(dt, &shape, 1.0)?;
     let two = fconst(dt, &shape, 2.0)?;
@@ -350,7 +349,7 @@ pub fn gamma_real(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
 /// Compatibility entry point matching `jax.scipy.special.gamma` (real and complex).
 pub fn gamma(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let in_dt = jnp::value_dtype(x)?;
-    if is_complex_dtype(in_dt) || in_dt == DType::Complex128 {
+    if issubdtype(in_dt, DTypeKind::ComplexFloating) {
         return gamma_complex(x, in_dt);
     }
     gamma_real(x)

@@ -173,7 +173,7 @@ pub fn fft(
     fft_type: FftType,
     fft_lengths: &[usize],
 ) -> Result<CoreIrValue, CoreIrError> {
-    let input_shape = crate::_src::lax::eval::host_shape(x)?;
+    let input_shape = crate::_src::numpy::lax_numpy::shape(x)?;
     validate_shape(&input_shape, fft_type, fft_lengths)?;
     let input_dtype = crate::_src::numpy::lax_numpy::value_dtype(x)?;
     let target_dtype = if fft_type == FftType::RFFT {

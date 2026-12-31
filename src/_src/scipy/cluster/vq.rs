@@ -2,7 +2,7 @@
 
 
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue};
-use crate::_src::lax::eval::host_shape;
+use crate::_src::numpy::lax_numpy::shape;
 
 
 
@@ -72,8 +72,8 @@ fn vq_with_options_core(
 ) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
     // Port of `jax/_src/scipy/cluster/vq.py::vq` built from primitives:
     //   dist = ||obs[:, None] - code_book[None]||, code = argmin(dist, -1), dist_min = min(dist, -1)
-    let obs_shape = host_shape(obs)?;
-    let cb_shape = host_shape(code_book)?;
+    let obs_shape = shape(obs)?;
+    let cb_shape = shape(code_book)?;
     if obs_shape.len() != cb_shape.len() {
         return Err(value_error(
             "Observation and code_book should have the same rank",
@@ -91,8 +91,8 @@ fn vq_with_options_core(
     } else {
         (obs, code_book)
     };
-    let obs_shape = host_shape(&obs2)?;
-    let cb_shape = host_shape(&cb2)?;
+    let obs_shape = shape(&obs2)?;
+    let cb_shape = shape(&cb2)?;
     if obs_shape[1] != cb_shape[1] {
         return Err(value_error(format!(
             "Observation feature size {} does not match code_book feature size {}",

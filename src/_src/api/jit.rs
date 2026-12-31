@@ -105,7 +105,7 @@ fn jaxpr_output_specs(jaxpr: &Jaxpr) -> Result<Vec<(Vec<usize>, DType)>, CoreIrE
             let cmp = aval
                 .comparison()
                 .ok_or_else(|| runtime_error("jit output must be a shaped abstract value"))?;
-            let shape = crate::_src::lax::eval::aval_shape(&aval)?;
+            let shape = crate::_src::core::aval_shape(&aval)?;
             Ok((shape, cmp.dtype))
         })
         .collect()
@@ -140,8 +140,8 @@ where
         true,
         debug_info,
         None,
-        &HostPartialEvalValueProvider,
-        &HostPartialEvalRuntime,
+        &ApiPartialEvalValueProvider,
+        &ApiPartialEvalRuntime,
     )
     .map_err(jaxpr_err_to_core)?;
     let jaxpr = if consts.is_empty() {
@@ -395,12 +395,17 @@ impl<F: JaxCallable> JitFn<F> {
             None => {
                 let mut found = None;
                 for arg in args {
-                    if let Some(d) = arg.device()? {
+                    if let Some(d) = arg.device()?
+                        && d.client().as_ptr() == client.as_ptr()
+                    {
                         found = Some(d);
                         break;
                     }
                 }
-                match found {
+                match found.or_else(|| {
+                    crate::api::current_default_device()
+                        .filter(|d| d.client().as_ptr() == client.as_ptr())
+                }) {
                     Some(d) => Some(d),
                     None => xla_bridge::local_devices(client)
                         .map_err(|e| runtime_error(format!("PJRT local_devices error: {e}")))?
@@ -488,8 +493,7 @@ impl<F: JaxCallable> JitFn<F> {
                     let c = consts.get(i).ok_or_else(|| {
                         runtime_error(format!("missing const value for index {i}"))
                     })?;
-                    let host = value_to_ndarray_host(c)?;
-                    const_buffers.push(device_put(client, &target_device, &host)?);
+                    const_buffers.push(core_value_to_device_array(client, &target_device, c)?);
                 }
                 let entry = Rc::new(CachedJitEntry {
                     compiled,
@@ -513,30 +517,28 @@ impl<F: JaxCallable> JitFn<F> {
         device: Option<&PjrtDevice>,
         args: &[&Array],
     ) -> Result<Array, CoreIrError> {
-        let (target_device, entry) = self.resolve_entry_and_exec_args(client, device, args)?;
-        if args.iter().all(|arg| arg.is_on_device()) {
-            // Pass `None` for `execute_device`, matching upstream
-            // `jaxlib/pjit.cc:862` (`/*devices=*/std::nullopt`) for compiled
-            // non-portable executables. Forcing a non-null `execute_device`
-            // triggers a ~38-55 us slow path per call on `libtpu.so`.
-            if entry.const_buffers.is_empty() {
-                return entry.compiled.call_single(args, None);
-            }
-            let total = entry.const_buffers.len() + args.len();
-            if total <= 8 && entry.compiled.output_specs.len() == 1 {
-                if let Some(first) = entry.const_buffers.first().or_else(|| args.first().copied()) {
-                    let mut stack = [first; 8];
-                    for (slot, arg) in stack
-                        .iter_mut()
-                        .zip(entry.const_buffers.iter().chain(args.iter().copied()))
-                    {
-                        *slot = arg;
-                    }
-                    return entry.compiled.call_single(&stack[..total], None);
+        let (_target_device, entry) = self.resolve_entry_and_exec_args(client, device, args)?;
+        // Pass `None` for `execute_device`, matching upstream
+        // `jaxlib/pjit.cc:862` (`/*devices=*/std::nullopt`) for compiled
+        // non-portable executables. Forcing a non-null `execute_device`
+        // triggers a ~38-55 us slow path per call on `libtpu.so`.
+        if entry.const_buffers.is_empty() {
+            return entry.compiled.call_single(args, None);
+        }
+        let total = entry.const_buffers.len() + args.len();
+        if total <= 8 && entry.compiled.output_specs.len() == 1 {
+            if let Some(first) = entry.const_buffers.first().or_else(|| args.first().copied()) {
+                let mut stack = [first; 8];
+                for (slot, arg) in stack
+                    .iter_mut()
+                    .zip(entry.const_buffers.iter().chain(args.iter().copied()))
+                {
+                    *slot = arg;
                 }
+                return entry.compiled.call_single(&stack[..total], None);
             }
         }
-        let mut out = self.exec_entry(client, &target_device, &entry, args)?;
+        let mut out = self.exec_entry(&entry, args)?;
         if out.len() != 1 {
             return Err(value_error(format!(
                 "jit single-output call expected 1 output, got {}",
@@ -548,36 +550,16 @@ impl<F: JaxCallable> JitFn<F> {
 
     fn exec_entry(
         &self,
-        client: &PjrtClient,
-        target_device: &PjrtDevice,
         entry: &CachedJitEntry,
         args: &[&Array],
     ) -> Result<Vec<Array>, CoreIrError> {
-        let mut owned_device_args: Vec<Option<Array>> = Vec::new();
+        if entry.const_buffers.is_empty() {
+            return entry.compiled.call(args, None);
+        }
         let mut exec_args: Vec<&Array> =
             Vec::with_capacity(entry.const_buffers.len() + args.len());
         exec_args.extend(entry.const_buffers.iter());
-        if args.iter().all(|arg| arg.is_on_device()) {
-            exec_args.extend(args.iter().copied());
-        } else {
-            owned_device_args.reserve(args.len());
-            for arg in args {
-                if arg.is_on_device() {
-                    owned_device_args.push(None);
-                } else if let Some(host) = arg.as_host() {
-                    owned_device_args.push(Some(device_put(client, target_device, host)?));
-                } else {
-                    let host = arg.to_host()?;
-                    owned_device_args.push(Some(device_put(client, target_device, &host)?));
-                }
-            }
-            for (orig, staged) in args.iter().zip(owned_device_args.iter()) {
-                match staged {
-                    Some(dev_arr) => exec_args.push(dev_arr),
-                    None => exec_args.push(orig),
-                }
-            }
-        }
+        exec_args.extend(args.iter().copied());
         // Match upstream `jaxlib/pjit.cc:862` (`/*devices=*/std::nullopt`) for
         // compiled non-portable executables.
         entry.compiled.call(&exec_args, None)
@@ -591,18 +573,22 @@ impl<F: JaxCallable> JitFn<F> {
         device: Option<&PjrtDevice>,
         args: &[&Array],
     ) -> Result<Vec<Array>, CoreIrError> {
-        let (target_device, entry) = self.resolve_entry_and_exec_args(client, device, args)?;
-        self.exec_entry(client, &target_device, &entry, args)
+        let (_target_device, entry) = self.resolve_entry_and_exec_args(client, device, args)?;
+        self.exec_entry(&entry, args)
     }
 
     /// Execute on device-backed [`Array`] inputs (using their owning PJRT
-    /// client) or host-backed [`Array`] inputs (using [`default_cpu_backend`]).
+    /// client) or on the active default device / [`default_cpu_backend`].
     pub fn call(&self, args: &[&Array]) -> Result<Vec<Array>, CoreIrError> {
         for arg in args {
             if let Some(dev) = arg.device()? {
                 let client = dev.client();
                 return self.call_on(&client, Some(&dev), args);
             }
+        }
+        if let Some(dev) = crate::api::current_default_device() {
+            let client = dev.client();
+            return self.call_on(&client, Some(&dev), args);
         }
         let backend = default_cpu_backend().map_err(|err| {
             runtime_error(format!(
@@ -653,10 +639,39 @@ impl<F: JaxCallable> JaxCallable for JitFn<F> {
         if args.iter().any(is_traced_value) {
             return self.fun.call_values(args);
         }
-        let arrays: Vec<Array> = args
-            .iter()
-            .map(core_value_to_array)
-            .collect::<Result<_, _>>()?;
+        if DISABLE_JIT_DEPTH.with(|depth| depth.get() > 0) {
+            return self.fun.call_values(args);
+        }
+        let mut target_client_device: Option<(PjrtClient, PjrtDevice)> = None;
+        let mut arrays = Vec::with_capacity(args.len());
+        for arg in args {
+            if let Some(arr) = arg.downcast_ref::<Array>() {
+                arrays.push(arr.clone());
+                continue;
+            }
+            if !is_typed_scalar_value(arg) {
+                return Err(type_error("jit expects Array concrete operands"));
+            }
+            if target_client_device.is_none() {
+                let resolved = match args
+                    .iter()
+                    .find_map(|a| a.downcast_ref::<Array>())
+                    .map(|a| a.device())
+                    .transpose()?
+                    .flatten()
+                {
+                    Some(dev) => (dev.client(), dev),
+                    None => default_device_or_cpu()?,
+                };
+                target_client_device = Some(resolved);
+            }
+            let (client, device) = target_client_device
+                .as_ref()
+                .expect("initialized target client and device");
+            let uploaded = upload_typed_scalar_on_device(client, device, arg)
+                .ok_or_else(|| type_error("jit expects Array concrete operands"))??;
+            arrays.push(uploaded);
+        }
         let refs: Vec<&Array> = arrays.iter().collect();
         let outputs = self.call(&refs)?;
         outputs
@@ -736,7 +751,7 @@ fn primitive_body(args: &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError>
             .clone()
             .ok_or_else(|| runtime_error("no primitive staged for tracing"))
     })?;
-    crate::_src::lax::eval::trace_primitive(&primitive, args, params)?.ok_or_else(|| {
+    trace_primitive(&primitive, args, params)?.ok_or_else(|| {
         let name = primitive.name().unwrap_or_else(|_| "<unknown>".to_owned());
         let kinds: Vec<&str> = args
             .iter()
@@ -745,9 +760,7 @@ fn primitive_body(args: &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError>
                 if any.downcast_ref::<crate::_src::interpreters::partial_eval::DynamicJaxprTracer>().is_some() {
                     "tracer"
                 } else if any.downcast_ref::<crate::_src::array::Array>().is_some() {
-                    "device"
-                } else if any.downcast_ref::<crate::_src::ndarray_host::NdArrayValue>().is_some() {
-                    "host"
+                    "array"
                 } else {
                     "other"
                 }
@@ -772,7 +785,7 @@ pub fn primitive_values(
     let has_device_arg = args.iter().any(|arg| {
         (&**arg as &dyn Any)
             .downcast_ref::<crate::_src::array::Array>()
-            .is_some_and(|arr| matches!(arr.device(), Ok(Some(_))))
+            .is_some()
     });
     if !has_device_arg
         && crate::api::current_default_device().is_none()
@@ -794,32 +807,28 @@ pub fn primitive_values(
             }
         }
     });
-    let prev = PENDING_PRIMITIVE.with(|slot| {
-        slot.borrow_mut()
-            .replace((primitive.clone(), params.clone()))
-    });
-    let result = entry.call_values(args);
-    PENDING_PRIMITIVE.with(|slot| {
-        *slot.borrow_mut() = prev;
-    });
-    Some(result.and_then(|outputs| {
-        if has_device_arg {
-            Ok(outputs)
-        } else {
-            outputs
-                .into_iter()
-                .map(|value| {
-                    if let Some(array) = (&*value as &dyn Any)
-                        .downcast_ref::<crate::_src::array::Array>()
-                    {
-                        Ok(Arc::new(array.to_host()?) as CoreIrValue)
-                    } else {
-                        Ok(value)
-                    }
-                })
-                .collect()
+    struct RestorePrimitiveState {
+        prev_pending: Option<(PrimitiveRef, JaxprParams)>,
+        prev_disable_jit: usize,
+    }
+    impl Drop for RestorePrimitiveState {
+        fn drop(&mut self) {
+            PENDING_PRIMITIVE.with(|slot| {
+                *slot.borrow_mut() = self.prev_pending.take();
+            });
+            DISABLE_JIT_DEPTH.with(|depth| depth.set(self.prev_disable_jit));
         }
-    }))
+    }
+    // Mirror `jax/_src/dispatch.py::apply_primitive`: single-primitive XLA
+    // execution temporarily clears `disable_jit` and restores it on exit.
+    let _restore = RestorePrimitiveState {
+        prev_pending: PENDING_PRIMITIVE.with(|slot| {
+            slot.borrow_mut()
+                .replace((primitive.clone(), params.clone()))
+        }),
+        prev_disable_jit: DISABLE_JIT_DEPTH.with(|depth| depth.replace(0)),
+    };
+    Some(entry.call_values(args))
 }
 
 

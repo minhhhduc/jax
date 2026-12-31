@@ -24,7 +24,8 @@
 use std::sync::LazyLock;
 
 use jax::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
-use jax::_src::ndarray_host::{NdArrayStorage, NdArrayValue};
+use jax::_src::dtypes::DType;
+use ndarray::{ArrayViewD, IxDyn};
 use jax::api::jvp_array;
 use jax::lax::linalg::{eigh_with_options, qr_prim};
 use jax::scipy::linalg as scipy_linalg;
@@ -123,21 +124,16 @@ impl Tensor {
     }
 
     fn array(&self) -> Array {
-        let dims: Vec<isize> = self.shape().iter().map(|&dim| dim as isize).collect();
-        let host = match self {
-            Self::Real { values, .. } => NdArrayValue::from_vec_f64(values.clone()),
-            Self::Complex { values, .. } => NdArrayValue::from_vec_c128(values.clone()),
-        };
-        Array::from_host(host.reshape(&dims).expect("reshape fixture tensor"))
+        let dims = IxDyn(self.shape());
+        match self {
+            Self::Real { values, .. } => Array::from_host(ArrayViewD::from_shape(dims, values).unwrap()),
+            Self::Complex { values, .. } => Array::from_host(ArrayViewD::from_shape(dims, values).unwrap()),
+        }
+        .expect("upload fixture tensor")
     }
 
     fn core_value(&self) -> CoreIrValue {
-        let dims: Vec<isize> = self.shape().iter().map(|&dim| dim as isize).collect();
-        let host = match self {
-            Self::Real { values, .. } => NdArrayValue::from_vec_f64(values.clone()),
-            Self::Complex { values, .. } => NdArrayValue::from_vec_c128(values.clone()),
-        };
-        std::sync::Arc::new(host.reshape(&dims).expect("reshape fixture tensor")) as CoreIrValue
+        jax::_src::numpy::lax_numpy::asarray(self.array()).unwrap()
     }
 
     fn complex_values(&self) -> Vec<Complex64> {
@@ -149,38 +145,26 @@ impl Tensor {
 }
 
 fn host_tensor(value: &CoreIrValue) -> Tensor {
-    let any = &**value as &dyn std::any::Any;
-    let host = if let Some(host) = any.downcast_ref::<NdArrayValue>() {
-        host.clone()
-    } else if let Some(array) = any.downcast_ref::<Array>() {
-        array.to_host().expect("device array to host")
-    } else {
-        panic!("expected a host or device array");
-    };
-    tensor_from_host(host)
-}
-
-fn tensor_from_host(host: NdArrayValue) -> Tensor {
-    let shape = host.shape().to_vec();
-    match host.storage() {
-        NdArrayStorage::F64(values) => Tensor::Real {
-            shape,
-            values: values.clone(),
-        },
-        NdArrayStorage::I32(values) => Tensor::Real {
-            shape,
-            values: values.iter().map(|&value| value as f64).collect(),
-        },
-        NdArrayStorage::C128(values) => Tensor::Complex {
-            shape,
-            values: values.clone(),
-        },
-        other => panic!("expected f64/complex128 storage, got {other:?}"),
-    }
+    array_tensor(&Array::from_core(value.clone()).unwrap())
 }
 
 fn array_tensor(array: &Array) -> Tensor {
-    tensor_from_host(array.to_host().expect("array to host"))
+    let shape = array.shape().to_vec();
+    match array.dtype() {
+        DType::Float64 => Tensor::Real {
+            shape,
+            values: array.to_host::<f64>().unwrap().into_iter().collect(),
+        },
+        DType::Int32 => Tensor::Real {
+            shape,
+            values: array.to_host::<i32>().unwrap().into_iter().map(f64::from).collect(),
+        },
+        DType::Complex128 => Tensor::Complex {
+            shape,
+            values: array.to_host::<Complex64>().unwrap().into_iter().collect(),
+        },
+        other => panic!("expected f64/i32/complex128, got {other:?}"),
+    }
 }
 
 fn case_input(case: &Value) -> Tensor {
@@ -306,32 +290,21 @@ fn assert_tangent_shapes(actual: &[Tensor], expected: &[Tensor], context: &str) 
     }
 }
 
-/// Assert a host array is an all-zero tangent.
-fn assert_zero_host(host: &NdArrayValue, context: &str) {
-    let zeros = match host.storage() {
-        NdArrayStorage::Bool(values) => values.iter().all(|&value| !value),
-        NdArrayStorage::I32(values) => values.iter().all(|&value| value == 0),
-        NdArrayStorage::I64(values) => values.iter().all(|&value| value == 0),
-        NdArrayStorage::F32(values) => values.iter().all(|&value| value == 0.0),
-        NdArrayStorage::F64(values) => values.iter().all(|&value| value == 0.0),
+/// Integer and boolean outputs have zero tangents (source `p2tz`).
+fn assert_zero_tangent(array: &Array, context: &str) {
+    let zeros = match array.dtype() {
+        DType::Bool => array.to_host::<bool>().unwrap().iter().all(|&v| !v),
+        DType::Int32 => array.to_host::<i32>().unwrap().iter().all(|&v| v == 0),
+        DType::Int64 => array.to_host::<i64>().unwrap().iter().all(|&v| v == 0),
+        DType::Float32 => array.to_host::<f32>().unwrap().iter().all(|&v| v == 0.0),
+        DType::Float64 => array.to_host::<f64>().unwrap().iter().all(|&v| v == 0.0),
         other => panic!("{context}: expected a zero tangent, got {other:?}"),
     };
     assert!(zeros, "{context}: expected an all-zero tangent");
 }
 
-/// Assert a non-differentiable output carries an all-zero tangent (source
-/// `p2tz`: integer/boolean results have no derivative).
-fn assert_zero_tangent(array: &Array, context: &str) {
-    assert_zero_host(&array.to_host().expect("array to host"), context);
-}
-
-/// [`assert_zero_tangent`] for a `CoreIrValue` result of [`jvp`].
 fn assert_zero_core_tangent(value: &CoreIrValue, context: &str) {
-    let any = &**value as &dyn std::any::Any;
-    let host = any
-        .downcast_ref::<NdArrayValue>()
-        .unwrap_or_else(|| panic!("{context}: expected a host array"));
-    assert_zero_host(host, context);
+    assert_zero_tangent(&Array::from_core(value.clone()).unwrap(), context);
 }
 
 fn identity_phases(count: usize) -> Vec<Complex64> {

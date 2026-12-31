@@ -1,30 +1,12 @@
 //! `jax._src.scipy.stats.gennorm` (logpdf, cdf, pdf).
 
-use std::sync::Arc;
-
-use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
-use crate::_src::ndarray_host::{NdArrayValue, NdArrayScalar};
-use crate::_src::scipy::stats::promote_args_inexact;
+use crate::_src::core::{CoreIrError, CoreIrValue};
+use crate::_src::scipy::stats::{promote_args_inexact, typed_scalar};
 use crate::numpy::lax_numpy as jnp;
 use crate::scipy::special;
 
-fn scalar(value: f32) -> Result<CoreIrValue, CoreIrError> {
-    Ok(
-        Arc::new(NdArrayValue::scalar(NdArrayScalar::F32(value)).map_err(|error| {
-            CoreIrError::Source(SourceError::new(
-                SourceErrorClass::ValueError,
-                error.to_string(),
-            ))
-        })?) as CoreIrValue,
-    )
-}
-
-fn typed(value: f32, dtype: crate::_src::dtypes::DType) -> Result<CoreIrValue, CoreIrError> {
-    jnp::astype(&scalar(value)?, dtype)
-}
-
 fn dtype_of(x: &CoreIrValue) -> Result<crate::_src::dtypes::DType, CoreIrError> {
-    Ok(crate::_src::numpy::lax_numpy::value_dtype(x)?)
+    crate::_src::numpy::lax_numpy::value_dtype(x)
 }
 
 super::wrap_stats_ops! {
@@ -41,8 +23,8 @@ fn logpdf_core(x: &CoreIrValue, beta: &CoreIrValue) -> Result<CoreIrValue, CoreI
     let x = &promoted[0];
     let beta = &promoted[1];
     let dtype = dtype_of(x)?;
-    let half_beta = jnp::multiply(&typed(0.5, dtype)?, beta)?;
-    let reciprocal_beta = jnp::divide(&typed(1.0, dtype)?, beta)?;
+    let half_beta = jnp::multiply(&typed_scalar(0.5, dtype)?, beta)?;
+    let reciprocal_beta = jnp::divide(&typed_scalar(1.0, dtype)?, beta)?;
     let abs_power = jnp::power(&jnp::abs(x)?, beta)?;
     jnp::subtract(
         &jnp::subtract(&jnp::log(&half_beta)?, &special::gammaln(&reciprocal_beta)?)?,
@@ -55,13 +37,16 @@ fn cdf_core(x: &CoreIrValue, beta: &CoreIrValue) -> Result<CoreIrValue, CoreIrEr
     let x = &promoted[0];
     let beta = &promoted[1];
     let dtype = dtype_of(x)?;
-    let reciprocal_beta = jnp::divide(&typed(1.0, dtype)?, beta)?;
+    let reciprocal_beta = jnp::divide(&typed_scalar(1.0, dtype)?, beta)?;
     let abs_power = jnp::power(&jnp::abs(x)?, beta)?;
     let tail = jnp::multiply(
         &jnp::sign(x)?,
         &special::gammainc(&reciprocal_beta, &abs_power)?,
     )?;
-    jnp::multiply(&typed(0.5, dtype)?, &jnp::add(&typed(1.0, dtype)?, &tail)?)
+    jnp::multiply(
+        &typed_scalar(0.5, dtype)?,
+        &jnp::add(&typed_scalar(1.0, dtype)?, &tail)?,
+    )
 }
 
 fn pdf_core(x: &CoreIrValue, beta: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {

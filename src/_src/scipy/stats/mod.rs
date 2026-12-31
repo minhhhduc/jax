@@ -1,22 +1,26 @@
 //! Private implementations for `jax._src.scipy.stats`.
 
-use crate::_src::core::{type_error};
 use std::any::Any;
-use std::sync::Arc;
 
 use crate::_src::abstract_arrays::dtype_config;
-use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
-use crate::_src::dtypes::{self, ArrayDType, DTypeInput, WeakScalar};
-use crate::_src::ndarray_host::{NdArrayValue, NdArrayScalar};
+use crate::_src::core::{type_error, CoreIrError, CoreIrValue};
+use crate::_src::dtypes::{self, ArrayDType, DType, DTypeInput, WeakScalar};
 use crate::_src::numpy::lax_numpy::value_dtype;
 use crate::numpy::lax_numpy as jnp;
 
-fn source_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
+/// Rank-0 constant of `dtype` created via `jnp::asarray` / `jnp::astype`
+/// (mirrors upstream `lax._const` / `jnp.asarray(..., dtype)`).
+pub(crate) fn typed_scalar(value: f64, dtype: DType) -> Result<CoreIrValue, CoreIrError> {
+    match dtype {
+        DType::Float64 => jnp::asarray(value),
+        DType::Float32 => jnp::asarray(value as f32),
+        DType::Int64 => jnp::asarray(value as i64),
+        DType::Int32 => jnp::asarray(value as i32),
+        _ => jnp::astype(&jnp::asarray(value)?, dtype),
+    }
 }
 
-
-/// Source `promote_args_inexact` for the host-array distribution seam.
+/// Source `promote_args_inexact` for the distribution modules.
 pub(crate) fn promote_args_inexact(
     values: &[&CoreIrValue],
 ) -> Result<Vec<CoreIrValue>, CoreIrError> {
@@ -39,12 +43,12 @@ pub(crate) fn promote_args_inexact(
     values
         .iter()
         .map(|value| {
-            if let Some(integer) = (&***value as &dyn Any).downcast_ref::<i64>() {
-                let array = NdArrayValue::scalar(NdArrayScalar::I64(*integer))
-                    .map_err(|error| source_error(error.to_string()))?
-                    .cast(dtype)
-                    .map_err(|error| source_error(error.to_string()))?;
-                Ok(Arc::new(array) as CoreIrValue)
+            if let Some(&integer) = (&***value as &dyn Any).downcast_ref::<i64>() {
+                match dtype {
+                    DType::Float64 => jnp::asarray(integer as f64),
+                    DType::Float32 => jnp::asarray(integer as f32),
+                    _ => jnp::astype(&jnp::asarray(integer)?, dtype),
+                }
             } else {
                 jnp::astype(value, dtype)
             }

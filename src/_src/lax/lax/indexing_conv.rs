@@ -477,19 +477,7 @@ pub fn cond(
             "cond requires at least one branch",
         )));
     }
-    let index_value: crate::_src::core::CoreIrValue =
-        Arc::new(
-            crate::_src::ndarray_host::NdArrayValue::from_storage(
-                vec![],
-                crate::_src::ndarray_host::NdArrayStorage::I32(vec![index as i32]),
-            )
-            .map_err(|error| {
-                crate::_src::core::CoreIrError::Source(SourceError::new(
-                    crate::_src::core::SourceErrorClass::ValueError,
-                    error.to_string(),
-                ))
-            })?,
-        ) as crate::_src::core::CoreIrValue;
+    let index_value = crate::_src::numpy::lax_numpy::scalar_i32_val(index as i32)?;
     cond_on(&index_value, operands, branches)
 }
 

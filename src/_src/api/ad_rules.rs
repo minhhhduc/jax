@@ -3,23 +3,66 @@
 use super::*;
 use crate::_src::core::TraceOwner;
 
+/// JAX lax._unbroadcast, the transpose of implicit elementwise broadcasting.
+fn unbroadcast(
+    primal: &CoreIrValue,
+    ct: CoreIrValue,
+    provider: &dyn AdProvider,
+) -> Result<CoreIrValue, CoreIrError> {
+    let aval = if let Some(up) = primal.downcast_ref::<UndefinedPrimal>() {
+        up.aval.clone()
+    } else if let Some(acc) = primal.downcast_ref::<ad::GradAccum>() {
+        acc.aval()
+    } else {
+        ad::typeof_core(provider, primal)?.to_ct_aval()?
+    };
+    let target = core::aval_shape(&aval)?;
+    let shape = core::aval_shape(&ad::typeof_core(provider, &ct)?)?;
+    if shape == target {
+        return Ok(ct);
+    }
+    if !target.is_empty() && (target.len() != shape.len()
+        || target.iter().zip(&shape).any(|(&a, &b)| a != 1 && a != b))
+    {
+        return Err(value_error(format!("cannot unbroadcast {shape:?} to {target:?}")));
+    }
+    let axes: Vec<_> = (0..shape.len()).filter(|&i| target.get(i) != Some(&shape[i])).collect();
+    let sum = provider.eval_primitive(
+        lax::reduce_sum_p(), &[ct], &make_params(vec![("axes", usizes_param(&axes))]),
+    )?;
+    if target.is_empty() {
+        return Ok(sum);
+    }
+    provider.eval_primitive(
+        lax::reshape_p(), &[sum], &make_params(vec![("new_sizes", usizes_param(&target))]),
+    )
+}
+
 pub(super) fn register_standard_ad_rules() {
     let empty_params = JaxprParams::default();
 
     // Linear arithmetic: add, sub, neg
     ad::deflinear2(
         &lax::add_p().as_primitive().expect("add"),
-        Arc::new(|ct, _primals, _params, _provider| Ok(vec![Some(Arc::clone(&ct)), Some(ct)])),
+        Arc::new(|ct, primals, _params, provider| {
+            Ok(vec![
+                Some(unbroadcast(&primals[0], ct.clone(), provider)?),
+                Some(unbroadcast(&primals[1], ct, provider)?),
+            ])
+        }),
     );
     ad::deflinear2(
         &lax::sub_p().as_primitive().expect("sub"),
-        Arc::new(|ct, _primals, _params, provider| {
+        Arc::new(|ct, primals, _params, provider| {
             let neg_ct = provider.eval_primitive(
                 lax::neg_p(),
                 std::slice::from_ref(&ct),
                 &JaxprParams::default(),
             )?;
-            Ok(vec![Some(ct), Some(neg_ct)])
+            Ok(vec![
+                Some(unbroadcast(&primals[0], ct, provider)?),
+                Some(unbroadcast(&primals[1], neg_ct, provider)?),
+            ])
         }),
     );
     ad::deflinear2(
@@ -34,16 +77,16 @@ pub(super) fn register_standard_ad_rules() {
         }),
     );
 
-    // Bilinear: mul (conjugate non-cotangent operand for complex reverse-mode AD)
+    // Source _mul_transpose_left and _mul_transpose_right.
     ad::defbilinear(
         &lax::mul_p().as_primitive().expect("mul"),
-        Arc::new(|ct, _x, y, _params, provider| {
-            let y_c = maybe_conj(Arc::clone(y), provider)?;
-            provider.eval_primitive(lax::mul_p(), &[ct, y_c], &JaxprParams::default())
+        Arc::new(|ct, x, y, _params, provider| {
+            let g = provider.eval_primitive(lax::mul_p(), &[ct, y.clone()], &JaxprParams::default())?;
+            unbroadcast(x, g, provider)
         }),
-        Arc::new(|ct, x, _y, _params, provider| {
-            let x_c = maybe_conj(Arc::clone(x), provider)?;
-            provider.eval_primitive(lax::mul_p(), &[x_c, ct], &JaxprParams::default())
+        Arc::new(|ct, x, y, _params, provider| {
+            let g = provider.eval_primitive(lax::mul_p(), &[x.clone(), ct], &JaxprParams::default())?;
+            unbroadcast(y, g, provider)
         }),
     );
 
@@ -128,7 +171,7 @@ pub(super) fn register_standard_ad_rules() {
                     &[ct, Arc::clone(&primals[1])],
                     &JaxprParams::default(),
                 )?;
-                Ok(vec![Some(out), None])
+                Ok(vec![Some(unbroadcast(&primals[0], out, provider)?), None])
             } else {
                 Err(type_error(
                     "div transpose only defined for linear numerator argument",
@@ -1250,9 +1293,10 @@ pub(super) fn register_standard_ad_rules() {
                         joined_outs.push(Arc::clone(&branch_res[pos]));
                     } else {
                         let sh = aval_to_shaped(aval)?;
-                        let z = NdArrayValue::zeros(shaped_usize_dims(&sh)?, sh.dtype())
-                            .map_err(|e| value_error(e.to_string()))?;
-                        joined_outs.push(Arc::new(z) as CoreIrValue);
+                        let dims = shaped_usize_dims(&sh)?;
+                        let _active =
+                            partial_eval::push_active_dynamic_trace(Some(fwd_trace.clone()));
+                        joined_outs.push(lax::empty(&dims, sh.dtype())?);
                     }
                 }
                 let out_tracers: Vec<partial_eval::DynamicJaxprTracer> = joined_outs
@@ -1668,35 +1712,9 @@ pub(super) fn align_batched_operand(
 /// explicit `lax::broadcast_in_dim_p` so both operands always share identical
 /// shapes in the resulting Jaxpr and StableHLO MLIR (never relying on implicit
 /// size-1 or 0-D scalar broadcasting).
-pub(super) fn align_unmapped_host_or_batch(
-    parent: Option<&CoreIrValue>,
-    val: CoreIrValue,
-    mapped: bool,
-    cur_shape: &[usize],
-    target_shape: &[usize],
-    allow_implicit_host_broadcast: bool,
-    provider: &dyn BatchProvider,
-) -> Result<CoreIrValue, CoreIrError> {
-    if allow_implicit_host_broadcast
-        && !mapped
-        && let Some(host) = val.downcast_ref::<NdArrayValue>()
-    {
-        if cur_shape.is_empty() || cur_shape.len() == target_shape.len() {
-            return Ok(val);
-        }
-        let mut padded = vec![1isize; target_shape.len() - cur_shape.len()];
-        padded.extend(cur_shape.iter().map(|&d| d as isize));
-        let reshaped = host
-            .reshape(&padded)
-            .map_err(|e| value_error(e.to_string()))?;
-        return Ok(Arc::new(reshaped) as CoreIrValue);
-    }
-    align_batched_operand(parent, val, mapped, cur_shape, target_shape, provider)
-}
-
 pub(super) fn register_explicit_broadcast_batcher(
     prim: &core::Primitive,
-    allow_implicit_host_broadcast: bool,
+    _allow_implicit_host_broadcast: bool,
 ) {
     let prim_ref = PrimitiveRef::from(prim);
     batching::register_fancy_batcher(
@@ -1717,22 +1735,20 @@ pub(super) fn register_explicit_broadcast_batcher(
                 } else {
                     let target = broadcast_unbatched_shapes(&sx, &sy)?;
                     (
-                        align_unmapped_host_or_batch(
+                        align_batched_operand(
                             parent,
                             Arc::clone(&args[0]),
                             false,
                             &sx,
                             &target,
-                            allow_implicit_host_broadcast,
                             provider,
                         )?,
-                        align_unmapped_host_or_batch(
+                        align_batched_operand(
                             parent,
                             Arc::clone(&args[1]),
                             false,
                             &sy,
                             &target,
-                            allow_implicit_host_broadcast,
                             provider,
                         )?,
                     )
@@ -1764,24 +1780,10 @@ pub(super) fn register_explicit_broadcast_batcher(
             target.push(axis_data.size);
             target.extend(target_unbatched);
 
-            let x_aligned = align_unmapped_host_or_batch(
-                parent,
-                x,
-                x_mapped,
-                &sx,
-                &target,
-                allow_implicit_host_broadcast,
-                provider,
-            )?;
-            let y_aligned = align_unmapped_host_or_batch(
-                parent,
-                y,
-                y_mapped,
-                &sy,
-                &target,
-                allow_implicit_host_broadcast,
-                provider,
-            )?;
+            let x_aligned =
+                align_batched_operand(parent, x, x_mapped, &sx, &target, provider)?;
+            let y_aligned =
+                align_batched_operand(parent, y, y_mapped, &sy, &target, provider)?;
             let out = batching::bind_batch_primitive_with_parent(
                 parent,
                 &prim_ref,

@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::_src::core::{value_error, CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::numpy::lax_numpy::shape;
 pub use crate::_src::pallas::utils::cdiv;
 
 
@@ -360,29 +361,25 @@ pub fn get_einshape_transforms(
     Ok(ops)
 }
 
-fn host_shape(value: &crate::_src::core::CoreIrValue) -> Result<Vec<usize>, CoreIrError> {
-    crate::_src::lax::eval::host_shape(value)
-}
-
 /// Source `_einshape`: reshape and transpose according to the equation.
 pub fn einshape(
     equation: &str,
     value: &crate::_src::core::CoreIrValue,
     sizes: &BTreeMap<char, usize>,
 ) -> Result<crate::_src::core::CoreIrValue, CoreIrError> {
-    let transforms = get_einshape_transforms(equation, &host_shape(value)?, sizes)?;
+    let transforms = get_einshape_transforms(equation, &shape(value)?, sizes)?;
     let mut value = value.clone();
     for transform in transforms {
         match transform {
             Transform::Split(split) => {
                 let new_shape =
-                    Transform::Split(split).try_transform_shape(&host_shape(&value)?)?;
+                    Transform::Split(split).try_transform_shape(&shape(&value)?)?;
                 let sizes: Vec<isize> = new_shape.iter().map(|&dim| dim as isize).collect();
                 value = crate::_src::lax::lax::reshape(&value, &sizes)?;
             }
             Transform::Merge(merge) => {
                 let new_shape =
-                    Transform::Merge(merge).try_transform_shape(&host_shape(&value)?)?;
+                    Transform::Merge(merge).try_transform_shape(&shape(&value)?)?;
                 let sizes: Vec<isize> = new_shape.iter().map(|&dim| dim as isize).collect();
                 value = crate::_src::lax::lax::reshape(&value, &sizes)?;
             }

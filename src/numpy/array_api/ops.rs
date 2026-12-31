@@ -315,7 +315,6 @@ op_with_args!(
     zeros_like(dtype: Option<DType>) => array_creation,
     ones_like(dtype: Option<DType>) => array_creation,
     empty_like(dtype: Option<DType>) => array_creation,
-    full_like(fill_value: crate::_src::ndarray_host::NdArrayScalar) => array_creation,
     nan_to_num(nan: f32, posinf: f32, neginf: f32) => ufuncs,
     prod(axis: Option<&[isize]>, keepdims: bool) => reductions,
     max(axis: Option<&[isize]>, keepdims: bool) => reductions,
@@ -344,6 +343,13 @@ op_with_args!(
     partition(kth: isize, axis: isize) => sorting,
     argpartition(kth: isize, axis: isize) => sorting,
 );
+
+pub fn full_like<A: NumpyOperand + ?Sized>(
+    a: &A,
+    fill_value: impl core::IntoArray,
+) -> A::Output {
+    A::finish(a.core_value().and_then(|v| array_creation::full_like(&v, fill_value)))
+}
 
 pub fn diff<A: NumpyOperand + ?Sized>(
     a: &A,

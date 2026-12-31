@@ -47,55 +47,43 @@ use super::transforms::normalize_reductions;
 
     #[test]
     fn phase2_ad_and_batching_regressions() {
+        use crate::Array;
         use crate::_src::api::{
             GradOptions, JaxCallable, grad, jvp, value_and_grad_with_options, vmap,
         };
-        use crate::_src::core::{CoreIrError, CoreIrValue, JaxprParams};
-        use crate::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
-        use crate::_src::lax::eval::eval_primitive_host;
+        use crate::_src::core::{CoreIrError, CoreIrValue};
         use crate::_src::lax::lax;
+        use crate::_src::numpy::lax_numpy as jnp;
+        use ndarray::{ArrayD, IxDyn};
         use std::sync::Arc;
 
-        let f32_scalar = |v: f32| -> CoreIrValue {
-            Arc::new(NdArrayValue::from_storage(vec![], NdArrayStorage::F32(vec![v])).unwrap())
-        };
+        let f32_scalar = |v: f32| -> CoreIrValue { jnp::scalar_f32(v).unwrap() };
         let to_f32 = |v: &CoreIrValue| -> Vec<f32> {
-            match v.downcast_ref::<NdArrayValue>().unwrap().storage() {
-                NdArrayStorage::F32(xs) => xs.clone(),
-                other => panic!("expected F32, got {other:?}"),
-            }
+            Array::from_core(v.clone()).unwrap().as_f32_vec().unwrap()
         };
 
         // 1. jvp(abs, [0.0], [1.0]) == 1.0 (not 0.0)
         let abs_fn = |args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
-            eval_primitive_host(lax::abs_p(), args, JaxprParams::default())
+            Ok(vec![lax::abs(&args[0])?])
         };
         let (_, tangents) = jvp(abs_fn, &[f32_scalar(0.0)], &[f32_scalar(1.0)]).unwrap();
         assert_eq!(to_f32(&tangents[0]), vec![1.0]);
 
         // 2. jvp(|y| 0.0^y, [2.0], [1.0]) == 0.0 and jvp(|x| x^0.0, [0.0], [1.0]) == 0.0
         let pow_zero_base = |args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
-            eval_primitive_host(
-                lax::pow_p(),
-                &[f32_scalar(0.0), Arc::clone(&args[0])],
-                JaxprParams::default(),
-            )
+            Ok(vec![lax::pow(&f32_scalar(0.0), &args[0])?])
         };
         let (_, tangents) = jvp(pow_zero_base, &[f32_scalar(2.0)], &[f32_scalar(1.0)]).unwrap();
         assert_eq!(to_f32(&tangents[0]), vec![0.0]);
         let pow_zero_exp = |args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
-            eval_primitive_host(
-                lax::pow_p(),
-                &[Arc::clone(&args[0]), f32_scalar(0.0)],
-                JaxprParams::default(),
-            )
+            Ok(vec![lax::pow(&args[0], &f32_scalar(0.0))?])
         };
         let (_, tangents) = jvp(pow_zero_exp, &[f32_scalar(0.0)], &[f32_scalar(1.0)]).unwrap();
         assert_eq!(to_f32(&tangents[0]), vec![0.0]);
 
         // 2b. clamp JVP matches lax.py:8724-8732 (strict bounds on x, min < max on lo)
         let clamp_fn = |args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
-            eval_primitive_host(lax::clamp_p(), args, JaxprParams::default())
+            Ok(vec![lax::clamp(&args[0], &args[1], &args[2])?])
         };
         let (_, t) = jvp(
             clamp_fn,
@@ -114,11 +102,7 @@ use super::transforms::normalize_reductions;
 
         // 3. grad(max(x, 0.0)) matches JAX 0.12.1 `_balanced_cmp` (0.5 at tie, 0.0 at NaN)
         let max_zero = |args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
-            eval_primitive_host(
-                lax::max_p(),
-                &[Arc::clone(&args[0]), f32_scalar(0.0)],
-                JaxprParams::default(),
-            )
+            Ok(vec![lax::max(&args[0], &f32_scalar(0.0))?])
         };
         assert_eq!(to_f32(&grad(max_zero).call1(&f32_scalar(2.0)).unwrap()), vec![1.0]);
         assert_eq!(to_f32(&grad(max_zero).call1(&f32_scalar(-2.0)).unwrap()), vec![0.0]);
@@ -139,20 +123,8 @@ use super::transforms::normalize_reductions;
         // 4. value_and_grad(has_aux=true) preserves aux and skips Zero cotangent in backward_pass3
         let with_aux = |args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
             let x = Arc::clone(&args[0]);
-            let y = eval_primitive_host(
-                lax::mul_p(),
-                &[Arc::clone(&x), Arc::clone(&x)],
-                JaxprParams::default(),
-            )?
-            .pop()
-            .unwrap();
-            let aux = eval_primitive_host(
-                lax::add_p(),
-                &[x, f32_scalar(10.0)],
-                JaxprParams::default(),
-            )?
-            .pop()
-            .unwrap();
+            let y = lax::mul(&x, &x)?;
+            let aux = lax::add(&x, &f32_scalar(10.0))?;
             Ok(vec![y, aux])
         };
         let vag = value_and_grad_with_options(with_aux, GradOptions::new().with_has_aux(true));
@@ -168,24 +140,17 @@ use super::transforms::normalize_reductions;
         assert_eq!(to_f32(&packed[2]), vec![6.0]);
 
         // 5. vmap over reduce_max and rev
-        let mat: CoreIrValue = Arc::new(
-            NdArrayValue::from_storage(vec![2, 3], NdArrayStorage::F32(vec![1.0, 5.0, 2.0, 9.0, 3.0, 4.0]))
-                .unwrap(),
-        );
+        let mat: CoreIrValue = jnp::asarray(
+            ArrayD::from_shape_vec(IxDyn(&[2, 3]), vec![1.0_f32, 5.0, 2.0, 9.0, 3.0, 4.0]).unwrap(),
+        )
+        .unwrap();
         let row_max = |args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
             Ok(vec![lax::reduce_max(&args[0], &[0])?])
         };
         assert_eq!(to_f32(&vmap(row_max).call1(&mat).unwrap()), vec![5.0, 9.0]);
 
         let row_rev = |args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
-            let params = JaxprParams::default();
-            params.write().expect("params lock").insert(
-                "dimensions".to_owned(),
-                Arc::new(crate::_src::tree_util::RustTreeTuple(vec![Arc::new(
-                    num_bigint::BigInt::from(0),
-                ) as crate::_src::tree_util::RustTreeValue])) as CoreIrValue,
-            );
-            eval_primitive_host(lax::rev_p(), args, params)
+            Ok(vec![lax::rev(&args[0], &[0])?])
         };
         assert_eq!(
             to_f32(&vmap(row_rev).call1(&mat).unwrap()),
@@ -304,31 +269,27 @@ use super::transforms::normalize_reductions;
     fn device_get_block_until_ready_and_array_trace_ad_helpers() {
         use crate::_src::array::Array as NativeArray;
         use crate::_src::dtypes::DType;
-        use crate::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
         use crate::numpy as jnp;
         use crate::{
-            Array, block_until_ready, device_get, eval_shape_array, jvp_array, make_jaxpr_array,
-            vjp_array,
+            Array, DeviceArrayRef, block_until_ready, device_get, eval_shape_array, jvp_array,
+            make_jaxpr_array, vjp_array,
         };
+        use ndarray::ArrayD;
 
         // 1. Both `&jax::Array` and `&jax::_src::array::Array` work with identical return types.
-        let host = NdArrayValue::from_vec_f32(vec![1.0, 2.0, 3.0]);
-        let pub_arr = Array::from_host(host.clone());
-        let native_arr = NativeArray::from_host(host);
+        let host = ndarray::array![1.0_f32, 2.0, 3.0].into_dyn();
+        let pub_arr = Array::from_host(host.view()).unwrap();
+        let native_arr = NativeArray::from_host(host.view()).unwrap();
         block_until_ready(&pub_arr).unwrap();
         block_until_ready(&native_arr).unwrap();
+        assert_eq!(device_get::<f32>(&pub_arr).unwrap(), host);
+        assert_eq!(device_get::<f32>(&native_arr).unwrap(), host);
+        let f_get: fn(&dyn DeviceArrayRef) -> Result<ArrayD<f32>, crate::_src::core::CoreIrError> =
+            device_get::<f32>;
         assert_eq!(
-            device_get(&pub_arr).unwrap().storage(),
-            &NdArrayStorage::F32(vec![1.0, 2.0, 3.0])
+            f_get(&pub_arr).unwrap().shape(),
+            f_get(&native_arr).unwrap().shape()
         );
-        assert_eq!(
-            device_get(&native_arr).unwrap().storage(),
-            &NdArrayStorage::F32(vec![1.0, 2.0, 3.0])
-        );
-        let f_pub: fn(&Array) -> Result<NdArrayValue, crate::_src::core::CoreIrError> = device_get;
-        let f_nat: fn(&NativeArray) -> Result<NdArrayValue, crate::_src::core::CoreIrError> =
-            device_get;
-        assert_eq!(f_pub(&pub_arr).unwrap().shape(), f_nat(&native_arr).unwrap().shape());
 
         // 2. jvp_array: f(x) = x^2 at x=[2, 3], t=[1, 4] => y=[4, 9], dy=[4, 24]
         let x = jnp::array([2.0_f32, 3.0]);
@@ -359,7 +320,7 @@ use super::transforms::normalize_reductions;
         let jaxpr = make_jaxpr_array(
             |xs| {
                 // Traced Array returns ConcretizationTypeError instead of panicking via Deref.
-                assert!(device_get(&xs[0]).is_err());
+                assert!(device_get::<f32>(&xs[0]).is_err());
                 assert!(block_until_ready(&xs[0]).is_err());
                 &xs[0] + &xs[1]
             },

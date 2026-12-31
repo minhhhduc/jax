@@ -8,61 +8,68 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use jaxlib::pjrt_client::PjrtDevice;
+use jaxlib::pjrt_client::{PjrtClient, PjrtDevice};
 use jaxlib::pjrt_executable::PjrtLoadedExecutable;
+use ndarray::ArrayD;
 
-use crate::_src::api::{self as core, JaxCallable};
+use crate::_src::api::{self as core, DevicePutInput, JaxCallable};
+use crate::_src::array::PjrtElement;
 use crate::_src::core::{
     CoreIrError, CoreIrValue, Jaxpr, ShapedArray, SourceError, SourceErrorClass,
 };
 use crate::_src::dtypes::DType;
-use crate::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use crate::_src::numpy::lax_numpy;
 use crate::Array;
 use crate::array::or_panic;
 
 /// Concrete array reference accepted by [`device_get`] and [`block_until_ready`].
 pub trait DeviceArrayRef {
-    fn to_ndarray_host(&self) -> Result<NdArrayValue, CoreIrError>;
-    fn await_ready(&self) -> Result<(), CoreIrError>;
+    fn as_native_array(&self) -> Result<&crate::_src::array::Array, CoreIrError>;
 }
 
 impl DeviceArrayRef for Array {
-    fn to_ndarray_host(&self) -> Result<NdArrayValue, CoreIrError> {
-        match self.as_native() {
-            Some(native) => core::device_get(native),
-            None => self.to_host(),
-        }
-    }
-
-    fn await_ready(&self) -> Result<(), CoreIrError> {
-        match self.as_native() {
-            Some(native) => core::block_until_ready(native),
-            None => self.block_until_ready(),
-        }
+    fn as_native_array(&self) -> Result<&crate::_src::array::Array, CoreIrError> {
+        self.native()
     }
 }
 
 impl DeviceArrayRef for crate::_src::array::Array {
-    fn to_ndarray_host(&self) -> Result<NdArrayValue, CoreIrError> {
-        core::device_get(self)
-    }
-
-    fn await_ready(&self) -> Result<(), CoreIrError> {
-        core::block_until_ready(self)
+    fn as_native_array(&self) -> Result<&crate::_src::array::Array, CoreIrError> {
+        Ok(self)
     }
 }
 
+/// Transfer a host [`ndarray::ArrayViewD`] or device array onto `device`,
+/// returning a device-backed [`Array`], inside an explicit `device_put`
+/// transfer-guard scope.
+pub fn device_put(
+    client: &PjrtClient,
+    device: &PjrtDevice,
+    input: impl DevicePutInput,
+) -> Result<Array, CoreIrError> {
+    core::device_put(client, device, input).map(Array::from_native)
+}
+
+/// Transfer a host [`ndarray::ArrayViewD`] or device array onto the active
+/// [`default_device`] (or device 0 of [`core::default_cpu_backend`]), returning
+/// a device-backed [`Array`].
+pub fn device_put_default(input: impl DevicePutInput) -> Result<Array, CoreIrError> {
+    core::device_put_default(input).map(Array::from_native)
+}
+
 /// Copy a [`jax::Array`](Array) or native [`_src::array::Array`](crate::_src::array::Array)
-/// back to host storage as a [`NdArrayValue`].
-pub fn device_get<A: DeviceArrayRef + ?Sized>(array: &A) -> Result<NdArrayValue, CoreIrError> {
-    array.to_ndarray_host()
+/// back to host storage as an [`ArrayD`] of `T` inside an explicit
+/// `device_get` transfer-guard scope.
+pub fn device_get<T: PjrtElement>(
+    array: &dyn DeviceArrayRef,
+) -> Result<ArrayD<T>, CoreIrError> {
+    core::device_get::<T>(array.as_native_array()?)
 }
 
 /// Block until a [`jax::Array`](Array) or native
 /// [`_src::array::Array`](crate::_src::array::Array)'s ready event completes.
-pub fn block_until_ready<A: DeviceArrayRef + ?Sized>(array: &A) -> Result<(), CoreIrError> {
-    array.await_ready()
+pub fn block_until_ready(array: &dyn DeviceArrayRef) -> Result<(), CoreIrError> {
+    core::block_until_ready(array.as_native_array()?)
 }
 
 /// Input shape/dtype specification accepted by [`eval_shape_array`] and [`make_jaxpr_array`].

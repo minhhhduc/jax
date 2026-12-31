@@ -3,7 +3,7 @@
 use jax::_src::core::{CoreIrError, CoreIrValue, SourceErrorClass};
 use jax::_src::dtypes::DType::*;
 use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
-use jax::_src::lax::eval::value_as_ndarray_host as host;
+use jax::Array;
 use jax::{nn, random};
 use std::sync::Arc;
 
@@ -20,7 +20,7 @@ fn key() -> CoreIrValue {
 #[test]
 fn glu_empty_last_axis() {
     let out = nn::glu(&array(&[2, 0], NdArrayStorage::F32(vec![]))).unwrap();
-    assert_eq!(host(&out).unwrap().shape(), &[2, 0]);
+    assert_eq!(Array::from_core(out).unwrap().to_host().unwrap().shape(), &[2, 0]);
 }
 #[test]
 fn glu_odd_axis() {
@@ -46,7 +46,7 @@ fn glu_scalar() {
 fn one_hot_empty_classes() {
     let x = array(&[2, 1], NdArrayStorage::I32(vec![-1, 1]));
     assert_eq!(
-        host(&nn::one_hot(&x, 0).unwrap()).unwrap().shape(),
+        Array::from_core(nn::one_hot(&x, 0).unwrap()).unwrap().to_host().unwrap().shape(),
         &[2, 1, 0]
     );
 }
@@ -54,7 +54,7 @@ fn one_hot_empty_classes() {
 fn one_hot_outside_class_range() {
     let x = array(&[4], NdArrayStorage::I32(vec![-1, 0, 1, 2]));
     assert_eq!(
-        host(&nn::one_hot(&x, 2).unwrap()).unwrap().storage(),
+        Array::from_core(nn::one_hot(&x, 2).unwrap()).unwrap().to_host().unwrap().storage(),
         &NdArrayStorage::F32(vec![0., 0., 1., 0., 0., 1., 0., 0.])
     );
 }
@@ -64,7 +64,7 @@ macro_rules! normalized {
         #[test]
         fn $name() {
             let x = floats(&[$value; 2]);
-            let y = host(&nn::$op(&x).unwrap()).unwrap();
+            let y = Array::from_core(nn::$op(&x).unwrap()).unwrap().to_host().unwrap();
             let NdArrayStorage::F32(v) = y.storage() else {
                 panic!("{y:?}")
             };
@@ -95,13 +95,13 @@ normalized!(softmax, large_offset, 1e30, 0.5);
 
 #[test]
 fn empty_logmeanexp() {
-    let y = host(&nn::logmeanexp(&floats(&[])).unwrap()).unwrap();
+    let y = Array::from_core(nn::logmeanexp(&floats(&[])).unwrap()).unwrap().to_host().unwrap();
     assert!(matches!(y.storage(),NdArrayStorage::F32(v) if v.len()==1 && v[0].is_nan()));
 }
 #[test]
 fn standardize_last_axis() {
     let x = array(&[2, 2], NdArrayStorage::F32(vec![1., 3., 6., 6.]));
-    let y = host(&nn::standardize(&x, 3.).unwrap()).unwrap();
+    let y = Array::from_core(nn::standardize(&x, 3.).unwrap()).unwrap().to_host().unwrap();
     assert_eq!(y.storage(), &NdArrayStorage::F32(vec![-0.5, 0.5, 0., 0.]));
 }
 
@@ -149,7 +149,7 @@ fn truncated_normal_bad_mode_before_dtype() {
 #[test]
 fn high_mode_truncated_normal() {
     let y = random::core::truncated_normal(&key(), -1., 1., &[8], Float32, "high").unwrap();
-    let out = host(&y).unwrap();
+    let out = Array::from_core(y).unwrap().to_host().unwrap();
     let NdArrayStorage::F32(v) = out.storage() else {
         panic!("expected float32")
     };
@@ -178,13 +178,13 @@ fn gumbel_mode() {
 #[test]
 fn choice_empty_preserves_population_dtype() {
     let y = random::core::choice(&key(), Some(&floats(&[])), 0, &[0], false, None, "low").unwrap();
-    assert_eq!(host(&y).unwrap().storage(), &NdArrayStorage::F32(vec![]));
+    assert_eq!(Array::from_core(y).unwrap().to_host().unwrap().storage(), &NdArrayStorage::F32(vec![]));
 }
 #[test]
 fn choice_empty_preserves_population_tail() {
     let x = array(&[3, 2], NdArrayStorage::I32(vec![1; 6]));
     let y = random::core::choice(&key(), Some(&x), 3, &[2, 0], true, None, "low").unwrap();
-    assert_eq!(host(&y).unwrap().shape(), &[2, 0, 2]);
+    assert_eq!(Array::from_core(y).unwrap().to_host().unwrap().shape(), &[2, 0, 2]);
 }
 #[test]
 fn split_batched_raw_key() {
@@ -209,7 +209,7 @@ macro_rules! narrow {
         #[test]
         fn $name() {
             let result = random::core::randint(&key(), $min, $max, &[16], $dtype).unwrap();
-            let out = host(&result).unwrap();
+            let out = Array::from_core(result).unwrap().to_host().unwrap();
             assert_eq!(out.shape(), [16]);
             assert_eq!(out.storage(), &NdArrayStorage::$storage($expected));
         }
@@ -267,7 +267,7 @@ mod scaled {
     const VALID: [&[usize]; 4] = [&[1, 2, 32], &[1, 3, 32], &[1, 2, 1], &[1, 3, 1]];
     #[test]
     fn valid_scaled_matmul_cpu_result() {
-        let out = host(&call(VALID).unwrap()).unwrap();
+        let out = Array::from_core(call(VALID).unwrap()).unwrap().to_host().unwrap();
         assert_eq!(out.shape(), [1, 2, 3]);
         assert_eq!(out.storage(), &NdArrayStorage::F32(vec![32.; 6]));
     }
@@ -347,7 +347,7 @@ mod scaled {
         let b = array(&[2, 1], NdArrayStorage::F32(vec![3., 4.]));
         let dims = nn::DotDimensionNumbers::new([1], [0], [], []);
         let out = nn::scaled_dot_general(&a, &b, dims, None, None, None).unwrap();
-        let h = host(&out).unwrap();
+        let h = Array::from_core(out).unwrap().to_host().unwrap();
         assert_eq!(h.shape(), &[1, 1]);
         assert_eq!(h.storage(), &NdArrayStorage::F32(vec![11.]));
     }

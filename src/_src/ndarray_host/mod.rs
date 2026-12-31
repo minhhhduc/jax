@@ -881,10 +881,6 @@ pub(crate) fn is_complex_dtype(dtype: DType) -> bool {
     matches!(dtype, DType::Complex64 | DType::Complex128)
 }
 
-pub(crate) fn host_error(error: NdArrayValueError) -> crate::_src::core::CoreIrError {
-    crate::_src::core::CoreIrError::Source(crate::_src::core::source_value_error(error.to_string()))
-}
-
 fn int_bits(dtype: DType) -> u32 {
     match dtype {
         DType::Int8 | DType::Uint8 => 8,

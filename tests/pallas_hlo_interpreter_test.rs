@@ -30,7 +30,7 @@ fn f32_arr(shape: &[usize], data: Vec<f32>) -> CoreIrValue {
 }
 
 fn i32_scalar(value: i32) -> CoreIrValue {
-    Arc::new(NdArrayValue::from_vec_i32(vec![value])) as CoreIrValue
+    jax::_src::numpy::lax_numpy::scalar_i32_val(value)
 }
 
 fn f32_data(value: &CoreIrValue) -> Vec<f32> {

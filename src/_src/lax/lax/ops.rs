@@ -152,7 +152,9 @@ pub fn clamp_p() -> &'static PrimitiveRef {
     &CLAMP_P
 }
 
-/// Source `_split_shape_rule`.
+/// Source `_split_shape_rule`, `_split_dtype_rule` and
+/// `_split_weak_type_rule` (`lax.py:9120-9139`): one output aval per entry of
+/// `sizes`, preserving arity for zero or one sizes as well.
 pub fn split_abstract_eval(
     avals: &[&AbstractValueRef],
     params: &crate::_src::core::JaxprParams,
@@ -222,7 +224,12 @@ pub fn split_abstract_eval(
     Ok(out)
 }
 
-/// Source `split_p` (multiple results).
+/// Source `split_p` (`lax.py:9193-9201`): a `multiple_results` primitive whose
+/// abstract evaluation is the source's `standard_multi_result_abstract_eval`
+/// over the shape/dtype/weak rules. The out-aval sequence must therefore be a
+/// [`crate::_src::core::JaxprTuple`] holding `sizes.len()` avals (the container
+/// decoded by `unpack_check_avals` / `unpack_multi_avals` on the bind path),
+/// which keeps the result arity at zero, one or many outputs.
 pub fn split_p() -> &'static PrimitiveRef {
     static SPLIT_P: LazyLock<PrimitiveRef> = LazyLock::new(|| {
         let primitive = Primitive::new("split");
@@ -235,11 +242,11 @@ pub fn split_p() -> &'static PrimitiveRef {
                 }
                 let refs: Vec<&AbstractValueRef> = avals.iter().collect();
                 let outs = split_abstract_eval(&refs, params).map_err(CoreIrError::Source)?;
-                let items: Vec<crate::_src::tree_util::RustTreeValue> = outs
+                let items: Vec<CoreIrValue> = outs
                     .into_iter()
-                    .map(|aval| std::sync::Arc::new(aval) as crate::_src::tree_util::RustTreeValue)
+                    .map(|aval| std::sync::Arc::new(aval) as CoreIrValue)
                     .collect();
-                Ok(std::sync::Arc::new(RustTreeTuple(items)) as CoreIrValue)
+                Ok(std::sync::Arc::new(crate::_src::core::JaxprTuple::new(items)) as CoreIrValue)
             },
         ));
         PrimitiveRef::new(primitive)
@@ -936,7 +943,7 @@ fn dimension_numbers_value(dims: &DotDimensionNumbers) -> crate::_src::core::Cor
 fn host_aval(
     value: &crate::_src::core::CoreIrValue,
 ) -> Result<AbstractValueRef, crate::_src::core::CoreIrError> {
-    let shape = crate::_src::lax::eval::host_shape(value)?;
+    let shape = crate::_src::numpy::lax_numpy::shape(value)?;
     let dtype = crate::_src::numpy::lax_numpy::value_dtype(value)?;
     Ok(AbstractValueRef::new(crate::_src::core::ShapedArray::new(
         shape.iter().map(|dim| BigInt::from(*dim)).collect(),
@@ -973,8 +980,8 @@ pub fn dot(
     let dims = match dimension_numbers {
         Some(dims) => dims.clone(),
         None => {
-            let lhs_rank = crate::_src::lax::eval::host_shape(lhs)?;
-            let rhs_rank = crate::_src::lax::eval::host_shape(rhs)?;
+            let lhs_rank = crate::_src::numpy::lax_numpy::shape(lhs)?;
+            let rhs_rank = crate::_src::numpy::lax_numpy::shape(rhs)?;
             if !(1..=2).contains(&lhs_rank.len())
                 || !(1..=2).contains(&rhs_rank.len())
                 || lhs_rank[lhs_rank.len() - 1] != rhs_rank[0]

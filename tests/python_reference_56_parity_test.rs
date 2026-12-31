@@ -13,7 +13,6 @@ use jax::_src::array::Array;
 use jax::_src::core::{CoreIrError, CoreIrValue, ShapedArray};
 use jax::_src::dtypes::DType;
 use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
-use jax::_src::lax::eval::value_as_ndarray_host;
 use jax::_src::lax::lax;
 use jax::numpy::lax_numpy as jnp;
 use jax::{JaxCallable, device_put_default, disable_jit, grad, jit, vmap};
@@ -245,7 +244,8 @@ fn run_case<F>(
         let outs = disable_jit(|| j.call_values(&vals))
             .unwrap_or_else(|e| panic!("{label}: host eval failed: {e}"));
         assert_eq!(outs.len(), 1, "{label}: expected 1 output");
-        let actual = value_as_ndarray_host(&outs[0])
+        let actual = jax::Array::from_core(outs[0].clone())
+            .and_then(|a| a.to_host())
             .unwrap_or_else(|e| panic!("{label}: output is not a NdArrayValue: {e}"));
         assert_host_matches(&actual, expected, tol, label);
     }

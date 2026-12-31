@@ -20,7 +20,6 @@ use crate::_src::core::{value_error,
     SourceError, SourceErrorClass,
 };
 use crate::_src::dtypes::DType;
-use crate::_src::ndarray_host::{NdArrayValue, NdArrayScalar};
 
 use crate::_src::numpy::lax_numpy::value_dtype;
 use super::lax;
@@ -321,25 +320,9 @@ pub fn pxor_p() -> &'static PrimitiveRef {
     &PXOR_P
 }
 
+/// Source `lax._const(example, value)`: a typed scalar in `example`'s dtype.
 fn const_like(example: &CoreIrValue, value: usize) -> Result<CoreIrValue, CoreIrError> {
-    let dtype = dtype_of(example)?;
-    let scalar = match dtype {
-        DType::Float32 => NdArrayScalar::F32(value as f32),
-        DType::Float64 => NdArrayScalar::F64(value as f64),
-        DType::Complex64 | DType::Complex128 => {
-            NdArrayScalar::F64(value as f64)
-        }
-        DType::Uint8 | DType::Uint16 | DType::Uint32 | DType::Uint64 => {
-            NdArrayScalar::U64(value as u64)
-        }
-        _ => NdArrayScalar::I64(value as i64),
-    };
-    let array = NdArrayValue::scalar(scalar)
-        .and_then(|array| array.cast(dtype))
-        .map_err(|error| {
-            CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, error.to_string()))
-        })?;
-    Ok(Arc::new(array) as CoreIrValue)
+    super::other::const_scalar(example, value as f64)
 }
 
 fn bind_collective(

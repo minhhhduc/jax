@@ -12,16 +12,14 @@
 //! This is an explicit representation seam, not a silent fallback: values that
 //! are not `uint32[... , 2]` are rejected as invalid keys.
 
-use crate::_src::core::{type_error};
+use crate::_src::core::{CoreIrError, CoreIrValue, type_error};
 pub mod core;
 pub mod philox;
 pub mod threefry2x32;
 
 use std::sync::Arc;
 
-use crate::_src::core::{value_error, CoreIrError, CoreIrValue};
 use crate::_src::dtypes::DType;
-use crate::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 
 use threefry2x32 as fry;
 
@@ -95,19 +93,8 @@ pub const IMPL_TAG: &str = "fry";
 
 
 
-fn host(array: &CoreIrValue) -> Result<&NdArrayValue, CoreIrError> {
-    (&**array as &dyn std::any::Any)
-        .downcast_ref::<NdArrayValue>()
-        .ok_or_else(|| type_error("random arguments must be host arrays"))
-}
-
-fn ndarray_host(array: NdArrayValue) -> CoreIrValue {
-    Arc::new(array) as CoreIrValue
-}
-
 fn keys_shape_core(key: &CoreIrValue) -> Result<Vec<usize>, CoreIrError> {
-    let array = host(key)?;
-    let shape = array.shape();
+    let shape = crate::_src::numpy::lax_numpy::shape(key)?;
     if shape.last() != Some(&2) {
         return Err(type_error(format!(
             "{} got invalid prng key shape {shape:?}",
@@ -181,8 +168,7 @@ pub fn base_arr_shape_to_keys_shape(base_arr_shape: &[usize]) -> Option<Vec<usiz
 }
 
 fn random_seed_core(seeds: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let seeds_array = host(seeds)?;
-    let dtype = seeds_array.dtype();
+    let dtype = crate::_src::numpy::lax_numpy::value_dtype(seeds)?;
     if !matches!(
         dtype,
         DType::Int8
@@ -198,40 +184,27 @@ fn random_seed_core(seeds: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
             "PRNG key seed must be an integer; got dtype {dtype}"
         )));
     }
-    let mut keys = Vec::new();
-    macro_rules! push_seeds {
-        ($values:expr, $cast:expr) => {
-            for &value in $values {
-                let seed = $cast(value);
-                keys.extend_from_slice(&fry::threefry_seed(seed));
-            }
-        };
-    }
-    match seeds_array.storage() {
-        NdArrayStorage::I8(values) => push_seeds!(values, |value: i8| value as u64),
-        NdArrayStorage::I16(values) => push_seeds!(values, |value: i16| value as u64),
-        NdArrayStorage::I32(values) => push_seeds!(values, |value: i32| value as u64),
-        NdArrayStorage::I64(values) => push_seeds!(values, |value: i64| value as u64),
-        NdArrayStorage::U8(values) => push_seeds!(values, |value: u8| value as u64),
-        NdArrayStorage::U16(values) => push_seeds!(values, |value: u16| value as u64),
-        NdArrayStorage::U32(values) => push_seeds!(values, |value: u32| value as u64),
-        NdArrayStorage::U64(values) => push_seeds!(values, |value: u64| value),
-        other => {
-            return Err(type_error(format!(
-                "PRNG key seed must be an integer; got {other:?}"
-            )));
-        }
-    }
-    let mut key_shape = seeds_array.shape().to_vec();
-    key_shape.push(2);
-    let mut array = NdArrayValue::from_vec_u32(keys);
-    if key_shape.len() > 1 {
-        let shape: Vec<isize> = key_shape.iter().map(|&dim| dim as isize).collect();
-        array = array
-            .reshape(&shape)
-            .map_err(|error| value_error(error.to_string()))?;
-    }
-    Ok(ndarray_host(array))
+    // Upstream `jax/_src/random/threefry2x32.py::_threefry_seed`:
+    // split each integer seed into high/low `uint32` halves via primitives.
+    let shape = crate::_src::numpy::lax_numpy::shape(seeds)?;
+    let seeds_u64 = if dtype == DType::Uint64 {
+        Arc::clone(seeds)
+    } else {
+        crate::_src::numpy::lax_numpy::astype(seeds, DType::Uint64)?
+    };
+    let shift = crate::_src::numpy::lax_numpy::asarray(32_u64)?;
+    let shift_bcast = if shape.is_empty() {
+        shift
+    } else {
+        crate::_src::lax::lax::broadcast_in_dim(&shift, &shape, &[])?
+    };
+    let hi = crate::_src::lax::lax::shift_right_logical(&seeds_u64, &shift_bcast)?;
+    let k1 = crate::_src::numpy::lax_numpy::astype(&hi, DType::Uint32)?;
+    let k2 = crate::_src::numpy::lax_numpy::astype(&seeds_u64, DType::Uint32)?;
+    let rank = shape.len();
+    let k1_exp = crate::_src::numpy::lax_numpy::expand_dims(&k1, rank as isize)?;
+    let k2_exp = crate::_src::numpy::lax_numpy::expand_dims(&k2, rank as isize)?;
+    crate::_src::lax::lax::concatenate(&[k1_exp, k2_exp], rank)
 }
 
 /// `random_seed`: map integer seeds to threefry keys of shape `seeds.shape + [2]`.
@@ -252,7 +225,9 @@ pub fn fold_in<A: crate::numpy::NumpyOperand + ?Sized>(key: &A, data: u32) -> A:
 /// Build a `jax::Array` PRNG key from a `u64` seed (convenience wrapper over `threefry_seed`).
 pub fn key(seed: u64) -> crate::Array {
     let pair = fry::threefry_seed(seed);
-    crate::Array::from_host(NdArrayValue::from_vec_u32(vec![pair[0], pair[1]]))
+    crate::array::or_panic(crate::Array::from_host(
+        ndarray::ArrayView1::from(&pair[..]).into_dyn(),
+    ))
 }
 
 /// Build a `jax::Array` PRNG key from a `u64` seed (compatibility alias for [`key`]).

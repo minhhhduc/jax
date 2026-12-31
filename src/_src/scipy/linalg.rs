@@ -7,15 +7,6 @@ use crate::_src::core::{value_error, CoreIrError, CoreIrValue};
 use crate::_src::dtypes::DType;
 use crate::_src::linalg_adapter;
 
-#[cfg(test)]
-fn host(
-    array: &CoreIrValue,
-) -> Result<&crate::_src::ndarray_host::NdArrayValue, CoreIrError> {
-    (&**array as &dyn std::any::Any)
-        .downcast_ref::<crate::_src::ndarray_host::NdArrayValue>()
-        .ok_or_else(|| value_error("expected a host array"))
-}
-
 
 
 pub fn cholesky<A: crate::numpy::NumpyOperand + ?Sized>(a: &A, lower: bool) -> A::Output {
@@ -270,8 +261,8 @@ fn solve_triangular_core(
     let pa = crate::_src::numpy::linalg::promote_inexact(a)?;
     let pb = crate::_src::numpy::linalg::promote_inexact(b)?;
     let (pa, pb) = crate::_src::numpy::lax_numpy::promote_binary_args(&pa, &pb)?;
-    let a_shape = crate::_src::numpy::lax_numpy::host_shape(&pa)?;
-    let b_shape = crate::_src::numpy::lax_numpy::host_shape(&pb)?;
+    let a_shape = crate::_src::numpy::lax_numpy::shape(&pa)?;
+    let b_shape = crate::_src::numpy::lax_numpy::shape(&pb)?;
     if a_shape.len() < 2 {
         return Err(value_error("Input a must be at least 2-dimensional"));
     }
@@ -335,8 +326,8 @@ fn solve_core(
     b: &CoreIrValue,
     transposed: bool,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let a_shape = crate::_src::numpy::lax_numpy::host_shape(a)?;
-    let b_shape = crate::_src::numpy::lax_numpy::host_shape(b)?;
+    let a_shape = crate::_src::numpy::lax_numpy::shape(a)?;
+    let b_shape = crate::_src::numpy::lax_numpy::shape(b)?;
     if a_shape.len() < 2 || a_shape[a_shape.len() - 2] != a_shape[a_shape.len() - 1] {
         return Err(value_error("Input must be square"));
     }
@@ -400,7 +391,7 @@ fn lu_decompose_components(
     a: &CoreIrValue,
 ) -> Result<(CoreIrValue, CoreIrValue, CoreIrValue), CoreIrError> {
     let promoted = crate::_src::numpy::linalg::promote_inexact(a)?;
-    let shape = crate::_src::numpy::lax_numpy::host_shape(&promoted)?;
+    let shape = crate::_src::numpy::lax_numpy::shape(&promoted)?;
     let rank = shape.len();
     if rank < 2 {
         return Err(value_error("Input must be at least 2-dimensional"));
@@ -486,7 +477,7 @@ fn eigh_core(
         )?;
         return Ok((w, Some(v_out)));
     }
-    let shape = crate::_src::numpy::lax_numpy::host_shape(&promoted)?;
+    let shape = crate::_src::numpy::lax_numpy::shape(&promoted)?;
     if shape.len() < 2 || shape[shape.len() - 2] != shape[shape.len() - 1] {
         return Err(value_error(format!(
             "Argument to symmetric eigendecomposition must have shape [..., n, n], got shape {shape:?}"
@@ -533,26 +524,29 @@ fn svd_core(
     crate::_src::lax::linalg::svd(&promoted, full_matrices, compute_uv)
 }
 
-fn scalar_core(value: f64, dtype: DType) -> CoreIrValue {
+fn scalar_core(value: f64, dtype: DType) -> Result<CoreIrValue, CoreIrError> {
     use crate::_src::numpy::lax_numpy::{astype, scalar_f32, scalar_f64, scalar_i32_val};
     match dtype {
         DType::Float32 => scalar_f32(value as f32),
         DType::Float64 => scalar_f64(value),
-        DType::Complex64 | DType::Complex128 => {
-            astype(&scalar_f64(value), dtype).expect("complex scalar conversion")
-        }
+        DType::Complex64 | DType::Complex128 => astype(&scalar_f64(value)?, dtype),
         DType::Int32 => scalar_i32_val(value as i32),
-        other => panic!("scalar_core unsupported dtype {other:?}"),
+        other => Err(value_error(format!(
+            "scalar_core unsupported dtype {other:?}"
+        ))),
     }
 }
 
-fn filled_core(value: f64, shape: &[usize], dtype: DType) -> CoreIrValue {
-    let scalar = scalar_core(value, dtype);
+fn filled_core(
+    value: f64,
+    shape: &[usize],
+    dtype: DType,
+) -> Result<CoreIrValue, CoreIrError> {
+    let scalar = scalar_core(value, dtype)?;
     if shape.is_empty() {
-        return scalar;
+        return Ok(scalar);
     }
     crate::_src::lax::lax::broadcast_in_dim(&scalar, shape, &[])
-        .expect("filled scalar broadcast matches shape")
 }
 
 fn identity_batched(
@@ -579,7 +573,7 @@ fn identity_batched(
 
 /// Python `jax/_src/scipy/linalg.py::expm` composed of primitives.
 fn pade_uv(a: &CoreIrValue, order: usize) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
-    let shape = crate::_src::numpy::lax_numpy::host_shape(a)?;
+    let shape = crate::_src::numpy::lax_numpy::shape(a)?;
     let n = shape[shape.len() - 1];
     let batch_shape = &shape[..shape.len() - 2];
     let dtype = crate::_src::numpy::lax_numpy::value_dtype(a)?;
@@ -591,7 +585,7 @@ fn pade_uv(a: &CoreIrValue, order: usize) -> Result<(CoreIrValue, CoreIrValue), 
         crate::_src::numpy::lax_numpy::binary(
             crate::_src::lax::lax::mul_p(),
             x,
-            &scalar_core(c, dtype),
+            &scalar_core(c, dtype)?,
         )
     };
     let addm = |x: &CoreIrValue, y: &CoreIrValue| -> Result<CoreIrValue, CoreIrError> {
@@ -689,7 +683,7 @@ fn pade_uv(a: &CoreIrValue, order: usize) -> Result<(CoreIrValue, CoreIrValue), 
 }
 
 pub(crate) fn expm_primitives(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let shape = crate::_src::numpy::lax_numpy::host_shape(a)?;
+    let shape = crate::_src::numpy::lax_numpy::shape(a)?;
     if shape.len() < 2 || shape[shape.len() - 2] != shape[shape.len() - 1] {
         return Err(value_error(format!(
             "Expected A to be a (batched) square matrix, got A.shape={shape:?}."
@@ -721,7 +715,7 @@ pub(crate) fn expm_primitives(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrErro
     let a_l1 = crate::_src::numpy::reductions::max(&col_sums, Some(&[-1]), false)?;
     let is_f64 = real_dt == DType::Float64;
     let maxnorm_value = if is_f64 { 5.371920351148152 } else { 3.925724783138660 };
-    let maxnorm = scalar_core(maxnorm_value, real_dt);
+    let maxnorm = scalar_core(maxnorm_value, real_dt)?;
     let ratio = crate::_src::numpy::lax_numpy::binary(
         crate::_src::lax::lax::div_p(),
         &a_l1,
@@ -731,7 +725,7 @@ pub(crate) fn expm_primitives(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrErro
         crate::_src::numpy::lax_numpy::unary(crate::_src::lax::lax::log2_p(), &ratio)?;
     let floor_value =
         crate::_src::numpy::lax_numpy::unary(crate::_src::lax::lax::floor_p(), &log2_ratio)?;
-    let zero_real = scalar_core(0.0, real_dt);
+    let zero_real = scalar_core(0.0, real_dt)?;
     let n_sq_real = crate::_src::numpy::lax_numpy::binary(
         crate::_src::lax::lax::max_p(),
         &floor_value,
@@ -761,11 +755,11 @@ pub(crate) fn expm_primitives(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrErro
     } else {
         &[3, 5, 7]
     };
-    let mut branch_index = scalar_core(0.0, DType::Int32);
+    let mut branch_index = scalar_core(0.0, DType::Int32)?;
     for cond in conds {
         let ge = crate::_src::numpy::ufuncs::greater_equal(
             &a_l1,
-            &scalar_core(*cond, real_dt),
+            &scalar_core(*cond, real_dt)?,
         )?;
         let ge_i = crate::_src::numpy::lax_numpy::astype(&ge, DType::Int32)?;
         branch_index = crate::_src::numpy::ufuncs::add(&branch_index, &ge_i)?;
@@ -813,7 +807,7 @@ pub(crate) fn expm_primitives(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrErro
     for i in 0..16 {
         let squared = matmul(&r, &r)?;
         let cond = crate::_src::numpy::ufuncs::less(
-            &scalar_core(i as f64, real_dt),
+            &scalar_core(i as f64, real_dt)?,
             &n_sq_real,
         )?;
         let cond_b = bcast_pred(&cond)?;
@@ -821,10 +815,10 @@ pub(crate) fn expm_primitives(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrErro
     }
     let too_many = crate::_src::numpy::ufuncs::greater(
         &n_sq_real,
-        &scalar_core(16.0, real_dt),
+        &scalar_core(16.0, real_dt)?,
     )?;
     let too_b = bcast_pred(&too_many)?;
-    let nan_mat = filled_core(f64::NAN, &shape, dtype);
+    let nan_mat = filled_core(f64::NAN, &shape, dtype)?;
     crate::_src::numpy::lax_numpy::where_(&too_b, &nan_mat, &r)
 }
 
@@ -841,8 +835,8 @@ fn complex_sqrt_core(x: &CoreIrValue, complex_dt: DType) -> Result<CoreIrValue, 
     let r = crate::_src::numpy::ufuncs::absolute(x)?;
     let re = crate::_src::numpy::ufuncs::real(x)?;
     let im = crate::_src::numpy::ufuncs::imag(x)?;
-    let zero_real = scalar_core(0.0, real_dt);
-    let two = scalar_core(2.0, real_dt);
+    let zero_real = scalar_core(0.0, real_dt)?;
+    let two = scalar_core(2.0, real_dt)?;
     let sum = crate::_src::numpy::ufuncs::add(&r, &re)?;
     let half_sum =
         crate::_src::numpy::lax_numpy::binary(crate::_src::lax::lax::div_p(), &sum, &two)?;
@@ -865,20 +859,21 @@ fn complex_sqrt_core(x: &CoreIrValue, complex_dt: DType) -> Result<CoreIrValue, 
         crate::_src::numpy::lax_numpy::unary(crate::_src::lax::lax::sqrt_p(), &nonneg_d)?;
     let is_neg = crate::_src::numpy::ufuncs::less(&im, &zero_real)?;
     let neg_f = crate::_src::numpy::lax_numpy::astype(&is_neg, real_dt)?;
-    let two_r = scalar_core(2.0, real_dt);
+    let two_r = scalar_core(2.0, real_dt)?;
     let twice = crate::_src::numpy::ufuncs::multiply(&neg_f, &two_r)?;
-    let one_r = scalar_core(1.0, real_dt);
+    let one_r = scalar_core(1.0, real_dt)?;
     let sign = crate::_src::numpy::ufuncs::subtract(&one_r, &twice)?;
     let signed_im = crate::_src::numpy::ufuncs::multiply(&im_mag, &sign)?;
     crate::_src::lax::lax::complex(&re_part, &signed_im)
 }
 
 fn sqrtm_triu_core(t: &CoreIrValue, complex_dt: DType) -> Result<CoreIrValue, CoreIrError> {
-    let shape = crate::_src::numpy::lax_numpy::host_shape(t)?;
+    let shape = crate::_src::numpy::lax_numpy::shape(t)?;
     let n = shape[shape.len() - 1];
     let diag = crate::_src::numpy::linalg::diagonal(t, 0)?;
     let sqrt_diag = complex_sqrt_core(&diag, complex_dt)?;
-    let scalar_i32 = |v: i32| -> CoreIrValue { scalar_core(v as f64, DType::Int32) };
+    let scalar_i32 =
+        |v: i32| -> Result<CoreIrValue, CoreIrError> { scalar_core(v as f64, DType::Int32) };
     let extract_vec = |v: &CoreIrValue, i: usize| -> Result<CoreIrValue, CoreIrError> {
         let s = crate::_src::lax::lax::slice(v, &[i], &[i + 1], None)?;
         crate::_src::numpy::lax_numpy::reshape(&s, &[])
@@ -891,7 +886,7 @@ fn sqrtm_triu_core(t: &CoreIrValue, complex_dt: DType) -> Result<CoreIrValue, Co
     let eye_cols = crate::_src::lax::lax::iota(DType::Int32, &[n, n], 1)?;
     let eye_mask = crate::_src::lax::lax::eq(&eye_rows, &eye_cols)?;
     let diag_b = crate::_src::lax::lax::broadcast_in_dim(&sqrt_diag, &[n, n], &[1])?;
-    let zeros_mat = filled_core(0.0, &[n, n], complex_dt);
+    let zeros_mat = filled_core(0.0, &[n, n], complex_dt)?;
     let mut u = crate::_src::numpy::lax_numpy::where_(&eye_mask, &diag_b, &zeros_mat)?;
     let row_grid = crate::_src::lax::lax::iota(DType::Int32, &[n, n], 0)?;
     let col_grid = crate::_src::lax::lax::iota(DType::Int32, &[n, n], 1)?;
@@ -900,8 +895,8 @@ fn sqrtm_triu_core(t: &CoreIrValue, complex_dt: DType) -> Result<CoreIrValue, Co
                     j: usize,
                     val: &CoreIrValue|
      -> Result<CoreIrValue, CoreIrError> {
-        let ri = crate::_src::numpy::ufuncs::equal(&row_grid, &scalar_i32(i as i32))?;
-        let cj = crate::_src::numpy::ufuncs::equal(&col_grid, &scalar_i32(j as i32))?;
+        let ri = crate::_src::numpy::ufuncs::equal(&row_grid, &scalar_i32(i as i32)?)?;
+        let cj = crate::_src::numpy::ufuncs::equal(&col_grid, &scalar_i32(j as i32)?)?;
         let mask = crate::_src::numpy::ufuncs::logical_and(&ri, &cj)?;
         let val_b = crate::_src::lax::lax::broadcast_in_dim(val, &[n, n], &[])?;
         crate::_src::numpy::lax_numpy::where_(&mask, &val_b, mat)
@@ -909,7 +904,7 @@ fn sqrtm_triu_core(t: &CoreIrValue, complex_dt: DType) -> Result<CoreIrValue, Co
     for j in 0..n {
         for l in 0..j {
             let i = j - 1 - l;
-            let mut s_acc = filled_core(0.0, &[], complex_dt);
+            let mut s_acc = filled_core(0.0, &[], complex_dt)?;
             for k in (i + 1)..j {
                 let u_ik = extract_mat(&u, i, k)?;
                 let u_kj = extract_mat(&u, k, j)?;
@@ -932,7 +927,7 @@ fn sqrtm_triu_core(t: &CoreIrValue, complex_dt: DType) -> Result<CoreIrValue, Co
             let numer = crate::_src::numpy::ufuncs::subtract(&t_ij, &s_acc)?;
             let quotient =
                 crate::_src::numpy::lax_numpy::binary(crate::_src::lax::lax::div_p(), &numer, &denom)?;
-            let zero_scalar = filled_core(0.0, &[], complex_dt);
+            let zero_scalar = filled_core(0.0, &[], complex_dt)?;
             let value = crate::_src::numpy::lax_numpy::where_(&cond, &zero_scalar, &quotient)?;
             u = set_elem(&u, i, j, &value)?;
         }
@@ -942,7 +937,7 @@ fn sqrtm_triu_core(t: &CoreIrValue, complex_dt: DType) -> Result<CoreIrValue, Co
 
 /// Python `jax/_src/scipy/linalg.py::_sqrtm` composed of primitives.
 pub(crate) fn sqrtm_primitives(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let shape = crate::_src::numpy::lax_numpy::host_shape(a)?;
+    let shape = crate::_src::numpy::lax_numpy::shape(a)?;
     if shape.len() != 2 {
         return Err(value_error("sqrtm requires a 2-dimensional square matrix"));
     }
@@ -1084,29 +1079,23 @@ pub fn cholesky_solve(a: &[f64], b: &[f64]) -> Result<Vec<f64>, CoreIrError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
-    use crate::_src::ndarray_host::NdArrayValue;
+    use crate::_src::numpy::lax_numpy::asarray;
+    use crate::Array;
 
     #[test]
     fn solve_and_solve_triangular_accept_1d_rhs() {
-        let a = Arc::new(
-            NdArrayValue::from_storage(
-                vec![2, 2],
-                crate::_src::ndarray_host::NdArrayStorage::F64(vec![2.0, 0.0, 1.0, 4.0]),
-            )
-            .unwrap(),
-        ) as CoreIrValue;
-        let b = Arc::new(NdArrayValue::from_vec_f64(vec![4.0, 10.0])) as CoreIrValue;
+        let a = asarray(ndarray::arr2(&[[2.0_f64, 0.0], [1.0, 4.0]]).into_dyn()).unwrap();
+        let b = asarray(ndarray::arr1(&[4.0_f64, 10.0]).into_dyn()).unwrap();
         let x1 = solve(&a, &b, false).unwrap();
-        let h1 = host(&x1).unwrap();
+        let h1 = Array::from_core(x1).unwrap().to_host::<f64>().unwrap();
         assert_eq!(h1.shape(), &[2]);
-        let crate::_src::ndarray_host::NdArrayStorage::F64(v1) = h1.storage() else { panic!() };
+        let v1: Vec<f64> = h1.iter().copied().collect();
         assert!((v1[0] - 2.0).abs() < 1e-12 && (v1[1] - 2.0).abs() < 1e-12);
 
         let x2 = solve_triangular(&a, &b, true, false, false).unwrap();
-        let h2 = host(&x2).unwrap();
+        let h2 = Array::from_core(x2).unwrap().to_host::<f64>().unwrap();
         assert_eq!(h2.shape(), &[2]);
-        let crate::_src::ndarray_host::NdArrayStorage::F64(v2) = h2.storage() else { panic!() };
+        let v2: Vec<f64> = h2.iter().copied().collect();
         assert!((v2[0] - 2.0).abs() < 1e-12 && (v2[1] - 2.0).abs() < 1e-12);
     }
 }

@@ -1,30 +1,12 @@
 //! `jax._src.scipy.stats.chi2`.
 
-use std::sync::Arc;
-
-use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
-use crate::_src::ndarray_host::{NdArrayValue, NdArrayScalar};
-use crate::_src::scipy::stats::promote_args_inexact;
+use crate::_src::core::{CoreIrError, CoreIrValue};
+use crate::_src::scipy::stats::{promote_args_inexact, typed_scalar};
 use crate::numpy::lax_numpy as jnp;
 use crate::scipy::special;
 
-fn scalar(value: f32) -> Result<CoreIrValue, CoreIrError> {
-    Ok(
-        Arc::new(NdArrayValue::scalar(NdArrayScalar::F32(value)).map_err(|error| {
-            CoreIrError::Source(SourceError::new(
-                SourceErrorClass::ValueError,
-                error.to_string(),
-            ))
-        })?) as CoreIrValue,
-    )
-}
-
-fn typed(value: f32, dtype: crate::_src::dtypes::DType) -> Result<CoreIrValue, CoreIrError> {
-    jnp::astype(&scalar(value)?, dtype)
-}
-
 fn dtype_of(x: &CoreIrValue) -> Result<crate::_src::dtypes::DType, CoreIrError> {
-    Ok(crate::_src::numpy::lax_numpy::value_dtype(x)?)
+    crate::_src::numpy::lax_numpy::value_dtype(x)
 }
 
 crate::scipy::stats::wrap_stats_ops! {
@@ -54,8 +36,8 @@ fn logpdf_core(
     let loc = &promoted[2];
     let scale = &promoted[3];
     let dtype = dtype_of(x)?;
-    let one = typed(1.0, dtype)?;
-    let two = typed(2.0, dtype)?;
+    let one = typed_scalar(1.0, dtype)?;
+    let two = typed_scalar(2.0, dtype)?;
     let y = jnp::divide(&jnp::subtract(x, loc)?, scale)?;
     let df_on_two = jnp::divide(df, &two)?;
     let kernel = jnp::subtract(
@@ -67,7 +49,7 @@ fn logpdf_core(
         &jnp::divide(&jnp::multiply(&jnp::log(&two)?, df)?, &two)?,
     )?)?;
     let log_probs = jnp::add(&jnp::subtract(&nrml_cnst, &jnp::log(scale)?)?, &kernel)?;
-    let neg_inf = typed(f32::NEG_INFINITY, dtype)?;
+    let neg_inf = typed_scalar(f64::NEG_INFINITY, dtype)?;
     jnp::where_(&jnp::less(x, loc)?, &neg_inf, &log_probs)
 }
 
@@ -92,12 +74,12 @@ fn cdf_core(
     let loc = &promoted[2];
     let scale = &promoted[3];
     let dtype = dtype_of(x)?;
-    let two = typed(2.0, dtype)?;
+    let two = typed_scalar(2.0, dtype)?;
     let y = jnp::divide(&jnp::subtract(x, loc)?, &jnp::multiply(scale, &two)?)?;
     let bounded = jnp::clip(
         &y,
-        Some(&typed(0.0, dtype)?),
-        Some(&typed(f32::INFINITY, dtype)?),
+        Some(&typed_scalar(0.0, dtype)?),
+        Some(&typed_scalar(f64::INFINITY, dtype)?),
     )?;
     special::gammainc(&jnp::divide(df, &two)?, &bounded)
 }
@@ -123,12 +105,12 @@ fn sf_core(
     let loc = &promoted[2];
     let scale = &promoted[3];
     let dtype = dtype_of(x)?;
-    let two = typed(2.0, dtype)?;
+    let two = typed_scalar(2.0, dtype)?;
     let y = jnp::divide(&jnp::subtract(x, loc)?, &jnp::multiply(scale, &two)?)?;
     let bounded = jnp::clip(
         &y,
-        Some(&typed(0.0, dtype)?),
-        Some(&typed(f32::INFINITY, dtype)?),
+        Some(&typed_scalar(0.0, dtype)?),
+        Some(&typed_scalar(f64::INFINITY, dtype)?),
     )?;
     special::gammaincc(&jnp::divide(df, &two)?, &bounded)
 }

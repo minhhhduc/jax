@@ -1,30 +1,30 @@
-//! Public array handle; the existing host, tracing, and PJRT implementations own execution.
+//! Public array handle; PJRT device buffers and active JAX traces own execution.
 
 use std::borrow::Borrow;
 use std::fmt;
 use std::ops::{Add, Deref, Div, Mul, Neg, Sub};
-use std::rc::Rc;
 use std::sync::Arc;
 
-use crate::_src::array::Array as NativeArray;
+use crate::_src::array::{Array as NativeArray, PjrtElement};
 use crate::_src::core::{
     AbstractValueRef, CoreIrError, CoreIrValue, ShapedArray, SourceError, SourceErrorClass,
 };
 use crate::_src::dtypes::{self, ArrayDType, DType, DTypeInput, DTypeKind, WeakScalar};
-use crate::_src::ndarray_host::{NdArrayValue, NdArrayScalar};
 use crate::_src::interpreters::{ad, batching, partial_eval::DynamicJaxprTracer};
 use crate::_src::numpy::{lax_numpy, ufuncs};
 use jaxlib::pjrt_buffer::PjrtBuffer;
-use jaxlib::pjrt_client::PjrtDevice;
+use jaxlib::pjrt_client::{PjrtClient, PjrtDevice};
+use ndarray::{ArrayD, ArrayViewD, arr0};
 use num_bigint::BigInt;
+use num_complex::{Complex32, Complex64};
 
 #[derive(Clone)]
 enum Storage {
-    Concrete(Rc<NativeArray>),
+    Concrete(Arc<NativeArray>),
     Traced(CoreIrValue),
 }
 
-/// A cloneable JAX array backed by host data, a shared PJRT buffer, or an active trace.
+/// A cloneable JAX array backed by a shared PJRT device buffer or an active trace.
 /// Cloning shares native ownership; owned arithmetic consumes its operands.
 #[derive(Clone)]
 pub struct Array {
@@ -42,8 +42,8 @@ pub(crate) fn or_panic<T>(result: Result<T, CoreIrError>) -> T {
 }
 
 impl Array {
-    pub fn from_host(host: NdArrayValue) -> Self {
-        Self::from_native(NativeArray::from_host(host))
+    pub fn from_host<T: PjrtElement>(host: ArrayViewD<'_, T>) -> Result<Self, CoreIrError> {
+        NativeArray::from_host(host).map(Self::from_native)
     }
 
     pub fn from_buffer(buffer: PjrtBuffer) -> Result<Self, CoreIrError> {
@@ -59,7 +59,7 @@ impl Array {
         Self {
             shape,
             dtype,
-            storage: Storage::Concrete(Rc::new(native)),
+            storage: Storage::Concrete(Arc::new(native)),
         }
     }
 
@@ -67,7 +67,7 @@ impl Array {
         Self {
             shape: array.shape().to_vec(),
             dtype: array.dtype(),
-            storage: Storage::Concrete(Rc::new(array)),
+            storage: Storage::Concrete(Arc::new(array)),
         }
     }
 
@@ -78,12 +78,22 @@ impl Array {
         }
     }
 
-    pub(crate) fn from_core(value: CoreIrValue) -> Result<Self, CoreIrError> {
-        if let Some(host) = value.downcast_ref::<NdArrayValue>() {
-            return Ok(Self::from_host(host.clone()));
-        }
+    pub fn from_core(value: CoreIrValue) -> Result<Self, CoreIrError> {
         if let Some(arr) = value.downcast_ref::<NativeArray>() {
             return Ok(Self::from_native(arr.clone()));
+        }
+        if let Some(arr) = value.downcast_ref::<Self>() {
+            return Ok(arr.clone());
+        }
+        if lax_numpy::is_tracing()
+            && (crate::_src::literals::is_typed_scalar(&value) || value.is::<bool>())
+        {
+            let dtype = lax_numpy::value_dtype(&value)?;
+            return Ok(Self {
+                storage: Storage::Traced(value),
+                shape: Vec::new(),
+                dtype,
+            });
         }
         let aval = if let Some(tracer) = value.downcast_ref::<DynamicJaxprTracer>() {
             tracer.aval()
@@ -96,7 +106,7 @@ impl Array {
         } else {
             return Err(error(
                 SourceErrorClass::TypeError,
-                "expected a host array or traced JAX value",
+                "expected a JAX Array or traced JAX value",
             ));
         };
         let comparison = aval.comparison().ok_or_else(|| {
@@ -105,7 +115,7 @@ impl Array {
                 "expected a shaped abstract value",
             )
         })?;
-        let shape = crate::_src::lax::eval::aval_shape(&aval)?;
+        let shape = crate::_src::core::aval_shape(&aval)?;
         Ok(Self {
             storage: Storage::Traced(value),
             shape,
@@ -116,13 +126,7 @@ impl Array {
     pub(crate) fn to_core(&self) -> Result<CoreIrValue, CoreIrError> {
         match &self.storage {
             Storage::Traced(value) => Ok(value.clone()),
-            Storage::Concrete(array) => {
-                if let Some(host) = array.as_host() {
-                    Ok(Arc::new(host.clone()) as CoreIrValue)
-                } else {
-                    Ok(Arc::new((**array).clone()) as CoreIrValue)
-                }
-            }
+            Storage::Concrete(array) => Ok(Arc::new((**array).clone()) as CoreIrValue),
         }
     }
 
@@ -165,54 +169,51 @@ impl Array {
     pub fn block_until_ready(&self) -> Result<(), CoreIrError> {
         self.native()?.block_until_ready()
     }
-    pub fn to_host(&self) -> Result<NdArrayValue, CoreIrError> {
-        self.native()?.to_host()
+    pub fn to_host<T: PjrtElement>(&self) -> Result<ArrayD<T>, CoreIrError> {
+        self.native()?.to_host::<T>()
     }
     pub fn as_f32_vec(&self) -> Result<Vec<f32>, CoreIrError> {
         self.native()?.as_f32_vec()
     }
     pub fn as_f64_vec(&self) -> Result<Vec<f64>, CoreIrError> {
-        let host = self.to_host()?;
-        match host.storage() {
-            crate::_src::ndarray_host::NdArrayStorage::F64(values) => Ok(values.clone()),
-            other => Err(error(
+        let native = self.native()?;
+        if native.dtype() != DType::Float64 {
+            return Err(error(
                 SourceErrorClass::ValueError,
-                format!("as_f64_vec requires Float64 array, got {other:?}"),
-            )),
+                format!("as_f64_vec requires Float64 array, got {}", native.dtype()),
+            ));
         }
+        Ok(native.to_host::<f64>()?.iter().copied().collect())
     }
     pub fn as_i32_vec(&self) -> Result<Vec<i32>, CoreIrError> {
-        let host = self.to_host()?;
-        match host.storage() {
-            crate::_src::ndarray_host::NdArrayStorage::I32(values) => Ok(values.clone()),
-            other => Err(error(
+        let native = self.native()?;
+        if native.dtype() != DType::Int32 {
+            return Err(error(
                 SourceErrorClass::ValueError,
-                format!("as_i32_vec requires Int32 array, got {other:?}"),
-            )),
+                format!("as_i32_vec requires Int32 array, got {}", native.dtype()),
+            ));
         }
+        Ok(native.to_host::<i32>()?.iter().copied().collect())
     }
     pub fn as_i64_vec(&self) -> Result<Vec<i64>, CoreIrError> {
-        let host = self.to_host()?;
-        match host.storage() {
-            crate::_src::ndarray_host::NdArrayStorage::I64(values) => Ok(values.clone()),
-            other => Err(error(
+        let native = self.native()?;
+        if native.dtype() != DType::Int64 {
+            return Err(error(
                 SourceErrorClass::ValueError,
-                format!("as_i64_vec requires Int64 array, got {other:?}"),
-            )),
+                format!("as_i64_vec requires Int64 array, got {}", native.dtype()),
+            ));
         }
+        Ok(native.to_host::<i64>()?.iter().copied().collect())
     }
     pub fn as_bool_vec(&self) -> Result<Vec<bool>, CoreIrError> {
-        let host = self.to_host()?;
-        match host.storage() {
-            crate::_src::ndarray_host::NdArrayStorage::Bool(values) => Ok(values.clone()),
-            other => Err(error(
+        let native = self.native()?;
+        if native.dtype() != DType::Bool {
+            return Err(error(
                 SourceErrorClass::ValueError,
-                format!("as_bool_vec requires Bool array, got {other:?}"),
-            )),
+                format!("as_bool_vec requires Bool array, got {}", native.dtype()),
+            ));
         }
-    }
-    pub fn as_host(&self) -> Option<&NdArrayValue> {
-        self.as_native().and_then(NativeArray::as_host)
+        Ok(native.to_host::<bool>()?.iter().copied().collect())
     }
     pub fn as_buffer(&self) -> Option<&PjrtBuffer> {
         self.as_native().and_then(NativeArray::as_buffer)
@@ -237,7 +238,7 @@ impl Array {
         AbstractValueRef::new(self.shaped_array())
     }
 
-    fn native(&self) -> Result<&NativeArray, CoreIrError> {
+    pub(crate) fn native(&self) -> Result<&NativeArray, CoreIrError> {
         self.as_native().ok_or_else(|| {
             error(
                 SourceErrorClass::ConcretizationTypeError,
@@ -303,48 +304,97 @@ impl Array {
         )?)
     }
 
-    fn scalar_operand(&self, value: NdArrayScalar) -> Self {
-        let scalar = or_panic(
-            NdArrayValue::scalar(value)
-                .map_err(|e| error(SourceErrorClass::ValueError, e.to_string())),
-        );
-        let weak = match value {
-            NdArrayScalar::F32(_) | NdArrayScalar::F64(_) => WeakScalar::Float,
-            NdArrayScalar::I64(_) | NdArrayScalar::U64(_) => WeakScalar::Int,
-            _ => WeakScalar::Complex,
-        };
+    fn place_scalar<T: PjrtElement>(&self, value: T) -> Result<Self, CoreIrError> {
+        let view = arr0(value).into_dyn();
+        if let Some(native) = self.as_native() {
+            let device = native.buffer().device().map_err(|err| {
+                error(
+                    SourceErrorClass::RuntimeError,
+                    format!("PJRT buffer error: {err}"),
+                )
+            })?;
+            let client = device.client();
+            return crate::_src::dispatch::host_to_device(&client, &device, view.view())
+                .map(Self::from_native);
+        }
+        Self::from_host(view.view())
+    }
+
+    fn scalar_float_operand(&self, value: f64) -> Self {
         let dtype = or_panic(public_result_type(&[
             DTypeInput::Array(ArrayDType::strong(self.dtype)),
-            DTypeInput::Weak(weak),
+            DTypeInput::Weak(WeakScalar::Float),
         ]));
-        if let NdArrayScalar::I64(value) = value {
-            let signed = dtype.kind() == DTypeKind::SignedInteger;
-            if signed || dtype.kind() == DTypeKind::UnsignedInteger {
-                let bits = dtype.bits().expect("integer dtype has a bit width");
-                let value = BigInt::from(value);
-                let min = if signed {
-                    -(BigInt::from(1) << (bits - 1))
-                } else {
-                    BigInt::from(0)
-                };
-                let max = (BigInt::from(1) << (bits - u16::from(signed))) - 1;
-                if value < min || value > max {
-                    panic!(
-                        "{}",
-                        error(
-                            SourceErrorClass::OverflowError,
-                            crate::_src::dtypes::DtypeError::IntegerOverflow { value, dtype }
-                                .to_string()
-                        )
-                    );
-                }
+        let placed = match dtype {
+            DType::Float32 => self.place_scalar(value as f32),
+            DType::Float64 => self.place_scalar(value),
+            DType::Complex64 => self.place_scalar(Complex32::new(value as f32, 0.0)),
+            DType::Complex128 => self.place_scalar(Complex64::new(value, 0.0)),
+            other => Err(error(
+                SourceErrorClass::TypeError,
+                format!("unsupported promoted float scalar dtype {other}"),
+            )),
+        };
+        or_panic(placed)
+    }
+
+    fn scalar_int_operand(&self, value: i64) -> Self {
+        let dtype = or_panic(public_result_type(&[
+            DTypeInput::Array(ArrayDType::strong(self.dtype)),
+            DTypeInput::Weak(WeakScalar::Int),
+        ]));
+        let signed = dtype.kind() == DTypeKind::SignedInteger;
+        if signed || dtype.kind() == DTypeKind::UnsignedInteger {
+            let bits = dtype.bits().expect("integer dtype has a bit width");
+            let big = BigInt::from(value);
+            let min = if signed {
+                -(BigInt::from(1) << (bits - 1))
+            } else {
+                BigInt::from(0)
+            };
+            let max = (BigInt::from(1) << (bits - u16::from(signed))) - 1;
+            if big < min || big > max {
+                panic!(
+                    "{}",
+                    error(
+                        SourceErrorClass::OverflowError,
+                        crate::_src::dtypes::DtypeError::IntegerOverflow { value: big, dtype }
+                            .to_string()
+                    )
+                );
             }
         }
-        Self::from_host(or_panic(
-            scalar
-                .cast(dtype)
-                .map_err(|e| error(SourceErrorClass::ValueError, e.to_string())),
-        ))
+        let placed = match dtype {
+            DType::Bool => self.place_scalar(value != 0),
+            DType::Int8 => self.place_scalar(value as i8),
+            DType::Int16 => self.place_scalar(value as i16),
+            DType::Int32 => self.place_scalar(value as i32),
+            DType::Int64 => self.place_scalar(value),
+            DType::Uint8 => self.place_scalar(value as u8),
+            DType::Uint16 => self.place_scalar(value as u16),
+            DType::Uint32 => self.place_scalar(value as u32),
+            DType::Uint64 => self.place_scalar(value as u64),
+            DType::Float32 => self.place_scalar(value as f32),
+            DType::Float64 => self.place_scalar(value as f64),
+            DType::Complex64 => self.place_scalar(Complex32::new(value as f32, 0.0)),
+            DType::Complex128 => self.place_scalar(Complex64::new(value as f64, 0.0)),
+            other => Err(error(
+                SourceErrorClass::TypeError,
+                format!("unsupported promoted integer scalar dtype {other}"),
+            )),
+        };
+        or_panic(placed)
+    }
+}
+
+impl crate::_src::api::device_put_sealed::Sealed for &Array {}
+impl crate::_src::api::DevicePutInput for &Array {
+    fn put_on_device(
+        self,
+        client: &PjrtClient,
+        device: &PjrtDevice,
+    ) -> Result<NativeArray, CoreIrError> {
+        crate::_src::dispatch::device_to_device(client, device, self.native()?)
     }
 }
 
@@ -367,12 +417,8 @@ impl fmt::Debug for Array {
             .field("shape", &self.shape)
             .field("dtype", &self.dtype);
         match &self.storage {
-            Storage::Concrete(array) => {
-                if let Some(host) = array.as_host() {
-                    debug.field("values", host.storage());
-                } else {
-                    debug.field("on_device", &true);
-                }
+            Storage::Concrete(_) => {
+                debug.field("on_device", &true);
             }
             Storage::Traced(_) => {
                 debug.field("traced", &true);
@@ -455,11 +501,11 @@ impl Neg for Array {
 }
 
 macro_rules! scalar_operator {
-    ($scalar:ty, $variant:ident, $trait:ident, $op:ident) => {
+    ($scalar:ty, $helper:ident, $trait:ident, $op:ident) => {
         impl $trait<$scalar> for &Array {
             type Output = Array;
             fn $op(self, rhs: $scalar) -> Array {
-                self.$op(self.scalar_operand(NdArrayScalar::$variant(rhs.into())))
+                self.$op(self.$helper(rhs.into()))
             }
         }
         impl $trait<$scalar> for Array {
@@ -471,8 +517,7 @@ macro_rules! scalar_operator {
         impl $trait<&Array> for $scalar {
             type Output = Array;
             fn $op(self, rhs: &Array) -> Array {
-                rhs.scalar_operand(NdArrayScalar::$variant(self.into()))
-                    .$op(rhs)
+                rhs.$helper(self.into()).$op(rhs)
             }
         }
         impl $trait<Array> for $scalar {
@@ -484,24 +529,24 @@ macro_rules! scalar_operator {
     };
 }
 macro_rules! scalar_operators {
-    ($scalar:ty, $variant:ident) => {
-        scalar_operator!($scalar, $variant, Add, add);
-        scalar_operator!($scalar, $variant, Sub, sub);
-        scalar_operator!($scalar, $variant, Mul, mul);
-        scalar_operator!($scalar, $variant, Div, div);
+    ($scalar:ty, $helper:ident) => {
+        scalar_operator!($scalar, $helper, Add, add);
+        scalar_operator!($scalar, $helper, Sub, sub);
+        scalar_operator!($scalar, $helper, Mul, mul);
+        scalar_operator!($scalar, $helper, Div, div);
     };
 }
-scalar_operators!(f32, F32);
-scalar_operators!(f64, F64);
-scalar_operators!(i32, I64);
-scalar_operators!(i64, I64);
+scalar_operators!(f32, scalar_float_operand);
+scalar_operators!(f64, scalar_float_operand);
+scalar_operators!(i32, scalar_int_operand);
+scalar_operators!(i64, scalar_int_operand);
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn array(values: &[f32]) -> Array {
-        Array::from_host(NdArrayValue::from_vec_f32(values.to_vec()))
+        Array::from_host(ndarray::ArrayView1::from(values).into_dyn()).unwrap()
     }
 
     #[test]
@@ -557,7 +602,7 @@ mod tests {
                 assert_eq!(x.shape(), [2]);
                 assert_eq!(x.dtype(), DType::Float32);
                 assert!(x.as_native().is_none());
-                assert!(x.to_host().is_err());
+                assert!(x.to_host::<f32>().is_err());
                 Ok(vec![(&x * &x + 2.0_f64).to_core()?])
             },
             &inputs,
@@ -568,21 +613,21 @@ mod tests {
 
     #[test]
     fn weak_integer_scalar_does_not_wrap_on_narrowing() {
-        let values = Array::from_host(NdArrayValue::from_vec_i32(vec![1]));
+        let values = Array::from_host(ndarray::arr1(&[1_i32]).into_dyn().view()).unwrap();
         let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| &values + i64::MAX))
             .unwrap_err();
         let message = panic.downcast_ref::<String>().unwrap();
         assert!(message.contains("too large to convert to int32"));
         assert_eq!(
-            (values + 2_i64).to_host().unwrap().storage(),
-            &crate::_src::ndarray_host::NdArrayStorage::I32(vec![3])
+            (values + 2_i64).to_host::<i32>().unwrap(),
+            ndarray::arr1(&[3_i32]).into_dyn()
         );
     }
 
     #[test]
     fn mixed_dtypes_and_integer_division_match_when_traced() {
         let floats = array(&[1.5, 2.5]);
-        let ints = Array::from_host(NdArrayValue::from_vec_i32(vec![1, 2]));
+        let ints = Array::from_host(ndarray::arr1(&[1_i32, 2]).into_dyn().view()).unwrap();
         assert_eq!((&floats + &ints).as_f32_vec().unwrap(), [2.5, 4.5]);
         assert_eq!((&ints / 2_i32).as_f32_vec().unwrap(), [0.5, 1.]);
         let weak_float = &ints + 0.5_f64;

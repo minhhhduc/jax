@@ -348,7 +348,7 @@ impl Compiled {
             let mut out = Vec::with_capacity(buffers.len());
             for (buffer, aval) in buffers.into_iter().zip(&self.out_avals) {
                 if let Some(cmp) = aval.comparison()
-                    && let Ok(shape) = crate::_src::lax::eval::aval_shape(aval)
+                    && let Ok(shape) = crate::_src::core::aval_shape(aval)
                 {
                     out.push(Array::from_buffer_with_spec(buffer, shape, cmp.dtype));
                 } else {
@@ -397,11 +397,11 @@ impl Wrapped {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::_src::ndarray_host::NdArrayValue;
 
     #[test]
     fn lowered_distinguishes_zero_arg_jaxpr_from_raw_mlir() {
-        let arg = Array::from_host(NdArrayValue::from_vec_f32(vec![1.0]));
+        let arg = crate::_src::api::device_put_default(ndarray::arr1(&[1.0_f32]).into_dyn().view())
+            .expect("PJRT backend required to construct Array");
         let raw = Lowered::from_mlir_text("raw", "module {}");
         assert!(!raw.known_arity);
         assert!(validate_stage_args_with_arity(raw.known_arity, &raw.args_info, &[&arg]).is_ok());

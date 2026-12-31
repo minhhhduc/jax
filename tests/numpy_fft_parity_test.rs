@@ -1,19 +1,26 @@
 //! Recorded from JAX f89b64d60e with jaxlib 0.12.1 on CPU, x64 disabled.
 //! JAX numpy.fft contracts for the last axis and explicit transform lengths.
+use jax::Array;
 use jax::_src::{
+    array::PjrtElement,
     core::{CoreIrError, CoreIrValue, SourceErrorClass},
-    ndarray_host::{NdArrayValue, NdArrayStorage},
-    lax::eval::value_as_ndarray_host,
 };
-use jax::numpy::{fft, lax_numpy::array_from_f32};
+use jax::numpy::{fft, lax_numpy as np};
+use ndarray::{ArrayD, IxDyn};
 use num_complex::Complex32;
-use std::sync::Arc;
 
+fn put<T: PjrtElement>(xs: &[T], shape: &[usize]) -> CoreIrValue {
+    let host = ArrayD::from_shape_vec(IxDyn(shape), xs.to_vec()).unwrap();
+    np::asarray(jax::device_put_default(host.view()).unwrap()).unwrap()
+}
 fn vector(xs: &[f32]) -> CoreIrValue {
-    array_from_f32(xs, &[xs.len()]).unwrap()
+    np::asarray(xs).unwrap()
 }
 fn complex() -> CoreIrValue {
-    Arc::new(NdArrayValue::from_vec_c64(vec![Complex32::new(1., 1.)]))
+    put(&[Complex32::new(1., 1.)], &[1])
+}
+fn to_host<T: PjrtElement>(val: CoreIrValue) -> ArrayD<T> {
+    Array::from_core(val).unwrap().to_host::<T>().unwrap()
 }
 #[track_caller]
 fn diagnostic(result: Result<CoreIrValue, CoreIrError>, message: &str) {
@@ -62,42 +69,37 @@ fn invalid_norm() {
 #[test]
 fn irfft_pads_empty_spectrum() {
     let y = fft::irfft(&vector(&[]), Some(5), "backward").unwrap();
-    assert_eq!(
-        value_as_ndarray_host(&y).unwrap().storage(),
-        &NdArrayStorage::F32(vec![0.; 5])
-    );
+    assert_eq!(Array::from_core(y).unwrap().as_f32_vec().unwrap(), vec![0.; 5]);
 }
 #[test]
 fn batched_fft_uses_final_axis() {
-    let x = array_from_f32(&[1., 2., 3., 4.], &[2, 2]).unwrap();
-    let y = value_as_ndarray_host(&fft::fft(&x, None, "backward").unwrap()).unwrap();
+    let x = put(&[1.0_f32, 2., 3., 4.], &[2, 2]);
+    let y = to_host::<Complex32>(fft::fft(&x, None, "backward").unwrap());
     assert_eq!(y.shape(), &[2, 2]);
     assert_eq!(
-        y.storage(),
-        &NdArrayStorage::C64(
-            vec![3., -1., 7., -1.]
-                .into_iter()
-                .map(|r| Complex32::new(r, 0.))
-                .collect()
-        )
+        y.iter().copied().collect::<Vec<_>>(),
+        vec![3., -1., 7., -1.]
+            .into_iter()
+            .map(|r| Complex32::new(r, 0.))
+            .collect::<Vec<_>>()
     );
 }
 #[test]
 fn shift_all_axes() {
-    let x = array_from_f32(&[1., 2., 3., 4., 5., 6.], &[2, 3]).unwrap();
+    let x = put(&[1.0_f32, 2., 3., 4., 5., 6.], &[2, 3]);
     let y = fft::fftshift(&x).unwrap();
     assert_eq!(
-        value_as_ndarray_host(&y).unwrap().storage(),
-        &NdArrayStorage::F32(vec![6., 4., 5., 3., 1., 2.])
+        Array::from_core(y).unwrap().as_f32_vec().unwrap(),
+        vec![6., 4., 5., 3., 1., 2.]
     );
 }
 #[test]
 fn inverse_shift_all_axes() {
-    let x = array_from_f32(&[1., 2., 3., 4., 5., 6.], &[2, 3]).unwrap();
+    let x = put(&[1.0_f32, 2., 3., 4., 5., 6.], &[2, 3]);
     let y = fft::ifftshift(&x).unwrap();
     assert_eq!(
-        value_as_ndarray_host(&y).unwrap().storage(),
-        &NdArrayStorage::F32(vec![5., 6., 4., 2., 3., 1.])
+        Array::from_core(y).unwrap().as_f32_vec().unwrap(),
+        vec![5., 6., 4., 2., 3., 1.]
     );
 }
 #[test]
@@ -132,22 +134,16 @@ fn odd_real_transform_recorded_spectra() {
         ),
     ] {
         let x = vector(&[1., -2., 3., 4., 5.]);
-        let out = value_as_ndarray_host(&fft::rfft(&x, None, norm).unwrap()).unwrap();
+        let out = to_host::<Complex32>(fft::rfft(&x, None, norm).unwrap());
         assert_eq!(out.shape(), [3]);
-        let NdArrayStorage::C64(actual) = out.storage() else {
-            panic!("expected complex64")
-        };
-        for (got, want) in actual.iter().zip(frequency) {
+        for (got, want) in out.iter().zip(frequency) {
             assert!((*got - want).norm() < 1e-5, "{norm} {got} vs {want}");
         }
         // Feed the same JAX spectrum to both inverses to isolate forward errors.
-        let spectrum: CoreIrValue = Arc::new(NdArrayValue::from_vec_c64(frequency.to_vec()));
-        let y = value_as_ndarray_host(&fft::irfft(&spectrum, Some(5), norm).unwrap()).unwrap();
+        let spectrum = put(&frequency, &[frequency.len()]);
+        let y = to_host::<f32>(fft::irfft(&spectrum, Some(5), norm).unwrap());
         assert_eq!(y.shape(), [5]);
-        let NdArrayStorage::F32(actual) = y.storage() else {
-            panic!("expected float32")
-        };
-        for (got, want) in actual.iter().zip(signal) {
+        for (got, want) in y.iter().zip(signal) {
             assert!((*got - want).abs() < 1e-5, "{norm} {got} vs {want}");
         }
     }

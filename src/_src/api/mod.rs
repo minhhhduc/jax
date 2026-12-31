@@ -17,12 +17,13 @@ use std::sync::{Arc, Once, RwLock};
 use indexmap::IndexMap;
 use jaxlib::pjrt_client::{PjrtClient, PjrtDevice};
 use jaxlib::pjrt_executable::PjrtLoadedExecutable;
+use ndarray::{ArrayD, ArrayViewD};
 use num_bigint::BigInt;
 use num_complex::{Complex32, Complex64};
 
 use crate::_src::ad_checkpoint::{self, RematPolicy};
 use crate::_src::ad_util::{self, AdUtilProvider, Zero};
-use crate::_src::array::Array;
+use crate::_src::array::{Array, PjrtElement};
 use crate::_src::compiler::{
     CompileOptions, CompilerError, compile_jaxpr, compile_jaxpr_with_options, compile_stablehlo,
     compile_stablehlo_with_options,
@@ -34,10 +35,10 @@ use crate::_src::core::{value_error,
     ShapedArray, SourceError, SourceErrorClass, TraceRef,
 };
 use crate::_src::dispatch::{
-    device_to_host, execute_compiled_raw, host_to_device, jaxpr_has_primitive_name,
+    device_to_device, device_to_host, execute_compiled_raw, host_to_device,
+    jaxpr_has_primitive_name, with_explicit_device_get, with_explicit_device_put,
 };
 use crate::_src::dtypes::{DType, DTypeKind};
-use crate::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use crate::_src::interpreters::ad::{self, AdProvider, UndefinedPrimal};
 use crate::_src::interpreters::batching::{
     self, AxisData, BatchDim, BatchProvider, OutAxisDest,
@@ -49,9 +50,6 @@ use crate::_src::interpreters::mlir::{
 use crate::_src::interpreters::partial_eval::{
     self, DceProvider, DynamicJaxprTrace, DynamicJaxprTracer, PartialEvalRuntime,
     PartialEvalValueProvider, trace_to_jaxpr_dynamic,
-};
-use crate::_src::lax::eval::{
-    HostPartialEvalRuntime, HostPartialEvalValueProvider,
 };
 use crate::_src::lax::lax::{self, DotDimensionNumbers};
 use crate::_src::linear_util::{DebugInfo, ResultPaths};
@@ -116,8 +114,11 @@ pub fn default_cpu_backend() -> Result<Rc<PjrtBackend>, XlaBridgeError> {
     })
 }
 
-/// Transfer a [`NdArrayValue`] onto device 0 of [`default_cpu_backend`].
-pub fn device_put_default(host: &NdArrayValue) -> Result<Array, CoreIrError> {
+pub(crate) fn default_device_or_cpu() -> Result<(PjrtClient, PjrtDevice), CoreIrError> {
+    if let Some(device) = crate::api::current_default_device() {
+        let client = device.client();
+        return Ok((client, device));
+    }
     let backend = default_cpu_backend().map_err(|err| {
         CoreIrError::Source(SourceError::new(
             SourceErrorClass::RuntimeError,
@@ -130,13 +131,58 @@ pub fn device_put_default(host: &NdArrayValue) -> Result<Array, CoreIrError> {
             format!("failed to query default PJRT local devices: {err}"),
         ))
     })?;
-    let device = devices.first().ok_or_else(|| {
+    let device = devices.into_iter().next().ok_or_else(|| {
         CoreIrError::Source(SourceError::new(
             SourceErrorClass::RuntimeError,
             "default PJRT CPU backend exposes no addressable devices",
         ))
     })?;
-    device_put(&backend.client, device, host)
+    let client = device.client();
+    Ok((client, device))
+}
+
+pub(crate) mod device_put_sealed {
+    pub trait Sealed {}
+}
+
+/// Input accepted by [`device_put`] and [`device_put_default`]: either a host
+/// [`ArrayViewD`] for a [`PjrtElement`] or an existing device-backed [`Array`].
+pub trait DevicePutInput: device_put_sealed::Sealed {
+    #[doc(hidden)]
+    fn put_on_device(
+        self,
+        client: &PjrtClient,
+        device: &PjrtDevice,
+    ) -> Result<Array, CoreIrError>;
+}
+
+impl<T: PjrtElement> device_put_sealed::Sealed for ArrayViewD<'_, T> {}
+impl<T: PjrtElement> DevicePutInput for ArrayViewD<'_, T> {
+    fn put_on_device(
+        self,
+        client: &PjrtClient,
+        device: &PjrtDevice,
+    ) -> Result<Array, CoreIrError> {
+        host_to_device(client, device, self)
+    }
+}
+
+impl device_put_sealed::Sealed for &Array {}
+impl DevicePutInput for &Array {
+    fn put_on_device(
+        self,
+        client: &PjrtClient,
+        device: &PjrtDevice,
+    ) -> Result<Array, CoreIrError> {
+        device_to_device(client, device, self)
+    }
+}
+
+/// Transfer a host [`ArrayViewD`] or device [`Array`] onto the active default
+/// device (or device 0 of [`default_cpu_backend`]).
+pub fn device_put_default(input: impl DevicePutInput) -> Result<Array, CoreIrError> {
+    let (client, device) = default_device_or_cpu()?;
+    device_put(&client, &device, input)
 }
 
 /// Uniform callable contract shared by all JAX transformations (`jit`, `grad`,
@@ -483,37 +529,37 @@ impl RematOptions {
 
 mod transforms;
 pub use transforms::*;
-/// Transfer a [`NdArrayValue`] onto `device`, returning a device-backed [`Array`].
+/// Transfer a host [`ArrayViewD`] or device [`Array`] onto `device`, returning
+/// a device-backed [`Array`], inside an explicit `device_put` transfer-guard
+/// scope.
 pub fn device_put(
     client: &PjrtClient,
     device: &PjrtDevice,
-    host: &NdArrayValue,
+    input: impl DevicePutInput,
 ) -> Result<Array, CoreIrError> {
-    host_to_device(client, device, host)
+    with_explicit_device_put(|| input.put_on_device(client, device))
 }
 
-/// Copy an [`Array`] back to host storage as a [`NdArrayValue`].
-pub fn device_get(array: &Array) -> Result<NdArrayValue, CoreIrError> {
-    device_to_host(array)
+/// Copy a device-backed [`Array`] back to host storage as an [`ArrayD`] of `T`
+/// inside an explicit `device_get` transfer-guard scope.
+pub fn device_get<T: PjrtElement>(array: &Array) -> Result<ArrayD<T>, CoreIrError> {
+    with_explicit_device_get(|| device_to_host::<T>(array))
 }
 
 /// Block until a device-backed [`Array`]'s ready event completes.
 pub fn block_until_ready(array: &Array) -> Result<(), CoreIrError> {
-    if let Some(buffer) = array.as_buffer() {
-        let event = buffer.ready_event().map_err(|e| {
-            CoreIrError::Source(SourceError::new(
-                SourceErrorClass::RuntimeError,
-                format!("PJRT ready_event error: {e}"),
-            ))
-        })?;
-        event.await_ready().map_err(|e| {
-            CoreIrError::Source(SourceError::new(
-                SourceErrorClass::RuntimeError,
-                format!("PJRT await_ready error: {e}"),
-            ))
-        })?;
-    }
-    Ok(())
+    let event = array.buffer().ready_event().map_err(|e| {
+        CoreIrError::Source(SourceError::new(
+            SourceErrorClass::RuntimeError,
+            format!("PJRT ready_event error: {e}"),
+        ))
+    })?;
+    event.await_ready().map_err(|e| {
+        CoreIrError::Source(SourceError::new(
+            SourceErrorClass::RuntimeError,
+            format!("PJRT await_ready error: {e}"),
+        ))
+    })
 }
 
 /// Return all devices known to `backend`.
@@ -765,3 +811,4 @@ mod ad_rules;
 mod batch_rules;
 mod providers;
 use self::providers::*;
+pub(crate) use self::providers::trace_primitive;

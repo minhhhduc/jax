@@ -1,24 +1,32 @@
 //! JAX 0.12.1 array creation, indexing and update contracts (inplace=False).
+use jax::Array;
 use jax::_src::{
+    array::PjrtElement,
     core::{CoreIrError, CoreIrValue, SourceErrorClass},
     dtypes::DType,
-    ndarray_host::{NdArrayValue, NdArrayScalar, NdArrayStorage as S},
-    lax::eval::value_as_ndarray_host,
     numpy::{array_creation as create, indexing as ix, lax_numpy as np},
 };
-use std::sync::Arc;
+use ndarray::{ArrayD, IxDyn};
 type Output = Result<CoreIrValue, CoreIrError>;
+fn put<T: PjrtElement>(v: &[T], shape: &[usize]) -> CoreIrValue {
+    let host = ArrayD::from_shape_vec(IxDyn(shape), v.to_vec()).unwrap();
+    np::asarray(jax::device_put_default(host.view()).unwrap()).unwrap()
+}
 fn ints(v: &[i32]) -> CoreIrValue {
-    np::array_from_i32(v, &[v.len()]).unwrap()
+    np::asarray(v).unwrap()
 }
 fn matrix() -> CoreIrValue {
-    np::array_from_i32(&[1, 2, 3, 4, 5, 6], &[2, 3]).unwrap()
+    put(&[1_i32, 2, 3, 4, 5, 6], &[2, 3])
 }
 #[track_caller]
-fn check(out: Output, shape: &[usize], expected: S) {
-    let h = value_as_ndarray_host(&out.unwrap()).unwrap();
+fn check<T: PjrtElement + PartialEq + std::fmt::Debug>(
+    out: Output,
+    shape: &[usize],
+    expected: &[T],
+) {
+    let h = Array::from_core(out.unwrap()).unwrap().to_host::<T>().unwrap();
     assert_eq!(h.shape(), shape);
-    assert_eq!(h.storage(), &expected);
+    assert_eq!(h.iter().copied().collect::<Vec<T>>(), expected);
 }
 #[track_caller]
 fn error(e: CoreIrError, msg: &str) {
@@ -30,11 +38,7 @@ fn error(e: CoreIrError, msg: &str) {
 }
 #[test]
 fn full_like_uses_prototype_dtype() {
-    check(
-        create::full_like(&matrix(), NdArrayScalar::F32(1.75)),
-        &[2, 3],
-        S::I32(vec![1; 6]),
-    );
+    check(create::full_like(&matrix(), 1.75_f32), &[2, 3], &[1_i32; 6]);
 }
 // JAX 0.12.1 leaves empty buffer contents backend-dependent.
 macro_rules! creation {
@@ -52,7 +56,7 @@ macro_rules! creation {
                     create::ones(shape, dtype),
                     create::ones_like(&x, None),
                 ] {
-                    let a = value_as_ndarray_host(&y.unwrap()).unwrap();
+                    let a = Array::from_core(y.unwrap()).unwrap();
                     assert_eq!(a.shape(), shape);
                     assert_eq!(a.dtype(), dtype);
                 }
@@ -74,49 +78,37 @@ fn like_dtype_override() {
     check(
         create::ones_like(&matrix(), Some(DType::Bool)),
         &[2, 3],
-        S::Bool(vec![true; 6]),
+        &[true; 6],
     );
     check(
         create::zeros_like(&matrix(), Some(DType::Float32)),
         &[2, 3],
-        S::F32(vec![0.; 6]),
+        &[0.0_f32; 6],
     );
 }
 #[test]
 fn identity_integer_matrix() {
-    check(
-        create::identity(2, DType::Int32),
-        &[2, 2],
-        S::I32(vec![1, 0, 0, 1]),
-    );
+    check(create::identity(2, DType::Int32), &[2, 2], &[1_i32, 0, 0, 1]);
 }
 #[test]
 fn reversed_arange_stops_before_limit() {
-    check(
-        create::arange(3., -1., -1.),
-        &[4],
-        S::F32(vec![3., 2., 1., 0.]),
-    );
-    check(create::arange(3., -1., 1.), &[0], S::F32(vec![]));
+    check(create::arange(3., -1., -1.), &[4], &[3.0_f32, 2., 1., 0.]);
+    check::<f32>(create::arange(3., -1., 1.), &[0], &[]);
 }
 #[test]
 fn linspace_endpoint_and_singleton() {
     check(
         create::linspace(1., 5., 4, false, DType::Float32),
         &[4],
-        S::F32(vec![1., 2., 3., 4.]),
+        &[1.0_f32, 2., 3., 4.],
     );
     for end in [false, true] {
         check(
             create::linspace(2., 7., 1, end, DType::Float32),
             &[1],
-            S::F32(vec![2.]),
+            &[2.0_f32],
         );
-        check(
-            create::linspace(2., 7., 0, end, DType::Float32),
-            &[0],
-            S::F32(vec![]),
-        );
+        check::<f32>(create::linspace(2., 7., 0, end, DType::Float32), &[0], &[]);
     }
 }
 #[test]
@@ -124,7 +116,7 @@ fn logspace_base_and_endpoint() {
     check(
         create::logspace(0., 4., 4, 2., false, DType::Float32),
         &[4],
-        S::F32(vec![1., 2., 4., 8.]),
+        &[1.0_f32, 2., 4., 8.],
     );
 }
 #[test]
@@ -132,105 +124,86 @@ fn geomspace_negative_interval() {
     check(
         create::geomspace(-1., -100., 3, true, DType::Float32),
         &[3],
-        S::F32(vec![-1., -10., -100.]),
+        &[-1.0_f32, -10., -100.],
     );
 }
 #[test]
 fn geomspace_opposite_signs_real_domain() {
     let x = create::geomspace(1., -1., 3, true, DType::Float32).unwrap();
-    let h = value_as_ndarray_host(&x).unwrap();
-    let S::F32(v) = h.storage() else {
-        panic!("expected float32")
-    };
+    let v = Array::from_core(x).unwrap().as_f32_vec().unwrap();
     assert!(v[1].is_nan());
 }
 #[test]
 fn scalar_nonzero_rejected() {
     error(
-        ix::nonzero(&np::scalar_i32_val(1), None, None).unwrap_err(),
+        ix::nonzero(&np::scalar_i32_val(1).unwrap(), None, None).unwrap_err(),
         "Calling nonzero on 0d arrays is not allowed. Use jnp.atleast_1d(scalar).nonzero() instead.",
     );
 }
 #[test]
 fn scalar_argwhere_retains_count() {
     for i in [0, 1] {
-        check(
-            ix::argwhere(&np::scalar_i32_val(i)),
-            &[i as usize, 0],
-            S::I32(vec![]),
-        );
+        check::<i32>(ix::argwhere(&np::scalar_i32_val(i).unwrap()), &[i as usize, 0], &[]);
     }
 }
 #[test]
 fn nonzero_pads_each_axis() {
-    let x = np::array_from_i32(&[0, 1, 1, 0], &[2, 2]).unwrap();
+    let x = put(&[0_i32, 1, 1, 0], &[2, 2]);
     let v = ix::nonzero(&x, Some(3), Some(-1)).unwrap();
     assert_eq!(v.len(), 2);
-    check(Ok(v[0].clone()), &[3], S::I32(vec![0, 1, -1]));
-    check(Ok(v[1].clone()), &[3], S::I32(vec![1, 0, -1]));
+    check(Ok(v[0].clone()), &[3], &[0_i32, 1, -1]);
+    check(Ok(v[1].clone()), &[3], &[1_i32, 0, -1]);
 }
 #[test]
 fn diff_order_zero_ignores_extensions() {
     check(
         ix::diff(&ints(&[2, 4]), 0, 0, Some(&ints(&[1])), Some(&ints(&[9]))),
         &[2],
-        S::I32(vec![2, 4]),
+        &[2_i32, 4],
     );
 }
 #[test]
 fn diff_repeated_past_extent() {
     for n in [2, 3, 4] {
-        check(
-            ix::diff(&ints(&[1, 3]), n, -1, None, None),
-            &[0],
-            S::I32(vec![]),
-        );
+        check::<i32>(ix::diff(&ints(&[1, 3]), n, -1, None, None), &[0], &[]);
     }
 }
 #[test]
 fn diff_broadcasts_scalar_prepend() {
     check(
-        ix::diff(&matrix(), 1, 1, Some(&np::scalar_i32_val(0)), None),
+        ix::diff(&matrix(), 1, 1, Some(&np::scalar_i32_val(0).unwrap()), None),
         &[2, 3],
-        S::I32(vec![1, 1, 1, 4, 1, 1]),
+        &[1_i32, 1, 1, 4, 1, 1],
     );
 }
 #[test]
 fn diff_boolean_compares_neighbors() {
-    let x: CoreIrValue = Arc::new(NdArrayValue::from_vec_bool(vec![true, false, false, true]));
-    check(
-        ix::diff(&x, 1, 0, None, None),
-        &[3],
-        S::Bool(vec![true, false, true]),
-    );
+    let x = np::asarray(&[true, false, false, true][..]).unwrap();
+    check(ix::diff(&x, 1, 0, None, None), &[3], &[true, false, true]);
 }
 #[test]
 fn diff_unsigned_wraps() {
-    let x: CoreIrValue = Arc::new(NdArrayValue::from_vec_u8(vec![1, 0]));
-    check(ix::diff(&x, 1, 0, None, None), &[1], S::U8(vec![255]));
+    let x = put(&[1_u8, 0], &[2]);
+    check(ix::diff(&x, 1, 0, None, None), &[1], &[255_u8]);
 }
 #[test]
 fn roll_flattens_before_restoring_shape() {
     check(
         ix::roll(&matrix(), &[1], None),
         &[2, 3],
-        S::I32(vec![6, 1, 2, 3, 4, 5]),
+        &[6_i32, 1, 2, 3, 4, 5],
     );
 }
 #[test]
 fn roll_scalar() {
-    check(
-        ix::roll(&np::scalar_i32_val(1), &[1], None),
-        &[],
-        S::I32(vec![1]),
-    );
+    check(ix::roll(&np::scalar_i32_val(1).unwrap(), &[1], None), &[], &[1_i32]);
 }
 #[test]
 fn roll_broadcasts_one_shift_to_both_axes() {
     check(
         ix::roll(&matrix(), &[1], Some(&[0, 1])),
         &[2, 3],
-        S::I32(vec![6, 4, 5, 3, 1, 2]),
+        &[6_i32, 4, 5, 3, 1, 2],
     );
 }
 #[test]
@@ -238,12 +211,12 @@ fn flip_all_and_last() {
     check(
         ix::flip(&matrix(), None),
         &[2, 3],
-        S::I32(vec![6, 5, 4, 3, 2, 1]),
+        &[6_i32, 5, 4, 3, 2, 1],
     );
     check(
         ix::flip(&matrix(), Some(&[-1])),
         &[2, 3],
-        S::I32(vec![3, 2, 1, 6, 5, 4]),
+        &[3_i32, 2, 1, 6, 5, 4],
     );
 }
 #[test]
@@ -258,12 +231,12 @@ fn take_one_hot() {
             None,
         ),
         &[2],
-        S::I32(vec![8, 7]),
+        &[8_i32, 7],
     );
 }
 #[test]
 fn take_broadcast_and_fill() {
-    let idx = np::array_from_i32(&[-1, 0, 4], &[1, 3]).unwrap();
+    let idx = put(&[-1_i32, 0, 4], &[1, 3]);
     check(
         ix::take_along_axis(
             &matrix(),
@@ -271,10 +244,10 @@ fn take_broadcast_and_fill() {
             Some(1),
             true,
             "fill",
-            Some(&np::scalar_i32_val(-9)),
+            Some(&np::scalar_i32_val(-9).unwrap()),
         ),
         &[2, 3],
-        S::I32(vec![3, 1, -9, 6, 4, -9]),
+        &[3_i32, 1, -9, 6, 4, -9],
     );
 }
 #[test]
@@ -282,16 +255,16 @@ fn put_empty_values_precede_mode() {
     check(
         ix::put(&ints(&[1]), &[0], &ints(&[]), "raise"),
         &[1],
-        S::I32(vec![1]),
+        &[1_i32],
     );
 }
 #[test]
 fn put_wrap_and_clip() {
-    for (mode, v) in [("clip", vec![4, 2, 5]), ("wrap", vec![1, 5, 4])] {
+    for (mode, v) in [("clip", [4_i32, 2, 5]), ("wrap", [1_i32, 5, 4])] {
         check(
             ix::put(&ints(&[1, 2, 3]), &[-1, 4], &ints(&[4, 5]), mode),
             &[3],
-            S::I32(v),
+            &v,
         );
     }
 }
@@ -314,17 +287,17 @@ fn place_repeats_replacements() {
     check(
         ix::place(&ints(&[1, 2, 3, 4]), &ints(&[1, 0, 1, 1]), &ints(&[5, 6])),
         &[4],
-        S::I32(vec![5, 2, 6, 5]),
+        &[5_i32, 2, 6, 5],
     );
 }
 #[test]
 fn put_along_axis_broadcasts_values_by_row() {
-    let idx = np::array_from_i32(&[0, 1, 1, 2], &[2, 2]).unwrap();
-    let vals = np::array_from_i32(&[8, 9], &[2, 1]).unwrap();
+    let idx = put(&[0_i32, 1, 1, 2], &[2, 2]);
+    let vals = put(&[8_i32, 9], &[2, 1]);
     check(
         ix::put_along_axis(&matrix(), &idx, &vals, 1),
         &[2, 3],
-        S::I32(vec![8, 8, 3, 4, 9, 9]),
+        &[8_i32, 8, 3, 4, 9, 9],
     );
 }
 #[test]

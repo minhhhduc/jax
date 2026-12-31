@@ -1,9 +1,6 @@
 //! Port of `jax/_src/pallas/utils.py` (tiling arithmetic and lowering helpers).
 
-use std::sync::Arc;
-
 use crate::_src::core::{value_error, CoreIrError, SourceError, SourceErrorClass};
-use crate::_src::ndarray_host::NdArrayValue;
 
 
 fn zero_division_error(message: impl Into<String>) -> CoreIrError {
@@ -315,15 +312,7 @@ pub fn select_n_lowering_helper(
         }
         let mid = cases.len() / 2;
         let dtype = crate::_src::numpy::lax_numpy::value_dtype(which)?;
-        let bound = NdArrayValue::from_vec_i32(vec![(offset + mid) as i32])
-            .cast(dtype)
-            .map_err(|error| {
-                CoreIrError::Source(SourceError::new(
-                    SourceErrorClass::ValueError,
-                    error.to_string(),
-                ))
-            })?;
-        let bound = Arc::new(bound) as crate::_src::core::CoreIrValue;
+        let bound = crate::_src::lax::other::scalar_of_dtype((offset + mid) as f64, dtype)?;
         let condition = crate::_src::lax::lax::lt(which, &bound)?;
         let on_true = select(which, offset, &cases[..mid])?;
         let on_false = select(which, offset + mid, &cases[mid..])?;
@@ -348,16 +337,31 @@ fn literal_is_one(atom: &crate::_src::core::Atom) -> bool {
         return false;
     };
     let value = literal.val();
-    crate::_src::lax::eval::value_as_ndarray_host(&value)
-        .ok()
-        .and_then(|array| array.scalar_value().ok())
-        .is_some_and(|scalar| match scalar {
-            crate::_src::ndarray_host::NdArrayScalar::I64(value) => value == 1,
-            crate::_src::ndarray_host::NdArrayScalar::U64(value) => value == 1,
-            crate::_src::ndarray_host::NdArrayScalar::F32(value) => value == 1.0,
-            crate::_src::ndarray_host::NdArrayScalar::F64(value) => value == 1.0,
-            _ => false,
-        })
+    if let Some(v) = value.downcast_ref::<crate::_src::literals::TypedInt>() {
+        return *v.value() == num_bigint::BigInt::from(1);
+    }
+    if let Some(v) = value.downcast_ref::<crate::_src::literals::TypedFloat>() {
+        return v.value() == 1.0;
+    }
+    if let Some(&v) = value.downcast_ref::<i64>() {
+        return v == 1;
+    }
+    if let Some(&v) = value.downcast_ref::<i32>() {
+        return v == 1;
+    }
+    if let Some(v) = value.downcast_ref::<num_bigint::BigInt>() {
+        return *v == num_bigint::BigInt::from(1);
+    }
+    crate::Array::from_core(value).is_ok_and(|arr| {
+        arr.size() == 1
+            && match arr.dtype() {
+                crate::_src::dtypes::DType::Int32 => arr.as_i32_vec().ok() == Some(vec![1]),
+                crate::_src::dtypes::DType::Int64 => arr.as_i64_vec().ok() == Some(vec![1]),
+                crate::_src::dtypes::DType::Float32 => arr.as_f32_vec().ok() == Some(vec![1.0]),
+                crate::_src::dtypes::DType::Float64 => arr.as_f64_vec().ok() == Some(vec![1.0]),
+                _ => false,
+            }
+    })
 }
 
 fn primitive_is(jaxpr: &crate::_src::core::JaxprEqn, name: &str) -> bool {
@@ -662,13 +666,7 @@ fn zero_like(
     x: &crate::_src::core::CoreIrValue,
 ) -> Result<crate::_src::core::CoreIrValue, CoreIrError> {
     let dtype = crate::_src::numpy::lax_numpy::value_dtype(x)?;
-    let zeros = NdArrayValue::zeros(Vec::new(), dtype).map_err(|error| {
-        CoreIrError::Source(SourceError::new(
-            SourceErrorClass::ValueError,
-            error.to_string(),
-        ))
-    })?;
-    Ok(Arc::new(zeros) as crate::_src::core::CoreIrValue)
+    crate::_src::lax::other::scalar_of_dtype(0.0, dtype)
 }
 
 

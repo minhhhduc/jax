@@ -223,21 +223,35 @@ pub(super) fn lower_cond_or_while(
                 outvars.len()
             )));
         }
-        let mut next_state: Vec<String> = operands[..carry_start]
+        let mut next_state: Vec<String> = body_state_args[..carry_start]
             .iter()
             .map(|(name, _)| name.clone())
             .collect();
         next_state.extend(body_result.iter().map(|(name, _)| name.clone()));
         let state_types: Vec<String> = operands.iter().map(|(_, ty)| ty.clone()).collect();
+        // Source `while_loop_lowering`: the `WhileOp` carries every operand —
+        // loop constants unchanged plus the carry — so both regions take the
+        // whole operand list and the op returns it, while each region's jaxpr
+        // binds only the subset its invars declare (cond: cond consts + carry,
+        // body: body consts + carry) and only the carry results bind the
+        // equation's outvars.
+        let result_names: Vec<String> = (0..carry_start)
+            .map(|_| {
+                let name = format!("%v{}", *next_ssa);
+                *next_ssa += 1;
+                name
+            })
+            .chain(out_names.iter().cloned())
+            .collect();
         format!(
             "    {} = \"stablehlo.while\"({}) ({{\n      ^bb0({}):\n{}\n      \"stablehlo.return\"({}) : ({}) -> ()\n    }}, {{\n      ^bb1({}):\n{}\n      \"stablehlo.return\"({}) : ({}) -> ()\n    }}) : ({}) -> ({})",
-            out_names.join(", "),
+            result_names.join(", "),
             operands.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", "),
-            block_signature(&cond_args),
+            block_signature(&cond_state_args),
             indent_lines(&cond_lines),
             predicate.0,
             predicate.1,
-            block_signature(&body_args),
+            block_signature(&body_state_args),
             indent_lines(&body_lines),
             next_state.join(", "),
             state_types.join(", "),

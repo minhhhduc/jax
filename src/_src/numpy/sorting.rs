@@ -5,10 +5,9 @@ use std::sync::Arc;
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError};
 use crate::_src::dtypes::DType;
 use crate::_src::lax::lax;
-use crate::_src::ndarray_host::NdArrayValue;
 
 use super::lax_numpy::{
-    astype, canonicalize_axis, host_shape, ravel, reshape, shape_error, value_dtype, where_,
+    astype, canonicalize_axis, ravel, reshape, scalar_i32_val, shape, value_dtype, where_,
 };
 
 /// `jnp.sort`.
@@ -24,7 +23,7 @@ pub fn sort(
     let (array, axis) = match axis {
         None => (ravel(a)?, 0usize),
         Some(axis) => {
-            let rank = host_shape(a)?.len();
+            let rank = shape(a)?.len();
             (std::sync::Arc::clone(a), canonicalize_axis(axis, rank)?)
         }
     };
@@ -47,11 +46,11 @@ pub fn argsort(
     let (array, axis) = match axis {
         None => (ravel(a)?, 0usize),
         Some(axis) => {
-            let rank = host_shape(a)?.len();
+            let rank = shape(a)?.len();
             (std::sync::Arc::clone(a), canonicalize_axis(axis, rank)?)
         }
     };
-    let shape = host_shape(&array)?;
+    let shape = shape(&array)?;
     let mut iota = lax::iota(DType::Int32, &shape, axis)?;
     let mut array = array;
     if descending && stable {
@@ -88,10 +87,10 @@ pub fn lexsort(
             "need sequence of keys with len > 0 in lexsort".to_string(),
         )));
     }
-    let shape = host_shape(&keys[0])?;
+    let shape = shape(&keys[0])?;
     if keys
         .iter()
-        .any(|key| host_shape(key).unwrap_or_default() != shape)
+        .any(|key| super::lax_numpy::shape(key).unwrap_or_default() != shape)
     {
         return Err(CoreIrError::Source(SourceError::new(
             crate::_src::core::SourceErrorClass::ValueError,
@@ -99,11 +98,7 @@ pub fn lexsort(
         )));
     }
     if shape.is_empty() {
-        return Ok(std::sync::Arc::new(
-            NdArrayValue::from_vec_i32(vec![0])
-                .reshape(&[])
-                .map_err(|error| shape_error(error.to_string()))?,
-        ) as CoreIrValue);
+        return scalar_i32_val(0);
     }
     let axis = canonicalize_axis(axis, shape.len())?;
     let iota = lax::iota(DType::Int32, &shape, axis)?;
@@ -125,7 +120,7 @@ pub fn searchsorted(
     side: &str,
     sorter: Option<&CoreIrValue>,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let a_shape = host_shape(a)?;
+    let a_shape = shape(a)?;
     if a_shape.len() != 1 {
         return Err(CoreIrError::Source(SourceError::new(
             crate::_src::core::SourceErrorClass::ValueError,
@@ -139,11 +134,11 @@ pub fn searchsorted(
         )));
     }
     let n = a_shape[0];
-    let v_shape = host_shape(v)?;
+    let v_shape = shape(v)?;
     let m: usize = v_shape.iter().product();
 
     let ordered = if let Some(s) = sorter {
-        let s_shape = host_shape(s)?;
+        let s_shape = shape(s)?;
         let s_dt = value_dtype(s)?;
         if s_shape != a_shape {
             return Err(CoreIrError::Source(SourceError::new(
@@ -172,13 +167,7 @@ pub fn searchsorted(
         } else {
             let s_i32 = astype(s, DType::Int32)?;
             let zero = super::array_creation::zeros(&[n], DType::Int32)?;
-            let n_s = lax::convert_element_type(
-                &super::array_creation::full(
-                    &[],
-                    crate::_src::ndarray_host::NdArrayScalar::I64(n as i64),
-                )?,
-                DType::Int32,
-            )?;
+            let n_s = scalar_i32_val(n as i32)?;
             let n_v = lax::broadcast_in_dim(&n_s, &[n], &[])?;
             let s_norm = where_(&lax::lt(&s_i32, &zero)?, &lax::add(&s_i32, &n_v)?, &s_i32)?;
             let idx = reshape(&s_norm, &[n as isize, 1])?;
@@ -241,7 +230,7 @@ pub fn partition(a: &CoreIrValue, kth: isize, axis: isize) -> Result<CoreIrValue
             "jnp.partition for complex dtype is not implemented.".to_string(),
         )));
     }
-    let shape = host_shape(a)?;
+    let shape = shape(a)?;
     let axis_idx = canonicalize_axis(axis, shape.len())?;
     canonicalize_axis(kth, shape[axis_idx])?;
     sort(a, Some(axis), true, false)
@@ -255,7 +244,7 @@ pub fn argpartition(a: &CoreIrValue, kth: isize, axis: isize) -> Result<CoreIrVa
             "jnp.argpartition for complex dtype is not implemented.".to_string(),
         )));
     }
-    let shape = host_shape(a)?;
+    let shape = shape(a)?;
     let axis_idx = canonicalize_axis(axis, shape.len())?;
     canonicalize_axis(kth, shape[axis_idx])?;
     argsort(a, Some(axis), true, false)

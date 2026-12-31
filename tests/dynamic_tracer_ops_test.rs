@@ -1,15 +1,12 @@
-use std::sync::Arc;
-
 use jax::_src::api::{make_jaxpr, trace_to_jaxpr};
 use jax::_src::core::{Atom, CoreIrValue, ShapedArray};
 use jax::_src::dtypes::DType;
-use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use jax::_src::interpreters::mlir::lower_jaxpr_to_stablehlo;
-use jax::_src::lax::eval::value_as_ndarray_host;
 use jax::numpy::{
     abs, add, cos, divide, dot, exp, log, matmul, maximum, minimum, multiply, negative, sin, sqrt,
     subtract, tanh,
 };
+use ndarray::{ArrayD, IxDyn};
 use num_bigint::BigInt;
 
 fn shaped(dims: &[usize], dtype: DType) -> ShapedArray {
@@ -20,17 +17,16 @@ fn shaped(dims: &[usize], dtype: DType) -> ShapedArray {
     )
 }
 
-fn host_f32(dims: &[usize], data: Vec<f32>) -> CoreIrValue {
-    let arr = NdArrayValue::from_storage(dims.to_vec(), NdArrayStorage::F32(data)).unwrap();
-    Arc::new(arr) as CoreIrValue
+fn array_f32(dims: &[usize], data: Vec<f32>) -> CoreIrValue {
+    let host = ArrayD::from_shape_vec(IxDyn(dims), data).unwrap();
+    jax::numpy::lax_numpy::asarray(jax::device_put_default(host.view()).unwrap()).unwrap()
 }
 
 fn f32_values(val: &CoreIrValue) -> Vec<f32> {
-    let arr = value_as_ndarray_host(val).unwrap();
-    match arr.storage() {
-        NdArrayStorage::F32(v) => v.clone(),
-        other => panic!("expected F32 storage, got {other:?}"),
-    }
+    jax::Array::from_core(val.clone())
+        .unwrap()
+        .as_f32_vec()
+        .unwrap()
 }
 
 #[test]
@@ -212,8 +208,8 @@ fn trace_broadcasting_and_closed_over_const_and_shape_error() {
     assert!(mlir.contains("stablehlo.broadcast_in_dim"), "{mlir}");
     assert!(mlir.contains("stablehlo.add"), "{mlir}");
 
-    // Closed-over NdArrayValue constant is hoisted into constvars / consts.
-    let bias = host_f32(&[4], vec![10.0, 20.0, 30.0, 40.0]);
+    // Closed-over concrete Array constant is hoisted into constvars / consts.
+    let bias = array_f32(&[4], vec![10.0, 20.0, 30.0, 40.0]);
     let (const_jaxpr, consts) = trace_to_jaxpr(
         |args| Ok(vec![add(&args[0], &bias)?]),
         &[shaped(&[4], DType::Float32)],
@@ -239,9 +235,9 @@ fn trace_broadcasting_and_closed_over_const_and_shape_error() {
 }
 
 #[test]
-fn eager_ndarray_host_ops_remain_exact() {
-    let x = host_f32(&[4], vec![1.0, 2.0, 3.0, 4.0]);
-    let y = host_f32(&[4], vec![10.0, 20.0, 30.0, 40.0]);
+fn eager_array_ops_remain_exact() {
+    let x = array_f32(&[4], vec![1.0, 2.0, 3.0, 4.0]);
+    let y = array_f32(&[4], vec![10.0, 20.0, 30.0, 40.0]);
 
     let sum = add(&x, &y).unwrap();
     assert_eq!(f32_values(&sum), vec![11.0, 22.0, 33.0, 44.0]);
@@ -258,10 +254,9 @@ fn eager_ndarray_host_ops_remain_exact() {
     let neg_x = negative(&x).unwrap();
     assert_eq!(f32_values(&neg_x), vec![-1.0, -2.0, -3.0, -4.0]);
 
-    let a = host_f32(&[2, 3], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
-    let b = host_f32(&[3, 2], vec![7.0, 8.0, 9.0, 10.0, 11.0, 12.0]);
+    let a = array_f32(&[2, 3], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    let b = array_f32(&[3, 2], vec![7.0, 8.0, 9.0, 10.0, 11.0, 12.0]);
     let mm = matmul(&a, &b).unwrap();
-    let mm_arr = value_as_ndarray_host(&mm).unwrap();
-    assert_eq!(mm_arr.shape(), &[2, 2]);
+    assert_eq!(jax::Array::from_core(mm.clone()).unwrap().shape(), &[2, 2]);
     assert_eq!(f32_values(&mm), vec![58.0, 64.0, 139.0, 154.0]);
 }

@@ -2,10 +2,9 @@
 
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue};
 use crate::_src::dtypes::DType;
-use crate::_src::ndarray_host::NdArrayScalar;
 
 fn last_dim(value: &CoreIrValue) -> Option<usize> {
-    crate::_src::lax::eval::host_shape(value).ok()?.last().copied()
+    crate::_src::numpy::lax_numpy::shape(value).ok()?.last().copied()
 }
 
 
@@ -53,12 +52,11 @@ fn apply_fft_norm(
         }
     };
     let dtype = crate::_src::numpy::lax_numpy::value_dtype(&transformed)?;
-    let scalar = if matches!(dtype, DType::Float64 | DType::Complex128) {
-        NdArrayScalar::F64(scale)
+    let factor = if matches!(dtype, DType::Float64 | DType::Complex128) {
+        crate::_src::numpy::lax_numpy::scalar_f64(scale)?
     } else {
-        NdArrayScalar::F32(scale as f32)
+        crate::_src::numpy::lax_numpy::scalar_f32(scale as f32)?
     };
-    let factor = crate::_src::numpy::array_creation::full(&[], scalar)?;
     crate::_src::numpy::ufuncs::multiply(&transformed, &factor)
 }
 
@@ -96,7 +94,7 @@ fn fft_core_1d(
     validate_fft_norm(norm)?;
 
     let mut arr = a.clone();
-    let shape = crate::_src::lax::eval::host_shape(&arr)?;
+    let shape = crate::_src::numpy::lax_numpy::shape(&arr)?;
     let rank = shape.len();
     let len = if let Some(target_n) = n {
         if rank > 0 {
@@ -180,7 +178,7 @@ pub fn rfftfreq_array(n: usize, d: f64) -> crate::Array {
 }
 
 fn shift_all_axes(a: &CoreIrValue, inverse: bool) -> Result<CoreIrValue, CoreIrError> {
-    let shape = crate::_src::lax::eval::host_shape(a)?;
+    let shape = crate::_src::numpy::lax_numpy::shape(a)?;
     if shape.is_empty() || shape.iter().any(|&dim| dim == 0) {
         return Ok(a.clone());
     }
@@ -221,7 +219,32 @@ pub fn irfft<A: crate::numpy::NumpyOperand + ?Sized>(a: &A, n: Option<usize>, no
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::_src::ndarray_host::{NdArrayValue, Num, storage_to_nums};
+    use num_complex::{Complex32, Complex64};
+
+    fn real_parts(arr: &crate::Array) -> Vec<f64> {
+        match arr.dtype() {
+            DType::Float64 => arr.to_host::<f64>().unwrap().iter().copied().collect(),
+            DType::Float32 => arr
+                .to_host::<f32>()
+                .unwrap()
+                .iter()
+                .map(|&v| f64::from(v))
+                .collect(),
+            DType::Complex128 => arr
+                .to_host::<Complex64>()
+                .unwrap()
+                .iter()
+                .map(|c| c.re)
+                .collect(),
+            DType::Complex64 => arr
+                .to_host::<Complex32>()
+                .unwrap()
+                .iter()
+                .map(|c| f64::from(c.re))
+                .collect(),
+            other => panic!("unexpected numeric type: {other}"),
+        }
+    }
 
     #[test]
     fn fftfreq_array_and_rfftfreq_array_match_vec_helpers() {
@@ -243,33 +266,14 @@ mod tests {
 
         let fwd_ortho = fft(&x, None, "ortho");
         let rt_ortho = ifft(&fwd_ortho, None, "ortho");
-        let rt_ortho_vals = rt_ortho.as_f64_vec().unwrap_or_else(|_| {
-            let h = rt_ortho.to_host().unwrap();
-            let NdArrayValue { .. } = &h;
-            storage_to_nums(h.storage())
-                .into_iter()
-                .map(|v| match v {
-                    Num::C(re, _) => re,
-                    Num::F(re) => re,
-                    _ => panic!("unexpected numeric type"),
-                })
-                .collect()
-        });
+        let rt_ortho_vals = real_parts(&rt_ortho);
         for (a, b) in rt_ortho_vals.iter().zip([1.0, 2.0, 3.0, 4.0]) {
             assert!((a - b).abs() < 1e-6, "ortho roundtrip mismatch: {a} vs {b}");
         }
 
         let fwd_forward = fft(&x, None, "forward");
         let rt_forward = ifft(&fwd_forward, None, "forward");
-        let h_f = rt_forward.to_host().unwrap();
-        let vals_f: Vec<f64> = storage_to_nums(h_f.storage())
-            .into_iter()
-            .map(|v| match v {
-                Num::C(re, _) => re,
-                Num::F(re) => re,
-                _ => panic!("unexpected numeric type"),
-            })
-            .collect();
+        let vals_f = real_parts(&rt_forward);
         for (a, b) in vals_f.iter().zip([1.0, 2.0, 3.0, 4.0]) {
             assert!((a - b).abs() < 1e-6, "forward roundtrip mismatch: {a} vs {b}");
         }
