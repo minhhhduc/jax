@@ -1,11 +1,9 @@
-//! Samplers from `jax/_src/random/core.py` over the host PRNG seam.
-//!
-//! `uniform` uses the legacy mantissa-bitcast construction
-//! (`jax_legacy_random_uniform=True`) and `randint` follows the source's
-//! two-key, `2 * nbits` sampling scheme. Both consume keys laid out as
-//! `uint32[..., 2]` and produce host arrays.
+//! Samplers from `jax/_src/random/core.py`.
 
-use crate::_src::core::{type_error};
+use crate::_src::api::{jit, JaxCallable};
+use crate::_src::core::type_error;
+use crate::_src::lax::lax;
+use crate::_src::numpy::lax_numpy as jnp;
 use std::sync::Arc;
 
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
@@ -48,47 +46,23 @@ pub fn uniform(
     shape: &[usize],
     dtype: DType,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let _ = single_key(key)?;
     let (nbits, nmant, _, _) = check_float("uniform", dtype)?;
-    let size: usize = shape.iter().product();
-    let bits = fry::random_bits(key, nbits, shape)?;
-    let bits = host(&bits)?;
-    let one_bits: u64 = if nbits == 32 {
-        0x3F80_0000
-    } else {
-        0x3FF0_0000_0000_0000
-    };
-    let shift = nbits - nmant;
-    let mut floats = Vec::with_capacity(size);
-    match (dtype, bits.storage()) {
-        (DType::Float32, NdArrayStorage::U32(values)) => {
-            for &value in values {
-                let float_bits = (value >> shift) as u64 | one_bits;
-                floats.push((f32::from_bits(float_bits as u32) - 1.0) as f64);
-            }
-        }
-        (DType::Float64, NdArrayStorage::U64(values)) => {
-            for &value in values {
-                let float_bits = (value >> shift) | one_bits;
-                floats.push(f64::from_bits(float_bits) - 1.0);
-            }
-        }
-        (dtype, storage) => {
-            return Err(type_error(format!(
-                "uniform got unexpected bits storage {storage:?} for {dtype}"
-            )));
-        }
-    }
-    let scaled: Vec<f64> = floats
-        .into_iter()
-        .map(|value| f64::max(minval, value * (maxval - minval) + minval))
-        .collect();
-    let array = if dtype == DType::Float32 {
-        NdArrayValue::from_vec_f32(scaled.into_iter().map(|value| value as f32).collect())
-    } else {
-        NdArrayValue::from_vec_f64(scaled)
-    };
-    reshape(array, shape)
+    jit(|args: &[CoreIrValue]| {
+        let bits = fry::random_bits(&args[0], nbits, shape)?;
+        let (shift, one) = if nbits == 32 {
+            (jnp::asarray(nbits - nmant)?, jnp::asarray(1.0_f32.to_bits())?)
+        } else {
+            (jnp::asarray(u64::from(nbits - nmant))?, jnp::asarray(1.0_f64.to_bits())?)
+        };
+        let mantissa = lax::shift_right_logical(&bits, &shift)?;
+        let encoded = lax::bitwise_or(&mantissa, &one)?;
+        let scalar = |v: f64| if nbits == 32 { jnp::asarray(v as f32) } else { jnp::asarray(v) };
+        let floats = lax::sub(&crate::lax::bitcast_convert_type(&encoded, dtype)?, &scalar(1.0)?)?;
+        let min = scalar(minval)?;
+        let range = lax::sub(&scalar(maxval)?, &min)?;
+        let scaled = lax::add(&lax::mul(&floats, &range)?, &min)?;
+        Ok(vec![lax::max(&min, &scaled)?])
+    }).call_values(std::slice::from_ref(key)).map(|mut out| out.remove(0))
 }
 
 fn dtype_bits(dtype: DType) -> Option<(u32, bool)> {
@@ -147,31 +121,6 @@ pub fn randint(
     let minval = (minval as i128).clamp(min_representable, max_representable) as i64;
     let maxval = (maxval as i128).clamp(min_representable, max_representable) as i64;
 
-    let keys = crate::random::split(key, &[2])?;
-    let keys = host(&keys)?;
-    let split_keys: Vec<u32> = match keys.storage() {
-        NdArrayStorage::U32(values) => values.clone(),
-        other => panic!("split returned non-u32 storage {other:?}"),
-    };
-    let key1 = Arc::new(NdArrayValue::from_vec_u32(vec![split_keys[0], split_keys[1]])) as CoreIrValue;
-    let key2 = Arc::new(NdArrayValue::from_vec_u32(vec![split_keys[2], split_keys[3]])) as CoreIrValue;
-
-    let higher = fry::random_bits(&key1, nbits, shape)?;
-    let lower = fry::random_bits(&key2, nbits, shape)?;
-    let higher = host(&higher)?;
-    let lower = host(&lower)?;
-    let values = |array: &NdArrayValue| -> Vec<u64> {
-        match array.storage() {
-            NdArrayStorage::U8(values) => values.iter().map(|&value| value as u64).collect(),
-            NdArrayStorage::U16(values) => values.iter().map(|&value| value as u64).collect(),
-            NdArrayStorage::U32(values) => values.iter().map(|&value| value as u64).collect(),
-            NdArrayStorage::U64(values) => values.clone(),
-            other => panic!("random_bits returned unexpected storage {other:?}"),
-        }
-    };
-    let higher = values(higher);
-    let lower = values(lower);
-
     let mut span = (maxval.wrapping_sub(minval) as u64) & mask;
     if maxval <= minval {
         span = 1;
@@ -179,35 +128,23 @@ pub fn randint(
     if maxval_out_of_range && maxval > minval {
         span = span.wrapping_add(1) & mask;
     }
-    // `lax.rem(x, 0)` yields the dividend, which the source relies on when the
-    // span wraps to zero for the full dtype range.
-    let rem =
-        |value: u128, modulus: u128| -> u128 { if modulus == 0 { value } else { value % modulus } };
-    let half: u128 = 1u128 << (nbits / 2);
-    let span_wide = span as u128;
-    let multiplier = rem(rem(half, span_wide) * rem(half, span_wide), span_wide);
-
-    let mut offsets = Vec::with_capacity(higher.len());
-    for (&high, &low) in higher.iter().zip(lower.iter()) {
-        let combined = rem(
-            rem(high as u128, span_wide) * multiplier + rem(low as u128, span_wide),
-            span_wide,
-        );
-        let base = (minval as u64) & mask;
-        offsets.push(base.wrapping_add(combined as u64) & mask);
-    }
-
-    let array = match dtype {
-        DType::Int8 => NdArrayValue::from_vec_i8(offsets.iter().map(|&v| v as i8).collect()),
-        DType::Int16 => NdArrayValue::from_vec_i16(offsets.iter().map(|&v| v as i16).collect()),
-        DType::Int32 => NdArrayValue::from_vec_i32(offsets.iter().map(|&v| v as i32).collect()),
-        DType::Int64 => NdArrayValue::from_vec_i64(offsets.iter().map(|&v| v as i64).collect()),
-        DType::Uint8 => NdArrayValue::from_vec_u8(offsets.iter().map(|&v| v as u8).collect()),
-        DType::Uint16 => NdArrayValue::from_vec_u16(offsets.iter().map(|&v| v as u16).collect()),
-        DType::Uint32 => NdArrayValue::from_vec_u32(offsets.iter().map(|&v| v as u32).collect()),
-        _ => NdArrayValue::from_vec_u64(offsets),
-    };
-    reshape(array, shape)
+    jit(|args: &[CoreIrValue]| {
+        let keys = fry::split(&args[0], &[2])?;
+        let draw = |i: usize| {
+            let row = lax::slice(&keys, &[i, 0], &[i + 1, 2], None)?;
+            fry::random_bits(&lax::reshape(&row, &[2])?, nbits, shape)
+        };
+        let higher = draw(0)?;
+        let lower = draw(1)?;
+        let unsigned = |v: u64| if nbits == 32 { jnp::asarray(v as u32) } else { jnp::asarray(v) };
+        let span = unsigned(span)?;
+        let rem = |x: &CoreIrValue| lax::rem(x, &span);
+        let half = rem(&unsigned(1_u64 << (nbits / 2))?)?;
+        let multiplier = rem(&lax::mul(&half, &half)?)?;
+        let offset = rem(&lax::add(&lax::mul(&rem(&higher)?, &multiplier)?, &rem(&lower)?)?)?;
+        let min = lax::convert_element_type(&unsigned(minval as u64)?, dtype)?;
+        Ok(vec![lax::add(&min, &lax::convert_element_type(&offset, dtype)?)?])
+    }).call_values(std::slice::from_ref(key)).map(|mut out| out.remove(0))
 }
 
 fn uniform_values(
