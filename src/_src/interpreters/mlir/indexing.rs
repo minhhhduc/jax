@@ -129,7 +129,7 @@ pub(super) fn lower(
     eqn: &JaxprEqn,
     name: &String,
     invars: &[Atom],
-    _outvars: &[Var],
+    outvars: &[Var],
     env: &mut Vec<(Var, String)>,
     body: &mut Vec<String>,
     next_ssa: &mut usize,
@@ -350,14 +350,14 @@ pub(super) fn lower(
                         .read()
                         .expect("JaxprParams lock poisoned")
                         .get("fill_value")
-                        .and_then(|v| (&**v as &dyn Any).downcast_ref::<NdArrayValue>().cloned());
-                    let fill_lit = match custom_fill.as_ref().and_then(|a| format_host_splat(a.storage()).ok().flatten()) {
-                        Some(lit) => lit,
-                        None if matches!(out_elem, "f16" | "bf16" | "f32" | "f64") => "0.0".to_owned(),
-                        None if out_elem == "i1" => "false".to_owned(),
-                        None => "0".to_owned(),
+                        .cloned();
+                    let fill_lit = match custom_fill {
+                        Some(value) => format_literal_dense(&value, &outvars[0].aval())?,
+                        None if matches!(out_elem, "f16" | "bf16" | "f32" | "f64") => "dense<0.0>".to_owned(),
+                        None if out_elem == "i1" => "dense<false>".to_owned(),
+                        None => "dense<0>".to_owned(),
                     };
-                    body.push(format!("    {fill_val} = stablehlo.constant dense<{fill_lit}> : {out_ty}"));
+                    body.push(format!("    {fill_val} = stablehlo.constant {fill_lit} : {out_ty}"));
                     format!("    {out_name} = stablehlo.select {mask_bcast}, {gathered}, {fill_val} : {out_bool_ty}, {out_ty}")
                 } else {
                     gather_line(out_name)

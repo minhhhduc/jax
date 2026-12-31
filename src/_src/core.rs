@@ -9670,8 +9670,7 @@ pub fn dimension_as_value(dimension: &BigInt) -> BigInt {
 
 /// Source `is_literalable`.
 ///
-/// Python's `np.ndim` check has no port equivalent, so registered non-scalar
-/// types are treated as literalable only when the value is a host scalar.
+/// Registered array types are literalable only at rank zero.
 pub fn is_literalable(value: &CoreIrValue) -> bool {
     crate::_src::abstract_arrays::ensure_registered();
     let type_id = (&**value as &dyn Any).type_id();
@@ -9682,11 +9681,13 @@ pub fn is_literalable(value: &CoreIrValue) -> bool {
     {
         return true;
     }
-    literalable_types()
+    let registered = literalable_types()
         .read()
         .expect("literalable_types lock poisoned")
-        .contains(&type_id)
-        && is_host_scalar(value)
+        .contains(&type_id);
+    registered && typeof_value(value).is_ok_and(|aval| {
+        aval.comparison().is_some_and(|spec| spec.shape.is_empty())
+    })
 }
 
 /// Source `valid_jaxtype`.
@@ -9698,23 +9699,6 @@ pub fn valid_jaxtype(value: &CoreIrValue) -> bool {
         ),
         Err(_) => false,
     }
-}
-
-fn is_host_scalar(value: &CoreIrValue) -> bool {
-    let any = &**value as &dyn Any;
-    any.downcast_ref::<crate::_src::ndarray_host::NdArrayValue>()
-        .is_some_and(|array| array.ndim() == 0)
-        || any
-            .downcast_ref::<crate::_src::literals::TypedNdArray>()
-            .is_some_and(|array| array.aval().ndim() == 0)
-        || any.is::<bool>()
-        || any.is::<i64>()
-        || any.is::<i32>()
-        || any.is::<u64>()
-        || any.is::<usize>()
-        || any.is::<f64>()
-        || any.is::<BigInt>()
-        || any.is::<String>()
 }
 
 /// Source Python `repr` for host values used in diagnostics.

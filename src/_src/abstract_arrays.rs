@@ -23,7 +23,8 @@ use super::core::{
     python_float_aval, python_int_aval,
 };
 use super::dtypes::{DType, DtypeConfig, canonicalize_dtype};
-use super::ndarray_host::NdArrayValue;
+use super::array::PjrtElement;
+use ndarray::ArrayD;
 use super::literals::{TypedComplex, TypedFloat, TypedInt, TypedNdArray};
 
 static INSTALLED_CONFIG: LazyLock<RwLock<DtypeConfig>> = LazyLock::new(|| {
@@ -51,8 +52,19 @@ static REGISTERED: LazyLock<()> = LazyLock::new(|| {
     register_pytype_aval_mapping::<TypedInt>("TypedInt", aval_fn_typed_int());
     register_pytype_aval_mapping::<TypedFloat>("TypedFloat", aval_fn_typed_float());
     register_pytype_aval_mapping::<TypedComplex>("TypedComplex", aval_fn_typed_complex());
-    register_pytype_aval_mapping::<NdArrayValue>("ndarray", aval_fn_ndarray_host());
-    register_pytype_aval_mapping::<TypedNdArray>("TypedNdArray", aval_fn_typed_ndarray());
+    register_arrays::<bool>();
+    register_arrays::<i8>();
+    register_arrays::<i16>();
+    register_arrays::<i32>();
+    register_arrays::<i64>();
+    register_arrays::<u8>();
+    register_arrays::<u16>();
+    register_arrays::<u32>();
+    register_arrays::<u64>();
+    register_arrays::<f32>();
+    register_arrays::<f64>();
+    register_arrays::<num_complex::Complex32>();
+    register_arrays::<num_complex::Complex64>();
 
     register_literalable_scalar_type::<bool>();
     register_literalable_scalar_type::<i64>();
@@ -64,8 +76,6 @@ static REGISTERED: LazyLock<()> = LazyLock::new(|| {
     register_literalable_scalar_type::<TypedInt>();
     register_literalable_scalar_type::<TypedFloat>();
     register_literalable_scalar_type::<TypedComplex>();
-    register_literalable_type::<NdArrayValue>();
-    register_literalable_type::<TypedNdArray>();
 });
 
 /// Install the dtype configuration used by the registered abstractifiers.
@@ -206,10 +216,12 @@ fn aval_fn_typed_complex() -> PyTypeAvalFn {
     })
 }
 
-fn aval_fn_ndarray_host() -> PyTypeAvalFn {
-    Arc::new(|value: &CoreIrValue| {
+fn register_arrays<T: PjrtElement + Send + Sync>() {
+    register_literalable_type::<ArrayD<T>>();
+    register_literalable_type::<TypedNdArray<T>>();
+    register_pytype_aval_mapping::<ArrayD<T>>("ndarray", Arc::new(|value: &CoreIrValue| {
         let array = (&**value as &dyn Any)
-            .downcast_ref::<NdArrayValue>()
+            .downcast_ref::<ArrayD<T>>()
             .ok_or_else(|| {
                 SourceError::new(
                     SourceErrorClass::TypeError,
@@ -222,16 +234,13 @@ fn aval_fn_ndarray_host() -> PyTypeAvalFn {
                 .iter()
                 .map(|&dimension| BigInt::from(dimension))
                 .collect(),
-            canonicalize_dtype(&runtime_config(), array.dtype()),
+            canonicalize_dtype(&runtime_config(), T::DTYPE),
             false,
         )))
-    })
-}
-
-fn aval_fn_typed_ndarray() -> PyTypeAvalFn {
-    Arc::new(|value: &CoreIrValue| {
+    }));
+    register_pytype_aval_mapping::<TypedNdArray<T>>("TypedNdArray", Arc::new(|value: &CoreIrValue| {
         let array = (&**value as &dyn Any)
-            .downcast_ref::<TypedNdArray>()
+            .downcast_ref::<TypedNdArray<T>>()
             .ok_or_else(|| {
                 SourceError::new(
                     SourceErrorClass::TypeError,
@@ -239,7 +248,7 @@ fn aval_fn_typed_ndarray() -> PyTypeAvalFn {
                 )
             })?;
         Ok(AbstractValueRef::new(array.aval()))
-    })
+    }));
 }
 
 /// Source module import side effects: install every registration once.

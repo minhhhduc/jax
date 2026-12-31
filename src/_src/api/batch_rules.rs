@@ -6,7 +6,7 @@ use super::ad_rules::{align_batched_operand, broadcast_unbatched_shapes, registe
 pub(super) fn register_standard_batching_rules() {
     register_explicit_broadcast_batcher(ad_util::add_jaxvals_p(), false);
 
-    // Broadcasting binary primitives (keep concrete unmapped NdArrayValues compact
+    // Broadcasting binary primitives (keep concrete unmapped operands compact
     // so StableHLO lowering emits broadcast_in_dim instead of materializing on host)
     for prim in [
         lax::add_p(),

@@ -13,7 +13,7 @@ pub use crate::_src::core::{
     set_current_trace, subjaxprs, take_current_trace, unmapped_aval, valid_jaxtype,
 };
 #[allow(non_upper_case_globals)]
-pub const array_types: &[&str] = &["NdArrayValue", "TypedNdArray"];
+pub const array_types: &[&str] = &["ndarray", "TypedNdArray"];
 pub use crate::_src::core::{
     unsafe_am_i_under_a_jit as unsafe_am_i_under_a_jit_DO_NOT_USE,
     unsafe_am_i_under_a_vmap as unsafe_am_i_under_a_vmap_DO_NOT_USE,
