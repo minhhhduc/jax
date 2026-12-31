@@ -1,29 +1,15 @@
 //! Front-end contract for `jax/_src/tpu/linalg/eigh.py`.
 
-use std::any::Any;
 use std::sync::Arc;
 
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
-use crate::_src::ndarray_host::NdArrayValue;
+use crate::_src::lax::lax::slice;
+use crate::_src::numpy::lax_numpy;
 use crate::_src::lax::lax::{Precision, PrecisionLike};
 use crate::scipy::linalg;
 
 fn source_error(class: SourceErrorClass, message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(class, message))
-}
-
-fn host(value: &CoreIrValue) -> Result<&NdArrayValue, CoreIrError> {
-    (&**value as &dyn Any)
-        .downcast_ref::<NdArrayValue>()
-        .ok_or_else(|| source_error(SourceErrorClass::TypeError, "expected a host array"))
-}
-
-fn slice(value: CoreIrValue, ranges: &[(usize, usize)]) -> Result<CoreIrValue, CoreIrError> {
-    let array = host(&value)?;
-    let array = array
-        .slice_ranges(ranges)
-        .map_err(|error| source_error(SourceErrorClass::ValueError, error.to_string()))?;
-    Ok(Arc::new(array) as CoreIrValue)
 }
 
 /// Static arguments accepted by TPU `eigh`.
@@ -53,7 +39,7 @@ pub fn eigh(
     h: &CoreIrValue,
     options: EighOptions,
 ) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
-    let shape = host(h)?.shape().to_vec();
+    let shape = lax_numpy::shape(h)?;
     if shape.len() != 2 || shape[0] != shape[1] {
         return Err(source_error(
             SourceErrorClass::TypeError,
@@ -98,9 +84,9 @@ pub fn eigh(
     }
 
     // The TPU QDWH/Jacobi lowering is native work; delegate dense eigensolving
-    // to the already verified faer boundary.
+    // to the existing linear algebra provider.
     let operand = if let Some(n) = options.n {
-        slice(Arc::clone(h), &[(0, n), (0, n)])?
+        slice(h, &[0, 0], &[n, n], None)?
     } else {
         Arc::clone(h)
     };
@@ -117,8 +103,8 @@ pub fn eigh(
     };
     let start = start as usize;
     let end = end as usize;
-    let values = slice(values, &[(start, end)])?;
-    let vector_shape = host(&vectors)?.shape().to_vec();
-    let vectors = slice(vectors, &[(0, vector_shape[0]), (start, end)])?;
+    let values = slice(&values, &[start], &[end], None)?;
+    let vector_shape = lax_numpy::shape(&vectors)?;
+    let vectors = slice(&vectors, &[0, start], &[vector_shape[0], end], None)?;
     Ok((values, vectors))
 }

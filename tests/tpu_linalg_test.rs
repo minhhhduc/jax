@@ -1,32 +1,19 @@
 //! Contract checks for `jax._src.tpu.linalg` wrappers.
 
-use std::any::Any;
-use std::sync::Arc;
-
 use jax::_src::core::CoreIrValue;
-use jax::_src::ndarray_host::NdArrayValue;
+use jax::_src::numpy::lax_numpy;
 use jax::_src::tpu::linalg::eigh::{EighOptions, eigh};
 use jax::_src::tpu::linalg::qdwh::{QdwhOptions, qdwh};
 use jax::_src::tpu::linalg::stack::Stack;
 use jax::_src::tpu::linalg::svd::{SvdOptions, svd};
 
 fn array(shape: &[usize], values: Vec<f64>) -> CoreIrValue {
-    Arc::new(
-        NdArrayValue::from_vec_f64(values)
-            .reshape(&shape.iter().map(|&size| size as isize).collect::<Vec<_>>())
-            .unwrap(),
-    ) as CoreIrValue
+    let data = ndarray::ArrayD::from_shape_vec(shape, values).unwrap();
+    std::sync::Arc::new(jax::_src::array::Array::from_host(data.view()).unwrap())
 }
 
 fn values(value: &CoreIrValue) -> Vec<f64> {
-    let array = (&**value as &dyn Any).downcast_ref::<NdArrayValue>().unwrap();
-    match array.storage() {
-        jax::_src::ndarray_host::NdArrayStorage::F32(values) => {
-            values.iter().map(|&value| f64::from(value)).collect()
-        }
-        jax::_src::ndarray_host::NdArrayStorage::F64(values) => values.clone(),
-        other => panic!("unexpected storage: {other:?}"),
-    }
+    jax::Array::from_core(value.clone()).unwrap().to_host::<f64>().unwrap().into_iter().collect()
 }
 
 #[test]
@@ -39,10 +26,7 @@ fn tpu_eigh_validates_and_slices_contract() {
     let (w, v) = eigh(&h, options).unwrap();
     assert_eq!(values(&w), vec![2.0, 3.0]);
     assert_eq!(
-        (&*v as &dyn Any)
-            .downcast_ref::<NdArrayValue>()
-            .unwrap()
-            .shape(),
+        lax_numpy::shape(&v).unwrap().as_slice(),
         &[3, 2]
     );
 }
@@ -57,17 +41,11 @@ fn tpu_svd_preserves_subset_and_compute_uv_contract() {
     let (u, s, vh) = svd(&a, options).unwrap();
     assert_eq!(values(&s), vec![5.0]);
     assert_eq!(
-        (&*u.unwrap() as &dyn Any)
-            .downcast_ref::<NdArrayValue>()
-            .unwrap()
-            .shape(),
+        lax_numpy::shape(&u.unwrap()).unwrap().as_slice(),
         &[2, 1]
     );
     assert_eq!(
-        (&*vh.unwrap() as &dyn Any)
-            .downcast_ref::<NdArrayValue>()
-            .unwrap()
-            .shape(),
+        lax_numpy::shape(&vh.unwrap()).unwrap().as_slice(),
         &[1, 2]
     );
 
@@ -85,10 +63,7 @@ fn qdwh_returns_polar_contract_and_stack_is_functional() {
     let a = array(&[2, 2], vec![3.0, 0.0, 0.0, 5.0]);
     let (u, h, iterations, converged) = qdwh(&a, QdwhOptions::default()).unwrap();
     assert_eq!(
-        (&*u as &dyn Any)
-            .downcast_ref::<NdArrayValue>()
-            .unwrap()
-            .shape(),
+        lax_numpy::shape(&u).unwrap().as_slice(),
         &[2, 2]
     );
     let h_values = values(&h);
