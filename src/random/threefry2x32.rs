@@ -146,7 +146,7 @@ fn bind_pair(
     Ok([x, y])
 }
 
-fn check_single_key(key: &CoreIrValue, op: &str) -> Result<(), CoreIrError> {
+pub(crate) fn key_shape(key: &CoreIrValue) -> Result<Vec<usize>, CoreIrError> {
     let dtype = jnp::value_dtype(key)?;
     if dtype != DType::Uint32 {
         return Err(type_error(format!("threefry2x32 got invalid prng key dtype {dtype}")));
@@ -155,6 +155,11 @@ fn check_single_key(key: &CoreIrValue, op: &str) -> Result<(), CoreIrError> {
     if !is_key_shape(&shape) {
         return Err(type_error(format!("threefry2x32 got invalid prng key shape {shape:?}")));
     }
+    Ok(shape)
+}
+
+fn check_single_key(key: &CoreIrValue, op: &str) -> Result<(), CoreIrError> {
+    let shape = key_shape(key)?;
     if shape.len() != 1 {
         return Err(value_error(format!(
             "{op} accepts a single key, but was given a key array of shape {} != (). Use jax.vmap for batching.",

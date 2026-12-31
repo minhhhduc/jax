@@ -561,14 +561,6 @@ fn unsigned_width(dtype: DType) -> Option<u32> {
     })
 }
 
-fn words_of(array: &CoreIrValue) -> Vec<u32> {
-    match host(array).map(|host| host.storage().clone()) {
-        Ok(NdArrayStorage::U32(values)) => values,
-        Ok(other) => panic!("raw bits returned unexpected storage {other:?}"),
-        Err(error) => panic!("raw bits failed: {error:?}"),
-    }
-}
-
 /// `random.bits`: unsigned samples, optionally `num_streams` independent
 /// streams (`_raw_bits_to_random_bits` semantics).
 pub fn bits(
@@ -594,51 +586,24 @@ pub fn bits(
         return Ok(vec![fry::random_bits(key, bit_width, shape)?]);
     }
 
-    let words_per_stream = if bit_width == 64 { 2 } else { 1 };
-    let total_words = streams * words_per_stream;
-    let mut words: Vec<u32> = Vec::new();
-    if total_words <= 2 {
-        let (first, second) = fry::raw_bits(key, shape)?;
-        words.extend(words_of(&first));
-        words.extend(words_of(&second));
+    let total_words = streams * if bit_width == 64 { 2 } else { 1 };
+    let keys = if total_words == 2 {
+        vec![key.clone()]
     } else {
-        let n_keys = total_words / 2;
-        let subkeys = crate::random::split(key, &[n_keys])?;
-        let subkey_values = fry::check_key(&subkeys)?;
-        for index in 0..n_keys {
-            let subkey = std::sync::Arc::new(NdArrayValue::from_vec_u32(vec![
-                subkey_values[2 * index],
-                subkey_values[2 * index + 1],
-            ])) as CoreIrValue;
-            let (first, second) = fry::raw_bits(&subkey, shape)?;
-            words.extend(words_of(&first));
-            words.extend(words_of(&second));
-        }
-    }
-
-    let size: usize = shape.iter().product();
+        jnp::unstack(&fry::split(key, &[total_words / 2])?, 0)?
+    };
     let mut out = Vec::with_capacity(streams);
-    match bit_width {
-        64 => {
-            for stream in 0..streams {
-                let base = stream * 2 * size;
-                let values: Vec<u64> = words[base..base + size]
-                    .iter()
-                    .zip(words[base + size..base + 2 * size].iter())
-                    .map(|(&hi, &lo)| ((hi as u64) << 32) | lo as u64)
-                    .collect();
-                out.push(reshape(NdArrayValue::from_vec_u64(values), shape)?);
-            }
-        }
-        width => {
-            for stream in 0..streams {
-                let values = &words[stream * size..stream * size + size];
-                let array = match width {
-                    8 => NdArrayValue::from_vec_u8(values.iter().map(|&v| v as u8).collect()),
-                    16 => NdArrayValue::from_vec_u16(values.iter().map(|&v| v as u16).collect()),
-                    _ => NdArrayValue::from_vec_u32(values.to_vec()),
-                };
-                out.push(reshape(array, shape)?);
+    for subkey in keys {
+        if bit_width == 64 {
+            out.push(fry::random_bits(&subkey, 64, shape)?);
+        } else {
+            let (first, second) = fry::raw_bits(&subkey, shape)?;
+            for word in [first, second] {
+                out.push(if bit_width == 32 {
+                    word
+                } else {
+                    lax::convert_element_type(&word, dtype)?
+                });
             }
         }
     }
@@ -647,13 +612,13 @@ pub fn bits(
 
 /// `random.key_data`: the physical `uint32` key buffer.
 pub fn key_data(key: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let _ = fry::check_key(key)?;
+    fry::key_shape(key)?;
     Ok(std::sync::Arc::clone(key))
 }
 
 /// `random.wrap_key_data`: validate a physical `uint32[..., 2]` buffer as a key.
 pub fn wrap_key_data(data: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let _ = fry::check_key(data)?;
+    fry::key_shape(data)?;
     Ok(std::sync::Arc::clone(data))
 }
 
