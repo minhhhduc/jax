@@ -128,8 +128,9 @@ fn bind_pair(
     mut x: CoreIrValue,
     mut y: CoreIrValue,
 ) -> Result<[CoreIrValue; 2], CoreIrError> {
-    let k0 = lax::reshape(&lax::slice(key, &[0], &[1], None)?, &[])?;
-    let k1 = lax::reshape(&lax::slice(key, &[1], &[2], None)?, &[])?;
+    let mut words = jnp::unstack(key, -1)?;
+    let k1 = words.pop().expect("two key words");
+    let k0 = words.pop().expect("two key words");
     let k2 = lax::bitwise_xor(&lax::bitwise_xor(&k0, &k1)?, &jnp::asarray(KEY_PARITY)?)?;
     let ks = [k0, k1, k2];
     x = lax::add(&x, &ks[0])?;
@@ -145,6 +146,19 @@ fn bind_pair(
         y = lax::add(&lax::add(&y, &ks[(i + 2) % 3])?, &jnp::asarray(i as u32 + 1)?)?;
     }
     Ok([x, y])
+}
+
+/// Split each physical key in a flattened batch independently.
+pub(crate) fn split_each(keys: &CoreIrValue, count: usize) -> Result<Vec<CoreIrValue>, CoreIrError> {
+    let (hi, lo) = iota_2x32_shape(&[count, 1])?;
+    let pair = bind_pair(&jnp::expand_dims(keys, 0)?, hi, lo)?;
+    jnp::unstack(&jnp::stack(&pair, 2)?, 0)
+}
+
+pub(crate) fn bits_each(keys: &CoreIrValue, width: u32) -> Result<CoreIrValue, CoreIrError> {
+    let zero = jnp::asarray(0_u32)?;
+    let [hi, lo] = bind_pair(keys, zero.clone(), zero)?;
+    raw_bits_to_random_bits(hi, lo, width)
 }
 
 pub(crate) fn key_shape(key: &CoreIrValue) -> Result<Vec<usize>, CoreIrError> {

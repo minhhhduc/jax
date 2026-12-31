@@ -7,8 +7,7 @@ pub fn gamma(
     shape: &[usize],
     dtype: DType,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let samples = gamma_samples(key, alpha, shape, dtype, false)?;
-    reshape(float_array(samples, dtype), shape)
+    gamma_samples(key, alpha, shape, dtype, false)
 }
 
 /// `random.loggamma`.
@@ -18,25 +17,19 @@ pub fn loggamma(
     shape: &[usize],
     dtype: DType,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let samples = gamma_samples(key, alpha, shape, dtype, true)?;
-    reshape(float_array(samples, dtype), shape)
+    gamma_samples(key, alpha, shape, dtype, true)
 }
 
-/// `random.chisquare` (`method="exact"`): `2 * gamma(df / 2)`.
+/// `random.chisquare` (`method="exact"`): `2 * exp(loggamma(df / 2))`.
 pub fn chisquare(
     key: &CoreIrValue,
     df: f64,
     shape: &[usize],
     dtype: DType,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let half = std::sync::Arc::new(float_array(vec![df / 2.0], dtype)) as CoreIrValue;
-    let samples = gamma(key, &half, shape, dtype)?;
-    let values = match host(&samples).map(|host| host.storage().clone()) {
-        Ok(NdArrayStorage::F32(values)) => values.iter().map(|&value| 2.0 * value as f64).collect(),
-        Ok(NdArrayStorage::F64(values)) => values.iter().map(|&value| 2.0 * value).collect(),
-        other => panic!("gamma returned unexpected storage {other:?}"),
-    };
-    reshape(float_array(values, dtype), shape)
+    let two = scalar_of_dtype(2.0, dtype)?;
+    let half = lax::div(&scalar_of_dtype(df, dtype)?, &two)?;
+    lax::mul(&lax::exp(&loggamma(key, &half, shape, dtype)?)?, &two)
 }
 
 /// `random.t`: `normal * sqrt((df / 2) / gamma(df / 2))`.
@@ -47,32 +40,11 @@ pub fn t(
     dtype: DType,
 ) -> Result<CoreIrValue, CoreIrError> {
     check_float("t", dtype)?;
-    let values = fry::check_key(key)?;
-    let (key_n, key_g) = split_pair([values[0], values[1]]);
-    let normals = normal(&key_value(key_n), shape, dtype)?;
-    let half = std::sync::Arc::new(float_array(vec![df / 2.0], dtype)) as CoreIrValue;
-    let gammas = gamma(&key_value(key_g), &half, shape, dtype)?;
-    let normals = match host(&normals).map(|host| host.storage().clone()) {
-        Ok(NdArrayStorage::F32(values)) => {
-            values.iter().map(|&value| value as f64).collect::<Vec<_>>()
-        }
-        Ok(NdArrayStorage::F64(values)) => values.clone(),
-        other => panic!("normal returned unexpected storage {other:?}"),
-    };
-    let gammas = match host(&gammas).map(|host| host.storage().clone()) {
-        Ok(NdArrayStorage::F32(values)) => {
-            values.iter().map(|&value| value as f64).collect::<Vec<_>>()
-        }
-        Ok(NdArrayStorage::F64(values)) => values.clone(),
-        other => panic!("gamma returned unexpected storage {other:?}"),
-    };
-    let half_df = df / 2.0;
-    let samples = normals
-        .iter()
-        .zip(gammas.iter())
-        .map(|(&normal, &gamma)| normal * (half_df / gamma).sqrt())
-        .collect();
-    reshape(float_array(samples, dtype), shape)
+    let keys = jnp::unstack(&fry::split(key, &[2])?, 0)?;
+    let n = normal(&keys[0], shape, dtype)?;
+    let half = lax::div(&scalar_of_dtype(df, dtype)?, &scalar_of_dtype(2.0, dtype)?)?;
+    let g = gamma(&keys[1], &half, shape, dtype)?;
+    lax::mul(&n, &lax::sqrt(&lax::div(&half, &g)?)?)
 }
 
 /// `random.beta`: normalize the exponentiated log-gamma draws.
@@ -84,37 +56,13 @@ pub fn beta(
     dtype: DType,
 ) -> Result<CoreIrValue, CoreIrError> {
     check_float("beta", dtype)?;
-    let values = fry::check_key(key)?;
-    let (key_a, key_b) = split_pair([values[0], values[1]]);
-    let a_array = std::sync::Arc::new(float_array(vec![a], dtype)) as CoreIrValue;
-    let b_array = std::sync::Arc::new(float_array(vec![b], dtype)) as CoreIrValue;
-    let log_a = loggamma(&key_value(key_a), &a_array, shape, dtype)?;
-    let log_b = loggamma(&key_value(key_b), &b_array, shape, dtype)?;
-    let log_a = match host(&log_a).map(|host| host.storage().clone()) {
-        Ok(NdArrayStorage::F32(values)) => {
-            values.iter().map(|&value| value as f64).collect::<Vec<_>>()
-        }
-        Ok(NdArrayStorage::F64(values)) => values.clone(),
-        other => panic!("loggamma returned unexpected storage {other:?}"),
-    };
-    let log_b = match host(&log_b).map(|host| host.storage().clone()) {
-        Ok(NdArrayStorage::F32(values)) => {
-            values.iter().map(|&value| value as f64).collect::<Vec<_>>()
-        }
-        Ok(NdArrayStorage::F64(values)) => values.clone(),
-        other => panic!("loggamma returned unexpected storage {other:?}"),
-    };
-    let samples = log_a
-        .iter()
-        .zip(log_b.iter())
-        .map(|(&left, &right)| {
-            let max = left.max(right);
-            let scaled_left = (left - max).exp();
-            let scaled_right = (right - max).exp();
-            scaled_left / (scaled_left + scaled_right)
-        })
-        .collect();
-    reshape(float_array(samples, dtype), shape)
+    let keys = jnp::unstack(&fry::split(key, &[2])?, 0)?;
+    let a = loggamma(&keys[0], &scalar_of_dtype(a, dtype)?, shape, dtype)?;
+    let b = loggamma(&keys[1], &scalar_of_dtype(b, dtype)?, shape, dtype)?;
+    let max = lax::max(&a, &b)?;
+    let a = lax::exp(&lax::sub(&a, &max)?)?;
+    let b = lax::exp(&lax::sub(&b, &max)?)?;
+    lax::div(&a, &lax::add(&a, &b)?)
 }
 
 /// `random.dirichlet`: softmax over the log-gamma draws of the trailing axis.
@@ -125,33 +73,97 @@ pub fn dirichlet(
     dtype: DType,
 ) -> Result<CoreIrValue, CoreIrError> {
     check_float("dirichlet", dtype)?;
-    let alpha_shape = host(alpha)?.shape().to_vec();
-    if alpha_shape.is_empty() {
-        return Err(CoreIrError::Source(SourceError::new(
-            SourceErrorClass::ValueError,
-            "dirichlet requires alpha.ndim >= 1",
-        )));
-    }
-    let last = *alpha_shape.last().expect("non-empty alpha shape");
+    let dims = jnp::shape(alpha)?;
+    let Some(&last) = dims.last() else {
+        return Err(value_error("dirichlet requires alpha.ndim >= 1, got alpha.ndim == 0"));
+    };
     let mut out_shape = shape.to_vec();
     out_shape.push(last);
     let samples = loggamma(key, alpha, &out_shape, dtype)?;
-    let values = match host(&samples).map(|host| host.storage().clone()) {
-        Ok(NdArrayStorage::F32(values)) => {
-            values.iter().map(|&value| value as f64).collect::<Vec<_>>()
-        }
-        Ok(NdArrayStorage::F64(values)) => values.clone(),
-        other => panic!("loggamma returned unexpected storage {other:?}"),
+    crate::_src::nn::functions::softmax(&samples).map_err(CoreIrError::Source)
+}
+
+/// _gamma_from_keys maps _gamma_one over the flattened parameter array.
+/// Each loop freezes accepted lanes while the remaining keys advance.
+fn gamma_samples(
+    key: &CoreIrValue,
+    alpha: &CoreIrValue,
+    shape: &[usize],
+    dtype: DType,
+    log_space: bool,
+) -> Result<CoreIrValue, CoreIrError> {
+    use crate::_src::numpy::{array_creation::zeros, reductions::any};
+    use lax::{add, div, ge, le, log, mul, select, sub};
+    let (width, _, _, _) = check_float("gamma", dtype)?;
+    let n = shape.iter().product::<usize>();
+    let f = |v| scalar_of_dtype(v, dtype);
+    let fill = |v| jnp::broadcast_to(&f(v)?, &[n]);
+    let draw = |keys: &CoreIrValue, lo| {
+        uniform_from_bits(&fry::bits_each(keys, width)?, &f(lo)?, &f(1.0)?, dtype)
     };
-    // Softmax along the last axis.
-    let mut normalized = Vec::with_capacity(values.len());
-    for chunk in values.chunks(last) {
-        let max = chunk.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let exponentials: Vec<f64> = chunk.iter().map(|&value| (value - max).exp()).collect();
-        let total: f64 = exponentials.iter().sum();
-        normalized.extend(exponentials.into_iter().map(|value| value / total));
-    }
-    reshape(float_array(normalized, dtype), &out_shape)
+    let retry = |s: &[CoreIrValue]| -> Result<_, CoreIrError> {
+        let (x, v, u, d) = (&s[1], &s[2], &s[3], &s[4]);
+        let squeeze = sub(&f(1.0)?, &mul(&f(0.0331)?, &mul(x, x)?)?)?;
+        let term = add(&sub(&f(1.0)?, v)?, &log(v)?)?;
+        let bound = add(&mul(x, &f(0.5)?)?, &mul(d, &term)?)?;
+        lax::bitwise_and(&ge(u, &squeeze)?, &ge(&log(u)?, &bound)?)
+    };
+    jit(|args: &[CoreIrValue]| {
+        let a = lax::convert_element_type(&args[1], dtype)?;
+        let a = jnp::broadcast_to(&a, shape)?;
+        if n == 0 {
+            return Ok(vec![a]);
+        }
+        let a = jnp::reshape(&a, &[n as isize])?;
+        let boosted = ge(&a, &f(1.0)?)?;
+        let alpha = select(&boosted, &a, &add(&a, &f(1.0)?)?)?;
+        let d = sub(&alpha, &f(1.0 / 3.0)?)?;
+        let c = div(&f(1.0 / 3.0)?, &lax::sqrt(&d)?)?;
+        let keys = fry::split_each(&fry::split(&args[0], &[n])?, 2)?;
+        let result = sample_loop(
+            &[keys[0].clone(), zeros(&[n], dtype)?, fill(1.0)?, fill(2.0)?, d.clone(), c],
+            |s| Ok(vec![any(&retry(s)?, None, false)?]),
+            |s| {
+                let active = retry(s)?;
+                let split = fry::split_each(&s[0], 3)?;
+                let probe = sample_loop(
+                    &[split[1].clone(), fill(0.0)?, fill(-1.0)?, s[5].clone()],
+                    |p| Ok(vec![any(&le(&p[2], &f(0.0)?)?, None, false)?]),
+                    |p| {
+                        let pending = le(&p[2], &f(0.0)?)?;
+                        let next = fry::split_each(&p[0], 2)?;
+                        let lo = if width == 32 { (-1.0f32).next_up() as f64 } else { (-1.0f64).next_up() };
+                        let u = draw(&next[1], lo)?;
+                        let x = mul(&f(std::f64::consts::SQRT_2)?, &crate::scipy::special::erfinv(&u)?)?;
+                        let v = add(&f(1.0)?, &mul(&x, &p[3])?)?;
+                        Ok(vec![next[0].clone(), select(&pending, &x, &p[1])?,
+                            select(&pending, &v, &p[2])?, p[3].clone()])
+                    },
+                )?;
+                let x = mul(&probe[1], &probe[1])?;
+                let v = mul(&mul(&probe[2], &probe[2])?, &probe[2])?;
+                let u = draw(&split[2], 0.0)?;
+                Ok(vec![split[0].clone(), select(&active, &x, &s[1])?,
+                    select(&active, &v, &s[2])?, select(&active, &u, &s[3])?,
+                    s[4].clone(), s[5].clone()])
+            },
+        )?;
+        let v = &result[2];
+        let u = draw(&keys[1], 0.0)?;
+        let inv = div(&f(1.0)?, &a)?;
+        let samples = if log_space {
+            let log_samples = lax::log1p(&lax::neg(&u)?)?;
+            let mask = lax::bitwise_or(&boosted, &lax::eq(&log_samples, &f(0.0)?)?)?;
+            let boost = select(&mask, &fill(0.0)?, &mul(&log_samples, &inv)?)?;
+            add(&add(&log(&d)?, &log(v)?)?, &boost)?
+        } else {
+            let samples = sub(&f(1.0)?, &u)?;
+            let boost = select(&boosted, &fill(1.0)?, &lax::pow(&samples, &inv)?)?;
+            mul(&mul(&d, v)?, &boost)?
+        };
+        let dims = shape.iter().map(|&d| d as isize).collect::<Vec<_>>();
+        Ok(vec![jnp::reshape(&samples, &dims)?])
+    }).call_values(&[key.clone(), alpha.clone()]).map(|mut out| out.remove(0))
 }
 
 /// Trace the carry of a random sampler through the native while primitive.

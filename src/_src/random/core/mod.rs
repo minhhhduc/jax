@@ -58,22 +58,27 @@ fn uniform_between(
     shape: &[usize],
     dtype: DType,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let (nbits, nmant, _, _) = check_float("uniform", dtype)?;
+    let (nbits, _, _, _) = check_float("uniform", dtype)?;
     jit(|args: &[CoreIrValue]| {
         let bits = fry::random_bits(&args[0], nbits, shape)?;
-        let (shift, one) = if nbits == 32 {
-            (jnp::asarray(nbits - nmant)?, jnp::asarray(1.0_f32.to_bits())?)
-        } else {
-            (jnp::asarray(u64::from(nbits - nmant))?, jnp::asarray(1.0_f64.to_bits())?)
-        };
-        let mantissa = lax::shift_right_logical(&bits, &shift)?;
-        let encoded = lax::bitwise_or(&mantissa, &one)?;
-        let scalar = |v| scalar_of_dtype(v, dtype);
-        let floats = lax::sub(&crate::lax::bitcast_convert_type(&encoded, dtype)?, &scalar(1.0)?)?;
-        let range = lax::sub(&args[2], &args[1])?;
-        let scaled = lax::add(&lax::mul(&floats, &range)?, &args[1])?;
-        Ok(vec![lax::max(&args[1], &scaled)?])
+        Ok(vec![uniform_from_bits(&bits, &args[1], &args[2], dtype)?])
     }).call_values(&[key.clone(), minval.clone(), maxval.clone()]).map(|mut out| out.remove(0))
+}
+
+fn uniform_from_bits(bits: &CoreIrValue, minval: &CoreIrValue, maxval: &CoreIrValue, dtype: DType) -> Result<CoreIrValue, CoreIrError> {
+    let (nbits, nmant, _, _) = check_float("uniform", dtype)?;
+    let (shift, one) = if nbits == 32 {
+        (jnp::asarray(nbits - nmant)?, jnp::asarray(1.0_f32.to_bits())?)
+    } else {
+        (jnp::asarray(u64::from(nbits - nmant))?, jnp::asarray(1.0_f64.to_bits())?)
+    };
+    let mantissa = lax::shift_right_logical(bits, &shift)?;
+    let encoded = lax::bitwise_or(&mantissa, &one)?;
+    let scalar = |v| scalar_of_dtype(v, dtype);
+    let floats = lax::sub(&crate::lax::bitcast_convert_type(&encoded, dtype)?, &scalar(1.0)?)?;
+    let range = lax::sub(maxval, minval)?;
+    let scaled = lax::add(&lax::mul(&floats, &range)?, minval)?;
+    lax::max(minval, &scaled)
 }
 
 fn dtype_bits(dtype: DType) -> Option<(u32, bool)> {
@@ -574,115 +579,6 @@ fn key_value(key: [u32; 2]) -> CoreIrValue {
 fn uniform_scalar(key: [u32; 2], dtype: DType) -> f64 {
     uniform_values(&key_value(key), 0.0, 1.0, &[], dtype).expect("uniform scalar")[0]
 }
-
-fn normal_scalar(key: [u32; 2], dtype: DType) -> f64 {
-    let sqrt2 = std::f64::consts::SQRT_2;
-    let lo = match dtype {
-        DType::Float32 => (-1.0f32).next_up() as f64,
-        _ => (-1.0f64).next_up(),
-    };
-    let u = uniform_values(&key_value(key), lo, 1.0, &[], dtype).expect("uniform scalar")[0];
-    let uniforms = std::sync::Arc::new(float_array(vec![u], dtype)) as CoreIrValue;
-    let inverse = crate::scipy::special::erfinv(&uniforms).expect("erfinv");
-    let value = match host(&inverse).map(|host| host.storage().clone()) {
-        Ok(NdArrayStorage::F32(values)) => values[0] as f64,
-        Ok(NdArrayStorage::F64(values)) => values[0],
-        other => panic!("erfinv returned unexpected storage {other:?}"),
-    };
-    sqrt2 * value
-}
-
-/// `_gamma_one`: Marsaglia-Tsang with the log-space variant.
-fn gamma_one(key: [u32; 2], alpha: f64, log_space: bool, dtype: DType) -> f64 {
-    let boost_mask = alpha >= 1.0;
-    let alpha_orig = alpha;
-    let alpha = if boost_mask { alpha } else { alpha + 1.0 };
-    let d = alpha - 1.0 / 3.0;
-    let c = (1.0 / 3.0) / d.sqrt();
-    let squeeze_const = 0.0331;
-
-    let (mut key, subkey) = split_pair(key);
-    let (mut x, mut v, mut u) = (0.0f64, 1.0f64, 2.0f64);
-    loop {
-        let cond = u >= 1.0 - squeeze_const * x * x && u.ln() >= 0.5 * x + d * (1.0 - v + v.ln());
-        if !cond {
-            break;
-        }
-        let (next_key, x_key, u_key) = split_triple(key);
-        key = next_key;
-        let mut probe = x_key;
-        loop {
-            let (next_probe, sub) = split_pair(probe);
-            probe = next_probe;
-            let candidate = normal_scalar(sub, dtype);
-            let candidate_v = 1.0 + candidate * c;
-            x = candidate;
-            v = candidate_v;
-            if v > 0.0 {
-                break;
-            }
-        }
-        u = uniform_scalar(u_key, dtype);
-    }
-
-    if log_space {
-        // `log_samples = -exponential(subkey) = log1p(-u)`.
-        let log_samples = f64::ln_1p(-uniform_scalar(subkey, dtype));
-        let log_boost = if boost_mask || log_samples == 0.0 {
-            0.0
-        } else {
-            log_samples / alpha_orig
-        };
-        d.ln() + 3.0 * v.ln() + log_boost
-    } else {
-        let samples = 1.0 - uniform_scalar(subkey, dtype);
-        let boost = if boost_mask {
-            1.0
-        } else {
-            samples.powf(1.0 / alpha_orig)
-        };
-        d * v * v * v * boost
-    }
-}
-
-fn alpha_values(alpha: &CoreIrValue) -> Result<Vec<f64>, CoreIrError> {
-    let host = host(alpha)?;
-    Ok(match host.storage() {
-        NdArrayStorage::F32(values) => values.iter().map(|&value| value as f64).collect(),
-        NdArrayStorage::F64(values) => values.clone(),
-        other => {
-            return Err(type_error(format!(
-                "gamma parameters must be floating dtypes, got {other:?}"
-            )));
-        }
-    })
-}
-
-fn gamma_samples(
-    key: &CoreIrValue,
-    alpha: &CoreIrValue,
-    shape: &[usize],
-    dtype: DType,
-    log_space: bool,
-) -> Result<Vec<f64>, CoreIrError> {
-    check_float("gamma", dtype)?;
-    let alphas = alpha_values(alpha)?;
-    let size: usize = shape.iter().product();
-    let keys = crate::random::split(key, &[size])?;
-    let key_values = fry::check_key(&keys)?;
-    let mut samples = Vec::with_capacity(size);
-    for index in 0..size {
-        let key = [key_values[2 * index], key_values[2 * index + 1]];
-        samples.push(gamma_one(
-            key,
-            alphas[index % alphas.len()],
-            log_space,
-            dtype,
-        ));
-    }
-    Ok(samples)
-}
-
 
 mod distributions;
 
