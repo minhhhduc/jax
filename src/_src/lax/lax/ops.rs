@@ -1244,6 +1244,48 @@ pub fn sort_abstract_eval(
     Ok(avals.iter().map(|aval| (*aval).clone()).collect())
 }
 
+/// Static last-axis top_k used by random.choice.
+pub(crate) fn top_k(operand: &CoreIrValue, k: usize) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
+    static TOP_K: LazyLock<PrimitiveRef> = LazyLock::new(|| {
+        let primitive = Primitive::new("top_k");
+        primitive.set_multiple_results(true);
+        primitive.def_abstract_eval(Arc::new(
+            |args: &[CoreIrValue], params: &crate::_src::core::JaxprParams| {
+                let aval = operand_comparison(&value_as_aval(&args[0])?).map_err(CoreIrError::Source)?;
+                let mut shape = aval.shape.clone();
+                let Some(axis) = shape.len().checked_sub(1) else {
+                    return Err(crate::_src::core::type_error("top_k operand must have >= 1 dimension, got ()"));
+                };
+                let k = param_int(params, "k").map_err(CoreIrError::Source)?.expect("static k");
+                if shape[axis] < k {
+                    return Err(crate::_src::core::value_error(format!(
+                        "k argument to top_k must be no larger than size along axis; got k={k} with shape={shape:?} and axis={axis}"
+                    )));
+                }
+                if shape[axis] > BigInt::from(i32::MAX as i64 + 1) {
+                    return Err(crate::_src::core::value_error(format!(
+                        "top_k returns int32 indices, which will overflow for array dimensions larger than the maximum int32 (2147483647). Got operand.shape={}", python_tuple(&shape)
+                    )));
+                }
+                if aval.dtype.kind() == DTypeKind::ComplexFloating {
+                    return Err(crate::_src::core::value_error("top_k is not compatible with complex inputs."));
+                }
+                shape[axis] = k;
+                let values = shaped_with(&aval, shape.clone(), aval.dtype, aval.weak_type);
+                let indices = shaped_with(&aval, shape, DType::Int32, false);
+                Ok(Arc::new(crate::_src::core::JaxprTuple::new(vec![
+                    Arc::new(values) as CoreIrValue, Arc::new(indices) as CoreIrValue,
+                ])) as CoreIrValue)
+            },
+        ));
+        PrimitiveRef::new(primitive)
+    });
+    let params = host_params(vec![("k", Arc::new(BigInt::from(k)) as CoreIrValue)]);
+    let mut out = crate::_src::numpy::lax_numpy::apply_multi(&TOP_K, std::slice::from_ref(operand), params)?;
+    let indices = out.pop().expect("top_k indices");
+    Ok((out.pop().expect("top_k values"), indices))
+}
+
 /// Source `sort_p` (variadic; multiple results).
 pub fn sort_p() -> &'static PrimitiveRef {
     static SORT_P: LazyLock<PrimitiveRef> = LazyLock::new(|| {

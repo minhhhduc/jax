@@ -825,7 +825,7 @@ fn emit_eqn(
             }
             let k = extract_int(eqn, "k")?;
             format!(
-                "    {} = chlo.top_k {} {{k = {k} : i64}} : ({}) -> ({})",
+                "    {} = \"chlo.top_k\"({}) {{k = {k} : i64}} : ({}) -> ({})",
                 out_names.join(", "),
                 operands[0].0,
                 operands[0].1,
