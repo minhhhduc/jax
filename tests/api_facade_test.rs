@@ -39,6 +39,34 @@ fn assert_close(actual: &[f32], expected: &[f32], tol: f32) {
 }
 
 #[test]
+fn grad_reduces_broadcast_axes_to_the_input_shape() {
+    let weights = jnp::array([1.0_f32, 2.0, 4.0]);
+    let derivative = grad(move |x: &Array| {
+        jnp::sum((x * &weights) + (x / &weights) + (x + &weights) + (&weights - x))
+    });
+    for x in [jnp::array(2.0_f32), jnp::array([2.0_f32])] {
+        let g = derivative(&x);
+        assert_eq!(g.shape(), x.shape());
+        // sum(weights + 1 / weights + 1 - 1)
+        assert_eq!(g.to_host::<f32>().unwrap(), ndarray::ArrayD::from_elem(x.shape(), 8.75));
+    }
+}
+
+#[test]
+fn grad_cond_uses_the_selected_branch_with_a_scalar_constant() {
+    let derivative = grad(|x: &Array| {
+        jax::lax::cond_array(
+            jax::lax::gt(x, &jnp::array(0.0_f32)),
+            |z| z * z,
+            |z| z * 3.0_f32,
+            x,
+        )
+    });
+    let g = derivative(&jnp::array(-2.0_f32));
+    assert_eq!(g.to_host::<f32>().unwrap(), ndarray::arr0(3.0).into_dyn());
+}
+
+#[test]
 fn array_ergonomics_and_numpy_constructors() {
     let v = jnp::lax_numpy::array(ndarray::array![1.5_f32, 2.5, 3.5].into_dyn().view()).unwrap();
     assert_eq!(f32_vec(&v), vec![1.5, 2.5, 3.5]);

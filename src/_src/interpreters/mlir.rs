@@ -325,7 +325,27 @@ fn format_literal_dense(value: &CoreIrValue, aval: &AbstractValueRef) -> Result<
         return ndarray_host_to_dense(typed.val(), &shape, dtype);
     }
 
-    let scalar = if let Some(&v) = any.downcast_ref::<bool>() {
+    // JAX _array_mlir_constant_handler materializes scalar literals at lowering.
+    let scalar = if let Some(array) = any.downcast_ref::<crate::_src::array::Array>() {
+        if !shape.is_empty() || !array.shape().is_empty() {
+            return Err(not_implemented("non-scalar device constants require runtime operands"));
+        }
+        let index = ndarray::IxDyn(&[]);
+        match dtype {
+            DType::Bool => array.to_host::<bool>()?[index].to_string(),
+            DType::Int8 => array.to_host::<i8>()?[index].to_string(),
+            DType::Int16 => array.to_host::<i16>()?[index].to_string(),
+            DType::Int32 => array.to_host::<i32>()?[index].to_string(),
+            DType::Int64 => array.to_host::<i64>()?[index].to_string(),
+            DType::Uint8 => array.to_host::<u8>()?[index].to_string(),
+            DType::Uint16 => array.to_host::<u16>()?[index].to_string(),
+            DType::Uint32 => array.to_host::<u32>()?[index].to_string(),
+            DType::Uint64 => array.to_host::<u64>()?[index].to_string(),
+            DType::Float32 => format_f32_mlir(array.to_host::<f32>()?[index]),
+            DType::Float64 => format_f64_mlir(array.to_host::<f64>()?[index]),
+            _ => return Err(not_implemented(format!("unsupported scalar constant dtype {dtype:?}"))),
+        }
+    } else if let Some(&v) = any.downcast_ref::<bool>() {
         if dtype != DType::Bool {
             return Err(value_error(format!(
                 "mlir lowering: bool literal does not match abstract dtype {dtype:?}"

@@ -85,6 +85,16 @@ impl Array {
         if let Some(arr) = value.downcast_ref::<Self>() {
             return Ok(arr.clone());
         }
+        if lax_numpy::is_tracing()
+            && (crate::_src::literals::is_typed_scalar(&value) || value.is::<bool>())
+        {
+            let dtype = lax_numpy::value_dtype(&value)?;
+            return Ok(Self {
+                storage: Storage::Traced(value),
+                shape: Vec::new(),
+                dtype,
+            });
+        }
         let aval = if let Some(tracer) = value.downcast_ref::<DynamicJaxprTracer>() {
             tracer.aval()
         } else if let Some(tracer) = value.downcast_ref::<ad::JVPTracer>() {

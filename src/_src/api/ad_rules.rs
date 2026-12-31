@@ -3,23 +3,66 @@
 use super::*;
 use crate::_src::core::TraceOwner;
 
+/// JAX lax._unbroadcast, the transpose of implicit elementwise broadcasting.
+fn unbroadcast(
+    primal: &CoreIrValue,
+    ct: CoreIrValue,
+    provider: &dyn AdProvider,
+) -> Result<CoreIrValue, CoreIrError> {
+    let aval = if let Some(up) = primal.downcast_ref::<UndefinedPrimal>() {
+        up.aval.clone()
+    } else if let Some(acc) = primal.downcast_ref::<ad::GradAccum>() {
+        acc.aval()
+    } else {
+        ad::typeof_core(provider, primal)?.to_ct_aval()?
+    };
+    let target = core::aval_shape(&aval)?;
+    let shape = core::aval_shape(&ad::typeof_core(provider, &ct)?)?;
+    if shape == target {
+        return Ok(ct);
+    }
+    if !target.is_empty() && (target.len() != shape.len()
+        || target.iter().zip(&shape).any(|(&a, &b)| a != 1 && a != b))
+    {
+        return Err(value_error(format!("cannot unbroadcast {shape:?} to {target:?}")));
+    }
+    let axes: Vec<_> = (0..shape.len()).filter(|&i| target.get(i) != Some(&shape[i])).collect();
+    let sum = provider.eval_primitive(
+        lax::reduce_sum_p(), &[ct], &make_params(vec![("axes", usizes_param(&axes))]),
+    )?;
+    if target.is_empty() {
+        return Ok(sum);
+    }
+    provider.eval_primitive(
+        lax::reshape_p(), &[sum], &make_params(vec![("new_sizes", usizes_param(&target))]),
+    )
+}
+
 pub(super) fn register_standard_ad_rules() {
     let empty_params = JaxprParams::default();
 
     // Linear arithmetic: add, sub, neg
     ad::deflinear2(
         &lax::add_p().as_primitive().expect("add"),
-        Arc::new(|ct, _primals, _params, _provider| Ok(vec![Some(Arc::clone(&ct)), Some(ct)])),
+        Arc::new(|ct, primals, _params, provider| {
+            Ok(vec![
+                Some(unbroadcast(&primals[0], ct.clone(), provider)?),
+                Some(unbroadcast(&primals[1], ct, provider)?),
+            ])
+        }),
     );
     ad::deflinear2(
         &lax::sub_p().as_primitive().expect("sub"),
-        Arc::new(|ct, _primals, _params, provider| {
+        Arc::new(|ct, primals, _params, provider| {
             let neg_ct = provider.eval_primitive(
                 lax::neg_p(),
                 std::slice::from_ref(&ct),
                 &JaxprParams::default(),
             )?;
-            Ok(vec![Some(ct), Some(neg_ct)])
+            Ok(vec![
+                Some(unbroadcast(&primals[0], ct, provider)?),
+                Some(unbroadcast(&primals[1], neg_ct, provider)?),
+            ])
         }),
     );
     ad::deflinear2(
@@ -34,16 +77,16 @@ pub(super) fn register_standard_ad_rules() {
         }),
     );
 
-    // Bilinear: mul (conjugate non-cotangent operand for complex reverse-mode AD)
+    // Source _mul_transpose_left and _mul_transpose_right.
     ad::defbilinear(
         &lax::mul_p().as_primitive().expect("mul"),
-        Arc::new(|ct, _x, y, _params, provider| {
-            let y_c = maybe_conj(Arc::clone(y), provider)?;
-            provider.eval_primitive(lax::mul_p(), &[ct, y_c], &JaxprParams::default())
+        Arc::new(|ct, x, y, _params, provider| {
+            let g = provider.eval_primitive(lax::mul_p(), &[ct, y.clone()], &JaxprParams::default())?;
+            unbroadcast(x, g, provider)
         }),
-        Arc::new(|ct, x, _y, _params, provider| {
-            let x_c = maybe_conj(Arc::clone(x), provider)?;
-            provider.eval_primitive(lax::mul_p(), &[x_c, ct], &JaxprParams::default())
+        Arc::new(|ct, x, y, _params, provider| {
+            let g = provider.eval_primitive(lax::mul_p(), &[x.clone(), ct], &JaxprParams::default())?;
+            unbroadcast(y, g, provider)
         }),
     );
 
@@ -128,7 +171,7 @@ pub(super) fn register_standard_ad_rules() {
                     &[ct, Arc::clone(&primals[1])],
                     &JaxprParams::default(),
                 )?;
-                Ok(vec![Some(out), None])
+                Ok(vec![Some(unbroadcast(&primals[0], out, provider)?), None])
             } else {
                 Err(type_error(
                     "div transpose only defined for linear numerator argument",
