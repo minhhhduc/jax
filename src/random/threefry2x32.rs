@@ -1,5 +1,6 @@
 //! `jax._src.random.threefry2x32` key operations.
 
+use crate::_src::random::prng::{iota_2x32_shape, raw_bits_to_random_bits};
 use crate::_src::api::{jit, JaxCallable};
 use crate::_src::lax::lax;
 use crate::_src::numpy::lax_numpy as jnp;
@@ -169,25 +170,10 @@ fn check_single_key(key: &CoreIrValue, op: &str) -> Result<(), CoreIrError> {
     Ok(())
 }
 
-fn counts(shape: &[usize]) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
-    if shape.is_empty() {
-        let zero = jnp::asarray(0_u32)?;
-        return Ok((zero.clone(), zero));
-    }
-    let size = shape.iter().try_fold(1usize, |n, &d| n.checked_mul(d))
-        .ok_or_else(|| value_error("random bits array of size exceeding 2 ** 64"))?;
-    let flat = lax::iota(DType::Uint64, &[size], 0)?;
-    let dims: Vec<_> = shape.iter().map(|&d| d as isize).collect();
-    let indices = lax::reshape(&flat, &dims)?;
-    let hi = lax::shift_right_logical(&indices, &jnp::asarray(32_u64)?)?;
-    Ok((lax::convert_element_type(&hi, DType::Uint32)?,
-        lax::convert_element_type(&indices, DType::Uint32)?))
-}
-
 pub fn split(key: &CoreIrValue, shape: &[usize]) -> Result<CoreIrValue, CoreIrError> {
     check_single_key(key, "split")?;
     jit(|args: &[CoreIrValue]| {
-        let (hi, lo) = counts(shape)?;
+        let (hi, lo) = iota_2x32_shape(shape)?;
         Ok(vec![jnp::stack(&bind_pair(&args[0], hi, lo)?, shape.len() as isize)?])
     }).call_values(std::slice::from_ref(key)).map(|mut out| out.remove(0))
 }
@@ -204,17 +190,7 @@ pub fn random_bits(
         return Err(type_error("requires 8-, 16-, 32- or 64-bit field width."));
     }
     let (hi, lo) = raw_bits(key, shape)?;
-    if bit_width == 64 {
-        let hi = lax::convert_element_type(&hi, DType::Uint64)?;
-        let lo = lax::convert_element_type(&lo, DType::Uint64)?;
-        return lax::bitwise_or(&lax::shift_left(&hi, &jnp::asarray(32_u64)?)?, &lo);
-    }
-    let bits = lax::bitwise_xor(&hi, &lo)?;
-    match bit_width {
-        8 => lax::convert_element_type(&bits, DType::Uint8),
-        16 => lax::convert_element_type(&bits, DType::Uint16),
-        _ => Ok(bits),
-    }
+    raw_bits_to_random_bits(hi, lo, bit_width)
 }
 
 pub fn raw_bits(
@@ -223,7 +199,7 @@ pub fn raw_bits(
 ) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
     check_single_key(key, "threefry_raw_bits")?;
     let mut out = jit(|args: &[CoreIrValue]| {
-        let (hi, lo) = counts(shape)?;
+        let (hi, lo) = iota_2x32_shape(shape)?;
         Ok(bind_pair(&args[0], hi, lo)?.into())
     }).call_values(std::slice::from_ref(key))?;
     let lo = out.remove(1);
