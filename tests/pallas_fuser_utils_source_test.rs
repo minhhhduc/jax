@@ -49,7 +49,6 @@ mod compare_and_block_specs {
         Var, new_jaxpr_eqn, primitive,
     };
     use jax::_src::dtypes::DType;
-    use jax::_src::ndarray_host::NdArrayValue;
     use jax::_src::pallas::core::{BlockDim, BlockSpec, GridMapIndex, IndexMapFunc};
     use jax::_src::pallas::fuser::fuser_utils::{
         block_spec_with_prefetch, compare_jaxprs, filter_no_block_specs, get_write_indices,
@@ -77,9 +76,23 @@ mod compare_and_block_specs {
 
     fn lit(value: i32, dtype: DType) -> Atom {
         Atom::Literal(Literal::new(
-            Arc::new(NdArrayValue::from_vec_i32(vec![value])) as CoreIrValue,
+            Arc::new(ndarray::array![value].into_dyn()) as CoreIrValue,
             aval(dtype),
         ))
+    }
+
+    fn f32_literal(data: &[f32]) -> Atom {
+        Atom::Literal(Literal::new(
+            Arc::new(
+                ndarray::ArrayD::from_shape_vec(ndarray::IxDyn(&[data.len()]), data.to_vec())
+                    .expect("literal shape"),
+            ) as CoreIrValue,
+            aval(DType::Float32),
+        ))
+    }
+
+    fn literal_jaxpr(atom: Atom) -> Jaxpr {
+        jaxpr(Vec::new(), vec![atom], Vec::new())
     }
 
     fn eqn_with(
@@ -209,6 +222,33 @@ mod compare_and_block_specs {
     }
 
     #[test]
+    fn literal_equality_uses_numpy_dtype_shape_and_bytes() {
+        // `tobytes()` equality: identical NaN bit patterns are equal.
+        assert!(compare_jaxprs(
+            &literal_jaxpr(f32_literal(&[f32::NAN])),
+            &literal_jaxpr(f32_literal(&[f32::NAN])),
+        ));
+
+        // Signed zeros share the floating value but not the bytes.
+        assert!(!compare_jaxprs(
+            &literal_jaxpr(f32_literal(&[0.0])),
+            &literal_jaxpr(f32_literal(&[-0.0])),
+        ));
+
+        // The shape is part of the comparison.
+        assert!(!compare_jaxprs(
+            &literal_jaxpr(f32_literal(&[1.0])),
+            &literal_jaxpr(f32_literal(&[1.0, 2.0])),
+        ));
+
+        // Equal dtype, shape and bytes remain equivalent.
+        assert!(compare_jaxprs(
+            &literal_jaxpr(f32_literal(&[1.0, 2.0])),
+            &literal_jaxpr(f32_literal(&[1.0, 2.0])),
+        ));
+    }
+
+    #[test]
     fn write_indices_report_written_invars() {
         let x = Var::new(aval(DType::Int32));
         let y = Var::new(aval(DType::Int32));
@@ -244,7 +284,7 @@ mod compare_and_block_specs {
 
     #[test]
     fn block_spec_helpers_filter_and_extend_index_maps() {
-        let value = Arc::new(NdArrayValue::from_vec_f32(vec![1.0])) as CoreIrValue;
+        let value = Arc::new(ndarray::array![1.0_f32].into_dyn()) as CoreIrValue;
         let spec = BlockSpec::new(vec![BlockDim::Blocked(1)], None);
         let (values, specs) = filter_no_block_specs(
             &[value.clone(), value.clone()],

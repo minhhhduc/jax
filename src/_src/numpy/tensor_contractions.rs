@@ -361,47 +361,52 @@ pub fn vecdot(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrErr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
+    use crate::_src::array::PjrtElement;
+    use crate::_src::numpy::lax_numpy::asarray;
+    use crate::Array;
+    use ndarray::{ArrayD, IxDyn};
     use num_complex::Complex32;
+
+    /// Upload a host vector as a `Complex64` operand through the normal
+    /// `asarray` transfer boundary.
+    fn c64(shape: &[usize], values: Vec<Complex32>) -> CoreIrValue {
+        asarray(ArrayD::from_shape_vec(IxDyn(shape), values).unwrap()).unwrap()
+    }
+
+    fn host<T: PjrtElement>(value: &CoreIrValue) -> Vec<T> {
+        Array::from_core(value.clone())
+            .unwrap()
+            .to_host::<T>()
+            .unwrap()
+            .into_iter()
+            .collect()
+    }
 
     #[test]
     fn vdot_and_vecdot_conjugate_lhs_and_broadcast_batch() {
-        let c = Arc::new(
-            NdArrayValue::from_storage(vec![1], NdArrayStorage::C64(vec![Complex32::new(1.0, 2.0)]))
-                .unwrap(),
-        ) as CoreIrValue;
+        let c = c64(&[1], vec![Complex32::new(1.0, 2.0)]);
         let out = vdot(&c, &c).unwrap();
-        let h = super::super::lax_numpy::ndarray_host(&out).unwrap();
-        let NdArrayStorage::C64(v) = h.storage() else {
-            panic!("expected c64");
-        };
-        assert_eq!(v, &[Complex32::new(5.0, 0.0)]);
+        assert_eq!(host::<Complex32>(&out), vec![Complex32::new(5.0, 0.0)]);
 
-        let a = Arc::new(
-            NdArrayValue::from_storage(
-                vec![2, 2],
-                NdArrayStorage::C64(vec![
-                    Complex32::new(1.0, 1.0),
-                    Complex32::new(0.0, 2.0),
-                    Complex32::new(1.0, 2.0),
-                    Complex32::new(3.0, 0.0),
-                ]),
-            )
-            .unwrap(),
-        ) as CoreIrValue;
-        let b = Arc::new(
-            NdArrayValue::from_storage(
-                vec![2],
-                NdArrayStorage::C64(vec![Complex32::new(1.0, 1.0), Complex32::new(0.0, 2.0)]),
-            )
-            .unwrap(),
-        ) as CoreIrValue;
+        let a = c64(
+            &[2, 2],
+            vec![
+                Complex32::new(1.0, 1.0),
+                Complex32::new(0.0, 2.0),
+                Complex32::new(1.0, 2.0),
+                Complex32::new(3.0, 0.0),
+            ],
+        );
+        let b = c64(
+            &[2],
+            vec![Complex32::new(1.0, 1.0), Complex32::new(0.0, 2.0)],
+        );
         let vo = vecdot(&a, &b).unwrap();
-        let vh = super::super::lax_numpy::ndarray_host(&vo).unwrap();
-        assert_eq!(vh.shape(), &[2]);
-        let NdArrayStorage::C64(vv) = vh.storage() else {
-            panic!("expected c64");
-        };
-        assert_eq!(vv, &[Complex32::new(6.0, 0.0), Complex32::new(3.0, 5.0)]);
+        // Metadata only: no transfer for the shape check.
+        assert_eq!(shape(&vo).unwrap(), vec![2]);
+        assert_eq!(
+            host::<Complex32>(&vo),
+            vec![Complex32::new(6.0, 0.0), Complex32::new(3.0, 5.0)]
+        );
     }
 }

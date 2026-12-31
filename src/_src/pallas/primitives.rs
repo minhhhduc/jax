@@ -22,7 +22,7 @@ use num_bigint::BigInt;
 use crate::_src::core::{value_error, AbstractValueRef, CoreIrError, CoreIrValue, JaxprParams, Primitive, PrimitiveRef, ShapedArray, SourceError, SourceErrorClass, source_type_error};
 use crate::_src::dtypes::{self, DType, DTypeKind, DtypeConfig};
 use crate::_src::effects::{self, Effect, EffectValue, IntoEffectValue};
-use crate::_src::ndarray_host::{NdArrayValue, Num, nums_to_storage};
+use crate::_src::lax::other::scalar_of_dtype;
 use crate::_src::state::types::{ReadEffect, Transform, WriteEffect};
 
 use super::core::{GridMappingDim, current_grid_env};
@@ -143,29 +143,21 @@ pub fn multiple_of(operand: &CoreIrValue, _values: &[usize]) -> Result<CoreIrVal
 // Uninitialized values and dynamic-slice padding
 // ---------------------------------------------------------------------------
 
-fn full(shape: &[usize], value: Num, dtype: DType) -> Result<CoreIrValue, CoreIrError> {
-    let size = shape
-        .iter()
-        .try_fold(1usize, |size, &dim| size.checked_mul(dim))
-        .ok_or_else(|| overflow_error("uninitialized value shape exceeds usize"))?;
-    let storage = nums_to_storage(&vec![value; size], dtype);
-    let array = NdArrayValue::from_storage(shape.to_vec(), storage).map_err(|error| {
-        CoreIrError::Source(SourceError::new(
-            SourceErrorClass::ValueError,
-            error.to_string(),
-        ))
-    })?;
-    Ok(Arc::new(array) as CoreIrValue)
+fn full(shape: &[usize], value: f64, dtype: DType) -> Result<CoreIrValue, CoreIrError> {
+    crate::_src::numpy::util::checked_shape_size(shape)
+        .map_err(|_| overflow_error("uninitialized value shape exceeds usize"))?;
+    let scalar = scalar_of_dtype(value, dtype)?;
+    crate::_src::numpy::array_creation::full(shape, scalar)
 }
 
 /// Source `uninitialized_value`: NaN for floats, zero for the semaphore
 /// interpret dtype, the dtype minimum for integers and `False` for booleans.
 pub fn uninitialized_value(shape: &[usize], dtype: DType) -> Result<CoreIrValue, CoreIrError> {
     if dtypes::isdtype(dtype, DTypeKind::RealFloating) {
-        return full(shape, Num::F(f64::NAN), dtype);
+        return full(shape, f64::NAN, dtype);
     }
     if dtype == super::core::SEMAPHORE_INTERPRET_DTYPE {
-        return full(shape, Num::I(0), dtype);
+        return full(shape, 0.0, dtype);
     }
     if dtypes::isdtype(dtype, DTypeKind::Integral) {
         let minimum: i128 = match dtype {
@@ -175,10 +167,10 @@ pub fn uninitialized_value(shape: &[usize], dtype: DType) -> Result<CoreIrValue,
             DType::Int64 => i64::MIN as i128,
             _ => 0,
         };
-        return full(shape, Num::I(minimum), dtype);
+        return full(shape, minimum as f64, dtype);
     }
     if dtype == DType::Bool {
-        return full(shape, Num::I(0), dtype);
+        return full(shape, 0.0, dtype);
     }
     Err(not_implemented(format!(
         "uninitialized_value has no value for dtype {}",

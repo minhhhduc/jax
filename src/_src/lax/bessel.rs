@@ -3,7 +3,7 @@
 use crate::_src::core::{CoreIrError, CoreIrValue};
 use crate::_src::dtypes::DType;
 use crate::_src::lax::lax;
-use crate::_src::ndarray_host::{host_error, NdArrayStorage, NdArrayValue};
+use crate::_src::lax::other::scalar_of_dtype;
 use crate::_src::numpy::lax_numpy as jnp;
 use std::sync::Arc;
 
@@ -217,12 +217,7 @@ pub(crate) fn bessel_i0e_core(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrErro
     let is_f64 = dt == DType::Float64;
     let shape = jnp::shape(&x)?;
     let bcast = |v: f64| -> Result<CoreIrValue, CoreIrError> {
-        let storage = match dt {
-            DType::Float64 => NdArrayStorage::F64(vec![v]),
-            _ => NdArrayStorage::F32(vec![v as f32]),
-        };
-        let s = Arc::new(NdArrayValue::from_storage(vec![], storage).map_err(host_error)?)
-            as CoreIrValue;
+        let s = scalar_of_dtype(v, dt)?;
         if shape.is_empty() {
             Ok(s)
         } else {

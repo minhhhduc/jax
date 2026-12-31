@@ -1,41 +1,42 @@
 //! Ports of the `jax/_src/lax/other.py`, `convolution.py` dimension-number
 //! helpers and `scaled_dot.py` behavior checks.
 
-use std::any::Any;
 use std::sync::Arc;
 
+use jax::Array;
 use jax::_src::core::{
     AbstractValueRef, CoreIrValue, ShapedArray, SourceError, SourceErrorClass,
 };
 use jax::_src::dtypes::DType;
-use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use jax::_src::lax::convolution::{
     ConvDimensionNumbers, ConvDimensionNumbersSpec, PaddingSpec, conv_dimension_numbers,
     conv_general_dilated, spec_roles,
 };
 use jax::_src::lax::{lax, other, scaled_dot};
+use jax::_src::numpy::lax_numpy as jnp;
+use ndarray::{ArrayViewD, IxDyn};
 use num_bigint::BigInt;
 
 fn f32_arr(shape: &[usize], data: Vec<f32>) -> CoreIrValue {
-    let dims: Vec<isize> = shape.iter().map(|dim| *dim as isize).collect();
-    Arc::new(NdArrayValue::from_vec_f32(data).reshape(&dims).unwrap()) as CoreIrValue
+    jnp::asarray(ArrayViewD::from_shape(IxDyn(shape), &data).unwrap()).unwrap()
+}
+
+fn c64_arr(data: Vec<num_complex::Complex32>) -> CoreIrValue {
+    jnp::asarray(ArrayViewD::from_shape(IxDyn(&[data.len()]), &data).unwrap()).unwrap()
 }
 
 fn f32_data(value: &CoreIrValue) -> Vec<f32> {
-    let host = (&**value as &dyn Any)
-        .downcast_ref::<NdArrayValue>()
-        .expect("expected NdArrayValue");
-    match host.storage() {
-        NdArrayStorage::F32(values) => values.clone(),
-        other => panic!("expected f32 storage, got {other:?}"),
-    }
+    Array::from_core(value.clone())
+        .expect("expected a device array")
+        .to_host::<f32>()
+        .expect("expected an f32 array")
+        .iter()
+        .copied()
+        .collect()
 }
 
 fn shape_of(value: &CoreIrValue) -> Vec<usize> {
-    let host = (&**value as &dyn Any)
-        .downcast_ref::<NdArrayValue>()
-        .expect("expected NdArrayValue");
-    host.shape().to_vec()
+    jnp::shape(value).expect("expected a shaped value")
 }
 
 fn aval(shape: &[usize], dtype: DType) -> AbstractValueRef {
@@ -121,20 +122,16 @@ fn logaddexp_and_logaddexp2_match_the_stable_formulas() {
 #[test]
 fn logaddexp_complex_branch_reports_the_maximum_provider_boundary() {
     // The pinned source takes `lax.max(x1, x2)` before branching on the dtype
-    // class, so the complex branch requires a complex `maximum`, which neither
-    // StableHLO nor the host-array substrate defines. The port keeps the
-    // source composition and reports the provider boundary instead of
-    // inventing a complex ordering.
-    let x1 = Arc::new(NdArrayValue::from_vec_c64(vec![num_complex::Complex32::new(1.0, 1.0)]))
-        as CoreIrValue;
-    let x2 = Arc::new(NdArrayValue::from_vec_c64(vec![num_complex::Complex32::new(2.0, 0.5)]))
-        as CoreIrValue;
-    let error = other::logaddexp(&x1, &x2).unwrap_err();
+    // class, so the complex branch requires a complex `maximum`, which has no
+    // StableHLO lowering. The port keeps the source composition and reports the
+    // backend error for that `maximum` instead of inventing a complex ordering.
+    let x1 = c64_arr(vec![num_complex::Complex32::new(1.0, 1.0)]);
+    let x2 = c64_arr(vec![num_complex::Complex32::new(2.0, 0.5)]);
+    let error = source_error(other::logaddexp(&x1, &x2).unwrap_err());
+    let message = error.message();
     assert!(
-        source_error(error)
-            .message()
-            .contains("do not support maximum for dtype complex64"),
-        "expected the complex `maximum` provider boundary"
+        message.to_lowercase().contains("maximum"),
+        "expected the complex `maximum` provider boundary, got: {message}"
     );
 }
 

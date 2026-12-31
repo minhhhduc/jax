@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crate::_src::core::{CoreIrError, CoreIrValue};
 use crate::_src::dtypes::DType;
 use crate::_src::lax::lax;
-use crate::_src::ndarray_host::{host_error, NdArrayStorage, NdArrayValue};
+use crate::_src::lax::other::scalar_of_dtype;
 use crate::_src::numpy::lax_numpy as jnp;
 
 /// Gauss error function `erf(x)`.
@@ -41,12 +41,7 @@ fn promote_inexact_real(x: &CoreIrValue) -> Result<(CoreIrValue, DType, Vec<usiz
 }
 
 fn scalar_bcast(dt: DType, shape: &[usize], value: f64) -> Result<CoreIrValue, CoreIrError> {
-    let storage = match dt {
-        DType::Float64 => NdArrayStorage::F64(vec![value]),
-        _ => NdArrayStorage::F32(vec![value as f32]),
-    };
-    let s = Arc::new(NdArrayValue::from_storage(vec![], storage).map_err(host_error)?)
-        as CoreIrValue;
+    let s = scalar_of_dtype(value, dt)?;
     if shape.is_empty() {
         Ok(s)
     } else {
@@ -212,13 +207,11 @@ pub(crate) fn ndtri_core(p: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let int_dt = if dt == DType::Float64 { DType::Int64 } else { DType::Int32 };
     let bcast = |v: f64| scalar_bcast(dt, &shape, v);
     let mask_const = |m: i64| -> Result<CoreIrValue, CoreIrError> {
-        let storage = if int_dt == DType::Int64 {
-            NdArrayStorage::I64(vec![m])
+        let s = if int_dt == DType::Int64 {
+            jnp::scalar_i64(m)?
         } else {
-            NdArrayStorage::I32(vec![m as i32])
+            jnp::scalar_i32_val(m as i32)?
         };
-        let s = Arc::new(NdArrayValue::from_storage(vec![], storage).map_err(host_error)?)
-            as CoreIrValue;
         if shape.is_empty() { Ok(s) } else { lax::broadcast_in_dim(&s, &shape, &[]) }
     };
     let zero = bcast(0.0)?;

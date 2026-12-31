@@ -1,37 +1,24 @@
-use std::any::Any;
-use std::sync::Arc;
-
 use jax::_src::core::CoreIrValue;
-use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
+use jax::_src::numpy::lax_numpy::{asarray, shape};
 use jax::numpy::linalg;
+use jax::Array;
+use ndarray::{ArrayD, IxDyn};
 
 fn arr(shape: &[usize], data: Vec<f64>) -> CoreIrValue {
-    let dims: Vec<isize> = shape.iter().map(|dim| *dim as isize).collect();
-    Arc::new(NdArrayValue::from_vec_f64(data).reshape(&dims).unwrap()) as CoreIrValue
-}
-
-fn host_of(value: &CoreIrValue) -> NdArrayValue {
-    let any = &**value as &dyn Any;
-    if let Some(host) = any.downcast_ref::<NdArrayValue>() {
-        host.clone()
-    } else if let Some(array) = any.downcast_ref::<jax::_src::array::Array>() {
-        array.to_host().unwrap()
-    } else {
-        panic!("expected host or device array");
-    }
+    asarray(ArrayD::from_shape_vec(IxDyn(shape), data).unwrap()).unwrap()
 }
 
 fn data(value: &CoreIrValue) -> Vec<f64> {
-    let host = host_of(value);
-    match host.storage() {
-        NdArrayStorage::F64(values) => values.clone(),
-        NdArrayStorage::F32(values) => values.iter().map(|&v| v as f64).collect(),
-        other => panic!("expected float storage, got {other:?}"),
-    }
+    Array::from_core(value.clone())
+        .unwrap()
+        .to_host::<f64>()
+        .unwrap()
+        .into_iter()
+        .collect()
 }
 
 fn shape_of(value: &CoreIrValue) -> Vec<usize> {
-    host_of(value).shape().to_vec()
+    shape(value).unwrap()
 }
 
 fn close(actual: f64, expected: f64) {

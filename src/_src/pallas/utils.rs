@@ -1,9 +1,6 @@
 //! Port of `jax/_src/pallas/utils.py` (tiling arithmetic and lowering helpers).
 
-use std::sync::Arc;
-
 use crate::_src::core::{value_error, CoreIrError, SourceError, SourceErrorClass};
-use crate::_src::ndarray_host::NdArrayValue;
 
 
 fn zero_division_error(message: impl Into<String>) -> CoreIrError {
@@ -315,15 +312,7 @@ pub fn select_n_lowering_helper(
         }
         let mid = cases.len() / 2;
         let dtype = crate::_src::numpy::lax_numpy::value_dtype(which)?;
-        let bound = NdArrayValue::from_vec_i32(vec![(offset + mid) as i32])
-            .cast(dtype)
-            .map_err(|error| {
-                CoreIrError::Source(SourceError::new(
-                    SourceErrorClass::ValueError,
-                    error.to_string(),
-                ))
-            })?;
-        let bound = Arc::new(bound) as crate::_src::core::CoreIrValue;
+        let bound = crate::_src::lax::other::scalar_of_dtype((offset + mid) as f64, dtype)?;
         let condition = crate::_src::lax::lax::lt(which, &bound)?;
         let on_true = select(which, offset, &cases[..mid])?;
         let on_false = select(which, offset + mid, &cases[mid..])?;
@@ -677,13 +666,7 @@ fn zero_like(
     x: &crate::_src::core::CoreIrValue,
 ) -> Result<crate::_src::core::CoreIrValue, CoreIrError> {
     let dtype = crate::_src::numpy::lax_numpy::value_dtype(x)?;
-    let zeros = NdArrayValue::zeros(Vec::new(), dtype).map_err(|error| {
-        CoreIrError::Source(SourceError::new(
-            SourceErrorClass::ValueError,
-            error.to_string(),
-        ))
-    })?;
-    Ok(Arc::new(zeros) as crate::_src::core::CoreIrValue)
+    crate::_src::lax::other::scalar_of_dtype(0.0, dtype)
 }
 
 

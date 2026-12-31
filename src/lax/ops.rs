@@ -631,14 +631,25 @@ impl<T: NumpyOperand + ?Sized> DynamicIndex for T {
 
 impl DynamicIndex for isize {
     fn index_core_value(&self) -> Result<CoreIrValue, CoreIrError> {
-        NdArrayValue::scalar(NdArrayScalar::I64(*self as i64))
-            .map(|a| Arc::new(a) as CoreIrValue)
-            .map_err(|e| {
-                CoreIrError::Source(SourceError::new(
-                    SourceErrorClass::ValueError,
-                    e.to_string(),
-                ))
-            })
+        // Source `_dynamic_slice_indices`: a Python int index uses the canonical
+        // default int dtype (`dtypes.scalar_type_to_dtype`), so x64 decides
+        // int32 vs int64 and an out-of-range value is an OverflowError.
+        let value = *self as i64;
+        let dtype = crate::_src::dtypes::scalar_type_to_dtype(
+            &crate::_src::abstract_arrays::dtype_config(),
+            crate::_src::dtypes::NdArrayScalarType::Int,
+            Some(&num_bigint::BigInt::from(value)),
+        )
+        .map_err(|error| {
+            CoreIrError::Source(SourceError::new(
+                SourceErrorClass::OverflowError,
+                error.to_string(),
+            ))
+        })?;
+        match dtype {
+            DType::Int32 => crate::_src::numpy::lax_numpy::scalar_i32_val(value as i32),
+            _ => crate::_src::numpy::lax_numpy::scalar_i64(value),
+        }
     }
 }
 

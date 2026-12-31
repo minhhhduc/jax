@@ -375,7 +375,7 @@ pub fn native_boundary(operation: &'static str) -> CoreIrError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
+    use num_complex::Complex32;
 
     #[test]
     fn tuple_decompositions_support_array_and_core_value() {
@@ -407,13 +407,7 @@ mod tests {
         assert!(vt_none.is_none());
 
         // Backwards-compatibility for &CoreIrValue and higher-ranked fn pointers
-        let spd_core: CoreIrValue = Arc::new(
-            crate::_src::ndarray_host::NdArrayValue::from_storage(
-                vec![2, 2],
-                crate::_src::ndarray_host::NdArrayStorage::F32(vec![4.0, 2.0, 2.0, 3.0]),
-            )
-            .unwrap(),
-        );
+        let spd_core: CoreIrValue = spd.to_core().unwrap();
         let slogdet_fn: fn(&CoreIrValue) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> =
             slogdet;
         assert!(slogdet_fn(&spd_core).is_ok());
@@ -441,11 +435,7 @@ mod tests {
         let (w, v) = eig(&rot);
         assert_eq!(w.shape(), &[2]);
         assert_eq!(v.shape(), &[2, 2]);
-        let w_host = w.to_host().unwrap();
-        let w_c64 = match w_host.storage() {
-            crate::_src::ndarray_host::NdArrayStorage::C64(vals) => vals.clone(),
-            other => panic!("expected C64 eigenvalues, got {other:?}"),
-        };
+        let w_c64: Vec<Complex32> = w.to_host::<Complex32>().unwrap().into_iter().collect();
         assert!((w_c64[0].re).abs() < 1e-5 && (w_c64[0].im.abs() - 1.0).abs() < 1e-5);
         assert!((w_c64[1].re).abs() < 1e-5 && (w_c64[1].im.abs() - 1.0).abs() < 1e-5);
 
@@ -529,13 +519,8 @@ mod tests {
         assert!((ts[2] - 3.0).abs() < 1e-4 && (ts[3] - 4.0).abs() < 1e-4);
 
         // Higher-ranked fn-pointer &CoreIrValue backwards compatibility
-        let diag_core: CoreIrValue = Arc::new(
-            crate::_src::ndarray_host::NdArrayValue::from_storage(
-                vec![2, 2],
-                crate::_src::ndarray_host::NdArrayStorage::F32(vec![4.0, 0.0, 0.0, 1.0]),
-            )
-            .unwrap(),
-        );
+        let diag_core: CoreIrValue =
+            crate::numpy::array([[4.0_f32, 0.0], [0.0, 1.0]]).to_core().unwrap();
         let eig_fn: fn(&CoreIrValue) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> = eig;
         assert!(eig_fn(&diag_core).is_ok());
         let eigvals_fn: fn(&CoreIrValue) -> Result<CoreIrValue, CoreIrError> = eigvals;
@@ -547,13 +532,7 @@ mod tests {
             &CoreIrValue,
             Option<f64>,
         ) -> Result<(CoreIrValue, CoreIrValue, CoreIrValue, CoreIrValue), CoreIrError> = lstsq;
-        let b_core: CoreIrValue = Arc::new(
-            crate::_src::ndarray_host::NdArrayValue::from_storage(
-                vec![2],
-                crate::_src::ndarray_host::NdArrayStorage::F32(vec![4.0, 1.0]),
-            )
-            .unwrap(),
-        );
+        let b_core: CoreIrValue = crate::numpy::array([4.0_f32, 1.0]).to_core().unwrap();
         assert!(lstsq_fn(&diag_core, &b_core, None).is_ok());
         let mnorm_fn: fn(&CoreIrValue, Option<&str>, bool) -> Result<CoreIrValue, CoreIrError> =
             matrix_norm;

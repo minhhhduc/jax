@@ -1,5 +1,4 @@
     use super::*;
-    use crate::_src::ndarray_host::NdArrayStorage;
     use crate::{Array, numpy as jnp};
 
     fn f32s(a: &Array) -> Vec<f32> {
@@ -7,17 +6,11 @@
     }
 
     fn i32s(a: &Array) -> Vec<i32> {
-        match a.to_host().unwrap().storage() {
-            NdArrayStorage::I32(v) => v.clone(),
-            other => panic!("expected i32 storage, got {other:?}"),
-        }
+        a.to_host::<i32>().expect("i32 data").into_iter().collect()
     }
 
     fn bools(a: &Array) -> Vec<bool> {
-        match a.to_host().unwrap().storage() {
-            NdArrayStorage::Bool(v) => v.clone(),
-            other => panic!("expected bool storage, got {other:?}"),
-        }
+        a.to_host::<bool>().expect("bool data").into_iter().collect()
     }
 
     #[test]

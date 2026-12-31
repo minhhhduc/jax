@@ -75,7 +75,7 @@ pub fn jaxpr_total_eqns(jaxpr: &Jaxpr) -> Result<usize, SourceError> {
 use std::sync::Arc;
 
 use crate::_src::core::{AbstractValueRef, Atom, CoreIrValue, JaxprParams, Var};
-use crate::_src::ndarray_host::NdArrayValue;
+use crate::_src::hashable_array::Element;
 use crate::_src::pallas::core::{BlockSpec, IndexMapFunc};
 use crate::_src::tree_util::{RustTreeList, RustTreeTuple};
 
@@ -189,17 +189,84 @@ pub fn compare_jaxprs(left: &Jaxpr, right: &Jaxpr) -> bool {
     compare_jaxprs_at(left, right, 0)
 }
 
+/// Source `_same_value`'s `np.ndarray` branch: dtype, shape and C-order
+/// `tobytes()` equality. Element bytes reuse the [`Element`] encoding used by
+/// `HashableArray`, so signed zeros differ while equal NaN bit patterns match.
+fn same_external_array(left: &dyn std::any::Any, right: &dyn std::any::Any) -> Option<bool> {
+    fn same<T: Element>(left: &dyn std::any::Any, right: &dyn std::any::Any) -> Option<bool> {
+        let left = left.downcast_ref::<ndarray::ArrayD<T>>()?;
+        let right = right.downcast_ref::<ndarray::ArrayD<T>>()?;
+        if left.shape() != right.shape() {
+            return Some(false);
+        }
+        let bytes = |array: &ndarray::ArrayD<T>| {
+            let mut out = Vec::with_capacity(array.len() * std::mem::size_of::<T>());
+            for &element in array.iter() {
+                element.write_le_bytes(&mut out);
+            }
+            out
+        };
+        Some(bytes(left) == bytes(right))
+    }
+
+    use num_complex::{Complex32, Complex64};
+    macro_rules! compare_elements {
+        ($($ty:ty),* $(,)?) => {
+            $(
+                if let Some(equal) = same::<$ty>(left, right) {
+                    return Some(equal);
+                }
+            )*
+        };
+    }
+    compare_elements!(
+        bool,
+        i8,
+        i16,
+        i32,
+        i64,
+        u8,
+        u16,
+        u32,
+        u64,
+        f32,
+        f64,
+        Complex32,
+        Complex64
+    );
+    None
+}
+
 fn same_value(left: &CoreIrValue, right: &CoreIrValue, depth: usize) -> bool {
+    // Source `_same_value` compares host values structurally and everything
+    // else (e.g. a closed-over `jax.Array`, which is unhashable) by identity.
+    // Device arrays and tracers therefore stay identity-compared; no buffer is
+    // transferred to compare contents.
     if Arc::ptr_eq(left, right) {
         return true;
     }
     let left_any = &**left as &dyn std::any::Any;
     let right_any = &**right as &dyn std::any::Any;
+    if let Some(equal) = same_external_array(left_any, right_any) {
+        return equal;
+    }
     if let (Some(a), Some(b)) = (
-        left_any.downcast_ref::<NdArrayValue>(),
-        right_any.downcast_ref::<NdArrayValue>(),
+        left_any.downcast_ref::<crate::_src::literals::TypedInt>(),
+        right_any.downcast_ref::<crate::_src::literals::TypedInt>(),
     ) {
-        return a == b;
+        return a.value() == b.value();
+    }
+    if let (Some(a), Some(b)) = (
+        left_any.downcast_ref::<crate::_src::literals::TypedFloat>(),
+        right_any.downcast_ref::<crate::_src::literals::TypedFloat>(),
+    ) {
+        return a.value() == b.value();
+    }
+    if let (Some(a), Some(b)) = (
+        left_any.downcast_ref::<crate::_src::literals::TypedComplex>(),
+        right_any.downcast_ref::<crate::_src::literals::TypedComplex>(),
+    ) {
+        return a.value() == b.value();
     }
     if let (Some(a), Some(b)) = (
         left_any.downcast_ref::<num_bigint::BigInt>(),

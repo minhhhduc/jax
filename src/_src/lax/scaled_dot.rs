@@ -16,7 +16,6 @@ use crate::_src::core::{
     SourceError, SourceErrorClass,
 };
 use crate::_src::dtypes::{self, DType, DtypeConfig, DynDType};
-use crate::_src::ndarray_host::NdArrayValue;
 use crate::_src::interpreters::batching::{self, BatchDim};
 use crate::_src::numpy::lax_numpy as jnp;
 
@@ -276,10 +275,7 @@ pub fn create_dummy_scale(
     for &axis in contracting_dims {
         shape[axis] = 1;
     }
-    let ones = NdArrayValue::ones(shape, DType::Bfloat16).map_err(|error| {
-        CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, error.to_string()))
-    })?;
-    let ones = Arc::new(ones) as CoreIrValue;
+    let ones = crate::_src::numpy::array_creation::ones(&shape, DType::Bfloat16)?;
     lax::convert_element_type(&ones, DType::Float8E8M0Fnu)
 }
 

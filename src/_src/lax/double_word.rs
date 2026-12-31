@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crate::_src::core::{CoreIrError, CoreIrValue};
 use crate::_src::dtypes::DType;
 use crate::_src::lax::lax;
-use crate::_src::ndarray_host::{host_error, NdArrayStorage, NdArrayValue};
+use crate::_src::lax::other::scalar_of_dtype;
 use crate::_src::numpy::lax_numpy as jnp;
 
 /// Unevaluated sum `hi + lo` representing extended precision (`|lo| <= 0.5 ulp(hi)`).
@@ -187,11 +187,7 @@ pub(crate) fn bitcast(v: &CoreIrValue, new_dtype: DType) -> Result<CoreIrValue, 
 }
 
 pub(crate) fn fconst(dt: DType, shape: &[usize], value: f64) -> Result<CoreIrValue, CoreIrError> {
-    let storage = match dt {
-        DType::Float64 => NdArrayStorage::F64(vec![value]),
-        _ => NdArrayStorage::F32(vec![value as f32]),
-    };
-    let s = Arc::new(NdArrayValue::from_storage(vec![], storage).map_err(host_error)?) as CoreIrValue;
+    let s = scalar_of_dtype(value, dt)?;
     if shape.is_empty() {
         Ok(s)
     } else {
@@ -200,11 +196,13 @@ pub(crate) fn fconst(dt: DType, shape: &[usize], value: f64) -> Result<CoreIrVal
 }
 
 pub(crate) fn iconst(int_dt: DType, shape: &[usize], value: i64) -> Result<CoreIrValue, CoreIrError> {
-    let storage = match int_dt {
-        DType::Int64 => NdArrayStorage::I64(vec![value]),
-        _ => NdArrayStorage::I32(vec![value as i32]),
+    // Bit-pattern constants exceed `f64`'s exact range, so keep the integer
+    // value in its own dtype instead of routing it through `f64`.
+    let s = if int_dt == DType::Int64 {
+        jnp::scalar_i64(value)?
+    } else {
+        jnp::scalar_i32_val(value as i32)?
     };
-    let s = Arc::new(NdArrayValue::from_storage(vec![], storage).map_err(host_error)?) as CoreIrValue;
     if shape.is_empty() {
         Ok(s)
     } else {
