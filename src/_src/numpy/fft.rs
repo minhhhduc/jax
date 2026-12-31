@@ -4,7 +4,7 @@ use crate::_src::core::{value_error, CoreIrError, CoreIrValue};
 use crate::_src::dtypes::DType;
 
 fn last_dim(value: &CoreIrValue) -> Option<usize> {
-    crate::_src::numpy::lax_numpy::host_shape(value).ok()?.last().copied()
+    crate::_src::numpy::lax_numpy::shape(value).ok()?.last().copied()
 }
 
 
@@ -94,7 +94,7 @@ fn fft_core_1d(
     validate_fft_norm(norm)?;
 
     let mut arr = a.clone();
-    let shape = crate::_src::numpy::lax_numpy::host_shape(&arr)?;
+    let shape = crate::_src::numpy::lax_numpy::shape(&arr)?;
     let rank = shape.len();
     let len = if let Some(target_n) = n {
         if rank > 0 {
@@ -178,7 +178,7 @@ pub fn rfftfreq_array(n: usize, d: f64) -> crate::Array {
 }
 
 fn shift_all_axes(a: &CoreIrValue, inverse: bool) -> Result<CoreIrValue, CoreIrError> {
-    let shape = crate::_src::numpy::lax_numpy::host_shape(a)?;
+    let shape = crate::_src::numpy::lax_numpy::shape(a)?;
     if shape.is_empty() || shape.iter().any(|&dim| dim == 0) {
         return Ok(a.clone());
     }

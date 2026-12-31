@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crate::_src::core::{CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::{self, DType};
 use crate::_src::lax::lax;
-use crate::_src::numpy::lax_numpy::{host_shape, value_dtype};
+use crate::_src::numpy::lax_numpy::{shape, value_dtype};
 use crate::_src::numpy::util::broadcast_shapes;
 use crate::numpy::lax_numpy as jnp;
 
@@ -58,8 +58,8 @@ fn promote_default_inexact(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> 
 /// without `x64=False` downcasting) and broadcasting operands cleanly for both host
 /// arrays and traced values.
 fn div_exact(lhs: &CoreIrValue, rhs: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
-    let ls = host_shape(lhs).map_err(source_error)?;
-    let rs = host_shape(rhs).map_err(source_error)?;
+    let ls = shape(lhs).map_err(source_error)?;
+    let rs = shape(rhs).map_err(source_error)?;
     if ls == rs {
         return lax::div(lhs, rhs).map_err(source_error);
     }
@@ -84,9 +84,9 @@ fn where_aligned(
     x: &CoreIrValue,
     y: &CoreIrValue,
 ) -> Result<CoreIrValue, SourceError> {
-    let cs = host_shape(cond).map_err(source_error)?;
-    let xs = host_shape(x).map_err(source_error)?;
-    let ys = host_shape(y).map_err(source_error)?;
+    let cs = shape(cond).map_err(source_error)?;
+    let xs = shape(x).map_err(source_error)?;
+    let ys = shape(y).map_err(source_error)?;
     let target =
         broadcast_shapes(&[cs.as_slice(), xs.as_slice(), ys.as_slice()]).map_err(source_error)?;
     let c = if cs == target {
@@ -252,7 +252,7 @@ pub fn gelu(x: &CoreIrValue, approximate: bool) -> Result<CoreIrValue, SourceErr
     } else {
         let x = promote_to_inexact(x)?;
         let dt = value_dtype(&x).map_err(source_error)?;
-        let shape = host_shape(&x).map_err(source_error)?;
+        let shape = shape(&x).map_err(source_error)?;
         let bcast = |v: f64| -> Result<CoreIrValue, SourceError> {
             let s = scalar_of(dt, v)?;
             if shape.is_empty() {
@@ -335,7 +335,7 @@ pub fn mish(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
 pub fn logsumexp(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
     let x = promote_to_inexact_dtype(x)?;
     let dt = value_dtype(&x).map_err(source_error)?;
-    let shape = host_shape(&x).map_err(source_error)?;
+    let shape = shape(&x).map_err(source_error)?;
     if shape.iter().product::<usize>() == 0 {
         return scalar_of(dt, f64::NEG_INFINITY);
     }
@@ -509,7 +509,7 @@ pub fn hard_silu(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
 
 /// `jax.nn.glu`: Gated Linear Unit splitting along the last axis.
 pub fn glu(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
-    let shape = host_shape(x).map_err(source_error)?;
+    let shape = shape(x).map_err(source_error)?;
     let last = *shape
         .last()
         .ok_or_else(|| SourceError::new(SourceErrorClass::IndexError, "tuple index out of range"))?;
@@ -527,7 +527,7 @@ pub fn glu(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
 
 /// `jax.nn.logmeanexp`: `logsumexp(x) - log(size)` over all axes (upstream default `axis=None`).
 pub fn logmeanexp(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
-    let shape = host_shape(x).map_err(source_error)?;
+    let shape = shape(x).map_err(source_error)?;
     let n: usize = shape.iter().product();
     let lse = logsumexp(x)?;
     let dt = value_dtype(&lse).map_err(source_error)?;
@@ -537,7 +537,7 @@ pub fn logmeanexp(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
 
 /// `jax.nn.standardize`: zero-mean, unit-variance normalization along the last axis.
 pub fn standardize(x: &CoreIrValue, epsilon: f64) -> Result<CoreIrValue, SourceError> {
-    let shape = host_shape(x).map_err(source_error)?;
+    let shape = shape(x).map_err(source_error)?;
     let last = *shape.last().ok_or_else(|| {
         SourceError::new(
             SourceErrorClass::ValueError,
@@ -575,9 +575,9 @@ pub fn dot_product_attention(
     is_causal: bool,
     scale: Option<f64>,
 ) -> Result<CoreIrValue, SourceError> {
-    let q_shape = host_shape(query).map_err(source_error)?;
-    let k_shape = host_shape(key).map_err(source_error)?;
-    let v_shape = host_shape(value).map_err(source_error)?;
+    let q_shape = shape(query).map_err(source_error)?;
+    let k_shape = shape(key).map_err(source_error)?;
+    let v_shape = shape(value).map_err(source_error)?;
     let (t, d) = match q_shape.as_slice() {
         [t, d] => (*t, *d),
         other => {
@@ -716,7 +716,7 @@ mod tests {
             assert!(!jaxpr.eqns().read().unwrap().is_empty());
             let g = grad(move |args: &[CoreIrValue]| {
                 let y = f(&args[0]).map_err(crate::_src::core::CoreIrError::Source)?;
-                let shape = host_shape(&y)?;
+                let shape = shape(&y)?;
                 if shape.is_empty() {
                     Ok(vec![y])
                 } else {
@@ -724,7 +724,7 @@ mod tests {
                 }
             });
             let gv = JaxCallable::call1(&g, &x).unwrap();
-            assert_eq!(host_shape(&gv).unwrap(), &[4]);
+            assert_eq!(shape(&gv).unwrap(), &[4]);
         }
 
         // Additional make_jaxpr-traceable functions (whose primitives don't all have AD rules yet).
@@ -744,7 +744,7 @@ mod tests {
             Ok(vec![jnp::sum(&y, None, false)?])
         });
         assert_eq!(
-            host_shape(&JaxCallable::call1(&std_g, &x).unwrap()).unwrap(),
+            shape(&JaxCallable::call1(&std_g, &x).unwrap()).unwrap(),
             &[4]
         );
 

@@ -4,8 +4,8 @@ use crate::_src::core::type_error;
 use std::sync::Arc;
 
 use super::lax_numpy::{
-    binary, host_shape, promotion_dtype_and_weak, scalar_const, scalar_f32, scalar_f64,
-    scalar_i32_val, scalar_i64, unary, value_dtype,
+    binary, promotion_dtype_and_weak, scalar_const, scalar_f32, scalar_f64,
+    scalar_i32_val, scalar_i64, shape, unary, value_dtype,
 };
 use crate::_src::abstract_arrays::dtype_config;
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
@@ -402,8 +402,8 @@ fn broadcast_pair(
     x: &CoreIrValue,
     y: &CoreIrValue,
 ) -> Result<(CoreIrValue, CoreIrValue, Vec<usize>), CoreIrError> {
-    let sx = host_shape(x)?;
-    let sy = host_shape(y)?;
+    let sx = shape(x)?;
+    let sy = shape(y)?;
     let target = super::lax_numpy::broadcast_shapes(&[&sx, &sy])?;
     let bcast = |v: &CoreIrValue, s: &[usize]| -> Result<CoreIrValue, CoreIrError> {
         if s == target {
@@ -463,7 +463,7 @@ pub fn isfinite(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
         binary(lax::and_p(), &re_finite, &im_finite)
     } else {
         // `lax.full_like(x, True, dtype=bool)`: broadcast the bool scalar to x's shape.
-        lax::broadcast_in_dim(&super::lax_numpy::asarray(true)?, &host_shape(x)?, &[])
+        lax::broadcast_in_dim(&super::lax_numpy::asarray(true)?, &shape(x)?, &[])
     }
 }
 
@@ -486,7 +486,7 @@ pub fn isinf(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
         let im_inf = super::lax_numpy::binary(lax::eq_p(), &abs(&im)?, &inf)?;
         super::lax_numpy::binary(lax::or_p(), &re_inf, &im_inf)
     } else {
-        let shape = super::lax_numpy::host_shape(x)?;
+        let shape = super::lax_numpy::shape(x)?;
         super::array_creation::full(&shape, false)
     }
 }

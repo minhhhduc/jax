@@ -2,7 +2,7 @@
 
 
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue};
-use crate::_src::numpy::lax_numpy::host_shape;
+use crate::_src::numpy::lax_numpy::shape;
 use crate::numpy::NumpyOperand;
 
 
@@ -21,8 +21,8 @@ fn convolve_nd(
     if !matches!(mode, "full" | "same" | "valid") {
         return Err(value_error("mode must be one of ['full', 'same', 'valid']"));
     }
-    let s1 = host_shape(in1)?;
-    let s2 = host_shape(in2)?;
+    let s1 = shape(in1)?;
+    let s2 = shape(in2)?;
     if s1.len() != s2.len() {
         return Err(value_error("in1 and in2 must have the same number of dimensions"));
     }
@@ -47,7 +47,7 @@ fn convolve_nd(
     } else {
         (CoreIrValue::clone(&a), CoreIrValue::clone(&b))
     };
-    let kernel_shape = host_shape(&kernel_operand)?;
+    let kernel_shape = shape(&kernel_operand)?;
     // Correlation is convolution with `flip(conj(in2))`; `conv_general_dilated` computes
     // correlation, so the kernel is flipped (and conjugated for correlate) exactly once.
     // `conv_general_dilated` computes correlation, so the kernel is flipped here; `correlate`
@@ -70,7 +70,7 @@ fn convolve_nd(
             .collect(),
     };
     let rank = kernel_shape.len();
-    let lhs_shape = host_shape(&lhs)?;
+    let lhs_shape = shape(&lhs)?;
     let mut lhs_batched = vec![1isize, 1];
     lhs_batched.extend(lhs_shape.iter().map(|&d| d as isize));
     let mut kernel_batched = vec![1isize, 1];
@@ -90,7 +90,7 @@ fn convolve_nd(
         1,
         None,
     )?;
-    let out_shape = host_shape(&out)?;
+    let out_shape = shape(&out)?;
     let squeezed: Vec<isize> = out_shape[2..].iter().map(|&d| d as isize).collect();
     crate::_src::numpy::lax_numpy::reshape(&out, &squeezed)
 }
@@ -99,7 +99,7 @@ fn convolve_nd(
 use crate::_src::mesh::python_tuple;
 
 fn flip_all(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let rank = host_shape(x)?.len();
+    let rank = shape(x)?.len();
     let dims: Vec<usize> = (0..rank).collect();
     crate::_src::lax::lax::rev(x, &dims)
 }

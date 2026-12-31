@@ -4,7 +4,7 @@ use crate::_src::core::{type_error};
 use std::sync::Arc;
 
 use super::lax_numpy::{
-    apply, host_shape, int_tuple, parameter, params, reshape, shape_error,
+    apply, int_tuple, parameter, params, reshape, shape, shape_error,
 };
 use super::ufuncs::multiply;
 use crate::_src::core::{CoreIrError, CoreIrValue};
@@ -126,8 +126,8 @@ pub fn validate_matmul_shapes(a_shape: &[usize], b_shape: &[usize]) -> Result<()
 }
 
 pub fn dot(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let x_shape = host_shape(x)?;
-    let y_shape = host_shape(y)?;
+    let x_shape = shape(x)?;
+    let y_shape = shape(y)?;
     if x_shape.is_empty() || y_shape.is_empty() {
         return multiply(x, y);
     }
@@ -157,8 +157,8 @@ fn matmul_with_precision(
     y: &CoreIrValue,
     precision: Option<&str>,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let x_shape = host_shape(x)?;
-    let y_shape = host_shape(y)?;
+    let x_shape = shape(x)?;
+    let y_shape = shape(y)?;
     validate_matmul_shapes(&x_shape, &y_shape)?;
     let x_is_1d = x_shape.len() == 1;
     let y_is_1d = y_shape.len() == 1;
@@ -232,8 +232,8 @@ fn matmul_with_precision(
 pub fn outer(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let af = super::lax_numpy::ravel(a)?;
     let bf = super::lax_numpy::ravel(b)?;
-    let a_len = host_shape(&af)?[0];
-    let b_len = host_shape(&bf)?[0];
+    let a_len = shape(&af)?[0];
+    let b_len = shape(&bf)?[0];
     let column = reshape(&af, &[a_len as isize, 1])?;
     let row = reshape(&bf, &[1, b_len as isize])?;
     multiply(&column, &row)
@@ -249,8 +249,8 @@ pub fn vdot(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrError
 
 /// `jnp.inner`: inner product along the last axes of `a` and `b`.
 pub fn inner(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let a_shape = host_shape(a)?;
-    let b_shape = host_shape(b)?;
+    let a_shape = shape(a)?;
+    let b_shape = shape(b)?;
     if a_shape.is_empty() || b_shape.is_empty() {
         return multiply(a, b);
     }
@@ -262,8 +262,8 @@ pub fn inner(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrErro
 
 /// `jnp.kron`: Kronecker product of two arrays (prepending missing dims, scalar scales).
 pub fn kron(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let a_shape = host_shape(a)?;
-    let b_shape = host_shape(b)?;
+    let a_shape = shape(a)?;
+    let b_shape = shape(b)?;
     if a_shape.is_empty() || b_shape.is_empty() {
         return multiply(a, b);
     }
@@ -295,8 +295,8 @@ pub fn tensordot(
     axes_a: &[usize],
     axes_b: &[usize],
 ) -> Result<CoreIrValue, CoreIrError> {
-    let a_shape = host_shape(a)?;
-    let b_shape = host_shape(b)?;
+    let a_shape = shape(a)?;
+    let b_shape = shape(b)?;
     validate_tensordot_axes(&a_shape, &b_shape, axes_a, axes_b)?;
     bind_dot_general(
         a,
@@ -309,8 +309,8 @@ pub fn tensordot(
 /// conjugating `a` and broadcasting leading batch dimensions.
 pub fn vecdot(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let a = super::ufuncs::conj(a)?;
-    let a_shape = host_shape(&a)?;
-    let b_shape = host_shape(b)?;
+    let a_shape = shape(&a)?;
+    let b_shape = shape(b)?;
     if a_shape.is_empty() || b_shape.is_empty() {
         return multiply(&a, b);
     }

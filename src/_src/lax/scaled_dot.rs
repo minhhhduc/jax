@@ -23,10 +23,6 @@ use crate::_src::numpy::lax_numpy as jnp;
 use super::lax::{self, DotDimensionNumbers};
 
 
-fn source_shape(value: &CoreIrValue) -> Result<Vec<usize>, CoreIrError> {
-    crate::_src::numpy::lax_numpy::host_shape(value)
-}
-
 /// Source `_validate_operand_scale`.
 pub fn validate_operand_scale(
     side: &str,
@@ -214,7 +210,7 @@ pub fn scale_broadcast(
 ) -> Result<CoreIrValue, CoreIrError> {
     let mut scale = scale.clone();
     for &axis in contracting_dims {
-        let scale_shape = source_shape(&scale)?;
+        let scale_shape = jnp::shape(&scale)?;
         if scale_shape[axis] != operand_shape[axis] {
             let multiplier = operand_shape[axis] / scale_shape[axis];
             let mut new_broadcast_shape = scale_shape.clone();
@@ -245,8 +241,8 @@ pub fn scaled_dot_impl(
     preferred_element_type: Option<DType>,
 ) -> Result<CoreIrValue, CoreIrError> {
     let ((lhs_contracting, rhs_contracting), _) = dimension_numbers;
-    let lhs_shape = source_shape(lhs)?;
-    let rhs_shape = source_shape(rhs)?;
+    let lhs_shape = jnp::shape(lhs)?;
+    let rhs_shape = jnp::shape(rhs)?;
     let lhs_scale = scale_broadcast(lhs_scale, &lhs_shape, lhs_contracting)?;
     let lhs = lax::convert_element_type(lhs, DType::Bfloat16)?;
     let lhs_scale = lax::convert_element_type(&lhs_scale, DType::Bfloat16)?;
@@ -276,7 +272,7 @@ pub fn create_dummy_scale(
     operand: &CoreIrValue,
     contracting_dims: &[usize],
 ) -> Result<CoreIrValue, CoreIrError> {
-    let mut shape = source_shape(operand)?;
+    let mut shape = jnp::shape(operand)?;
     for &axis in contracting_dims {
         shape[axis] = 1;
     }
@@ -318,7 +314,7 @@ fn bdim_size(
 ) -> Result<usize, CoreIrError> {
     for (value, dim) in values.iter().zip(dims.iter()) {
         if let BatchDim::Axis(axis) = dim {
-            let shape = source_shape(value)?;
+            let shape = jnp::shape(value)?;
             return Ok(shape[*axis]);
         }
     }
@@ -402,7 +398,7 @@ pub fn scaled_dot(
     dimension_numbers: Option<&DotDimensionNumbers>,
     preferred_element_type: Option<DType>,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let lhs_ndim = source_shape(lhs)?.len();
+    let lhs_ndim = jnp::shape(lhs)?.len();
     let dimension_numbers = match dimension_numbers {
         Some(numbers) => numbers.clone(),
         None => {

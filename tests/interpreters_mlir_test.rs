@@ -700,7 +700,7 @@ fn dumps_and_checks_four_benchmark_stablehlo_modules() {
         |args| {
             let s = jnp::add(&args[0], &args[1])?;
             let p = jnp::multiply(&s, &args[0])?;
-            Ok(vec![jnp::add(&p, &jnp::scalar_f32(2.0))?])
+            Ok(vec![jnp::add(&p, &jnp::scalar_f32(2.0)?)?])
         },
         &[f32_shaped(&[4_194_304]), f32_shaped(&[4_194_304])],
     )
@@ -736,7 +736,7 @@ fn dumps_and_checks_four_benchmark_stablehlo_modules() {
     let (mlp_jaxpr, mlp_consts) = trace_to_jaxpr(
         |args| {
             let h1 = jnp::add(&jnp::matmul(&args[0], &args[1])?, &args[2])?;
-            let a1 = jnp::multiply(&jnp::add(&h1, &jnp::abs(&h1)?)?, &jnp::scalar_f32(0.5))?;
+            let a1 = jnp::multiply(&jnp::add(&h1, &jnp::abs(&h1)?)?, &jnp::scalar_f32(0.5)?)?;
             Ok(vec![jnp::matmul(&a1, &args[3])?])
         },
         &[

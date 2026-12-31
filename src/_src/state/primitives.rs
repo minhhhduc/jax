@@ -558,7 +558,7 @@ pub fn broadcast_to(
     a: &CoreIrValue,
     shape: &[num_bigint::BigInt],
 ) -> Result<CoreIrValue, CoreIrError> {
-    let host = crate::_src::numpy::lax_numpy::host_shape(a)?;
+    let host = crate::_src::numpy::lax_numpy::shape(a)?;
     let target: Vec<usize> = shape
         .iter()
         .map(|dim| {

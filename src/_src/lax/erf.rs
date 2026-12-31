@@ -5,7 +5,6 @@ use std::sync::Arc;
 use crate::_src::core::{CoreIrError, CoreIrValue};
 use crate::_src::dtypes::DType;
 use crate::_src::lax::lax;
-use crate::_src::numpy::lax_numpy::host_shape;
 use crate::_src::ndarray_host::{host_error, NdArrayStorage, NdArrayValue};
 use crate::_src::numpy::lax_numpy as jnp;
 
@@ -37,7 +36,7 @@ fn promote_inexact_real(x: &CoreIrValue) -> Result<(CoreIrValue, DType, Vec<usiz
         jnp::astype(x, target)?
     };
     let dt = jnp::value_dtype(&x)?;
-    let shape = host_shape(&x)?;
+    let shape = jnp::shape(&x)?;
     Ok((x, dt, shape))
 }
 

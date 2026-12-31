@@ -68,11 +68,10 @@ pub fn expit<X: NumpyOperand + ?Sized>(x: &X) -> X::Output {
 /// `jax.scipy.special.logit` (matching `jax/_src/scipy/special.py:1539-1586`).
 fn logit_core(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     use crate::_src::lax::lax;
-    use crate::_src::numpy::lax_numpy::host_shape;
     use crate::_src::numpy::lax_numpy as jnp;
     let x = promote_inexact_core(x)?;
     let dt = jnp::value_dtype(&x)?;
-    let shape = host_shape(&x)?;
+    let shape = jnp::shape(&x)?;
     let scalar_bcast = |v: f64| -> Result<CoreIrValue, CoreIrError> {
         let s = scalar_like_dtype(dt, v)?;
         if shape.is_empty() {
@@ -186,7 +185,6 @@ fn is_complex_dtype(dtype: crate::_src::dtypes::DType) -> bool {
 pub(crate) fn gammasgn_core(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     use crate::_src::dtypes::DType;
     use crate::_src::lax::lax;
-    use crate::_src::numpy::lax_numpy::host_shape;
     use crate::_src::numpy::lax_numpy as jnp;
     let dt = jnp::value_dtype(x)?;
     if is_complex_dtype(dt) {
@@ -197,7 +195,7 @@ pub(crate) fn gammasgn_core(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError>
     }
     let x = promote_inexact_core(x)?;
     let dt = jnp::value_dtype(&x)?;
-    let shape = host_shape(&x)?;
+    let shape = jnp::shape(&x)?;
     let bcast = |v: f64| -> Result<CoreIrValue, CoreIrError> {
         let s = scalar_like_dtype(dt, v)?;
         if shape.is_empty() {
@@ -252,7 +250,6 @@ pub(crate) fn gammasgn_core(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError>
 /// `jax.scipy.special.beta` for real operands (`gammasgn(a)*gammasgn(b)*gammasgn(a+b)*exp(betaln(a, b))`).
 fn beta_core(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     use crate::_src::lax::lax;
-    use crate::_src::numpy::lax_numpy::host_shape;
     use crate::_src::numpy::lax_numpy as jnp;
     let dt_a = jnp::value_dtype(a)?;
     let dt_b = jnp::value_dtype(b)?;
@@ -265,8 +262,8 @@ fn beta_core(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrErro
     let dtype = crate::_src::dtypes::to_inexact_dtype(dt_a.max(dt_b));
     let a = if dt_a == dtype { Arc::clone(a) } else { jnp::astype(a, dtype)? };
     let b = if dt_b == dtype { Arc::clone(b) } else { jnp::astype(b, dtype)? };
-    let sa = host_shape(&a)?;
-    let sb = host_shape(&b)?;
+    let sa = jnp::shape(&a)?;
+    let sb = jnp::shape(&b)?;
     let target = jnp::broadcast_shapes(&[&sa, &sb])?;
     let bcast_to = |v: &CoreIrValue, s: &[usize]| -> Result<CoreIrValue, CoreIrError> {
         if s == target {

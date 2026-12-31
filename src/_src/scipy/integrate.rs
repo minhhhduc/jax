@@ -2,7 +2,7 @@
 
 
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue};
-use crate::_src::numpy::lax_numpy::host_shape;
+use crate::_src::numpy::lax_numpy::shape;
 use crate::_src::numpy::lax_numpy::canonicalize_axis;
 use crate::numpy::NumpyOperand;
 
@@ -32,7 +32,7 @@ fn trapezoid_core(
     // Port of `jax/_src/scipy/integrate.py::trapezoid`: `sum(d * (y[1:] + y[:-1]) / 2, axis)`
     // built from primitives, so it traces and compiles like Python instead of touching host
     // arrays.
-    let shape = host_shape(y)?;
+    let shape = shape(y)?;
     if shape.is_empty() {
         return Err(value_error(
             "trapezoid requires an array with at least one axis",
@@ -81,7 +81,7 @@ fn trapezoid_core(
         Some(xv) => {
             // scipy validates the spacing grid against `y`: a mismatched length is an error
             // (Python would silently broadcast a 1-element difference).
-            let x_shape = host_shape(xv)?;
+            let x_shape = crate::_src::numpy::lax_numpy::shape(xv)?;
             let x_len = if x_shape.len() == 1 { x_shape[0] } else { x_shape[ax] };
             if x_len != n {
                 return Err(value_error(
@@ -91,7 +91,7 @@ fn trapezoid_core(
             let d = crate::_src::numpy::indexing::diff(xv, 1, ax as isize, None, None)?;
             let d = crate::_src::numpy::lax_numpy::astype(&d, target)?;
             // Python reshapes a 1-D spacing to `[1, ..., n-1, ..., 1]` along `axis`.
-            let d_shape = host_shape(&d)?;
+            let d_shape = crate::_src::numpy::lax_numpy::shape(&d)?;
             if d_shape.len() == 1 && rank > 1 {
                 let mut target_shape = vec![1isize; rank];
                 target_shape[ax] = (n - 1) as isize;

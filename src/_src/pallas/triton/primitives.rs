@@ -224,7 +224,7 @@ pub fn max_contiguous(
     operand: &crate::_src::core::CoreIrValue,
     values: &[usize],
 ) -> Result<crate::_src::core::CoreIrValue, CoreIrError> {
-    let rank = crate::_src::numpy::lax_numpy::host_shape(operand)?.len();
+    let rank = crate::_src::numpy::lax_numpy::shape(operand)?.len();
     validate_max_contiguous(rank, values)?;
     Ok(operand.clone())
 }

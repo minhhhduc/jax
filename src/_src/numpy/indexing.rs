@@ -8,8 +8,8 @@ use num_complex::{Complex32, Complex64};
 
 use super::lax_numpy::{
     astype, broadcast_shapes, broadcast_to, canonicalize_axis, device_put_core, device_to_ndarray,
-    host_shape, is_dynamic_tracer, ravel, reshape, scalar_const, scalar_f32, scalar_f64,
-    scalar_i32_val, scalar_i64, shape_error, value_dtype, where_,
+    is_dynamic_tracer, ravel, reshape, scalar_const, scalar_f32, scalar_f64,
+    scalar_i32_val, scalar_i64, shape, shape_error, value_dtype, where_,
 };
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
@@ -37,7 +37,7 @@ pub fn take(
         Some(_) => x.clone(),
         None => ravel(x)?,
     };
-    let in_shape = crate::_src::numpy::lax_numpy::host_shape(&source)?;
+    let in_shape = crate::_src::numpy::lax_numpy::shape(&source)?;
     let rank = in_shape.len();
     let axis_index = match axis {
         Some(axis) => canonicalize_axis(axis, rank)?,
@@ -151,7 +151,7 @@ fn take_fill_scalar(dtype: DType) -> Result<CoreIrValue, CoreIrError> {
 /// `invert_permutation` (Python's `jnp.empty_like(i).at[i].set(jnp.arange(i.size, i.dtype))`).
 /// Duplicate or out-of-range entries are scattered as-is (clip / last write wins).
 pub fn invert_permutation(indices: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let shape = crate::_src::numpy::lax_numpy::host_shape(indices)?;
+    let shape = crate::_src::numpy::lax_numpy::shape(indices)?;
     let size = shape.iter().product::<usize>();
     let dtype = super::lax_numpy::value_dtype(indices)?;
     let zeros = super::lax_numpy::binary(
@@ -212,7 +212,7 @@ pub fn take_along_axis(
             format!("take_along_axis indices must be of integer type, got {idx_dt}"),
         )));
     }
-    let idx_shape = host_shape(indices)?;
+    let idx_shape = shape(indices)?;
     let (array, axis) = match axis {
         None => {
             if idx_shape.len() != 1 {
@@ -223,11 +223,11 @@ pub fn take_along_axis(
             (ravel(arr)?, 0usize)
         }
         Some(axis) => {
-            let rank = host_shape(arr)?.len();
+            let rank = shape(arr)?.len();
             (arr.clone(), canonicalize_axis(axis, rank)?)
         }
     };
-    let arr_shape = host_shape(&array)?;
+    let arr_shape = shape(&array)?;
     let arr_dtype = value_dtype(&array)?;
     if arr_shape.len() != idx_shape.len() {
         return Err(value_error(format!(
@@ -323,7 +323,7 @@ pub fn nonzero(
     // Python's `nonzero(a, size=...)`: sort the flat indices of the non-zero entries (zeros map
     // to the sentinel `n`, which sorts last), keep the first `size`, then unravel each index.
     // Composed from primitives so the sized form traces and runs on device.
-    let shape = crate::_src::numpy::lax_numpy::host_shape(a)?;
+    let shape = crate::_src::numpy::lax_numpy::shape(a)?;
     let rank = shape.len();
     if rank == 0 {
         return Err(value_error(
@@ -416,7 +416,7 @@ pub fn nonzero(
 
 /// `jnp.argwhere`: the non-zero indices stacked as rows.
 pub fn argwhere(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let shape = host_shape(a)?;
+    let shape = shape(a)?;
     if shape.is_empty() {
         let as_bool = if value_dtype(a)? == DType::Bool {
             Arc::clone(a)
@@ -432,7 +432,7 @@ pub fn argwhere(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
         return super::array_creation::zeros(&[rows, 0], DType::Int32);
     }
     let columns = nonzero(a, None, None)?;
-    let count = host_shape(&columns[0])?[0];
+    let count = crate::_src::numpy::lax_numpy::shape(&columns[0])?[0];
     let reshaped: Vec<CoreIrValue> = columns
         .iter()
         .map(|c| reshape(c, &[count as isize, 1]))
@@ -455,11 +455,11 @@ pub fn diff(
     let mut current = match (prepend, append) {
         (None, None) => Arc::clone(a),
         _ => {
-            let a_shape = host_shape(a)?;
+            let a_shape = shape(a)?;
             let rank = a_shape.len();
             let ax = canonicalize_axis(axis, rank)?;
             let align_ext = |ext: &CoreIrValue| -> Result<CoreIrValue, CoreIrError> {
-                if host_shape(ext)?.is_empty() {
+                if shape(ext)?.is_empty() {
                     let mut target = a_shape.clone();
                     target[ax] = 1;
                     broadcast_to(ext, &target)
@@ -479,7 +479,7 @@ pub fn diff(
         }
     };
     for _ in 0..n {
-        let shape = host_shape(&current)?;
+        let shape = shape(&current)?;
         let rank = shape.len();
         let ax = canonicalize_axis(axis, rank)?;
         if shape[ax] < 2 {
@@ -509,7 +509,7 @@ pub fn roll(
     shifts: &[isize],
     axes: Option<&[isize]>,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let orig_shape = crate::_src::numpy::lax_numpy::host_shape(a)?;
+    let orig_shape = crate::_src::numpy::lax_numpy::shape(a)?;
     if orig_shape.is_empty() || orig_shape.contains(&0) {
         return Ok(a.clone());
     }
@@ -541,7 +541,7 @@ pub fn roll(
         }
     };
     for (axis, shift) in ops {
-        let shape = crate::_src::numpy::lax_numpy::host_shape(&current)?;
+        let shape = crate::_src::numpy::lax_numpy::shape(&current)?;
         let length = shape[axis];
         if length <= 1 {
             continue;
@@ -569,7 +569,7 @@ pub fn roll(
 
 /// `jnp.flip` (reversal along the given axes, all axes when `None`).
 pub fn flip(a: &CoreIrValue, axes: Option<&[isize]>) -> Result<CoreIrValue, CoreIrError> {
-    let rank = host_shape(a)?.len();
+    let rank = shape(a)?.len();
     let axes: Vec<usize> = match axes {
         None => (0..rank).collect(),
         Some(axes) => axes
@@ -591,9 +591,9 @@ pub fn put(
     if ind.is_empty() {
         return Ok(Arc::clone(a));
     }
-    let a_shape = host_shape(a)?;
+    let a_shape = shape(a)?;
     let n: usize = a_shape.iter().product();
-    let v_len: usize = host_shape(v)?.iter().product();
+    let v_len: usize = shape(v)?.iter().product();
     if n == 0 || v_len == 0 {
         return Ok(Arc::clone(a));
     }
@@ -673,10 +673,10 @@ pub fn place(
     vals: &CoreIrValue,
 ) -> Result<CoreIrValue, CoreIrError> {
     use crate::_src::lax::lax;
-    let shape = host_shape(arr)?;
+    let shape = shape(arr)?;
     let n: usize = shape.iter().product();
-    let mask_n: usize = host_shape(mask)?.iter().product();
-    let repl_n: usize = host_shape(vals)?.iter().product();
+    let mask_n: usize = crate::_src::numpy::lax_numpy::shape(mask)?.iter().product();
+    let repl_n: usize = crate::_src::numpy::lax_numpy::shape(vals)?.iter().product();
     if n != mask_n {
         return Err(value_error("place: arr and mask must be the same size"));
     }
@@ -728,7 +728,7 @@ pub fn put_along_axis(
     axis: isize,
 ) -> Result<CoreIrValue, CoreIrError> {
     use crate::_src::lax::lax;
-    let shape = host_shape(arr)?;
+    let shape = shape(arr)?;
     let rank = shape.len();
     let ax = canonicalize_axis(axis, rank)?;
     let idx_dt = value_dtype(indices)?;
@@ -748,7 +748,7 @@ pub fn put_along_axis(
             format!("put_along_axis indices must be of integer type, got {idx_dt}"),
         )));
     }
-    let idx_shape = host_shape(indices)?;
+    let idx_shape = crate::_src::numpy::lax_numpy::shape(indices)?;
     if idx_shape.len() != rank {
         return Err(value_error("indices and arr must have the same number of dimensions"));
     }
@@ -761,7 +761,7 @@ pub fn put_along_axis(
             "indices shape cannot exceed arr shape outside the indexed axis",
         ));
     }
-    let val_shape = host_shape(values)?;
+    let val_shape = crate::_src::numpy::lax_numpy::shape(values)?;
     let format_shape = |s: &[usize]| match s {
         [] => "()".to_owned(),
         [d] => format!("({d},)"),
@@ -834,7 +834,7 @@ mod tests {
     fn roll_empty_and_take_along_axis_zero_size_fill() {
         let empty = super::super::array_creation::zeros(&[0, 3], DType::Float32).unwrap();
         let rolled = roll(&empty, &[1], Some(&[1])).unwrap();
-        assert_eq!(host_shape(&rolled).unwrap(), vec![0, 3]);
+        assert_eq!(shape(&rolled).unwrap(), vec![0, 3]);
 
         let idx_host =
             ArrayD::from_shape_vec(IxDyn(&[2, 3]), vec![0_i32, 1, 0, 0, 1, 0]).unwrap();

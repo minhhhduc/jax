@@ -274,10 +274,6 @@ pub fn get_scaled_dot_general_config(
     Ok(config)
 }
 
-fn host_shape(value: &CoreIrValue) -> Result<Vec<usize>, CoreIrError> {
-    crate::_src::numpy::lax_numpy::host_shape(value)
-}
-
 fn fmt_shape(shape: &[usize]) -> String {
     let inner = shape
         .iter()
@@ -299,8 +295,8 @@ fn scaled_dot_general_core(
     configs: Option<[BlockScaleConfig; 3]>,
     _implementation: Option<&str>,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let lhs_shape = host_shape(lhs)?;
-    let rhs_shape = host_shape(rhs)?;
+    let lhs_shape = crate::_src::numpy::lax_numpy::shape(lhs)?;
+    let rhs_shape = crate::_src::numpy::lax_numpy::shape(rhs)?;
     crate::_src::cudnn::scaled_matmul_stablehlo::scaled_dot_general_descriptor(
         &lhs_shape,
         &rhs_shape,
@@ -353,10 +349,10 @@ fn scaled_matmul_core(
     rhs_scales: &CoreIrValue,
     preferred_element_type: Option<&str>,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let a = host_shape(lhs)?;
-    let b = host_shape(rhs)?;
-    let sa = host_shape(lhs_scales)?;
-    let sb = host_shape(rhs_scales)?;
+    let a = crate::_src::numpy::lax_numpy::shape(lhs)?;
+    let b = crate::_src::numpy::lax_numpy::shape(rhs)?;
+    let sa = crate::_src::numpy::lax_numpy::shape(lhs_scales)?;
+    let sb = crate::_src::numpy::lax_numpy::shape(rhs_scales)?;
     if a.len() != 3 || b.len() != 3 || sa.len() != 3 || sb.len() != 3 {
         return Err(CoreIrError::Source(source_error(
             "scaled_matmul requires all inputs to be 3-dimensional arrays",

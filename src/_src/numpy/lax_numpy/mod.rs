@@ -13,7 +13,6 @@ use crate::_src::interpreters::partial_eval::{
     current_active_dynamic_trace, DynamicJaxprTracer,
 };
 use crate::_src::api::trace_primitive;
-use crate::_src::core::aval_shape;
 use crate::_src::lax::lax;
 use crate::_src::literals::{TypedComplex, TypedFloat, TypedInt};
 use crate::_src::tree_util::{RustTreeTuple, RustTreeValue};
@@ -116,8 +115,8 @@ pub(crate) fn binary(
     // Source `promote_shapes` relies on lax's own broadcast rule unless both operands are
     // non-scalar with different ranks: equal ranks, or a rank-0 operand, reach the
     // primitive unchanged and lowering inserts the elementwise `broadcast_in_dim`.
-    let x_shape = host_shape(x)?;
-    let y_shape = host_shape(y)?;
+    let x_shape = shape(x)?;
+    let y_shape = shape(y)?;
     if !x_shape.is_empty() && !y_shape.is_empty() && x_shape.len() != y_shape.len() {
         let result_rank = broadcast_shapes(&[x_shape.as_slice(), y_shape.as_slice()])?.len();
         let x = broadcast_to_rank(x, result_rank)?;
@@ -243,27 +242,6 @@ pub(crate) fn scalar_const<T: PjrtElement>(
     }
 }
 
-pub(crate) fn host_shape(value: &CoreIrValue) -> Result<Vec<usize>, CoreIrError> {
-    let any = &**value as &dyn std::any::Any;
-    if let Some(array) = any.downcast_ref::<NativeArray>() {
-        return Ok(array.shape().to_vec());
-    }
-    if let Some(tracer) = any.downcast_ref::<DynamicJaxprTracer>() {
-        return aval_shape(&tracer.aval());
-    }
-    if any.downcast_ref::<TypedInt>().is_some()
-        || any.downcast_ref::<TypedFloat>().is_some()
-        || any.downcast_ref::<TypedComplex>().is_some()
-        || any.downcast_ref::<bool>().is_some()
-    {
-        return Ok(Vec::new());
-    }
-    Err(CoreIrError::Source(SourceError::new(
-        SourceErrorClass::TypeError,
-        "numpy operations require an array or traced operand",
-    )))
-}
-
 pub(crate) fn value_dtype(value: &CoreIrValue) -> Result<DType, CoreIrError> {
     let any = &**value as &dyn std::any::Any;
     if let Some(array) = any.downcast_ref::<NativeArray>() {
@@ -324,7 +302,7 @@ fn index_grids(rows: usize, columns: usize) -> Result<(CoreIrValue, CoreIrValue)
 }
 
 fn zeros_like_array(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let shape = host_shape(x)?;
+    let shape = shape(x)?;
     zeros(&shape, value_dtype(x)?)
 }
 
@@ -337,7 +315,7 @@ pub fn reshape(x: &CoreIrValue, new_shape: &[isize]) -> Result<CoreIrValue, Core
                 "reshape can only specify one unknown dimension".to_owned(),
             ));
         }
-        let total: usize = host_shape(x)?.iter().product();
+        let total: usize = shape(x)?.iter().product();
         let known: usize = sizes.iter().filter(|&&d| d > 0).map(|&d| d as usize).product();
         if known == 0 || total % known != 0 {
             return Err(shape_error(format!(
@@ -354,7 +332,7 @@ pub fn reshape(x: &CoreIrValue, new_shape: &[isize]) -> Result<CoreIrValue, Core
 }
 
 pub fn transpose(x: &CoreIrValue, axes: Option<&[isize]>) -> Result<CoreIrValue, CoreIrError> {
-    let shape = host_shape(x)?;
+    let shape = shape(x)?;
     let permutation: Vec<usize> = match axes {
         None => (0..shape.len()).rev().collect(),
         Some(axes) => canonicalize_permutation(axes, shape.len())?,
@@ -367,7 +345,7 @@ pub fn transpose(x: &CoreIrValue, axes: Option<&[isize]>) -> Result<CoreIrValue,
 }
 
 pub fn squeeze(x: &CoreIrValue, axis: Option<&[isize]>) -> Result<CoreIrValue, CoreIrError> {
-    let shape = host_shape(x)?;
+    let shape = shape(x)?;
     let dims: Vec<usize> = match axis {
         None => shape
             .iter()
@@ -402,7 +380,7 @@ pub fn squeeze(x: &CoreIrValue, axis: Option<&[isize]>) -> Result<CoreIrValue, C
 }
 
 pub fn expand_dims(x: &CoreIrValue, axis: isize) -> Result<CoreIrValue, CoreIrError> {
-    let mut shape = host_shape(x)?;
+    let mut shape = shape(x)?;
     let rank = shape.len();
     let axis = canonicalize_axis(axis, rank + 1)?;
     shape.insert(axis, 1);
@@ -414,7 +392,7 @@ pub fn expand_dims(x: &CoreIrValue, axis: isize) -> Result<CoreIrValue, CoreIrEr
 }
 
 pub fn broadcast_to(x: &CoreIrValue, shape: &[usize]) -> Result<CoreIrValue, CoreIrError> {
-    let in_shape = host_shape(x)?;
+    let in_shape = array_ops::shape(x)?;
     if in_shape.len() > shape.len() {
         return Err(shape_error(format!(
             "cannot broadcast array with shape {in_shape:?} to a shape with fewer dimensions {shape:?}"
@@ -445,7 +423,7 @@ pub(crate) fn broadcast_to_rank(
     x: &CoreIrValue,
     rank: usize,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let shape = host_shape(x)?;
+    let shape = shape(x)?;
     if shape.len() == rank {
         return Ok(CoreIrValue::clone(x));
     }
@@ -465,10 +443,10 @@ pub fn concatenate(arrays: &[CoreIrValue], axis: isize) -> Result<CoreIrValue, C
             "concatenate requires a non-empty sequence of arrays",
         ));
     }
-    let shape = host_shape(&arrays[0])?;
+    let shape = shape(&arrays[0])?;
     let axis = canonicalize_axis(axis, shape.len())?;
     for array in &arrays[1..] {
-        let other = host_shape(array)?;
+        let other = array_ops::shape(array)?;
         if other.len() != shape.len()
             || other
                 .iter()
@@ -498,7 +476,7 @@ pub fn stack(arrays: &[CoreIrValue], axis: isize) -> Result<CoreIrValue, CoreIrE
     for array in arrays {
         expanded.push(expand_dims(array, axis)?);
     }
-    let rank = host_shape(&expanded[0])?.len();
+    let rank = shape(&expanded[0])?.len();
     let axis = canonicalize_axis(axis, rank)?;
     concatenate(&expanded, axis as isize)
 }
@@ -541,9 +519,9 @@ pub fn where_(
     x: &CoreIrValue,
     y: &CoreIrValue,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let ps = host_shape(predicate)?;
-    let xs = host_shape(x)?;
-    let ys = host_shape(y)?;
+    let ps = shape(predicate)?;
+    let xs = shape(x)?;
+    let ys = shape(y)?;
     let (p, xv, yv) = if ps == xs && xs == ys {
         (predicate.clone(), x.clone(), y.clone())
     } else {
@@ -593,7 +571,7 @@ pub fn pad(
     pad_width: &[(isize, isize)],
     constant_value: &CoreIrValue,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let rank = host_shape(x)?.len();
+    let rank = shape(x)?.len();
     if pad_width.len() != rank {
         return Err(shape_error(format!(
             "pad_width must have one (before, after) pair per dimension, got {} pairs for rank {rank}",
@@ -619,7 +597,7 @@ pub fn ravel(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
 }
 
 pub fn swapaxes(x: &CoreIrValue, axis1: isize, axis2: isize) -> Result<CoreIrValue, CoreIrError> {
-    let shape = host_shape(x)?;
+    let shape = shape(x)?;
     let rank = shape.len();
     let first = canonicalize_axis(axis1, rank)?;
     let second = canonicalize_axis(axis2, rank)?;
@@ -633,7 +611,7 @@ pub fn moveaxis(
     source: isize,
     destination: isize,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let shape = host_shape(x)?;
+    let shape = shape(x)?;
     let rank = shape.len();
     let source = canonicalize_axis(source, rank)?;
     let destination = canonicalize_axis(destination, rank)?;
@@ -653,7 +631,7 @@ pub fn repeat(
         Some(_) => x.clone(),
         None => ravel(x)?,
     };
-    let mut shape = host_shape(&source)?;
+    let mut shape = shape(&source)?;
     let rank = shape.len();
     let axis = match axis {
         Some(axis) => canonicalize_axis(axis, rank)?,
@@ -676,7 +654,7 @@ pub fn tile(x: &CoreIrValue, reps: &[usize]) -> Result<CoreIrValue, CoreIrError>
     if reps.is_empty() {
         return Ok(x.clone());
     }
-    let mut shape = host_shape(x)?;
+    let mut shape = shape(x)?;
     let mut current = x.clone();
     if shape.len() < reps.len() {
         let mut padded = vec![1usize; reps.len() - shape.len()];
@@ -737,7 +715,7 @@ pub fn argmax(
     };
     // Python normalises a negative axis against the operand rank before reducing.
     let axis = match axis {
-        Some(axis) => canonicalize_axis(axis, host_shape(&source)?.len())? as isize,
+        Some(axis) => canonicalize_axis(axis, shape(&source)?.len())? as isize,
         None => 0,
     };
     crate::_src::lax::lax::argmax(&source, axis, index_dtype)
@@ -753,14 +731,14 @@ pub fn argmin(
         None => ravel(x)?,
     };
     let axis = match axis {
-        Some(axis) => canonicalize_axis(axis, host_shape(&source)?.len())? as isize,
+        Some(axis) => canonicalize_axis(axis, shape(&source)?.len())? as isize,
         None => 0,
     };
     crate::_src::lax::lax::argmin(&source, axis, index_dtype)
 }
 
 pub fn atleast_1d(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    if host_shape(x)?.is_empty() {
+    if shape(x)?.is_empty() {
         reshape(x, &[1])
     } else {
         Ok(x.clone())
@@ -768,7 +746,7 @@ pub fn atleast_1d(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
 }
 
 pub fn atleast_2d(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let shape = host_shape(x)?;
+    let shape = shape(x)?;
     match shape.len() {
         0 => reshape(x, &[1, 1]),
         1 => reshape(x, &[1, shape[0] as isize]),
@@ -777,7 +755,7 @@ pub fn atleast_2d(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
 }
 
 pub fn atleast_3d(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let shape = host_shape(x)?;
+    let shape = shape(x)?;
     match shape.len() {
         0 => reshape(x, &[1, 1, 1]),
         1 => reshape(x, &[1, shape[0] as isize, 1]),
@@ -796,13 +774,13 @@ pub fn hstack(arrays: &[CoreIrValue]) -> Result<CoreIrValue, CoreIrError> {
     let mut rank = 1usize;
     for array in arrays {
         let value = atleast_1d(array)?;
-        rank = rank.max(host_shape(&value)?.len());
+        rank = rank.max(shape(&value)?.len());
         promoted.push(value);
     }
     let axis = if rank == 1 { 0 } else { 1 } as isize;
     if rank > 1 {
         for value in &mut promoted {
-            let shape = host_shape(value)?;
+            let shape = shape(value)?;
             if shape.len() == 1 {
                 *value = expand_dims(value, 0)?;
             }
@@ -822,7 +800,7 @@ pub fn vstack(arrays: &[CoreIrValue]) -> Result<CoreIrValue, CoreIrError> {
 }
 
 pub fn triu(x: &CoreIrValue, k: isize) -> Result<CoreIrValue, CoreIrError> {
-    let shape = host_shape(x)?;
+    let shape = shape(x)?;
     let rank = shape.len();
     if rank < 2 {
         return Err(shape_error("triu requires at least a 2-D array"));
@@ -840,7 +818,7 @@ pub fn triu(x: &CoreIrValue, k: isize) -> Result<CoreIrValue, CoreIrError> {
 }
 
 pub fn tril(x: &CoreIrValue, k: isize) -> Result<CoreIrValue, CoreIrError> {
-    let shape = host_shape(x)?;
+    let shape = shape(x)?;
     let rank = shape.len();
     if rank < 2 {
         return Err(shape_error("tril requires at least a 2-D array"));
@@ -858,7 +836,7 @@ pub fn tril(x: &CoreIrValue, k: isize) -> Result<CoreIrValue, CoreIrError> {
 }
 
 pub fn trace(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let shape = host_shape(x)?;
+    let shape = shape(x)?;
     if shape.len() != 2 {
         return Err(shape_error("trace requires a 2-D array"));
     }
@@ -867,7 +845,7 @@ pub fn trace(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
 }
 
 pub fn diag(x: &CoreIrValue, k: isize) -> Result<CoreIrValue, CoreIrError> {
-    let shape = host_shape(x)?;
+    let shape = shape(x)?;
     match shape.len() {
         1 => {
             let size = shape[0] + k.unsigned_abs();
@@ -898,7 +876,7 @@ pub fn diag(x: &CoreIrValue, k: isize) -> Result<CoreIrValue, CoreIrError> {
 
 /// `jnp.flipud`: reverse the order of elements along axis 0 (up/down).
 pub fn flipud(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let rank = host_shape(x)?.len();
+    let rank = shape(x)?.len();
     if rank < 1 {
         return Err(shape_error("flipud requires at least a 1-D array"));
     }
@@ -907,7 +885,7 @@ pub fn flipud(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
 
 /// `jnp.fliplr`: reverse the order of elements along axis 1 (left/right).
 pub fn fliplr(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let rank = host_shape(x)?.len();
+    let rank = shape(x)?.len();
     if rank < 2 {
         return Err(shape_error("fliplr requires at least a 2-D array"));
     }
@@ -937,7 +915,7 @@ pub fn column_stack(arrays: &[CoreIrValue]) -> Result<CoreIrValue, CoreIrError> 
     let cols: Result<Vec<CoreIrValue>, CoreIrError> = arrays
         .iter()
         .map(|a| {
-            let shape = host_shape(a)?;
+            let shape = shape(a)?;
             if shape.len() == 1 {
                 reshape(a, &[shape[0] as isize, 1])
             } else {
@@ -961,7 +939,7 @@ pub fn rot90(
     k: isize,
     axes: (isize, isize),
 ) -> Result<CoreIrValue, CoreIrError> {
-    let shape = host_shape(m)?;
+    let shape = shape(m)?;
     let rank = shape.len();
     if rank < 2 {
         let shape_str = match shape.as_slice() {
@@ -1006,7 +984,7 @@ pub fn split(
     if sections == 0 {
         return Err(shape_error("array split does not result in an equal division"));
     }
-    let shape = host_shape(ary)?;
+    let shape = shape(ary)?;
     let ax = canonicalize_axis(axis, shape.len())?;
     let dim = shape[ax];
     if !dim.is_multiple_of(sections) {
@@ -1034,7 +1012,7 @@ pub fn vsplit(ary: &CoreIrValue, sections: usize) -> Result<Vec<CoreIrValue>, Co
 
 /// `jnp.hsplit`: split an array horizontally (along axis 1 for >=2-D, axis 0 for 1-D).
 pub fn hsplit(ary: &CoreIrValue, sections: usize) -> Result<Vec<CoreIrValue>, CoreIrError> {
-    let rank = host_shape(ary)?.len();
+    let rank = shape(ary)?.len();
     if rank == 0 {
         return Err(shape_error("hsplit only works on arrays of 1 or more dimensions"));
     }
@@ -1044,7 +1022,7 @@ pub fn hsplit(ary: &CoreIrValue, sections: usize) -> Result<Vec<CoreIrValue>, Co
 
 /// `jnp.dsplit`: split an array along the 3rd axis (depth).
 pub fn dsplit(ary: &CoreIrValue, sections: usize) -> Result<Vec<CoreIrValue>, CoreIrError> {
-    if host_shape(ary)?.len() < 3 {
+    if shape(ary)?.len() < 3 {
         return Err(shape_error("dsplit only works on arrays of 3 or more dimensions"));
     }
     split(ary, sections, 2)

@@ -24,10 +24,6 @@ use super::lax;
 
 
 
-fn shape_of(value: &CoreIrValue) -> Result<Vec<usize>, CoreIrError> {
-    crate::_src::numpy::lax_numpy::host_shape(value)
-}
-
 fn dtype_of(value: &CoreIrValue) -> Result<DType, CoreIrError> {
     crate::_src::numpy::lax_numpy::value_dtype(value)
 }
@@ -666,7 +662,7 @@ fn resolve_padding(
     Ok(match padding {
         PaddingSpec::Explicit(pairs) => pairs.to_vec(),
         PaddingSpec::Type(kind) => {
-            let operand_shape = shape_of(&operands[0])?;
+            let operand_shape = crate::_src::numpy::lax_numpy::shape(&operands[0])?;
             let dilated_window = match window_dilation {
                 None => window_dimensions.to_vec(),
                 Some(dilation) => dilate_shape(window_dimensions, dilation)?,
@@ -731,7 +727,7 @@ pub fn reduce_window(
         .unwrap_or_else(|| vec![1; rank]);
 
     let monoid = if operands.len() == 1
-        && crate::_src::numpy::lax_numpy::host_shape(&init_values[0])
+        && crate::_src::numpy::lax_numpy::shape(&init_values[0])
             .map(|shape| shape.is_empty())
             .unwrap_or(false)
     {
@@ -871,7 +867,7 @@ fn install_sum_rules(primitive: &Primitive) {
                         .map(|comparison| usize_shape(&comparison.shape))
                         .ok_or_else(|| type_error("expected a shaped operand"))?
                 } else {
-                    shape_of(operand)?
+                    crate::_src::numpy::lax_numpy::shape(operand)?
                 };
             let window_dimensions =
                 read_vec(params, "window_dimensions").map_err(CoreIrError::Source)?;
@@ -882,7 +878,7 @@ fn install_sum_rules(primitive: &Primitive) {
                 .map_err(CoreIrError::Source)?;
             let window_dilation = read_dilation(params, "window_dilation", window_dimensions.len())
                 .map_err(CoreIrError::Source)?;
-            let cotangent_shape = shape_of(&cotangent)?;
+            let cotangent_shape = crate::_src::numpy::lax_numpy::shape(&cotangent)?;
             let pads = conv_vjp_lhs_padding(
                 &operand_shape,
                 &window_dimensions,

@@ -167,8 +167,8 @@ pub fn solve_matrix(
     b: &CoreIrValue,
     transpose_a: bool,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let a_shape = crate::_src::numpy::lax_numpy::host_shape(a)?;
-    let b_shape = crate::_src::numpy::lax_numpy::host_shape(b)?;
+    let a_shape = crate::_src::numpy::lax_numpy::shape(a)?;
+    let b_shape = crate::_src::numpy::lax_numpy::shape(b)?;
     let rank = a_shape.len();
     if rank < 2 || a_shape[rank - 2] != a_shape[rank - 1] {
         return Err(CoreIrError::Source(source_value_error("Input must be square")));
@@ -882,7 +882,7 @@ pub fn qr_pivoted(
     x: &CoreIrValue,
     full_matrices: bool,
 ) -> Result<(CoreIrValue, CoreIrValue, CoreIrValue), CoreIrError> {
-    let shape = crate::_src::numpy::lax_numpy::host_shape(x)?;
+    let shape = crate::_src::numpy::lax_numpy::shape(x)?;
     let rank = shape.len();
     if rank < 2 {
         return Err(CoreIrError::Source(source_value_error(format!(
@@ -966,7 +966,7 @@ pub fn qr(
     x: &CoreIrValue,
     full_matrices: bool,
 ) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
-    let shape = crate::_src::numpy::lax_numpy::host_shape(x)?;
+    let shape = crate::_src::numpy::lax_numpy::shape(x)?;
     let rank = shape.len();
     if rank < 2 {
         return Err(CoreIrError::Source(source_value_error(format!(

@@ -98,7 +98,7 @@ fn map_coordinates_nd_core(
     // Port of `jax/_src/scipy/ndimage.py::_map_coordinates`: interpolate each axis into
     // (index, weight) nodes, fix the indices for `mode`, gather every node combination from the
     // input and combine with the weight products.
-    let input_shape = crate::_src::numpy::lax_numpy::host_shape(input)?;
+    let input_shape = crate::_src::numpy::lax_numpy::shape(input)?;
     if coordinates.len() != input_shape.len() {
         return Err(value_error(format!(
             "coordinates must be a sequence of length input.ndim, but {} != {}",
@@ -125,7 +125,7 @@ fn map_coordinates_nd_core(
     // Broadcast every coordinate to the common coordinate shape, as advanced indexing does.
     let coord_shapes: Vec<Vec<usize>> = coordinates
         .iter()
-        .map(crate::_src::numpy::lax_numpy::host_shape)
+        .map(crate::_src::numpy::lax_numpy::shape)
         .collect::<Result<_, _>>()?;
     let shape_refs: Vec<&[usize]> = coord_shapes.iter().map(Vec::as_slice).collect();
     let coordinate_shape = crate::_src::numpy::lax_numpy::broadcast_shapes(&shape_refs)?;
@@ -252,7 +252,7 @@ fn map_coordinates_nd_core(
 
 /// Gather one element per index vector: `input_arr[indices]` for `indices` of shape `(..., n)`.
 fn gather_nodes(input: &CoreIrValue, index_vector: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let rank = crate::_src::numpy::lax_numpy::host_shape(input)?.len();
+    let rank = crate::_src::numpy::lax_numpy::shape(input)?.len();
     crate::_src::lax::lax::gather(
         input,
         index_vector,

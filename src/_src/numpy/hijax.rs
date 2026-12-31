@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue};
 use crate::_src::dtypes::{DType, DTypeKind};
 
-use super::lax_numpy::{host_shape, value_dtype};
+use super::lax_numpy::{shape, value_dtype};
 
 pub use crate::_src::hijax::HiPrimitiveSpec;
 
@@ -36,8 +36,8 @@ impl SearchSortedContract {
     ) -> Result<Self, CoreIrError> {
         let sorted_dtype = value_dtype(sorted_arr)?;
         let query_dtype = value_dtype(query)?;
-        let sorted_shape = host_shape(sorted_arr)?;
-        let query_shape = host_shape(query)?;
+        let sorted_shape = shape(sorted_arr)?;
+        let query_shape = shape(query)?;
         if sorted_dtype != query_dtype {
             return Err(value_error(format!(
                 "dtypes of sorted_arr and query must match; got {} and {}",
@@ -120,7 +120,7 @@ impl NonzeroContract {
         fill_values: &[&CoreIrValue],
         out_dtype: DType,
     ) -> Result<Self, CoreIrError> {
-        let array_shape = host_shape(a)?;
+        let array_shape = shape(a)?;
         if size < 0 {
             return Err(value_error(format!("size must be a positive integer; got size={size}")));
         }
@@ -146,7 +146,7 @@ impl NonzeroContract {
             )));
         }
         for fill_value in fill_values {
-            let fill_shape = host_shape(fill_value)?;
+            let fill_shape = shape(fill_value)?;
             let fill_dtype = value_dtype(fill_value)?;
             if !fill_shape.is_empty() {
                 return Err(value_error("fill_value must be a scalar or tuple of scalars"));

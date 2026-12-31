@@ -6,7 +6,6 @@ use crate::_src::api::trace_to_jaxpr;
 use crate::_src::core::{CoreIrError, CoreIrValue, ShapedArray, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
 use crate::_src::lax::lax;
-use crate::_src::numpy::lax_numpy::host_shape;
 use crate::_src::ndarray_host::{host_error, is_complex_dtype, NdArrayStorage, NdArrayValue};
 use crate::_src::numpy::lax_numpy as jnp;
 
@@ -102,7 +101,7 @@ fn special_promote_bcast_real(
             )));
         }
         dtypes.push(dt);
-        shapes.push(host_shape(op)?);
+        shapes.push(jnp::shape(op)?);
     }
     let dt = promote_real_inexact_dtype(&dtypes);
     let shape_refs: Vec<&[usize]> = shapes.iter().map(Vec::as_slice).collect();

@@ -22,10 +22,6 @@ fn dtype_of(value: &CoreIrValue) -> Result<DType, CoreIrError> {
     crate::_src::numpy::lax_numpy::value_dtype(value)
 }
 
-fn shape_of(value: &CoreIrValue) -> Result<Vec<usize>, CoreIrError> {
-    crate::_src::numpy::lax_numpy::host_shape(value)
-}
-
 fn canonicalize_axis(axis: isize, rank: usize) -> Result<usize, CoreIrError> {
     let resolved = if axis < 0 { axis + rank as isize } else { axis };
     if resolved < 0 || resolved >= rank as isize {
@@ -65,7 +61,7 @@ fn moveaxis_axes(
     if source == destination {
         return Ok(value.clone());
     }
-    let rank = shape_of(value)?.len();
+    let rank = crate::_src::numpy::lax_numpy::shape(value)?.len();
     let source: Vec<usize> = source
         .iter()
         .map(|&axis| canonicalize_axis(axis, rank))
@@ -117,7 +113,7 @@ pub fn conv_general_dilated_patches(
     // Source normalizes `None` to `(precision, Precision.DEFAULT)`.
     let _ = lax::canonicalize_precision(precision).map_err(CoreIrError::Source)?;
     let lhs_array = lhs.clone();
-    let lhs_shape = shape_of(&lhs_array)?;
+    let lhs_shape = crate::_src::numpy::lax_numpy::shape(&lhs_array)?;
     let mut rhs_operand_shape = vec![1usize, 1];
     rhs_operand_shape.extend_from_slice(filter_shape);
     let numbers = conv_dimension_numbers(&lhs_shape, &rhs_operand_shape, dimension_numbers)?;
@@ -192,7 +188,7 @@ pub fn conv_general_dilated_local(
         None,
     )?;
 
-    let lhs_shape = shape_of(&lhs_array)?;
+    let lhs_shape = crate::_src::numpy::lax_numpy::shape(&lhs_array)?;
     let mut rhs_operand_shape = vec![1usize, 1];
     rhs_operand_shape.extend_from_slice(filter_shape);
     let numbers = conv_dimension_numbers(&lhs_shape, &rhs_operand_shape, dimension_numbers)?;

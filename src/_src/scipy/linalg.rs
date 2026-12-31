@@ -261,8 +261,8 @@ fn solve_triangular_core(
     let pa = crate::_src::numpy::linalg::promote_inexact(a)?;
     let pb = crate::_src::numpy::linalg::promote_inexact(b)?;
     let (pa, pb) = crate::_src::numpy::lax_numpy::promote_binary_args(&pa, &pb)?;
-    let a_shape = crate::_src::numpy::lax_numpy::host_shape(&pa)?;
-    let b_shape = crate::_src::numpy::lax_numpy::host_shape(&pb)?;
+    let a_shape = crate::_src::numpy::lax_numpy::shape(&pa)?;
+    let b_shape = crate::_src::numpy::lax_numpy::shape(&pb)?;
     if a_shape.len() < 2 {
         return Err(value_error("Input a must be at least 2-dimensional"));
     }
@@ -326,8 +326,8 @@ fn solve_core(
     b: &CoreIrValue,
     transposed: bool,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let a_shape = crate::_src::numpy::lax_numpy::host_shape(a)?;
-    let b_shape = crate::_src::numpy::lax_numpy::host_shape(b)?;
+    let a_shape = crate::_src::numpy::lax_numpy::shape(a)?;
+    let b_shape = crate::_src::numpy::lax_numpy::shape(b)?;
     if a_shape.len() < 2 || a_shape[a_shape.len() - 2] != a_shape[a_shape.len() - 1] {
         return Err(value_error("Input must be square"));
     }
@@ -391,7 +391,7 @@ fn lu_decompose_components(
     a: &CoreIrValue,
 ) -> Result<(CoreIrValue, CoreIrValue, CoreIrValue), CoreIrError> {
     let promoted = crate::_src::numpy::linalg::promote_inexact(a)?;
-    let shape = crate::_src::numpy::lax_numpy::host_shape(&promoted)?;
+    let shape = crate::_src::numpy::lax_numpy::shape(&promoted)?;
     let rank = shape.len();
     if rank < 2 {
         return Err(value_error("Input must be at least 2-dimensional"));
@@ -477,7 +477,7 @@ fn eigh_core(
         )?;
         return Ok((w, Some(v_out)));
     }
-    let shape = crate::_src::numpy::lax_numpy::host_shape(&promoted)?;
+    let shape = crate::_src::numpy::lax_numpy::shape(&promoted)?;
     if shape.len() < 2 || shape[shape.len() - 2] != shape[shape.len() - 1] {
         return Err(value_error(format!(
             "Argument to symmetric eigendecomposition must have shape [..., n, n], got shape {shape:?}"
@@ -573,7 +573,7 @@ fn identity_batched(
 
 /// Python `jax/_src/scipy/linalg.py::expm` composed of primitives.
 fn pade_uv(a: &CoreIrValue, order: usize) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
-    let shape = crate::_src::numpy::lax_numpy::host_shape(a)?;
+    let shape = crate::_src::numpy::lax_numpy::shape(a)?;
     let n = shape[shape.len() - 1];
     let batch_shape = &shape[..shape.len() - 2];
     let dtype = crate::_src::numpy::lax_numpy::value_dtype(a)?;
@@ -683,7 +683,7 @@ fn pade_uv(a: &CoreIrValue, order: usize) -> Result<(CoreIrValue, CoreIrValue), 
 }
 
 pub(crate) fn expm_primitives(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let shape = crate::_src::numpy::lax_numpy::host_shape(a)?;
+    let shape = crate::_src::numpy::lax_numpy::shape(a)?;
     if shape.len() < 2 || shape[shape.len() - 2] != shape[shape.len() - 1] {
         return Err(value_error(format!(
             "Expected A to be a (batched) square matrix, got A.shape={shape:?}."
@@ -868,7 +868,7 @@ fn complex_sqrt_core(x: &CoreIrValue, complex_dt: DType) -> Result<CoreIrValue, 
 }
 
 fn sqrtm_triu_core(t: &CoreIrValue, complex_dt: DType) -> Result<CoreIrValue, CoreIrError> {
-    let shape = crate::_src::numpy::lax_numpy::host_shape(t)?;
+    let shape = crate::_src::numpy::lax_numpy::shape(t)?;
     let n = shape[shape.len() - 1];
     let diag = crate::_src::numpy::linalg::diagonal(t, 0)?;
     let sqrt_diag = complex_sqrt_core(&diag, complex_dt)?;
@@ -937,7 +937,7 @@ fn sqrtm_triu_core(t: &CoreIrValue, complex_dt: DType) -> Result<CoreIrValue, Co
 
 /// Python `jax/_src/scipy/linalg.py::_sqrtm` composed of primitives.
 pub(crate) fn sqrtm_primitives(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let shape = crate::_src::numpy::lax_numpy::host_shape(a)?;
+    let shape = crate::_src::numpy::lax_numpy::shape(a)?;
     if shape.len() != 2 {
         return Err(value_error("sqrtm requires a 2-dimensional square matrix"));
     }

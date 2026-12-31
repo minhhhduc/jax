@@ -1,10 +1,15 @@
 use jax::nn::*;
 use jax::_src::core::{CoreIrValue, SourceError};
-use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
+use jax::_src::numpy::lax_numpy::asarray;
+use ndarray::{ArrayD, IxDyn};
+
+fn f32_core(values: &[f32], shape: &[usize]) -> CoreIrValue {
+    let host = ArrayD::from_shape_vec(IxDyn(shape), values.to_vec()).unwrap();
+    asarray(host.view()).unwrap()
+}
 
 #[test]
 fn attention_and_scaled_ops_work_for_array_and_core_value() {
-    use std::sync::Arc;
     let q = jax::numpy::array([[1.0_f32, 0.0], [0.0, 1.0]]);
     let k = q.clone();
     let v = jax::numpy::array([[10.0_f32, 0.0], [0.0, 20.0]]);
@@ -14,12 +19,8 @@ fn attention_and_scaled_ops_work_for_array_and_core_value() {
     assert!((vals[0] - 10.0).abs() < 1e-5 && vals[1].abs() < 1e-5);
     assert!(vals[3] > vals[2]);
 
-    let q_core: CoreIrValue = Arc::new(
-        NdArrayValue::from_storage(vec![2, 2], NdArrayStorage::F32(vec![1.0, 0.0, 0.0, 1.0])).unwrap(),
-    );
-    let v_core: CoreIrValue = Arc::new(
-        NdArrayValue::from_storage(vec![2, 2], NdArrayStorage::F32(vec![10.0, 0.0, 0.0, 20.0])).unwrap(),
-    );
+    let q_core = f32_core(&[1.0, 0.0, 0.0, 1.0], &[2, 2]);
+    let v_core = f32_core(&[10.0, 0.0, 0.0, 20.0], &[2, 2]);
     let attn_core: Result<CoreIrValue, SourceError> =
         dot_product_attention(&q_core, &q_core, &v_core, true, Some(1.0));
     assert!(attn_core.is_ok());

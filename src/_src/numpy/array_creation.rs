@@ -4,8 +4,8 @@ use num_bigint::BigInt;
 use num_complex::{Complex32, Complex64};
 
 use super::lax_numpy::{
-    astype, binary, broadcast_to, device_put_core, host_shape, is_dynamic_tracer, is_tracing,
-    shape_error, value_dtype, IntoArray,
+    astype, binary, broadcast_to, device_put_core, is_dynamic_tracer, is_tracing,
+    shape, shape_error, value_dtype, IntoArray,
 };
 use super::ufuncs::power;
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
@@ -123,7 +123,7 @@ pub fn ones(shape: &[usize], dtype: DType) -> Result<CoreIrValue, CoreIrError> {
 pub fn full(shape: &[usize], value: impl IntoArray) -> Result<CoreIrValue, CoreIrError> {
     super::util::checked_shape_size(shape)?;
     let fill_value = value.into_jax_array()?;
-    let in_shape = host_shape(&fill_value)?;
+    let in_shape = super::lax_numpy::shape(&fill_value)?;
     if in_shape == shape {
         if is_tracing() && !is_dynamic_tracer(&fill_value) {
             let dims: Vec<usize> = (0..shape.len()).collect();
@@ -254,7 +254,7 @@ pub fn logspace(
 
 /// `jnp.zeros_like`: returns an array of zeros with the same shape and dtype as `a`.
 pub fn zeros_like(a: &CoreIrValue, dtype: Option<DType>) -> Result<CoreIrValue, CoreIrError> {
-    let shape = host_shape(a)?;
+    let shape = shape(a)?;
     let target = match dtype {
         Some(dt) => dt,
         None => value_dtype(a)?,
@@ -264,7 +264,7 @@ pub fn zeros_like(a: &CoreIrValue, dtype: Option<DType>) -> Result<CoreIrValue, 
 
 /// `jnp.ones_like`: returns an array of ones with the same shape and dtype as `a`.
 pub fn ones_like(a: &CoreIrValue, dtype: Option<DType>) -> Result<CoreIrValue, CoreIrError> {
-    let shape = host_shape(a)?;
+    let shape = shape(a)?;
     let target = match dtype {
         Some(dt) => dt,
         None => value_dtype(a)?,
@@ -277,7 +277,7 @@ pub fn full_like(
     a: &CoreIrValue,
     fill_value: impl IntoArray,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let shape = host_shape(a)?;
+    let shape = shape(a)?;
     let target = value_dtype(a)?;
     let val = fill_value.into_jax_array()?;
     let cast = if value_dtype(&val)? == target {
@@ -285,7 +285,7 @@ pub fn full_like(
     } else {
         astype(&val, target)?
     };
-    let in_shape = host_shape(&cast)?;
+    let in_shape = super::lax_numpy::shape(&cast)?;
     if in_shape == shape {
         if is_tracing() && !is_dynamic_tracer(&cast) {
             let dims: Vec<usize> = (0..shape.len()).collect();
@@ -347,7 +347,7 @@ pub fn empty(shape: &[usize], dtype: DType) -> Result<CoreIrValue, CoreIrError> 
 
 /// `jnp.empty_like`: returns an array matching `a`'s shape and optional `dtype` via `lax.empty`.
 pub fn empty_like(a: &CoreIrValue, dtype: Option<DType>) -> Result<CoreIrValue, CoreIrError> {
-    let shape = host_shape(a)?;
+    let shape = shape(a)?;
     let target = match dtype {
         Some(dt) => dt,
         None => value_dtype(a)?,

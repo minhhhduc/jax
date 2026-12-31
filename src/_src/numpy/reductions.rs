@@ -1,8 +1,8 @@
 //! Reduction helpers from jax/_src/numpy/reductions.py.
 
 use super::lax_numpy::{
-    astype, canonicalize_axis, host_shape, ravel, reshape, scalar_const, scalar_f32, scalar_f64,
-    scalar_i32_val, scalar_i64, shape_error, value_dtype,
+    astype, canonicalize_axis, ravel, reshape, scalar_const, scalar_f32, scalar_f64,
+    scalar_i32_val, scalar_i64, shape, shape_error, value_dtype,
 };
 use crate::_src::abstract_arrays::dtype_config;
 use crate::_src::core::{CoreIrError, CoreIrValue};
@@ -68,7 +68,7 @@ fn trace_reduce(
     keepdims: bool,
     op: fn(&CoreIrValue, &[usize]) -> Result<CoreIrValue, CoreIrError>,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let shape = host_shape(x)?;
+    let shape = shape(x)?;
     let axes = canonical_reduction_axes(&shape, axis)?;
     if axes.is_empty() {
         return Ok(std::sync::Arc::clone(x));
@@ -158,7 +158,7 @@ pub fn sum(
     axis: Option<&[isize]>,
     keepdims: bool,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let shape = host_shape(x)?;
+    let shape = shape(x)?;
     let axes = canonical_reduction_axes(&shape, axis)?;
     let in_dt = value_dtype(x)?;
     let acc_dt = sum_prod_acc_dtype(in_dt);
@@ -178,7 +178,7 @@ pub fn prod(
     axis: Option<&[isize]>,
     keepdims: bool,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let shape = host_shape(x)?;
+    let shape = shape(x)?;
     let axes = canonical_reduction_axes(&shape, axis)?;
     let in_dt = value_dtype(x)?;
     let acc_dt = sum_prod_acc_dtype(in_dt);
@@ -198,7 +198,7 @@ pub fn max(
     axis: Option<&[isize]>,
     keepdims: bool,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let shape = host_shape(x)?;
+    let shape = shape(x)?;
     let axes = canonical_reduction_axes(&shape, axis)?;
     if axes.iter().any(|&d| shape[d] == 0) {
         return Err(shape_error(
@@ -213,7 +213,7 @@ pub fn min(
     axis: Option<&[isize]>,
     keepdims: bool,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let shape = host_shape(x)?;
+    let shape = shape(x)?;
     let axes = canonical_reduction_axes(&shape, axis)?;
     if axes.iter().any(|&d| shape[d] == 0) {
         return Err(shape_error(
@@ -228,7 +228,7 @@ pub fn mean(
     axis: Option<&[isize]>,
     keepdims: bool,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let shape = host_shape(x)?;
+    let shape = shape(x)?;
     let axes = canonical_reduction_axes(&shape, axis)?;
     let in_dt = value_dtype(x)?;
     let acc_dt = mean_acc_dtype(in_dt);
@@ -248,7 +248,7 @@ pub fn mean(
         astype(x, acc_dt)?
     };
     let total = trace_reduce(&prepared, axis, keepdims, lax::reduce_sum)?;
-    let out_shape = host_shape(&total)?;
+    let out_shape = super::lax_numpy::shape(&total)?;
     let denom = scalar_of(acc_dt, count as f64)?;
     let denom_b = if out_shape.is_empty() {
         denom
@@ -263,7 +263,7 @@ pub fn any(
     axis: Option<&[isize]>,
     keepdims: bool,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let shape = host_shape(x)?;
+    let shape = shape(x)?;
     let axes = canonical_reduction_axes(&shape, axis)?;
     if axes.iter().any(|&d| shape[d] == 0) {
         return super::array_creation::zeros(
@@ -284,7 +284,7 @@ pub fn all(
     axis: Option<&[isize]>,
     keepdims: bool,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let shape = host_shape(x)?;
+    let shape = shape(x)?;
     let axes = canonical_reduction_axes(&shape, axis)?;
     if axes.iter().any(|&d| shape[d] == 0) {
         return super::array_creation::ones(
@@ -324,7 +324,7 @@ fn cumulative(
         Some(target) if target != source_dt => astype(&source, target)?,
         _ => source,
     };
-    let in_shape = host_shape(&source)?;
+    let in_shape = shape(&source)?;
     let rank = in_shape.len();
     let axis_index = match axis {
         Some(axis) => canonicalize_axis(axis, rank)?,
@@ -472,7 +472,7 @@ pub fn var(
     ddof: f64,
     keepdims: bool,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let shape = host_shape(x)?;
+    let shape = shape(x)?;
     let axes = canonical_reduction_axes(&shape, axis)?;
     let in_dt = value_dtype(x)?;
     let out_dt = var_out_dtype(in_dt);
@@ -499,7 +499,7 @@ pub fn var(
     };
     let mu = mean(&x_work, axis, true)?;
     let dims: Vec<usize> = (0..shape.len()).collect();
-    let mu_b = if shape == host_shape(&mu)? {
+    let mu_b = if shape == super::lax_numpy::shape(&mu)? {
         mu
     } else {
         lax::broadcast_in_dim(&mu, &shape, &dims)?
@@ -650,7 +650,7 @@ pub fn nanvar(
     ddof: f64,
     keepdims: bool,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let shape = host_shape(x)?;
+    let shape = shape(x)?;
     let axes = canonical_reduction_axes(&shape, axis)?;
     let in_dt = value_dtype(x)?;
     let out_dt = var_out_dtype(in_dt);
@@ -695,7 +695,7 @@ pub fn nanvar(
     };
     let mu = lax::div(&sum_keep, &count_keep_w)?;
     let dims: Vec<usize> = (0..shape.len()).collect();
-    let mu_b = if shape == host_shape(&mu)? {
+    let mu_b = if shape == super::lax_numpy::shape(&mu)? {
         mu
     } else {
         lax::broadcast_in_dim(&mu, &shape, &dims)?
@@ -767,7 +767,7 @@ pub fn quantile(x: &CoreIrValue, q: f64, skip_nan: bool) -> Result<CoreIrValue, 
         DType::Float64 | DType::Int64 | DType::Uint64 => DType::Float64,
         _ => DType::Float32,
     };
-    let n: usize = host_shape(x)?.iter().product();
+    let n: usize = shape(x)?.iter().product();
     if q.is_nan() || n == 0 {
         return scalar_of(out_dtype, f64::NAN);
     }
@@ -907,7 +907,7 @@ mod tests {
 
         let empty_f64 = device_put_core(ArrayView1::from(&[][..] as &[f64]).into_dyn()).unwrap();
         let q_empty = quantile(&empty_f64, 0.5, false).unwrap();
-        assert_eq!(host_shape(&q_empty).unwrap(), Vec::<usize>::new());
+        assert_eq!(shape(&q_empty).unwrap(), Vec::<usize>::new());
         assert_eq!(value_dtype(&q_empty).unwrap(), DType::Float64);
     }
 }

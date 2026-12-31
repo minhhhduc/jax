@@ -94,7 +94,7 @@ pub const IMPL_TAG: &str = "fry";
 
 
 fn keys_shape_core(key: &CoreIrValue) -> Result<Vec<usize>, CoreIrError> {
-    let shape = crate::_src::numpy::lax_numpy::host_shape(key)?;
+    let shape = crate::_src::numpy::lax_numpy::shape(key)?;
     if shape.last() != Some(&2) {
         return Err(type_error(format!(
             "{} got invalid prng key shape {shape:?}",
@@ -186,7 +186,7 @@ fn random_seed_core(seeds: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     }
     // Upstream `jax/_src/random/threefry2x32.py::_threefry_seed`:
     // split each integer seed into high/low `uint32` halves via primitives.
-    let shape = crate::_src::numpy::lax_numpy::host_shape(seeds)?;
+    let shape = crate::_src::numpy::lax_numpy::shape(seeds)?;
     let seeds_u64 = if dtype == DType::Uint64 {
         Arc::clone(seeds)
     } else {

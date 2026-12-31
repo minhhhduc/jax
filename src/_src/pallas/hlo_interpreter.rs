@@ -225,7 +225,7 @@ pub fn pad_to_block_dimension(
     value: &CoreIrValue,
     block_shape: &[usize],
 ) -> Result<CoreIrValue, CoreIrError> {
-    let shape = crate::_src::numpy::lax_numpy::host_shape(value)?;
+    let shape = crate::_src::numpy::lax_numpy::shape(value)?;
     if shape.len() != block_shape.len() {
         return Err(value_error(
             "value rank must match the block shape rank",

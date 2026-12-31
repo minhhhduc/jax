@@ -242,10 +242,6 @@ pub fn spec_roles(permutation: &[usize], batch: char, feature: char) -> String {
     roles.into_iter().collect()
 }
 
-fn shape_of(value: &CoreIrValue) -> Result<Vec<usize>, CoreIrError> {
-    crate::_src::numpy::lax_numpy::host_shape(value)
-}
-
 /// Source `conv_general_dilated`: resolve the dimension numbers and padding,
 /// then bind the convolution primitive.
 #[allow(clippy::too_many_arguments)]
@@ -261,8 +257,8 @@ pub fn conv_general_dilated(
     batch_group_count: usize,
     preferred_element_type: Option<DType>,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let lhs_shape = shape_of(lhs)?;
-    let rhs_shape = shape_of(rhs)?;
+    let lhs_shape = crate::_src::numpy::lax_numpy::shape(lhs)?;
+    let rhs_shape = crate::_src::numpy::lax_numpy::shape(rhs)?;
     let numbers = conv_dimension_numbers(&lhs_shape, &rhs_shape, dimension_numbers)?;
 
     let lhs_rank = lhs_shape.len().saturating_sub(2);

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::{DType, DTypeKind, issubdtype};
 use crate::_src::lax::lax;
-use crate::_src::numpy::lax_numpy::{self as jnp, host_shape};
+use crate::_src::numpy::lax_numpy::{self as jnp, shape};
 
 fn scalar_like(dtype: DType, shape: &[usize], value: f64) -> Result<CoreIrValue, CoreIrError> {
     let s = match dtype {
@@ -23,7 +23,7 @@ fn scalar_like(dtype: DType, shape: &[usize], value: f64) -> Result<CoreIrValue,
 }
 
 fn broadcast_to(value: &CoreIrValue, target: &[usize]) -> Result<CoreIrValue, CoreIrError> {
-    let shape = host_shape(value)?;
+    let shape = shape(value)?;
     if shape == target {
         Ok(Arc::clone(value))
     } else {
@@ -48,8 +48,8 @@ pub fn betaln(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrErr
     let dtype = crate::_src::dtypes::to_inexact_dtype(dt_a.max(dt_b));
     let a = if dt_a == dtype { Arc::clone(a) } else { jnp::astype(a, dtype)? };
     let b = if dt_b == dtype { Arc::clone(b) } else { jnp::astype(b, dtype)? };
-    let sa = host_shape(&a)?;
-    let sb = host_shape(&b)?;
+    let sa = shape(&a)?;
+    let sb = shape(&b)?;
     let target = jnp::broadcast_shapes(&[&sa, &sb])?;
     let a = broadcast_to(&a, &target)?;
     let b = broadcast_to(&b, &target)?;

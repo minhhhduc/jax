@@ -17,7 +17,7 @@ pub(super) fn promote_two_dtypes(left: DType, right: DType) -> Result<DType, Cor
 }
 
 fn nanarg_extrema(a: &CoreIrValue, is_max: bool) -> Result<isize, CoreIrError> {
-    let shape = host_shape(a)?;
+    let shape = shape(a)?;
     if shape.iter().product::<usize>() == 0 {
         return Ok(-1);
     }
@@ -83,7 +83,7 @@ pub fn nanargmin(a: &CoreIrValue) -> Result<isize, CoreIrError> {
 
 /// `jnp.gradient`: return the gradient of a 1-D array using second-order accurate central differences.
 pub fn gradient(f: &CoreIrValue, spacing: f64) -> Result<CoreIrValue, CoreIrError> {
-    let n: usize = host_shape(f)?.iter().product();
+    let n: usize = shape(f)?.iter().product();
     if n < 2 {
         return Err(shape_error(
             "Shape of array too small to calculate a numerical gradient, at least 2 elements are required.",
@@ -117,7 +117,7 @@ pub fn gradient(f: &CoreIrValue, spacing: f64) -> Result<CoreIrValue, CoreIrErro
 
 /// `jnp.cov`: estimate covariance matrix of 1-D or 2-D array `m` (each row is a variable).
 pub fn cov(m: &CoreIrValue, ddof: f64) -> Result<CoreIrValue, CoreIrError> {
-    let shape = host_shape(m)?;
+    let shape = shape(m)?;
     let (rows, cols) = match shape.as_slice() {
         [n] => (1, *n),
         [r, c] => (*r, *c),
@@ -146,7 +146,7 @@ pub fn cov(m: &CoreIrValue, ddof: f64) -> Result<CoreIrValue, CoreIrError> {
 /// `jnp.corrcoef`: return Pearson product-moment correlation coefficients.
 pub fn corrcoef(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let c = cov(x, 1.0)?;
-    let c_shape = host_shape(&c)?;
+    let c_shape = shape(&c)?;
     if c_shape.is_empty() {
         return lax::div(&c, &c);
     }
@@ -177,7 +177,7 @@ pub fn corrcoef(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
 
 /// `jnp.isscalar`: returns `true` if `element` has rank 0.
 pub fn isscalar(element: &CoreIrValue) -> Result<bool, CoreIrError> {
-    Ok(host_shape(element)?.is_empty())
+    Ok(shape(element)?.is_empty())
 }
 
 /// `jnp.iscomplex`: returns a bool array where `imag(x) != 0`.
@@ -197,7 +197,7 @@ pub fn isreal(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
 /// `jnp.ediff1d`: differences between consecutive elements of the flattened array.
 pub fn ediff1d(ary: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let dtype = value_dtype(ary)?;
-    let n: usize = host_shape(ary)?.iter().product();
+    let n: usize = shape(ary)?.iter().product();
     if n < 2 {
         return array_creation::zeros(&[0], dtype);
     }
@@ -229,7 +229,7 @@ pub fn indices(dimensions: &[usize]) -> Result<CoreIrValue, CoreIrError> {
 
 /// `jnp.diag_indices_from`: return the indices to access the main diagonal from an array.
 pub fn diag_indices_from(arr: &CoreIrValue) -> Result<Vec<CoreIrValue>, CoreIrError> {
-    let shape = host_shape(arr)?;
+    let shape = shape(arr)?;
     if shape.len() < 2 {
         return Err(shape_error("input array must be at least 2-d"));
     }
@@ -242,7 +242,7 @@ pub fn diag_indices_from(arr: &CoreIrValue) -> Result<Vec<CoreIrValue>, CoreIrEr
 
 /// `jnp.triu_indices_from`: return the indices for the upper-triangle of `arr`.
 pub fn triu_indices_from(arr: &CoreIrValue, k: isize) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
-    let shape = host_shape(arr)?;
+    let shape = shape(arr)?;
     if shape.len() != 2 {
         return Err(shape_error("Only 2-D inputs are accepted"));
     }
@@ -251,7 +251,7 @@ pub fn triu_indices_from(arr: &CoreIrValue, k: isize) -> Result<(CoreIrValue, Co
 
 /// `jnp.tril_indices_from`: return the indices for the lower-triangle of `arr`.
 pub fn tril_indices_from(arr: &CoreIrValue, k: isize) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
-    let shape = host_shape(arr)?;
+    let shape = shape(arr)?;
     if shape.len() != 2 {
         return Err(shape_error("Only 2-D inputs are accepted"));
     }
@@ -269,7 +269,7 @@ pub fn trim_zeros(filt: &CoreIrValue, trim: &str) -> Result<CoreIrValue, CoreIrE
             "Error arose in the `filt` argument of trim_zeros()",
         )));
     }
-    let shape = host_shape(filt)?;
+    let shape = shape(filt)?;
     let rank = shape.len();
     let trim_f = trim.contains('f') || trim.contains('F');
     let trim_b = trim.contains('b') || trim.contains('B');
@@ -338,11 +338,11 @@ pub fn extract(condition: &CoreIrValue, arr: &CoreIrValue) -> Result<CoreIrValue
 
 /// `jnp.compress`: return selected slices of an array along given axis (flattened when `axis` is `None`).
 pub fn compress(condition: &CoreIrValue, a: &CoreIrValue, axis: Option<isize>) -> Result<CoreIrValue, CoreIrError> {
-    let cond_shape = host_shape(condition)?;
+    let cond_shape = shape(condition)?;
     if cond_shape.len() != 1 {
         return Err(shape_error("condition must be a 1D array"));
     }
-    let a_shape = host_shape(a)?;
+    let a_shape = shape(a)?;
     let target_len = match axis {
         None => a_shape.iter().product(),
         Some(ax) => a_shape[canonicalize_axis(ax, a_shape.len())?],
@@ -387,7 +387,7 @@ pub fn histogram_bin_edges(
 /// `jnp.resize`: return a new array with the specified shape by cycling elements of `a`.
 pub fn resize(a: &CoreIrValue, new_shape: &[usize]) -> Result<CoreIrValue, CoreIrError> {
     let dtype = value_dtype(a)?;
-    let n: usize = host_shape(a)?.iter().product();
+    let n: usize = shape(a)?.iter().product();
     let total: usize = new_shape.iter().product();
     if n == 0 || total == 0 {
         return array_creation::zeros(new_shape, dtype);
@@ -415,7 +415,7 @@ pub fn resize(a: &CoreIrValue, new_shape: &[usize]) -> Result<CoreIrValue, CoreI
 
 /// `jnp.vander`: generate a Vandermonde matrix over `lax` primitives.
 pub fn vander(x: &CoreIrValue, n: Option<usize>, increasing: bool) -> Result<CoreIrValue, CoreIrError> {
-    let rows: usize = host_shape(x)?.iter().product();
+    let rows: usize = shape(x)?.iter().product();
     let cols = n.unwrap_or(rows);
     if rows == 0 || cols == 0 {
         return array_creation::zeros(&[rows, cols], DType::Float32);
@@ -454,7 +454,7 @@ pub fn packbits(a: &CoreIrValue, bitorder: &str) -> Result<CoreIrValue, CoreIrEr
             "Expected an input array of integer or boolean data type",
         )));
     }
-    let len: usize = host_shape(a)?.iter().product();
+    let len: usize = shape(a)?.iter().product();
     let nbytes = len.div_ceil(8);
     if nbytes == 0 {
         return array_creation::zeros(&[0], DType::Uint8);
@@ -491,7 +491,7 @@ pub fn unpackbits(a: &CoreIrValue, bitorder: &str) -> Result<CoreIrValue, CoreIr
             "Expected an input array of unsigned byte data type",
         )));
     }
-    let nbytes: usize = host_shape(a)?.iter().product();
+    let nbytes: usize = shape(a)?.iter().product();
     if nbytes == 0 {
         return array_creation::zeros(&[0], DType::Uint8);
     }
@@ -511,7 +511,7 @@ pub fn unpackbits(a: &CoreIrValue, bitorder: &str) -> Result<CoreIrValue, CoreIr
 
 /// `jnp.delete`: return a new 1-D array with elements at `indices` removed.
 pub fn delete(arr: &CoreIrValue, indices: &[isize]) -> Result<CoreIrValue, CoreIrError> {
-    let n: usize = host_shape(arr)?.iter().product();
+    let n: usize = shape(arr)?.iter().product();
     let mut drop_set = vec![false; n];
     for &idx in indices {
         let i = canonicalize_axis(idx, n)?;
@@ -526,7 +526,7 @@ pub fn insert(arr: &CoreIrValue, index: usize, values: &CoreIrValue) -> Result<C
     let dtype = promote_two_dtypes(value_dtype(arr)?, value_dtype(values)?)?;
     let a_flat = astype(&ravel(arr)?, dtype)?;
     let v_flat = astype(&ravel(values)?, dtype)?;
-    let n: usize = host_shape(&a_flat)?[0];
+    let n: usize = shape(&a_flat)?[0];
     let pos = index.min(n);
     let head = lax::slice(&a_flat, &[0], &[pos], None)?;
     let tail = lax::slice(&a_flat, &[pos], &[n], None)?;
@@ -538,9 +538,9 @@ pub fn choose(a: &CoreIrValue, choices: &[CoreIrValue]) -> Result<CoreIrValue, C
     if choices.is_empty() {
         return Err(shape_error("choices must be non-empty"));
     }
-    let mut shapes = vec![host_shape(a)?];
+    let mut shapes = vec![shape(a)?];
     for c in choices {
-        shapes.push(host_shape(c)?);
+        shapes.push(shape(c)?);
     }
     let shape_refs: Vec<&[usize]> = shapes.iter().map(Vec::as_slice).collect();
     let out_shape = broadcast_shapes(&shape_refs)?;
@@ -623,7 +623,7 @@ pub fn choose(a: &CoreIrValue, choices: &[CoreIrValue]) -> Result<CoreIrValue, C
 /// `jnp.modf`: return the fractional and integral parts of an array, element-wise.
 pub fn modf(x: &CoreIrValue) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
     let xf = astype(x, DType::Float32)?;
-    let shape = host_shape(&xf)?;
+    let shape = shape(&xf)?;
     let zero = scalar_f32(0.0)?;
     let zero_b = if shape.is_empty() {
         zero
@@ -639,7 +639,7 @@ pub fn modf(x: &CoreIrValue) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> 
 /// (`jax/_src/numpy/ufuncs.py:3206-3240`).
 pub fn frexp(x: &CoreIrValue) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
     let xf = astype(x, DType::Float32)?;
-    let shape = host_shape(&xf)?;
+    let shape = shape(&xf)?;
     let u32_b = |v: u32| -> Result<CoreIrValue, CoreIrError> {
         let s = scalar_const(v, || {
             std::sync::Arc::new(TypedInt::new(BigInt::from(v), DType::Uint32)) as CoreIrValue
@@ -694,8 +694,8 @@ pub fn frexp(x: &CoreIrValue) -> Result<(CoreIrValue, CoreIrValue), CoreIrError>
 
 /// `jnp.nextafter`: return the next floating-point value after `x1` towards `x2` (`chlo.next_after`).
 pub fn nextafter(x1: &CoreIrValue, x2: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let s1 = host_shape(x1)?;
-    let s2 = host_shape(x2)?;
+    let s1 = shape(x1)?;
+    let s2 = shape(x2)?;
     let shape = broadcast_shapes(&[&s1, &s2])?;
     let prep = |v: &CoreIrValue, s: &[usize]| -> Result<CoreIrValue, CoreIrError> {
         let vf = astype(v, DType::Float32)?;
@@ -712,7 +712,7 @@ pub fn nextafter(x1: &CoreIrValue, x2: &CoreIrValue) -> Result<CoreIrValue, Core
 /// `jnp.spacing`: return the distance between `x` and the nearest adjacent representable float.
 pub fn spacing(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let xf = astype(x, DType::Float32)?;
-    let shape = host_shape(&xf)?;
+    let shape = shape(&xf)?;
     let f32_b = |v: f32| -> Result<CoreIrValue, CoreIrError> {
         let s = scalar_f32(v)?;
         if shape.is_empty() {
@@ -732,7 +732,7 @@ pub fn ix_(args: &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError> {
     let n = args.len();
     let mut out = Vec::with_capacity(n);
     for (k, arg) in args.iter().enumerate() {
-        let len = host_shape(arg)?.iter().product::<usize>() as isize;
+        let len = shape(arg)?.iter().product::<usize>() as isize;
         let mut shape = vec![1isize; n];
         shape[k] = len;
         out.push(reshape(arg, &shape)?);

@@ -130,7 +130,7 @@ pub fn norm(
     keepdims: bool,
 ) -> Result<CoreIrValue, CoreIrError> {
     let promoted = promote_inexact(x)?;
-    let shape = crate::_src::numpy::lax_numpy::host_shape(&promoted)?;
+    let shape = crate::_src::numpy::lax_numpy::shape(&promoted)?;
     let rank = shape.len();
     let out_dtype = real_norm_dtype(crate::_src::numpy::lax_numpy::value_dtype(&promoted)?);
     let axis_was_omitted = axis.is_none();
@@ -300,7 +300,7 @@ pub fn norm(
 
 /// `jnp.linalg.det`.
 pub fn det(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let shape = crate::_src::numpy::lax_numpy::host_shape(a)?;
+    let shape = crate::_src::numpy::lax_numpy::shape(a)?;
     if shape.len() < 2 || shape[shape.len() - 2] != shape[shape.len() - 1] {
         return Err(value_error(format!(
             "Argument to _det() must have shape [..., n, n], got {}",
@@ -316,7 +316,7 @@ pub fn det(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
 
 /// `jnp.linalg.inv`.
 pub fn inv(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let shape = crate::_src::numpy::lax_numpy::host_shape(a)?;
+    let shape = crate::_src::numpy::lax_numpy::shape(a)?;
     if shape.len() < 2 || shape[shape.len() - 2] != shape[shape.len() - 1] {
         return Err(value_error(format!(
             "Argument to inv must have shape [..., n, n], got {}.",
@@ -351,8 +351,8 @@ pub fn inv(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
 
 /// `jnp.linalg.solve`.
 pub fn solve(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let a_shape = crate::_src::numpy::lax_numpy::host_shape(a)?;
-    let b_shape = crate::_src::numpy::lax_numpy::host_shape(b)?;
+    let a_shape = crate::_src::numpy::lax_numpy::shape(a)?;
+    let b_shape = crate::_src::numpy::lax_numpy::shape(b)?;
     if a_shape.len() < 2 {
         return Err(value_error(format!(
             "left hand array must be at least two dimensional; got a.shape={}",
@@ -422,7 +422,7 @@ pub fn solve(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrErro
 
 /// `jnp.linalg.matrix_power`.
 pub fn matrix_power(a: &CoreIrValue, n: i64) -> Result<CoreIrValue, CoreIrError> {
-    let shape = crate::_src::numpy::lax_numpy::host_shape(a)?;
+    let shape = crate::_src::numpy::lax_numpy::shape(a)?;
     if shape.len() < 2 {
         return Err(type_error(format!(
             "{}-dimensional array given. Array must be at least two-dimensional",
@@ -495,7 +495,7 @@ pub fn cholesky(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     // Python: `jnp.linalg.cholesky` is `lax.linalg.cholesky` (lower triangle). The primitive
     // handles tracing, device compilation and the host kernel, so no host-only branch.
     // Python promotes the operand to an inexact dtype before factorising.
-    let shape = crate::_src::numpy::lax_numpy::host_shape(a)?;
+    let shape = crate::_src::numpy::lax_numpy::shape(a)?;
     if shape.len() < 2 || shape[shape.len() - 2] != shape[shape.len() - 1] {
         return Err(value_error(format!(
             "Argument to linalg.cholesky must have shape [..., n, n], got {}.",
@@ -546,7 +546,7 @@ pub fn svd(
 /// `jnp.linalg.eigh`: Eigenvalues and eigenvectors of a symmetric/Hermitian matrix.
 pub fn eigh(a: &CoreIrValue) -> Result<(CoreIrValue, Option<CoreIrValue>), CoreIrError> {
     let promoted = promote_inexact(a)?;
-    let shape = crate::_src::numpy::lax_numpy::host_shape(&promoted)?;
+    let shape = crate::_src::numpy::lax_numpy::shape(&promoted)?;
     if shape.len() < 2 || shape[shape.len() - 2] != shape[shape.len() - 1] {
         return Err(value_error(format!(
             "Argument to linalg.eigh must have shape [..., n, n], got {}.",
@@ -560,7 +560,7 @@ pub fn eigh(a: &CoreIrValue) -> Result<(CoreIrValue, Option<CoreIrValue>), CoreI
 /// `jnp.linalg.eigvalsh`: Eigenvalues of a symmetric/Hermitian matrix.
 pub fn eigvalsh(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let promoted = promote_inexact(a)?;
-    let shape = crate::_src::numpy::lax_numpy::host_shape(&promoted)?;
+    let shape = crate::_src::numpy::lax_numpy::shape(&promoted)?;
     if shape.len() < 2 || shape[shape.len() - 2] != shape[shape.len() - 1] {
         return Err(value_error(format!(
             "Argument to linalg.eigh must have shape [..., n, n], got {}.",
@@ -573,7 +573,7 @@ pub fn eigvalsh(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
 
 /// `jnp.linalg.slogdet`: sign and natural logarithm of the determinant (row-scaled to avoid overflow).
 pub fn slogdet(a: &CoreIrValue) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
-    let shape = crate::_src::numpy::lax_numpy::host_shape(a)?;
+    let shape = crate::_src::numpy::lax_numpy::shape(a)?;
     if shape.len() < 2 || shape[shape.len() - 2] != shape[shape.len() - 1] {
         return Err(value_error(format!(
             "Argument to slogdet() must have shape [..., n, n], got {}",
@@ -637,7 +637,7 @@ pub fn slogdet(a: &CoreIrValue) -> Result<(CoreIrValue, CoreIrValue), CoreIrErro
 }
 
 pub fn trace(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let shape = crate::_src::numpy::lax_numpy::host_shape(a)?;
+    let shape = crate::_src::numpy::lax_numpy::shape(a)?;
     if shape.len() < 2 {
         return Err(value_error(format!(
             "trace requires at least 2 dimensions; got ndim={}",
@@ -652,7 +652,7 @@ pub fn trace(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
 pub fn diagonal(a: &CoreIrValue, offset: isize) -> Result<CoreIrValue, CoreIrError> {
     // Python's `diagonal` is a gather over the last two axes, so the result keeps the input dtype
     // (this used to return a host buffer, which also broke int/bool dtypes through `diag`).
-    let shape = crate::_src::numpy::lax_numpy::host_shape(a)?;
+    let shape = crate::_src::numpy::lax_numpy::shape(a)?;
     let rank = shape.len();
     if rank < 2 {
         return Err(value_error(format!(
@@ -732,7 +732,7 @@ pub fn diagonal(a: &CoreIrValue, offset: isize) -> Result<CoreIrValue, CoreIrErr
 
 /// `jnp.linalg.matrix_transpose`: transpose the last two axes.
 pub fn matrix_transpose(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let rank = crate::_src::numpy::lax_numpy::host_shape(a)?.len();
+    let rank = crate::_src::numpy::lax_numpy::shape(a)?.len();
     if rank < 2 {
         return Err(value_error(format!(
             "matrix_transpose requires at least 2 dimensions; got ndim={rank}"
@@ -748,8 +748,8 @@ pub fn cross(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrErro
 
 /// `jnp.linalg.outer`: outer product of two 1-D vectors.
 pub fn outer(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let r1 = crate::_src::numpy::lax_numpy::host_shape(a)?.len();
-    let r2 = crate::_src::numpy::lax_numpy::host_shape(b)?.len();
+    let r1 = crate::_src::numpy::lax_numpy::shape(a)?.len();
+    let r2 = crate::_src::numpy::lax_numpy::shape(b)?.len();
     if r1 != 1 || r2 != 1 {
         return Err(value_error(format!(
             "Input arrays must be one-dimensional, but they are x1.ndim={r1} x2.ndim={r2}"
@@ -798,7 +798,7 @@ pub fn eigvals(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
 /// `jnp.linalg.pinv`: Moore-Penrose pseudoinverse via `faer` thin SVD.
 pub fn pinv(a: &CoreIrValue, rcond: Option<f64>) -> Result<CoreIrValue, CoreIrError> {
     let promoted = promote_inexact(a)?;
-    let shape = crate::_src::numpy::lax_numpy::host_shape(&promoted)?;
+    let shape = crate::_src::numpy::lax_numpy::shape(&promoted)?;
     if shape.len() < 2 {
         return Err(value_error(format!(
             "Argument to pinv must be at least 2-dimensional, got {}.",
@@ -822,7 +822,7 @@ pub fn pinv(a: &CoreIrValue, rcond: Option<f64>) -> Result<CoreIrValue, CoreIrEr
     let (u_opt, s, vt_opt) = crate::_src::lax::linalg::svd(&arr, false, true)?;
     let u = u_opt.ok_or_else(|| value_error("pinv svd did not return u"))?;
     let vt = vt_opt.ok_or_else(|| value_error("pinv svd did not return vh"))?;
-    let s_shape = crate::_src::numpy::lax_numpy::host_shape(&s)?;
+    let s_shape = crate::_src::numpy::lax_numpy::shape(&s)?;
     let mut starts = vec![0usize; s_shape.len()];
     let mut limits = s_shape.clone();
     limits[s_shape.len() - 1] = 1;
@@ -836,7 +836,7 @@ pub fn pinv(a: &CoreIrValue, rcond: Option<f64>) -> Result<CoreIrValue, CoreIrEr
     let keep = crate::_src::numpy::ufuncs::greater(&s, &cutoff)?;
     let s_safe = crate::_src::numpy::lax_numpy::where_(&keep, &s_as_u, &inf_matrix)?;
     let u_mt = crate::_src::numpy::lax_numpy::matrix_transpose(&u)?;
-    let u_mt_shape = crate::_src::numpy::lax_numpy::host_shape(&u_mt)?;
+    let u_mt_shape = crate::_src::numpy::lax_numpy::shape(&u_mt)?;
     let s_dims: Vec<usize> = (0..s_shape.len()).collect();
     let s_b = crate::_src::lax::lax::broadcast_in_dim(&s_safe, &u_mt_shape, &s_dims)?;
     let scaled = crate::_src::numpy::lax_numpy::binary(
@@ -862,8 +862,8 @@ pub fn lstsq(
     let pa = promote_inexact(a)?;
     let pb = promote_inexact(b)?;
     let (pa, pb) = crate::_src::numpy::lax_numpy::promote_binary_args(&pa, &pb)?;
-    let a_shape = crate::_src::numpy::lax_numpy::host_shape(&pa)?;
-    let b_shape_in = crate::_src::numpy::lax_numpy::host_shape(&pb)?;
+    let a_shape = crate::_src::numpy::lax_numpy::shape(&pa)?;
+    let b_shape_in = crate::_src::numpy::lax_numpy::shape(&pb)?;
     if a_shape.is_empty() || b_shape_in.is_empty() {
         return Err(value_error("Leading dimensions of input arrays must match"));
     }
@@ -882,7 +882,7 @@ pub fn lstsq(
             a_shape.len()
         )));
     }
-    let b_shape = crate::_src::numpy::lax_numpy::host_shape(&b)?;
+    let b_shape = crate::_src::numpy::lax_numpy::shape(&b)?;
     if b_shape.len() != 2 {
         return Err(type_error(format!(
             "{}-dimensional array given. Array must be one or two-dimensional",
@@ -919,7 +919,7 @@ pub fn lstsq(
         let (u_opt, s, vt_opt) = svd(&pa, false, true)?;
         let u = u_opt.ok_or_else(|| value_error("lstsq svd did not return u"))?;
         let vt = vt_opt.ok_or_else(|| value_error("lstsq svd did not return vh"))?;
-        let s_shape = crate::_src::numpy::lax_numpy::host_shape(&s)?;
+        let s_shape = crate::_src::numpy::lax_numpy::shape(&s)?;
         let s_dtype = crate::_src::numpy::lax_numpy::value_dtype(&s)?;
         let s_rank = s_shape.len();
         let mut first_limits = s_shape.clone();
@@ -969,7 +969,7 @@ pub fn matrix_norm(
     ord: Option<&str>,
     keepdims: bool,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let rank = crate::_src::numpy::lax_numpy::host_shape(x)?.len();
+    let rank = crate::_src::numpy::lax_numpy::shape(x)?.len();
     if rank < 2 {
         return Err(value_error(format!(
             "matrix_norm requires at least 2 dimensions; got ndim={rank}"
@@ -986,7 +986,7 @@ pub fn vector_norm(
     keepdims: bool,
 ) -> Result<CoreIrValue, CoreIrError> {
     let promoted = promote_inexact(x)?;
-    let shape = crate::_src::numpy::lax_numpy::host_shape(&promoted)?;
+    let shape = crate::_src::numpy::lax_numpy::shape(&promoted)?;
     let out_dtype = real_norm_dtype(crate::_src::numpy::lax_numpy::value_dtype(&promoted)?);
     let axes = canonicalize_linalg_axes(axis, shape.len())?;
     let axes_isize: Vec<isize> = axes.iter().map(|&a| a as isize).collect();
@@ -1050,7 +1050,7 @@ pub fn vector_norm(
 /// `jnp.linalg.matrix_rank`: matrix rank estimated via SVD singular values > tol.
 pub fn matrix_rank(m: &CoreIrValue, rtol: Option<f64>) -> Result<CoreIrValue, CoreIrError> {
     let promoted = promote_inexact(m)?;
-    let shape = crate::_src::numpy::lax_numpy::host_shape(&promoted)?;
+    let shape = crate::_src::numpy::lax_numpy::shape(&promoted)?;
     let dtype = crate::_src::numpy::lax_numpy::value_dtype(&promoted)?;
     let real_dt = real_norm_dtype(dtype);
     if shape.len() < 2 {
@@ -1066,7 +1066,7 @@ pub fn matrix_rank(m: &CoreIrValue, rtol: Option<f64>) -> Result<CoreIrValue, Co
     let real_dt = real_norm_dtype(dtype);
     let eps = dtype_eps(real_dt);
     let (_, singular, _) = crate::_src::lax::linalg::svd(&promoted, false, false)?;
-    let s_shape = crate::_src::numpy::lax_numpy::host_shape(&singular)?;
+    let s_shape = crate::_src::numpy::lax_numpy::shape(&singular)?;
     let cutoff = match rtol {
         Some(value) => {
             let scalar = scalar_const(value, real_dt)?;
@@ -1092,7 +1092,7 @@ pub fn matrix_rank(m: &CoreIrValue, rtol: Option<f64>) -> Result<CoreIrValue, Co
 
 /// `jnp.linalg.cond` composed of primitives (`jax/_src/numpy/linalg.py:cond`).
 pub fn cond(x: &CoreIrValue, p: Option<&str>) -> Result<CoreIrValue, CoreIrError> {
-    let shape = crate::_src::numpy::lax_numpy::host_shape(x)?;
+    let shape = crate::_src::numpy::lax_numpy::shape(x)?;
     if shape.len() < 2 {
         return Err(value_error(format!(
             "jnp.linalg.cond: input array must be at least 2D; got arr.shape={}",
@@ -1110,7 +1110,7 @@ pub fn cond(x: &CoreIrValue, p: Option<&str>) -> Result<CoreIrValue, CoreIrError
     let r = match p {
         None | Some("2") | Some("-2") => {
             let (_, singular, _) = svd(x, false, false)?;
-            let s_shape = crate::_src::numpy::lax_numpy::host_shape(&singular)?;
+            let s_shape = crate::_src::numpy::lax_numpy::shape(&singular)?;
             let rlen = s_shape.len();
             let mut first_limits = s_shape.clone();
             first_limits[rlen - 1] = 1;
@@ -1172,7 +1172,7 @@ pub fn cond(x: &CoreIrValue, p: Option<&str>) -> Result<CoreIrValue, CoreIrError
         &r_is_nan,
         &crate::_src::numpy::ufuncs::logical_not(&x_has_nan)?,
     )?;
-    let r_shape = crate::_src::numpy::lax_numpy::host_shape(&r)?;
+    let r_shape = crate::_src::numpy::lax_numpy::shape(&r)?;
     let r_dtype = crate::_src::numpy::lax_numpy::value_dtype(&r)?;
     let inf_scalar = scalar_const(f64::INFINITY, r_dtype)?;
     let inf_value = crate::_src::lax::lax::broadcast_in_dim(&inf_scalar, &r_shape, &[])?;
@@ -1184,15 +1184,15 @@ pub fn multi_dot(arrays: &[CoreIrValue]) -> Result<CoreIrValue, CoreIrError> {
     if arrays.len() < 2 {
         return Err(value_error("multi_dot expects at least two arrays"));
     }
-    let first_ndim = crate::_src::numpy::lax_numpy::host_shape(&arrays[0])?.len();
-    let last_ndim = crate::_src::numpy::lax_numpy::host_shape(&arrays[arrays.len() - 1])?.len();
+    let first_ndim = crate::_src::numpy::lax_numpy::shape(&arrays[0])?.len();
+    let last_ndim = crate::_src::numpy::lax_numpy::shape(&arrays[arrays.len() - 1])?.len();
     if first_ndim == 0 || first_ndim > 2 || last_ndim == 0 || last_ndim > 2 {
         return Err(value_error(
             "multi_dot first and last arrays must be 1D or 2D",
         ));
     }
     for (idx, arr) in arrays.iter().enumerate().skip(1).take(arrays.len() - 2) {
-        if crate::_src::numpy::lax_numpy::host_shape(arr)?.len() != 2 {
+        if crate::_src::numpy::lax_numpy::shape(arr)?.len() != 2 {
             return Err(value_error(format!(
                 "multi_dot intermediate array at index {idx} must be 2D"
             )));
@@ -1200,7 +1200,7 @@ pub fn multi_dot(arrays: &[CoreIrValue]) -> Result<CoreIrValue, CoreIrError> {
     }
     let mut mats: Vec<CoreIrValue> = Vec::with_capacity(arrays.len());
     for (idx, arr) in arrays.iter().enumerate() {
-        let shape = crate::_src::numpy::lax_numpy::host_shape(arr)?;
+        let shape = crate::_src::numpy::lax_numpy::shape(arr)?;
         if idx == 0 && first_ndim == 1 {
             let n = shape[0];
             let reshaped = crate::_src::numpy::lax_numpy::reshape(arr, &[1, n as isize])?;
@@ -1215,9 +1215,9 @@ pub fn multi_dot(arrays: &[CoreIrValue]) -> Result<CoreIrValue, CoreIrError> {
     }
     let count = mats.len();
     let mut dims = Vec::with_capacity(count + 1);
-    dims.push(crate::_src::numpy::lax_numpy::host_shape(&mats[0])?[0]);
+    dims.push(crate::_src::numpy::lax_numpy::shape(&mats[0])?[0]);
     for (i, m) in mats.iter().enumerate() {
-        let s = crate::_src::numpy::lax_numpy::host_shape(m)?;
+        let s = crate::_src::numpy::lax_numpy::shape(m)?;
         if s[0] != dims[i] {
             return Err(value_error(format!(
                 "Incompatible shapes in multi_dot at index {i}: expected leading dim {}, got {}",
@@ -1261,7 +1261,7 @@ pub fn multi_dot(arrays: &[CoreIrValue]) -> Result<CoreIrValue, CoreIrError> {
         matmul_(&left, &right)
     }
     let product = eval_chain(&mats, &split, 0, count - 1)?;
-    let prod_shape = crate::_src::numpy::lax_numpy::host_shape(&product)?;
+    let prod_shape = crate::_src::numpy::lax_numpy::shape(&product)?;
     let final_shape: Option<Vec<isize>> = match (first_ndim == 1, last_ndim == 1) {
         (true, true) => Some(vec![]),
         (true, false) => Some(vec![prod_shape[1] as isize]),
@@ -1277,7 +1277,7 @@ pub fn multi_dot(arrays: &[CoreIrValue]) -> Result<CoreIrValue, CoreIrError> {
 
 /// `jnp.linalg.tensorinv`: invert an N-dimensional tensor by reshaping to 2D square matrix.
 pub fn tensorinv(a: &CoreIrValue, ind: usize) -> Result<CoreIrValue, CoreIrError> {
-    let shape = crate::_src::numpy::lax_numpy::host_shape(a)?;
+    let shape = crate::_src::numpy::lax_numpy::shape(a)?;
     if ind == 0 || ind > shape.len() {
         return Err(value_error(format!(
             "Invalid ind argument {ind} for array of dimension {}",
@@ -1306,8 +1306,8 @@ pub fn tensorsolve(
     b: &CoreIrValue,
     axes: Option<&[isize]>,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let a_shape_orig = crate::_src::numpy::lax_numpy::host_shape(a)?;
-    let b_shape = crate::_src::numpy::lax_numpy::host_shape(b)?;
+    let a_shape_orig = crate::_src::numpy::lax_numpy::shape(a)?;
+    let b_shape = crate::_src::numpy::lax_numpy::shape(b)?;
     let a_moved: CoreIrValue = if let Some(ax) = axes {
         let moved = canonicalize_linalg_axes(Some(ax), a_shape_orig.len())?;
         let mut perm: Vec<usize> = (0..a_shape_orig.len())
@@ -1319,7 +1319,7 @@ pub fn tensorsolve(
     } else {
         a.clone()
     };
-    let a_shape = crate::_src::numpy::lax_numpy::host_shape(&a_moved)?;
+    let a_shape = crate::_src::numpy::lax_numpy::shape(&a_moved)?;
     if a_shape.len() < b_shape.len() {
         return Err(value_error(format!(
             "tensorsolve requires a.ndim ({}) >= b.ndim ({})",

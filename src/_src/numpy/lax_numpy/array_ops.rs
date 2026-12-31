@@ -1,9 +1,10 @@
 use super::*;
+use crate::_src::core::aval_shape;
 use crate::_src::numpy::{array_creation, indexing, reductions, ufuncs};
 
 /// `jnp.matrix_transpose`: transposes the last two axes of `x`.
 pub fn matrix_transpose(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let rank = host_shape(x)?.len();
+    let rank = shape(x)?.len();
     if rank < 2 {
         return Err(shape_error("matrix_transpose requires at least a 2-D array"));
     }
@@ -32,7 +33,7 @@ pub fn broadcast_shapes(shapes: &[&[usize]]) -> Result<Vec<usize>, CoreIrError> 
 
 /// `jnp.rollaxis`: roll the specified axis backwards until it lies in `start`.
 pub fn rollaxis(a: &CoreIrValue, axis: isize, start: isize) -> Result<CoreIrValue, CoreIrError> {
-    let rank = host_shape(a)?.len();
+    let rank = shape(a)?.len();
     let ax = canonicalize_axis(axis, rank)?;
     let st = if start < 0 {
         let s = rank as isize + start;
@@ -59,17 +60,38 @@ pub fn rollaxis(a: &CoreIrValue, axis: isize, start: isize) -> Result<CoreIrValu
 
 /// `jnp.ndim`: return the number of dimensions of an array.
 pub fn ndim(a: &CoreIrValue) -> Result<usize, CoreIrError> {
-    Ok(host_shape(a)?.len())
+    Ok(shape(a)?.len())
 }
 
 /// `jnp.shape`: return the shape of an array.
+///
+/// Metadata only: a concrete array reports the local shape it was built with,
+/// a traced operand its aval shape, and a typed scalar rank 0. No buffer is
+/// transferred off the device.
 pub fn shape(a: &CoreIrValue) -> Result<Vec<usize>, CoreIrError> {
-    host_shape(a)
+    let any = &**a as &dyn std::any::Any;
+    if let Some(array) = any.downcast_ref::<NativeArray>() {
+        return Ok(array.shape().to_vec());
+    }
+    if let Some(tracer) = any.downcast_ref::<DynamicJaxprTracer>() {
+        return aval_shape(&tracer.aval());
+    }
+    if any.downcast_ref::<TypedInt>().is_some()
+        || any.downcast_ref::<TypedFloat>().is_some()
+        || any.downcast_ref::<TypedComplex>().is_some()
+        || any.downcast_ref::<bool>().is_some()
+    {
+        return Ok(Vec::new());
+    }
+    Err(CoreIrError::Source(SourceError::new(
+        SourceErrorClass::TypeError,
+        "numpy operations require an array or traced operand",
+    )))
 }
 
 /// `jnp.size`: return the number of elements along a given axis (or total if `None`).
 pub fn size(a: &CoreIrValue, axis: Option<isize>) -> Result<usize, CoreIrError> {
-    let s = host_shape(a)?;
+    let s = shape(a)?;
     match axis {
         None => Ok(s.iter().product()),
         Some(ax) => Ok(s[canonicalize_axis(ax, s.len())?]),
@@ -86,8 +108,8 @@ pub fn average(
     match weights {
         None => reductions::mean(a, axis, keepdims),
         Some(w) => {
-            let a_shape = host_shape(a)?;
-            let w_shape = host_shape(w)?;
+            let a_shape = shape(a)?;
+            let w_shape = shape(w)?;
             let w_aligned = if w_shape == a_shape {
                 w.clone()
             } else {
@@ -148,7 +170,7 @@ pub fn allclose(
 pub fn signbit(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     use crate::_src::lax::lax;
     let dt = value_dtype(x)?;
-    let shape = host_shape(x)?;
+    let shape = shape(x)?;
     let bitcast_to = |target: DType| -> Result<CoreIrValue, CoreIrError> {
         apply(
             lax::bitcast_convert_type_p(),
@@ -179,7 +201,7 @@ pub fn signbit(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
 /// (upstream `jax/_src/numpy/ufuncs.py:4045-4223`: exact additive range reduction + Taylor series).
 pub fn sinc(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     use crate::_src::lax::lax::{self, RoundingMethod};
-    let shape = host_shape(x)?;
+    let shape = shape(x)?;
     let orig_dt = value_dtype(x)?;
     let stop_grad = |v: &CoreIrValue| -> Result<CoreIrValue, CoreIrError> {
         apply(
@@ -402,7 +424,7 @@ pub fn broadcast_arrays(args: &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIr
     }
     let shapes: Vec<Vec<usize>> = args
         .iter()
-        .map(host_shape)
+        .map(shape)
         .collect::<Result<Vec<_>, _>>()?;
     let shape_refs: Vec<&[usize]> = shapes.iter().map(Vec::as_slice).collect();
     let target = broadcast_shapes(&shape_refs)?;
@@ -418,7 +440,7 @@ pub fn array_split(
     if sections == 0 {
         return Err(shape_error("number sections must be larger than 0"));
     }
-    let shape = host_shape(ary)?;
+    let shape = shape(ary)?;
     let ax = canonicalize_axis(axis, shape.len())?;
     let total = shape[ax];
     let neach = total / sections;
@@ -439,7 +461,7 @@ pub fn array_split(
 
 /// `jnp.unstack`: split an array into a sequence of arrays along `axis`, removing that axis.
 pub fn unstack(x: &CoreIrValue, axis: isize) -> Result<Vec<CoreIrValue>, CoreIrError> {
-    let shape = host_shape(x)?;
+    let shape = shape(x)?;
     let ax = canonicalize_axis(axis, shape.len())?;
     let n = shape[ax];
     let mut out = Vec::with_capacity(n);
@@ -460,7 +482,7 @@ pub fn trapezoid(
     x: Option<&CoreIrValue>,
     dx: f32,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let shape = host_shape(y)?;
+    let shape = shape(y)?;
     let len = *shape
         .last()
         .ok_or_else(|| shape_error("trapezoid requires at least 1-D input"))?;
@@ -481,7 +503,7 @@ pub fn trapezoid(
     let d = match x {
         None => scalar_f32(dx)?,
         Some(xv) => {
-            let xs = host_shape(xv)?;
+            let xs = self::shape(xv)?;
             let xax = xs.len().saturating_sub(1);
             let mut xs1 = vec![0usize; xs.len()];
             let xl1 = xs.clone();
@@ -577,11 +599,11 @@ pub fn digitize(
     right: bool,
 ) -> Result<CoreIrValue, CoreIrError> {
     use crate::_src::lax::lax;
-    let b_shape = host_shape(bins)?;
+    let b_shape = shape(bins)?;
     if b_shape.len() != 1 {
         return Err(shape_error("bins must be a 1-dimensional array"));
     }
-    let x_shape = host_shape(x)?;
+    let x_shape = shape(x)?;
     let n_bins = b_shape[0];
     if n_bins == 0 {
         return array_creation::zeros(&x_shape, DType::Int32);
@@ -620,8 +642,8 @@ pub fn interp(
     right: Option<f64>,
 ) -> Result<CoreIrValue, CoreIrError> {
     use crate::_src::lax::lax;
-    let xp_shape = host_shape(xp)?;
-    let fp_shape = host_shape(fp)?;
+    let xp_shape = shape(xp)?;
+    let fp_shape = shape(fp)?;
     if xp_shape.len() != 1 || fp_shape.len() != 1 || xp_shape[0] != fp_shape[0] {
         return Err(shape_error(
             "xp and fp must be one-dimensional arrays of equal size",
@@ -633,7 +655,7 @@ pub fn interp(
             "xp and fp must be non-empty and have the same length",
         ));
     }
-    let x_shape = host_shape(x)?;
+    let x_shape = shape(x)?;
     let n_x: usize = x_shape.iter().product();
     if n_x == 0 {
         return array_creation::zeros(&x_shape, DType::Float32);
@@ -725,7 +747,7 @@ pub fn interp(
 /// `jnp.unwrap`: unwrap a 1-D phase array by changing deltas between values to their `period` complement.
 pub fn unwrap(p: &CoreIrValue, discont: Option<f64>, period: f64) -> Result<CoreIrValue, CoreIrError> {
     use crate::_src::lax::lax;
-    let shape = host_shape(p)?;
+    let shape = shape(p)?;
     let n: usize = shape.iter().product();
     if n == 0 {
         return Ok(p.clone());
@@ -766,8 +788,8 @@ pub fn unwrap(p: &CoreIrValue, discont: Option<f64>, period: f64) -> Result<Core
 /// `jnp.convolve`: discrete, linear convolution of two 1-D sequences (`mode`: "full", "same", "valid").
 pub fn convolve(a: &CoreIrValue, v: &CoreIrValue, mode: &str) -> Result<CoreIrValue, CoreIrError> {
     use crate::_src::lax::{convolution, lax};
-    let a_shape = host_shape(a)?;
-    let v_shape = host_shape(v)?;
+    let a_shape = shape(a)?;
+    let v_shape = shape(v)?;
     let n: usize = a_shape.iter().product();
     let m: usize = v_shape.iter().product();
     if n == 0 || m == 0 {
@@ -820,8 +842,8 @@ pub fn correlate(a: &CoreIrValue, v: &CoreIrValue, mode: &str) -> Result<CoreIrV
 /// `jnp.cross`: cross product of two 3-D vectors (broadcast across leading batch dimensions).
 pub fn cross(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     use crate::_src::lax::lax;
-    let a_shape = host_shape(a)?;
-    let b_shape = host_shape(b)?;
+    let a_shape = shape(a)?;
+    let b_shape = shape(b)?;
     if a_shape.last() != Some(&3) || b_shape.last() != Some(&3) {
         return Err(shape_error("Dimension must be 3 for cross product"));
     }
@@ -867,7 +889,7 @@ pub fn bincount(
             "x argument to bincount must have an integer type",
         )));
     }
-    let x_shape = host_shape(x)?;
+    let x_shape = shape(x)?;
     if x_shape.len() != 1 {
         return Err(shape_error("only 1-dimensional input supported."));
     }
@@ -879,7 +901,7 @@ pub fn bincount(
     }
     let n = x_shape[0];
     if let Some(w) = weights {
-        let w_shape = host_shape(w)?;
+        let w_shape = shape(w)?;
         if w_shape.len() != 1 || w_shape[0] != n {
             return Err(shape_error("weights and x must have the same length"));
         }
@@ -936,7 +958,7 @@ pub fn histogram(
         return Err(shape_error("bins must be positive"));
     }
     let flat = astype(&ravel(a)?, DType::Float32)?;
-    let n = host_shape(&flat)?[0];
+    let n = shape(&flat)?[0];
     let f32_s = |v: f32| -> Result<CoreIrValue, CoreIrError> { scalar_f32(v) };
     let (lo, hi) = match range {
         Some((lo_v, hi_v)) => {
@@ -1025,7 +1047,7 @@ pub fn ravel_multi_index(multi_index: &[CoreIrValue], dims: &[usize]) -> Result<
     }
     let shapes: Vec<Vec<usize>> = multi_index
         .iter()
-        .map(host_shape)
+        .map(shape)
         .collect::<Result<Vec<_>, _>>()?;
     let shape_refs: Vec<&[usize]> = shapes.iter().map(Vec::as_slice).collect();
     let out_shape = broadcast_shapes(&shape_refs)?;
@@ -1072,7 +1094,7 @@ pub fn ravel_multi_index(multi_index: &[CoreIrValue], dims: &[usize]) -> Result<
 /// `jnp.unravel_index`: converts flat indices into coordinate arrays for the given `shape`.
 pub fn unravel_index(indices: &CoreIrValue, shape: &[usize]) -> Result<Vec<CoreIrValue>, CoreIrError> {
     use crate::_src::lax::lax;
-    let out_shape = host_shape(indices)?;
+    let out_shape = self::shape(indices)?;
     let rank = shape.len();
     if rank == 0 {
         return Ok(Vec::new());
@@ -1115,7 +1137,7 @@ pub fn meshgrid(xi: &[CoreIrValue], indexing: &str) -> Result<Vec<CoreIrValue>, 
         return Ok(Vec::new());
     }
     for a in xi {
-        if host_shape(a)?.len() > 1 {
+        if shape(a)?.len() > 1 {
             return Err(shape_error(
                 "meshgrid inputs must be 0-D or 1-D arrays",
             ));
@@ -1124,7 +1146,7 @@ pub fn meshgrid(xi: &[CoreIrValue], indexing: &str) -> Result<Vec<CoreIrValue>, 
     let mut inputs = xi.to_vec();
     let mut lengths: Vec<usize> = inputs
         .iter()
-        .map(|a| Ok(host_shape(a)?.iter().product()))
+        .map(|a| Ok(shape(a)?.iter().product()))
         .collect::<Result<Vec<_>, CoreIrError>>()?;
     if indexing == "xy" && inputs.len() >= 2 {
         inputs.swap(0, 1);

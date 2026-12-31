@@ -14,7 +14,7 @@ use crate::_src::lax::double_word::{
     iconst, log_f2, nan_where, poly_hybrid, scale_f2_pow2, two_prod, Dw, HybridPoly,
 };
 use crate::_src::lax::lax;
-use crate::_src::numpy::lax_numpy::{self as jnp, host_shape};
+use crate::_src::numpy::lax_numpy::{self as jnp, shape};
 
 pub use crate::scipy::special::{beta, betainc, betaln, gammainc, gammaincc, gammaln};
 
@@ -105,7 +105,7 @@ fn gamma_complex(z: &CoreIrValue, dt: DType) -> Result<CoreIrValue, CoreIrError>
         DType::Complex128 => DType::Float64,
         _ => DType::Float32,
     };
-    let shape = host_shape(z)?;
+    let shape = shape(z)?;
     let rconst = |v: f64| fconst(real_dt, &shape, v);
     let cconst = |re: f64, im: f64| -> Result<CoreIrValue, CoreIrError> {
         lax::complex(&rconst(re)?, &rconst(im)?)
@@ -185,7 +185,7 @@ pub fn gamma_real(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     } else {
         jnp::astype(x, dt)?
     };
-    let shape = host_shape(&x)?;
+    let shape = shape(&x)?;
     let zero = fconst(dt, &shape, 0.0)?;
     let one = fconst(dt, &shape, 1.0)?;
     let two = fconst(dt, &shape, 2.0)?;

@@ -137,7 +137,7 @@ pub fn einsum_values(
         canonicalize_dtype, lattice_builtin_result_type, ArrayDType, DType, DTypeInput,
     };
     use crate::_src::lax::lax;
-    use crate::_src::numpy::lax_numpy::host_shape;
+    use crate::_src::numpy::lax_numpy::shape;
     use crate::_src::numpy::{lax_numpy, ufuncs};
 
     if operands.is_empty() {
@@ -145,7 +145,7 @@ pub fn einsum_values(
     }
     let shapes: Vec<Vec<usize>> = operands
         .iter()
-        .map(host_shape)
+        .map(shape)
         .collect::<Result<Vec<_>, _>>()?;
     let shape_refs: Vec<&[usize]> = shapes.iter().map(Vec::as_slice).collect();
     let cleaned: String = subscripts.chars().filter(|c| !c.is_whitespace()).collect();
