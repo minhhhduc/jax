@@ -1,6 +1,9 @@
-//! `jax._src.random.threefry2x32` host kernel (threefry 2x32 hash).
+//! `jax._src.random.threefry2x32` key operations.
 
-use crate::_src::core::{type_error};
+use crate::_src::api::{jit, JaxCallable};
+use crate::_src::lax::lax;
+use crate::_src::numpy::lax_numpy as jnp;
+use crate::_src::core::type_error;
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue};
 use crate::_src::dtypes::DType;
 use crate::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
@@ -64,17 +67,6 @@ fn host(array: &CoreIrValue) -> Result<&NdArrayValue, CoreIrError> {
         .ok_or_else(|| type_error("threefry2x32 arguments must be host arrays"))
 }
 
-fn reshaped(array: NdArrayValue, shape: &[usize]) -> Result<CoreIrValue, CoreIrError> {
-    let mut array = array;
-    if array.shape() != shape {
-        let shape: Vec<isize> = shape.iter().map(|&dim| dim as isize).collect();
-        array = array
-            .reshape(&shape)
-            .map_err(|error| value_error(error.to_string()))?;
-    }
-    Ok(std::sync::Arc::new(array) as CoreIrValue)
-}
-
 /// `_threefry_seed`: split an integer seed into its high/low 32-bit halves.
 pub fn threefry_seed(seed: u64) -> [u32; 2] {
     [(seed >> 32) as u32, seed as u32]
@@ -116,17 +108,6 @@ pub fn threefry_2x32(key: [u32; 2], count: &[u32]) -> Vec<u32> {
     out
 }
 
-fn iota_2x32(size: usize) -> (Vec<u32>, Vec<u32>) {
-    let mut c1 = Vec::with_capacity(size);
-    let mut c2 = Vec::with_capacity(size);
-    for i in 0..size {
-        let idx = i as u64;
-        c1.push((idx >> 32) as u32);
-        c2.push(idx as u32);
-    }
-    (c1, c2)
-}
-
 fn fmt_key_shape(shape: &[usize]) -> String {
     let inner = shape
         .iter()
@@ -140,28 +121,70 @@ fn fmt_key_shape(shape: &[usize]) -> String {
     }
 }
 
-/// `_threefry_split_foldlike`: default JAX 0.12.1 (`jax_threefry_partitionable=True`)
-/// split hashing `(hi(i), lo(i))` into pairs of uint32 streams.
-pub fn split(key: &CoreIrValue, shape: &[usize]) -> Result<CoreIrValue, CoreIrError> {
-    let key_values = check_key(key)?;
-    let key_shape = host(key)?.shape();
-    if key_shape != [2] {
+// JAX _threefry2x32_lowering, unrolled using the translated LAX primitives.
+fn bind_pair(
+    key: &CoreIrValue,
+    mut x: CoreIrValue,
+    mut y: CoreIrValue,
+) -> Result<[CoreIrValue; 2], CoreIrError> {
+    let k0 = lax::reshape(&lax::slice(key, &[0], &[1], None)?, &[])?;
+    let k1 = lax::reshape(&lax::slice(key, &[1], &[2], None)?, &[])?;
+    let k2 = lax::bitwise_xor(&lax::bitwise_xor(&k0, &k1)?, &jnp::asarray(KEY_PARITY)?)?;
+    let ks = [k0, k1, k2];
+    x = lax::add(&x, &ks[0])?;
+    y = lax::add(&y, &ks[1])?;
+    for i in 0..5 {
+        for r in ROTATIONS[i % 2] {
+            x = lax::add(&x, &y)?;
+            let left = lax::shift_left(&y, &jnp::asarray(r)?)?;
+            let right = lax::shift_right_logical(&y, &jnp::asarray(32 - r)?)?;
+            y = lax::bitwise_xor(&lax::bitwise_or(&left, &right)?, &x)?;
+        }
+        x = lax::add(&x, &ks[(i + 1) % 3])?;
+        y = lax::add(&lax::add(&y, &ks[(i + 2) % 3])?, &jnp::asarray(i as u32 + 1)?)?;
+    }
+    Ok([x, y])
+}
+
+fn check_single_key(key: &CoreIrValue, op: &str) -> Result<(), CoreIrError> {
+    let dtype = jnp::value_dtype(key)?;
+    if dtype != DType::Uint32 {
+        return Err(type_error(format!("threefry2x32 got invalid prng key dtype {dtype}")));
+    }
+    let shape = jnp::shape(key)?;
+    if !is_key_shape(&shape) {
+        return Err(type_error(format!("threefry2x32 got invalid prng key shape {shape:?}")));
+    }
+    if shape.len() != 1 {
         return Err(value_error(format!(
-            "split accepts a single key, but was given a key array of shape {} != (). Use jax.vmap for batching.",
-            fmt_key_shape(key_shape)
+            "{op} accepts a single key, but was given a key array of shape {} != (). Use jax.vmap for batching.",
+            fmt_key_shape(&shape[..shape.len() - 1])
         )));
     }
-    let size: usize = shape.iter().product();
-    let (counts1, counts2) = iota_2x32(size);
-    let (bits1, bits2) = hash_pair(key_values[0], key_values[1], &counts1, &counts2);
-    let mut out = Vec::with_capacity(size * 2);
-    for (b1, b2) in bits1.into_iter().zip(bits2) {
-        out.push(b1);
-        out.push(b2);
+    Ok(())
+}
+
+fn counts(shape: &[usize]) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
+    if shape.is_empty() {
+        let zero = jnp::asarray(0_u32)?;
+        return Ok((zero.clone(), zero));
     }
-    let mut key_shape = shape.to_vec();
-    key_shape.push(2);
-    reshaped(NdArrayValue::from_vec_u32(out), &key_shape)
+    let size = shape.iter().try_fold(1usize, |n, &d| n.checked_mul(d))
+        .ok_or_else(|| value_error("random bits array of size exceeding 2 ** 64"))?;
+    let flat = lax::iota(DType::Uint64, &[size], 0)?;
+    let dims: Vec<_> = shape.iter().map(|&d| d as isize).collect();
+    let indices = lax::reshape(&flat, &dims)?;
+    let hi = lax::shift_right_logical(&indices, &jnp::asarray(32_u64)?)?;
+    Ok((lax::convert_element_type(&hi, DType::Uint32)?,
+        lax::convert_element_type(&indices, DType::Uint32)?))
+}
+
+pub fn split(key: &CoreIrValue, shape: &[usize]) -> Result<CoreIrValue, CoreIrError> {
+    check_single_key(key, "split")?;
+    jit(|args: &[CoreIrValue]| {
+        let (hi, lo) = counts(shape)?;
+        Ok(vec![jnp::stack(&bind_pair(&args[0], hi, lo)?, shape.len() as isize)?])
+    }).call_values(std::slice::from_ref(key)).map(|mut out| out.remove(0))
 }
 
 /// Partitionable `threefry_random_bits` (`jax_threefry_partitionable=True`):
@@ -173,78 +196,42 @@ pub fn random_bits(
     shape: &[usize],
 ) -> Result<CoreIrValue, CoreIrError> {
     if !matches!(bit_width, 8 | 16 | 32 | 64) {
-        return Err(type_error(
-            "random_bits requires 8-, 16-, 32- or 64-bit field width.",
-        ));
+        return Err(type_error("requires 8-, 16-, 32- or 64-bit field width."));
     }
-    let key_values = check_key(key)?;
-    if key_values.len() != 2 {
-        return Err(value_error(
-            "random_bits requires a single key; batched keys are not supported yet",
-        ));
+    let (hi, lo) = raw_bits(key, shape)?;
+    if bit_width == 64 {
+        let hi = lax::convert_element_type(&hi, DType::Uint64)?;
+        let lo = lax::convert_element_type(&lo, DType::Uint64)?;
+        return lax::bitwise_or(&lax::shift_left(&hi, &jnp::asarray(32_u64)?)?, &lo);
     }
-    let size: usize = shape.iter().product();
-    let (counts1, counts2) = iota_2x32(size);
-    let (b1, b2) = hash_pair(key_values[0], key_values[1], &counts1, &counts2);
-    let array = match bit_width {
-        32 => NdArrayValue::from_vec_u32(
-            b1.into_iter().zip(b2).map(|(x, y)| x ^ y).collect(),
-        ),
-        64 => NdArrayValue::from_vec_u64(
-            b1.into_iter()
-                .zip(b2)
-                .map(|(hi, lo)| ((hi as u64) << 32) | lo as u64)
-                .collect(),
-        ),
-        8 => NdArrayValue::from_vec_u8(
-            b1.into_iter()
-                .zip(b2)
-                .map(|(x, y)| (x ^ y) as u8)
-                .collect(),
-        ),
-        _ => NdArrayValue::from_vec_u16(
-            b1.into_iter()
-                .zip(b2)
-                .map(|(x, y)| (x ^ y) as u16)
-                .collect(),
-        ),
-    };
-    reshaped(array, shape)
+    let bits = lax::bitwise_xor(&hi, &lo)?;
+    match bit_width {
+        8 => lax::convert_element_type(&bits, DType::Uint8),
+        16 => lax::convert_element_type(&bits, DType::Uint16),
+        _ => Ok(bits),
+    }
 }
 
-/// `_threefry_raw_bits_partitionable`: return the two 32-bit streams directly.
 pub fn raw_bits(
     key: &CoreIrValue,
     shape: &[usize],
 ) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
-    let key_values = check_key(key)?;
-    if key_values.len() != 2 {
-        return Err(value_error(
-            "raw_bits requires a single key; batched keys are not supported yet",
-        ));
-    }
-    let size: usize = shape.iter().product();
-    let (counts1, counts2) = iota_2x32(size);
-    let (b1, b2) = hash_pair(key_values[0], key_values[1], &counts1, &counts2);
-    Ok((
-        reshaped(NdArrayValue::from_vec_u32(b1), shape)?,
-        reshaped(NdArrayValue::from_vec_u32(b2), shape)?,
-    ))
+    check_single_key(key, "threefry_raw_bits")?;
+    let mut out = jit(|args: &[CoreIrValue]| {
+        let (hi, lo) = counts(shape)?;
+        Ok(bind_pair(&args[0], hi, lo)?.into())
+    }).call_values(std::slice::from_ref(key))?;
+    let lo = out.remove(1);
+    Ok((out.remove(0), lo))
 }
 
 /// `threefry_fold_in`: `threefry_2x32(key, threefry_seed(data))`.
 pub fn fold_in(key: &CoreIrValue, data: u32) -> Result<CoreIrValue, CoreIrError> {
-    let key_values = check_key(key)?;
-    let key_shape = host(key)?.shape();
-    if key_shape != [2] {
-        return Err(value_error(format!(
-            "fold_in accepts a single key, but was given a key array of shape {} != (). Use jax.vmap for batching.",
-            fmt_key_shape(key_shape)
-        )));
-    }
-    let count = threefry_seed(data as u64);
-    let folded = threefry_2x32([key_values[0], key_values[1]], &count);
-    reshaped(NdArrayValue::from_vec_u32(folded), &[2])
+    check_single_key(key, "fold_in")?;
+    jit(|args: &[CoreIrValue]| {
+        let pair = bind_pair(&args[0], jnp::asarray(0_u32)?, jnp::asarray(data)?)?;
+        Ok(vec![jnp::stack(&pair, 0)?])
+    }).call_values(std::slice::from_ref(key)).map(|mut out| out.remove(0))
 }
 
 #[cfg(test)]
@@ -252,9 +239,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pjrt_split_and_fold_match_partitionable_reference() {
+        let key = crate::random::key(0);
+        let keys = crate::random::split(&key, &[2, 2]);
+        assert_eq!(keys.shape(), &[2, 2, 2]);
+        assert_eq!(keys.to_host::<u32>().unwrap().as_slice().unwrap(), &[
+            1797259609, 2579123966, 928981903, 3453687069,
+            4146024105, 2718843009, 2467461003, 3840466878,
+        ]);
+        let folded = crate::random::fold_in(&key, 4);
+        assert_eq!(folded.to_host::<u32>().unwrap(), ndarray::array![2285895361, 433833334].into_dyn());
+    }
+
+    #[test]
+    fn pjrt_bits_and_uniform_match_recorded_three_fry_words() {
+        let key = crate::random::key(0);
+        let (hi, lo) = (1797259609_u32, 2579123966_u32);
+        let word = hi ^ lo;
+        let bits = crate::random::random_bits(&key, 32, &[]);
+        assert_eq!(bits.to_host::<u32>().unwrap()[ndarray::IxDyn(&[])], word);
+        let wide = crate::random::random_bits(&key, 64, &[1]);
+        assert_eq!(wide.to_host::<u64>().unwrap()[[0]], (u64::from(hi) << 32) | u64::from(lo));
+        let u = crate::random::uniform(&key, 0.0, 1.0, &[1], DType::Float32);
+        assert_eq!(u.to_host::<f32>().unwrap()[[0]], f32::from_bits((word >> 9) | 0x3f800000) - 1.0);
+        let fixed = crate::random::randint(&key, -3, -3, &[2], DType::Int32);
+        assert_eq!(fixed.to_host::<i32>().unwrap(), ndarray::array![-3, -3].into_dyn());
+    }
+
+    #[test]
+    fn pjrt_distribution_transforms_use_the_same_key() {
+        let key = crate::random::key(0);
+        let dtype = DType::Float32;
+        let shape = &[4];
+        let u = crate::random::uniform(&key, 0.0, 1.0, shape, dtype).to_host::<f32>().unwrap();
+        let e = crate::random::exponential(&key, shape, dtype).to_host::<f32>().unwrap();
+        let b = crate::random::bernoulli(&key, 0.5, shape, dtype).to_host::<bool>().unwrap();
+        for i in 0..4 {
+            assert!((e[[i]] + (-u[[i]]).ln_1p()).abs() < 1e-6);
+            assert_eq!(b[[i]], u[[i]] < 0.5);
+        }
+    }
+
+    #[test]
     fn random_bits_scalar_shape_returns_rank_0() {
-        let key = std::sync::Arc::new(NdArrayValue::from_vec_u32(vec![0, 0])) as CoreIrValue;
+        let key = crate::random::key(0).to_core().unwrap();
         let out = random_bits(&key, 32, &[]).unwrap();
-        assert_eq!(host(&out).unwrap().shape(), &[] as &[usize]);
+        assert_eq!(jnp::shape(&out).unwrap().as_slice(), &[] as &[usize]);
     }
 }
