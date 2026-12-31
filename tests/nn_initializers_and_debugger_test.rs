@@ -10,6 +10,18 @@ use jax::_src::random::prng::PrngKey;
 use jax::nn::initializers::{kaiming_normal, kaiming_uniform, xavier_normal, xavier_uniform};
 
 #[test]
+fn rectangular_orthogonal_and_truncated_samples() {
+    use jax::_src::nn::initializers::{orthogonal, truncated_normal};
+    let key = PrngKey::from_seed(42);
+    let q = ndarray::Array2::from_shape_vec((2, 3), orthogonal(key, 2, 3, 1.0)).unwrap();
+    let gram = q.dot(&q.t());
+    assert!((gram - ndarray::Array2::<f64>::eye(2)).iter().all(|x| x.abs() < 1e-10));
+    let samples = truncated_normal(key, 16, 2.0, -1.0, 1.0);
+    assert_eq!(samples.len(), 16);
+    assert!(samples.iter().all(|&x| -2.0 < x && x < 2.0));
+}
+
+#[test]
 fn nn_initializers_and_debugger_backends_work() {
     assert_eq!(zeros(3), vec![0.0, 0.0, 0.0]);
     assert_eq!(ones(2), vec![1.0, 1.0]);

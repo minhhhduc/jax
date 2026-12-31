@@ -47,6 +47,17 @@ pub fn uniform(
     shape: &[usize],
     dtype: DType,
 ) -> Result<CoreIrValue, CoreIrError> {
+    check_float("uniform", dtype)?;
+    uniform_between(key, &scalar_of_dtype(minval, dtype)?, &scalar_of_dtype(maxval, dtype)?, shape, dtype)
+}
+
+fn uniform_between(
+    key: &CoreIrValue,
+    minval: &CoreIrValue,
+    maxval: &CoreIrValue,
+    shape: &[usize],
+    dtype: DType,
+) -> Result<CoreIrValue, CoreIrError> {
     let (nbits, nmant, _, _) = check_float("uniform", dtype)?;
     jit(|args: &[CoreIrValue]| {
         let bits = fry::random_bits(&args[0], nbits, shape)?;
@@ -59,11 +70,10 @@ pub fn uniform(
         let encoded = lax::bitwise_or(&mantissa, &one)?;
         let scalar = |v| scalar_of_dtype(v, dtype);
         let floats = lax::sub(&crate::lax::bitcast_convert_type(&encoded, dtype)?, &scalar(1.0)?)?;
-        let min = scalar(minval)?;
-        let range = lax::sub(&scalar(maxval)?, &min)?;
-        let scaled = lax::add(&lax::mul(&floats, &range)?, &min)?;
-        Ok(vec![lax::max(&min, &scaled)?])
-    }).call_values(std::slice::from_ref(key)).map(|mut out| out.remove(0))
+        let range = lax::sub(&args[2], &args[1])?;
+        let scaled = lax::add(&lax::mul(&floats, &range)?, &args[1])?;
+        Ok(vec![lax::max(&args[1], &scaled)?])
+    }).call_values(&[key.clone(), minval.clone(), maxval.clone()]).map(|mut out| out.remove(0))
 }
 
 fn dtype_bits(dtype: DType) -> Option<(u32, bool)> {
@@ -523,32 +533,12 @@ pub fn truncated_normal(
         }
         return reshape(float_array(values, dtype), shape);
     }
-    let lower_std = std::sync::Arc::new(float_array(vec![lower / sqrt2], dtype)) as CoreIrValue;
-    let upper_std = std::sync::Arc::new(float_array(vec![upper / sqrt2], dtype)) as CoreIrValue;
-    let a = crate::scipy::special::erf(&lower_std)?;
-    let b = crate::scipy::special::erf(&upper_std)?;
-    let scalar_value = |array: &CoreIrValue| -> f64 {
-        match host(array).map(|host| host.storage().clone()) {
-            Ok(NdArrayStorage::F32(values)) => values[0] as f64,
-            Ok(NdArrayStorage::F64(values)) => values[0],
-            Ok(other) => panic!("erf returned unexpected storage {other:?}"),
-            Err(error) => panic!("erf failed: {error:?}"),
-        }
-    };
-    let (a, b) = (scalar_value(&a), scalar_value(&b));
-    let uniforms = uniform_values(key, a, b, shape, dtype)?;
-    let inputs = std::sync::Arc::new(float_array(uniforms, dtype)) as CoreIrValue;
-    let inverse = crate::scipy::special::erfinv(&inputs)?;
-    let host_inverse = host(&inverse)?;
-    let mut values: Vec<f64> = match host_inverse.storage() {
-        NdArrayStorage::F32(values) => values.iter().map(|&value| sqrt2 * value as f64).collect(),
-        NdArrayStorage::F64(values) => values.iter().map(|&value| sqrt2 * value).collect(),
-        other => panic!("erfinv returned unexpected storage {other:?}"),
-    };
-    for value in &mut values {
-        *value = value.clamp(min_out, max_out);
-    }
-    reshape(float_array(values, dtype), shape)
+    let scalar = |v| scalar_of_dtype(v, dtype);
+    let sqrt2 = scalar(sqrt2)?;
+    let bound = |v| crate::scipy::special::erf(&lax::div(&scalar(v)?, &sqrt2)?);
+    let u = uniform_between(key, &bound(lower)?, &bound(upper)?, shape, dtype)?;
+    let out = lax::mul(&sqrt2, &crate::scipy::special::erfinv(&u)?)?;
+    lax::clamp(&scalar(min_out)?, &out, &scalar(max_out)?)
 }
 
 fn unsigned_width(dtype: DType) -> Option<u32> {

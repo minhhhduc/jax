@@ -286,6 +286,14 @@ mod tests {
     }
 
     #[test]
+    fn split_streams_preserve_word_order() {
+        let key = crate::random::key(0);
+        let words = crate::random::bits(&key, &[1], DType::Uint32, Some(2));
+        assert_eq!(words[0].to_host::<u32>().unwrap()[[0]], 1797259609);
+        assert_eq!(words[1].to_host::<u32>().unwrap()[[0]], 2579123966);
+    }
+
+    #[test]
     fn random_bits_scalar_shape_returns_rank_0() {
         let key = crate::random::key(0).to_core().unwrap();
         let out = random_bits(&key, 32, &[]).unwrap();

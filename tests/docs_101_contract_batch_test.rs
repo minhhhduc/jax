@@ -20,7 +20,8 @@ fn docs_101_reuses_array_dtype_rusttree_and_random_contracts() {
     assert_eq!(array.shape(), &[3]);
     assert_eq!(array.dtype(), docs::DType::Float32);
     assert_eq!(array.size(), 3);
-    assert!(!array.is_on_device());
+    assert!(array.is_on_device());
+    assert_eq!(array.to_host::<f32>().unwrap(), host);
 
     let config = docs::default_dtype_config();
     assert!(!config.enable_x64);

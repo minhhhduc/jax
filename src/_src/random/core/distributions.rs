@@ -1060,33 +1060,34 @@ pub fn orthogonal(
     shape: &[usize],
     dtype: DType,
 ) -> Result<CoreIrValue, CoreIrError> {
+    orthogonal_matrix(key, n, n, shape, dtype)
+}
+
+pub(crate) fn orthogonal_matrix(
+    key: &CoreIrValue,
+    rows: usize,
+    cols: usize,
+    shape: &[usize],
+    dtype: DType,
+) -> Result<CoreIrValue, CoreIrError> {
     check_float("orthogonal", dtype)?;
-    let mut out_shape = shape.to_vec();
-    out_shape.push(n);
-    out_shape.push(n);
-    let batch: usize = shape.iter().product();
-    if batch == 0 || n == 0 {
-        let _ = single_key(key)?;
-        return reshape(float_array(Vec::new(), dtype), &out_shape);
+    let mut dims = shape.to_vec();
+    dims.extend([rows.max(cols), rows.min(cols)]);
+    if dims.contains(&0) {
+        fry::key_shape(key)?;
+        dims[shape.len()..].copy_from_slice(&[rows, cols]);
+        return crate::_src::numpy::array_creation::zeros(&dims, dtype);
     }
-    let z = normal(key, &out_shape, dtype)?;
-    let z_vals = f64_values_of(&z);
-    let mut out = Vec::with_capacity(batch * n * n);
-    for b in 0..batch {
-        let base = b * n * n;
-        let (q, r_diag) =
-            crate::_src::linalg_adapter::qr_q_and_r_diag(&z_vals[base..base + n * n], n);
-        let signs: Vec<f64> = r_diag
-            .iter()
-            .map(|&d| if d >= 0.0 { 1.0 } else { -1.0 })
-            .collect();
-        for row in 0..n {
-            for col in 0..n {
-                out.push(q[row * n + col] * signs[col]);
-            }
-        }
+    let z = normal(key, &dims, dtype)?;
+    let (q, r) = crate::_src::lax::linalg::qr(&z, false)?;
+    let d = crate::_src::numpy::linalg::diagonal(&r, 0)?;
+    let signs = jnp::expand_dims(&lax::sign(&d)?, -2)?;
+    let out = lax::mul(&q, &signs)?;
+    if rows < cols {
+        jnp::matrix_transpose(&out)
+    } else {
+        Ok(out)
     }
-    reshape(float_array(out, dtype), &out_shape)
 }
 
 /// `random.ball`: uniform samples in the `L_p` unit ball in `R^d` (Barthe et al. 2005).
@@ -1150,24 +1151,19 @@ pub fn ball(
 }
 
 use super::super::prng::PrngKey;
-use super::super::threefry2x32::threefry_2x32;
+
+pub(crate) fn key_array(key: PrngKey) -> crate::Array {
+    crate::Array::from_host(ndarray::ArrayView1::from(&key.0[..]).into_dyn()).expect("PRNG key")
+}
 
 /// Generates `n` uniform `f64` samples in `[minval, maxval)`.
 pub fn uniform_f64(key: PrngKey, n: usize, minval: f64, maxval: f64) -> Vec<f64> {
-    let scale = (maxval - minval) / (u32::MAX as f64 + 1.0);
-    let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        let pair = threefry_2x32(key.0, [0, (i / 2) as u32]);
-        let bits = pair[i % 2];
-        out.push(minval + (bits as f64) * scale);
-    }
-    out
+    crate::random::uniform(&key_array(key), minval, maxval, &[n], DType::Float64)
+        .to_host::<f64>().expect("uniform samples").into_iter().collect()
 }
 
 /// Generates `n` Bernoulli booleans with probability `p`.
 pub fn bernoulli_f64(key: PrngKey, n: usize, p: f64) -> Vec<bool> {
-    uniform_f64(key, n, 0.0, 1.0)
-        .into_iter()
-        .map(|u| u < p)
-        .collect()
+    crate::random::bernoulli(&key_array(key), p, &[n], DType::Float64)
+        .to_host::<bool>().expect("bernoulli samples").into_iter().collect()
 }

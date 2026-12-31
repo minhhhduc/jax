@@ -1,9 +1,10 @@
 //! Port of `jax/_src/nn/initializers.py` (parameter initializers backed by Threefry PRNG).
 
-use std::f64::consts::PI;
+use crate::_src::dtypes::DType;
+use crate::_src::random::core as random;
+use crate::Array;
 
 use crate::_src::core::{SourceError, SourceErrorClass};
-use crate::_src::random::core::uniform_f64;
 use crate::_src::random::prng::PrngKey;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,25 +63,17 @@ pub fn constant(value: f64, n: usize) -> Vec<f64> {
     vec![value; n]
 }
 
+use random::{key_array, uniform_f64};
+
 /// Uniform samples in `[0, scale)`.
 pub fn uniform(key: PrngKey, n: usize, scale: f64) -> Vec<f64> {
     uniform_f64(key, n, 0.0, scale)
 }
 
-/// Standard normal samples scaled by `stddev` using the Box-Muller transform.
+/// Standard normal samples scaled by `stddev`.
 pub fn normal(key: PrngKey, n: usize, stddev: f64) -> Vec<f64> {
-    let pairs = n.div_ceil(2);
-    let u = uniform_f64(key, pairs * 2, 1e-12, 1.0);
-    let mut out = Vec::with_capacity(n);
-    for i in 0..pairs {
-        let r = (-2.0 * u[2 * i].ln()).sqrt();
-        let theta = 2.0 * PI * u[2 * i + 1];
-        out.push(stddev * r * theta.cos());
-        if out.len() < n {
-            out.push(stddev * r * theta.sin());
-        }
-    }
-    out
+    let samples = crate::random::normal(&key_array(key), &[n], DType::Float64);
+    (samples * stddev).to_host::<f64>().expect("normal samples").into_iter().collect()
 }
 
 pub fn variance_scaling(
@@ -247,54 +240,18 @@ pub fn truncated_normal(
     lower: f64,
     upper: f64,
 ) -> Vec<f64> {
-    use crate::_src::core::CoreIrValue;
-    use crate::_src::dtypes::DType;
-    use crate::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
-    use std::sync::Arc;
-    let key_val = Arc::new(NdArrayValue::from_vec_u32(key.0.to_vec())) as CoreIrValue;
-    if let Ok(samples) = crate::random::core::truncated_normal(
-        &key_val,
-        lower,
-        upper,
-        &[n],
-        DType::Float64,
-        "low",
-    ) && let Some(h) = samples.downcast_ref::<NdArrayValue>()
-        && let NdArrayStorage::F64(vs) = h.storage()
-    {
-        return vs.iter().map(|&v| v * stddev).collect();
-    }
-    let lo = (lower * stddev).next_up();
-    let hi = (upper * stddev).next_down();
-    normal(key, n, stddev)
-        .into_iter()
-        .map(|v| v.clamp(lo, hi))
-        .collect()
+    let samples = crate::random::truncated_normal(
+        &key_array(key), lower, upper, &[n], DType::Float64, "low",
+    );
+    (samples * stddev).to_host::<f64>().expect("truncated normal samples").into_iter().collect()
 }
 
-/// `jax.nn.initializers.orthogonal`: random orthogonal `(m, n)` matrix scaled by `scale` using `scipy::linalg::qr`.
+/// `jax.nn.initializers.orthogonal` delegates to `random.orthogonal`.
 pub fn orthogonal(key: PrngKey, m: usize, n: usize, scale: f64) -> Vec<f64> {
-    use crate::_src::core::CoreIrValue;
-    use crate::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
-    if m == 0 || n == 0 {
-        return Vec::new();
-    }
-    let raw: Vec<f32> = normal(key, m * n, 1.0)
-        .into_iter()
-        .map(|v| v as f32)
-        .collect();
-    let arr = std::sync::Arc::new(
-        NdArrayValue::from_storage(vec![m, n], NdArrayStorage::F32(raw)).expect("m x n matrix"),
-    ) as CoreIrValue;
-    let (q_opt, _r) = crate::scipy::linalg::qr(&arr, "economic", false).expect("qr");
-    let q = q_opt.expect("economic qr returns Q");
-    let q_host = (&*q as &dyn std::any::Any)
-        .downcast_ref::<NdArrayValue>()
-        .expect("host array");
-    crate::_src::ndarray_host::storage_to_nums(q_host.storage())
-        .into_iter()
-        .map(|v| crate::_src::ndarray_host::num_to_f64(v) * scale)
-        .collect()
+    let key = key_array(key).to_core().expect("PRNG key");
+    let q = random::orthogonal_matrix(&key, m, n, &[], DType::Float64)
+        .and_then(Array::from_core).expect("orthogonal matrix");
+    (q * scale).to_host::<f64>().expect("orthogonal matrix").into_iter().collect()
 }
 
 /// `jax.nn.initializers.delta_orthogonal`: orthogonal matrix scaled by `gain` placed in the center of a kernel.

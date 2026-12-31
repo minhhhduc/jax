@@ -71,7 +71,8 @@ fn qdwh_returns_polar_contract_and_stack_is_functional() {
     assert!(h_values[1].abs() < 1e-12);
     assert!(h_values[2].abs() < 1e-12);
     assert!((h_values[3] - 5.0).abs() < 1e-12);
-    assert_eq!(iterations, 1);
+    // JAX _qdwh with float64 epsilon takes two QR and four Cholesky steps.
+    assert_eq!(iterations, 6);
     assert!(converged);
 
     let empty = Stack::create(2, 0_i32);
