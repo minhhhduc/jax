@@ -14,7 +14,7 @@ use crate::scipy::linalg as scipy_linalg;
 
 
 
-fn py_shape(shape: &[usize]) -> String {
+pub(crate) fn py_shape(shape: &[usize]) -> String {
     match shape.len() {
         0 => "()".to_owned(),
         1 => format!("({},)", shape[0]),

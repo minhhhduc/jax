@@ -278,78 +278,18 @@ pub fn shuffle(
     x: &CoreIrValue,
     axis: usize,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let array = host(x)?.clone();
-    let shape = array.shape().to_vec();
-    let size = array.size();
-    let axis_len = shape[axis];
-    let rest: usize = size.checked_div(axis_len).unwrap_or(0);
-    let keys = fry::check_key(key)?;
-    let mut key = [keys[0], keys[1]];
-
-    // Move `axis` to the front and collapse the remaining axes so each
-    // "column" is an independent slice along `axis`.
-    let mut order: Vec<usize> = vec![axis];
-    order.extend((0..shape.len()).filter(|&dim| dim != axis));
-    let mut inverse = vec![0usize; shape.len()];
-    for (position, &dim) in order.iter().enumerate() {
-        inverse[dim] = position;
+    let shape = jnp::shape(x)?;
+    let size = shape.iter().product::<usize>();
+    let rounds = (3.0 * (size.max(1) as f64).ln() / (u32::MAX as f64).ln()).ceil() as usize;
+    let mut key = key.clone();
+    let mut x = x.clone();
+    for _ in 0..rounds {
+        let keys = jnp::unstack(&fry::split(&key, &[2])?, 0)?;
+        key = keys[0].clone();
+        let bits = fry::random_bits(&keys[1], 32, &shape)?;
+        x = lax::sort_key_val(&bits, &x, axis as isize, true)?.1;
     }
-    let mut front = array
-        .transpose(Some(&order))
-        .map_err(|error| value_error(error.to_string()))?
-        .reshape(&[axis_len as isize, rest as isize])
-        .map_err(|error| value_error(error.to_string()))?;
-
-    let exponent = 3.0;
-    let uint32max = u32::MAX as f64;
-    let num_rounds = ((exponent * (size.max(1) as f64).ln()) / uint32max.ln())
-        .ceil()
-        .max(0.0) as usize;
-    for _ in 0..num_rounds {
-        let (next_key, subkey) = split_pair(key);
-        key = next_key;
-        let bits = fry::random_bits(&key_value(subkey), 32, &[axis_len, rest])?;
-        let sort_keys = match host(&bits).map(|host| host.storage().clone()) {
-            Ok(NdArrayStorage::U32(values)) => values,
-            other => panic!("random_bits returned unexpected storage {other:?}"),
-        };
-        let mut columns = Vec::with_capacity(rest);
-        for column_index in 0..rest {
-            let column = front
-                .take(&[column_index as i64], 1)
-                .map_err(|error| value_error(error.to_string()))?;
-            let mut indices: Vec<usize> = (0..axis_len).collect();
-            indices.sort_by_key(|&position| sort_keys[position * rest + column_index]);
-            let indices: Vec<i64> = indices.into_iter().map(|index| index as i64).collect();
-            columns.push(
-                column
-                    .take(&indices, 0)
-                    .map_err(|error| value_error(error.to_string()))?,
-            );
-        }
-        front =
-            NdArrayValue::concatenate(&columns, 1).map_err(|error| value_error(error.to_string()))?;
-    }
-
-    let mut restored_shape = vec![axis_len];
-    restored_shape.extend(
-        shape
-            .iter()
-            .enumerate()
-            .filter(|(dim, _)| *dim != axis)
-            .map(|(_, &dim)| dim),
-    );
-    let restored = front
-        .reshape(
-            &restored_shape
-                .iter()
-                .map(|&dim| dim as isize)
-                .collect::<Vec<_>>(),
-        )
-        .map_err(|error| value_error(error.to_string()))?
-        .transpose(Some(&inverse))
-        .map_err(|error| value_error(error.to_string()))?;
-    Ok(Arc::new(restored) as CoreIrValue)
+    Ok(x)
 }
 
 /// `random.permutation`.
@@ -359,8 +299,8 @@ pub fn permutation(
     axis: usize,
     independent: bool,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let array = host(x)?;
-    let ndim = array.shape().len();
+    let mut shape = jnp::shape(x)?;
+    let ndim = shape.len();
     if axis >= ndim {
         return Err(CoreIrError::Source(SourceError::new(
             SourceErrorClass::ValueError,
@@ -370,19 +310,25 @@ pub fn permutation(
     if independent || ndim == 1 {
         return shuffle(key, x, axis);
     }
-    let length = array.shape()[axis];
-    let arange: CoreIrValue = Arc::new(NdArrayValue::from_vec_i32(
-        (0..length).map(|index| index as i32).collect(),
-    ));
-    let shuffled = shuffle(key, &arange, 0)?;
-    let indices: Vec<i64> = match host(&shuffled).map(|host| host.storage().clone()) {
-        Ok(NdArrayStorage::I32(values)) => values.iter().map(|&value| value as i64).collect(),
-        other => panic!("arange shuffle returned unexpected storage {other:?}"),
-    };
-    let result = array
-        .take(&indices, axis)
-        .map_err(|error| value_error(error.to_string()))?;
-    Ok(Arc::new(result) as CoreIrValue)
+    let indices = lax::iota(DType::Int32, &[shape[axis]], 0)?;
+    let shuffled = shuffle(key, &indices, 0)?;
+    if shape[axis] == 0 {
+        return Ok(x.clone());
+    }
+    shape[axis] = 1;
+    lax::gather(
+        x,
+        &jnp::expand_dims(&shuffled, -1)?,
+        lax::GatherDimensionNumbers {
+            offset_dims: (0..ndim).filter(|&dim| dim != axis).collect(),
+            collapsed_slice_dims: vec![axis],
+            start_index_map: vec![axis],
+            operand_batching_dims: vec![],
+            start_indices_batching_dims: vec![],
+        },
+        &shape,
+        lax::GatherScatterMode::Clip,
+    )
 }
 
 fn i32_data(array: &NdArrayValue) -> Vec<i64> {
@@ -557,25 +503,6 @@ fn broadcast_index(flat: usize, batch: &[usize], operand: &[usize]) -> usize {
     operand_index
 }
 
-fn cholesky(matrix: &[f64], n: usize) -> Vec<f64> {
-    let mut lower = vec![0.0; n * n];
-    for row in 0..n {
-        for column in 0..=row {
-            let mut sum = matrix[row * n + column];
-            for k in 0..column {
-                sum -= lower[row * n + k] * lower[column * n + k];
-            }
-            if row == column {
-                lower[row * n + column] = sum.max(0.0).sqrt();
-            } else {
-                let pivot = lower[column * n + column];
-                lower[row * n + column] = if pivot == 0.0 { 0.0 } else { sum / pivot };
-            }
-        }
-    }
-    lower
-}
-
 /// `random.multivariate_normal` supporting `cholesky`, `svd`, and `eigh`.
 pub fn multivariate_normal(
     key: &CoreIrValue,
@@ -591,10 +518,9 @@ pub fn multivariate_normal(
             "method must be one of {'svd', 'eigh', 'cholesky'}",
         ));
     }
-    let mean_host = host(mean)?;
-    let cov_host = host(cov)?;
-    let mean_shape = mean_host.shape().to_vec();
-    let cov_shape = cov_host.shape().to_vec();
+    use crate::_src::numpy::{linalg, tensor_contractions::matmul};
+    let mean_shape = jnp::shape(mean)?;
+    let cov_shape = jnp::shape(cov)?;
     if mean_shape.is_empty() {
         return Err(CoreIrError::Source(SourceError::new(
             SourceErrorClass::ValueError,
@@ -619,87 +545,42 @@ pub fn multivariate_normal(
             SourceErrorClass::ValueError,
             format!(
                 "multivariate_normal requires cov.shape == (..., n, n) for n={n}, but got \
-                 cov.shape == {cov_shape:?}."
+                 cov.shape == {}.", linalg::py_shape(&cov_shape)
             ),
         )));
     }
-    let mean_batch: Vec<usize> = mean_shape[..mean_shape.len() - 1].to_vec();
-    let cov_batch: Vec<usize> = cov_shape[..cov_shape.len() - 2].to_vec();
-    let batch_shape = match shape {
-        Some(shape) => shape.to_vec(),
-        None => crate::_src::ndarray_host::broadcast_shapes(&mean_batch, &cov_batch)
-            .map_err(|error| value_error(error.to_string()))?,
-    };
-    // `_check_shape` requires the requested shape to broadcast with the
-    // parameter batch shapes, not to equal them.
-    let parameter_batch = crate::_src::ndarray_host::broadcast_shapes(&mean_batch, &cov_batch)
-        .map_err(|error| value_error(error.to_string()))?;
-    let combined = crate::_src::ndarray_host::broadcast_shapes(&batch_shape, &parameter_batch)
-        .map_err(|error| value_error(error.to_string()))?;
-    if combined != batch_shape {
-        return Err(CoreIrError::Source(SourceError::new(
-            SourceErrorClass::ValueError,
-            format!(
-                "normal got parameter shape {parameter_batch:?}, but requested shape \
-                 {batch_shape:?}"
-            ),
-        )));
-    }
-
-    let batch: usize = batch_shape.iter().product();
-    let mean_values = f64_values_of(mean);
-    let cov_values = f64_values_of(cov);
-    let mean_count = mean_values.len() / n;
-    let cov_count = cov_values.len() / (n * n);
-
-    let mut out_shape = batch_shape.clone();
-    out_shape.push(n);
-    let normals = normal(key, &out_shape, dtype)?;
-    let normal_values = f64_values_of(&normals);
-
-    let _ = (mean_count, cov_count);
-    let mut samples = Vec::with_capacity(batch * n);
-    for index in 0..batch {
-        let mean_index = broadcast_index(index, &batch_shape, &mean_batch);
-        let cov_index = broadcast_index(index, &batch_shape, &cov_batch);
-        let mu = &mean_values[mean_index * n..mean_index * n + n];
-        let matrix = &cov_values[cov_index * n * n..cov_index * n * n + n * n];
-        let factor = match method {
-            "svd" => {
-                let (u, s, _) = crate::_src::linalg_adapter::thin_svd(matrix, n, n)
-                    .expect("faer thin_svd converges");
-                let mut f = vec![0.0; n * n];
-                for r in 0..n {
-                    for c in 0..n {
-                        f[r * n + c] = u[r * n + c] * s[c].max(0.0).sqrt();
-                    }
-                }
-                f
-            }
-            "eigh" => {
-                let (w, v) = crate::_src::linalg_adapter::self_adjoint_eigen(matrix, n)
-                    .expect("faer self_adjoint_eigen converges");
-                let mut f = vec![0.0; n * n];
-                for r in 0..n {
-                    for c in 0..n {
-                        f[r * n + c] = v[r * n + c] * w[c].max(0.0).sqrt();
-                    }
-                }
-                f
-            }
-            _ => cholesky(matrix, n),
-        };
-        let z = &normal_values[index * n..index * n + n];
-        for row in 0..n {
-            let mut value = mu[row];
-            let cols = if method == "cholesky" { row + 1 } else { n };
-            for column in 0..cols {
-                value += factor[row * n + column] * z[column];
-            }
-            samples.push(value);
+    let mean_batch = &mean_shape[..mean_shape.len() - 1];
+    let cov_batch = &cov_shape[..cov_shape.len() - 2];
+    let mut out_shape = if let Some(shape) = shape {
+        let result = jnp::broadcast_shapes(&[shape, mean_batch, cov_batch])?;
+        if result != shape {
+            return Err(value_error(format!(
+                "normal parameter shapes must be broadcast-compatible with shape argument, and the result of broadcasting the shapes must equal the shape argument, but got result {} for shape argument {}.",
+                linalg::py_shape(&result), linalg::py_shape(shape)
+            )));
         }
-    }
-    reshape(float_array(samples, dtype), &out_shape)
+        result
+    } else {
+        jnp::broadcast_shapes(&[mean_batch, cov_batch])?
+    };
+    out_shape.push(n);
+    let factor = match method {
+        "svd" => {
+            let (u, s, _) = linalg::svd(cov, true, true)?;
+            lax::mul(&u.expect("compute_uv"), &lax::sqrt(&jnp::expand_dims(&s, -2)?)?)?
+        }
+        "eigh" => {
+            let (w, v) = linalg::eigh(cov)?;
+            let zero = scalar_of_dtype(0.0, jnp::value_dtype(&w)?)?;
+            let w = lax::max(&jnp::expand_dims(&w, -2)?, &zero)?;
+            lax::mul(&v.expect("eigenvectors"), &lax::sqrt(&w)?)?
+        }
+        _ => linalg::cholesky(cov)?,
+    };
+    let normals = normal(key, &out_shape, dtype)?;
+    let samples = matmul(&factor, &jnp::expand_dims(&normals, -1)?)?;
+    let mean = jnp::broadcast_to(mean, &out_shape)?;
+    lax::add(&mean, &jnp::squeeze(&samples, Some(&[-1]))?)
 }
 
 fn int_or_float_array(values: Vec<f64>, dtype: DType, name: &str) -> Result<NdArrayValue, CoreIrError> {
