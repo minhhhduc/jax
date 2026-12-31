@@ -1,8 +1,5 @@
-use std::any::Any;
-
 use jax::_src::core::CoreIrValue;
 use jax::_src::dtypes::DType;
-use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use jax::_src::numpy::array_api_metadata::{
     ARRAY_API_VERSION, CapabilityValue, array_namespace_info, check_api_version,
 };
@@ -10,11 +7,8 @@ use jax::_src::numpy::window_functions::{bartlett, blackman, hamming, hanning, k
 use jax::_src::state::utils::eval_bitcast_shape;
 
 fn data(value: &CoreIrValue) -> Vec<f32> {
-    let h = (&**value as &dyn Any).downcast_ref::<NdArrayValue>().unwrap();
-    match h.storage() {
-        NdArrayStorage::F32(v) => v.clone(),
-        other => panic!("expected f32 storage, got {other:?}"),
-    }
+    jax::Array::from_core(value.clone()).unwrap()
+        .to_host::<f32>().unwrap().into_iter().collect()
 }
 
 #[test]

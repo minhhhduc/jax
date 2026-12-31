@@ -306,6 +306,18 @@ fn zeros_like_array(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     zeros(&shape, value_dtype(x)?)
 }
 
+pub(crate) fn i0_impl(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    use crate::_src::lax::{lax, other::scalar_of_dtype};
+    let dtype = value_dtype(x)?;
+    let ax = lax::abs(x)?;
+    let ie = crate::_src::lax::bessel::bessel_i0e_core(&ax)?;
+    let max_log = if dtype == DType::Float64 { 709.0 } else { 88.0 };
+    let split = lax::gt(&ax, &scalar_of_dtype(max_log, dtype)?)?;
+    let half = lax::mul(&ax, &scalar_of_dtype(0.5, dtype)?)?;
+    let e = lax::exp(&lax::select(&split, &half, &ax)?)?;
+    lax::mul(&lax::select(&split, &lax::mul(&e, &ie)?, &ie)?, &e)
+}
+
 pub fn reshape(x: &CoreIrValue, new_shape: &[isize]) -> Result<CoreIrValue, CoreIrError> {
     // NumPy/JAX allow one `-1` entry, inferred from the element count.
     let mut sizes = new_shape.to_vec();
