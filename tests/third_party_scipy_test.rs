@@ -1,22 +1,13 @@
-use std::sync::Arc;
-
+use jax::_src::array::PjrtElement;
 use jax::_src::core::CoreIrValue;
 use jax::_src::dtypes::DType;
-use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use jax::_src::third_party::scipy::interpolate::RegularGridInterpolator;
 use jax::_src::third_party::scipy::linalg::{funm, funm_default};
 use jax::_src::third_party::scipy::signal_helper::{_median_bias, _triage_segments, WindowSpec};
 use jax::_src::third_party::scipy::special::{fresnel, sincospisquaredhalf};
-
-fn host(shape: Vec<usize>, storage: NdArrayStorage) -> CoreIrValue {
-    Arc::new(NdArrayValue::from_storage(shape, storage).unwrap()) as CoreIrValue
-}
-
-fn as_host(value: &CoreIrValue) -> &NdArrayValue {
-    (&**value as &dyn std::any::Any)
-        .downcast_ref::<NdArrayValue>()
-        .unwrap()
-}
+use jax::Array;
+use jax::numpy::lax_numpy as jnp;
+use ndarray::{ArrayViewD, IxDyn};
 
 #[test]
 fn regular_grid_interpolator_preserves_linear_nearest_and_fill_contracts() {
@@ -67,16 +58,17 @@ fn regular_grid_interpolator_preserves_linear_nearest_and_fill_contracts() {
 
 #[test]
 fn funm_uses_complex_schur_and_honors_disp() {
-    let input = host(vec![2, 2], NdArrayStorage::F64(vec![1.0, 0.0, 0.0, 2.0]));
-    let result = funm(&input, |value| value.exp(), false).unwrap();
+    let input = device(&[2, 2], &[1.0_f64, 0.0, 0.0, 2.0]);
+    let result = funm(&input, jax::_src::lax::lax::exp, false).unwrap();
     assert!(result.error.is_some());
-    let NdArrayStorage::C128(values) = as_host(&result.value).storage() else {
-        panic!("funm must return a complex host matrix")
-    };
-    assert!((values[0].re - 1.0_f64.exp()).abs() < 1e-12);
-    assert!((values[3].re - 2.0_f64.exp()).abs() < 1e-12);
+    let values = Array::from_core(result.value)
+        .unwrap()
+        .to_host::<num_complex::Complex64>()
+        .unwrap();
+    assert!((values[[0, 0]].re - 1.0_f64.exp()).abs() < 1e-12);
+    assert!((values[[1, 1]].re - 2.0_f64.exp()).abs() < 1e-12);
     assert!(
-        funm_default(&input, |value| value.exp())
+        funm_default(&input, jax::_src::lax::lax::exp)
             .unwrap()
             .error
             .is_none()
@@ -113,35 +105,47 @@ fn signal_helpers_match_periodic_hann_and_median_bias() {
     assert!((_median_bias(4) - 5.0 / 6.0).abs() < 1e-12);
 }
 
+fn device<T: PjrtElement>(shape: &[usize], values: &[T]) -> CoreIrValue {
+    let view = ArrayViewD::from_shape(IxDyn(shape), values).unwrap();
+    jnp::asarray(view).unwrap()
+}
+
+fn read_f64(value: &CoreIrValue) -> Vec<f64> {
+    let array = Array::from_core(value.clone()).unwrap();
+    array.to_host::<f64>().unwrap().iter().copied().collect()
+}
+
 #[test]
 fn special_helpers_return_source_order_and_dtype() {
-    let input = host(vec![1], NdArrayStorage::F64(vec![0.5]));
+    let input = device(&[1], &[0.5_f64]);
     let (sinpi, cospi) = sincospisquaredhalf(&input).unwrap();
-    let NdArrayStorage::F64(sin_values) = as_host(&sinpi).storage() else {
-        panic!("sincospisquaredhalf must preserve f64")
-    };
-    let NdArrayStorage::F64(cos_values) = as_host(&cospi).storage() else {
-        panic!("sincospisquaredhalf must preserve f64")
-    };
+    assert_eq!(
+        Array::from_core(sinpi.clone()).unwrap().dtype(),
+        DType::Float64
+    );
+    assert_eq!(
+        Array::from_core(cospi.clone()).unwrap().dtype(),
+        DType::Float64
+    );
+    let sin_values = read_f64(&sinpi);
+    let cos_values = read_f64(&cospi);
     assert!((sin_values[0] - (std::f64::consts::PI / 8.0).sin()).abs() < 1e-12);
     assert!((cos_values[0] - (std::f64::consts::PI / 8.0).cos()).abs() < 1e-12);
 
     let (s, c) = fresnel(&input).unwrap();
-    let NdArrayStorage::F64(s_values) = as_host(&s).storage() else {
-        panic!("fresnel must preserve f64")
-    };
-    let NdArrayStorage::F64(c_values) = as_host(&c).storage() else {
-        panic!("fresnel must preserve f64")
-    };
+    assert_eq!(Array::from_core(s.clone()).unwrap().dtype(), DType::Float64);
+    assert_eq!(Array::from_core(c.clone()).unwrap().dtype(), DType::Float64);
+    let s_values = read_f64(&s);
+    let c_values = read_f64(&c);
     assert!((s_values[0] - 0.06473243285999929).abs() < 1e-10);
     assert!((c_values[0] - 0.4923442258714464).abs() < 1e-10);
 }
 
 #[test]
 fn fresnel_promotes_integer_inputs_like_promote_args_inexact() {
-    let input = host(vec![2], NdArrayStorage::I32(vec![0, 1]));
+    let input = device(&[2], &[0_i32, 1_i32]);
     let (s, c) = fresnel(&input).unwrap();
-    assert!(matches!(as_host(&s).storage(), NdArrayStorage::F32(_)));
-    assert!(matches!(as_host(&c).storage(), NdArrayStorage::F32(_)));
+    assert_eq!(Array::from_core(s).unwrap().dtype(), DType::Float32);
+    assert_eq!(Array::from_core(c).unwrap().dtype(), DType::Float32);
     assert!(sincospisquaredhalf(&input).is_err());
 }

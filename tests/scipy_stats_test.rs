@@ -1,16 +1,20 @@
-//! `jax.scipy.stats.bernoulli` over host arrays.
+//! Distribution contracts on PJRT arrays.
 
 use std::any::Any;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
+use jax::_src::array::PjrtElement;
 use jax::_src::core::CoreIrValue;
-use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
+use jax::_src::dtypes::DType;
+use jax::_src::numpy::lax_numpy as np;
 use jax::_src::{abstract_arrays, dtypes::DtypeConfig};
+use jax::Array;
 use jax::scipy::stats::{
     bernoulli, beta, betabinom, binom, cauchy, chi2, dirichlet, expon, gamma, gennorm, geom,
     gumbel_l, gumbel_r, laplace, logistic, multinomial, nbinom, norm, pareto, poisson, t,
     truncnorm, uniform, vonmises, wrapcauchy,
 };
+use ndarray::{ArrayD, IxDyn};
 
 #[test]
 fn scipy_stats_public_facade_preserves_distribution_modules() {
@@ -28,8 +32,13 @@ fn scipy_stats_namespace_reexports_core_helpers() {
     assert!(std::mem::size_of::<jax::scipy::stats::gaussian_kde>() > 0);
 }
 
+fn put<T: PjrtElement>(data: &[T], shape: &[usize]) -> CoreIrValue {
+    let host = ArrayD::from_shape_vec(IxDyn(shape), data.to_vec()).expect("host array shape");
+    np::asarray(jax::device_put_default(host.view()).unwrap()).unwrap()
+}
+
 fn arr(values: Vec<f32>) -> CoreIrValue {
-    Arc::new(NdArrayValue::from_vec_f32(values)) as CoreIrValue
+    put(&values, &[values.len()])
 }
 
 fn scalar(value: f32) -> CoreIrValue {
@@ -37,18 +46,31 @@ fn scalar(value: f32) -> CoreIrValue {
 }
 
 fn int_arr(values: Vec<i32>) -> CoreIrValue {
-    let shape = vec![values.len()];
-    Arc::new(NdArrayValue::from_storage(shape, NdArrayStorage::I32(values)).unwrap()) as CoreIrValue
+    put(&values, &[values.len()])
+}
+
+fn dtype_of(value: &CoreIrValue) -> DType {
+    Array::from_core(value.clone()).unwrap().dtype()
 }
 
 fn f32_data(value: &CoreIrValue) -> Vec<f32> {
-    let host = (&**value as &dyn Any)
-        .downcast_ref::<NdArrayValue>()
-        .expect("expected NdArrayValue");
-    match host.storage() {
-        NdArrayStorage::F32(values) => values.clone(),
-        other => panic!("expected f32 storage, got {other:?}"),
-    }
+    Array::from_core(value.clone())
+        .unwrap()
+        .to_host::<f32>()
+        .unwrap()
+        .iter()
+        .copied()
+        .collect()
+}
+
+fn f64_data(value: &CoreIrValue) -> Vec<f64> {
+    Array::from_core(value.clone())
+        .unwrap()
+        .to_host::<f64>()
+        .unwrap()
+        .iter()
+        .copied()
+        .collect()
 }
 
 fn close(actual: f32, expected: f32, tolerance: f32) {
@@ -161,24 +183,15 @@ fn norm_distribution_functions_match_reference_values() {
 #[test]
 fn scipy_stats_promotes_integer_distribution_inputs() {
     let _config_guard = DtypeConfigGuard::install(DtypeConfig::default());
-    let integer_x =
-        Arc::new(NdArrayValue::from_storage(vec![2], NdArrayStorage::I32(vec![0, 1])).unwrap())
-            as CoreIrValue;
-    let integer_zero =
-        Arc::new(NdArrayValue::from_storage(vec![1], NdArrayStorage::I32(vec![0])).unwrap())
-            as CoreIrValue;
-    let integer_one = Arc::new(NdArrayValue::from_storage(vec![1], NdArrayStorage::I32(vec![1])).unwrap())
-        as CoreIrValue;
+    let integer_x = int_arr(vec![0, 1]);
+    let integer_zero = int_arr(vec![0]);
+    let integer_one = int_arr(vec![1]);
 
     let normal = norm::logpdf(&integer_x, &integer_zero, &integer_one).unwrap();
-    let normal = (&*normal as &dyn Any).downcast_ref::<NdArrayValue>().unwrap();
-    assert!(matches!(normal.storage(), NdArrayStorage::F32(_)));
+    assert_eq!(dtype_of(&normal), DType::Float32);
 
     let bernoulli = bernoulli::logpmf(&integer_x, &integer_one, &integer_zero).unwrap();
-    let bernoulli = (&*bernoulli as &dyn Any)
-        .downcast_ref::<NdArrayValue>()
-        .unwrap();
-    assert!(matches!(bernoulli.storage(), NdArrayStorage::F32(_)));
+    assert_eq!(dtype_of(&bernoulli), DType::Float32);
 
     let cauchy_ppf = cauchy::ppf(&scalar(0.5), &scalar(2.0), &scalar(3.0)).unwrap();
     close(f32_data(&cauchy_ppf)[0], 2.0, 1e-6);
@@ -193,46 +206,16 @@ fn scipy_stats_promotes_integer_distribution_inputs() {
         &integer_one,
     )
     .unwrap();
-    assert!(matches!(
-        (&*beta as &dyn Any)
-            .downcast_ref::<NdArrayValue>()
-            .unwrap()
-            .storage(),
-        NdArrayStorage::F32(_)
-    ));
+    assert_eq!(dtype_of(&beta), DType::Float32);
     let chi2 = chi2::logpdf(&integer_x, &integer_one, &integer_zero, &integer_one).unwrap();
-    assert!(matches!(
-        (&*chi2 as &dyn Any)
-            .downcast_ref::<NdArrayValue>()
-            .unwrap()
-            .storage(),
-        NdArrayStorage::F32(_)
-    ));
+    assert_eq!(dtype_of(&chi2), DType::Float32);
     let gamma = gamma::logpdf(&integer_x, &integer_one, &integer_zero, &integer_one).unwrap();
-    assert!(matches!(
-        (&*gamma as &dyn Any)
-            .downcast_ref::<NdArrayValue>()
-            .unwrap()
-            .storage(),
-        NdArrayStorage::F32(_)
-    ));
+    assert_eq!(dtype_of(&gamma), DType::Float32);
     let gennorm = gennorm::logpdf(&integer_x, &integer_one).unwrap();
-    assert!(matches!(
-        (&*gennorm as &dyn Any)
-            .downcast_ref::<NdArrayValue>()
-            .unwrap()
-            .storage(),
-        NdArrayStorage::F32(_)
-    ));
+    assert_eq!(dtype_of(&gennorm), DType::Float32);
 
     let binom = binom::logpmf(&integer_x, &integer_one, &integer_one, &integer_zero).unwrap();
-    assert!(matches!(
-        (&*binom as &dyn Any)
-            .downcast_ref::<NdArrayValue>()
-            .unwrap()
-            .storage(),
-        NdArrayStorage::F32(_)
-    ));
+    assert_eq!(dtype_of(&binom), DType::Float32);
     let betabinom = betabinom::logpmf(
         &integer_x,
         &integer_one,
@@ -241,37 +224,13 @@ fn scipy_stats_promotes_integer_distribution_inputs() {
         &integer_zero,
     )
     .unwrap();
-    assert!(matches!(
-        (&*betabinom as &dyn Any)
-            .downcast_ref::<NdArrayValue>()
-            .unwrap()
-            .storage(),
-        NdArrayStorage::F32(_)
-    ));
+    assert_eq!(dtype_of(&betabinom), DType::Float32);
     let geom = geom::logpmf(&integer_x, &integer_one, &integer_zero).unwrap();
-    assert!(matches!(
-        (&*geom as &dyn Any)
-            .downcast_ref::<NdArrayValue>()
-            .unwrap()
-            .storage(),
-        NdArrayStorage::F32(_)
-    ));
+    assert_eq!(dtype_of(&geom), DType::Float32);
     let nbinom = nbinom::logpmf(&integer_x, &integer_one, &integer_one, &integer_zero).unwrap();
-    assert!(matches!(
-        (&*nbinom as &dyn Any)
-            .downcast_ref::<NdArrayValue>()
-            .unwrap()
-            .storage(),
-        NdArrayStorage::F32(_)
-    ));
+    assert_eq!(dtype_of(&nbinom), DType::Float32);
     let poisson = poisson::logpmf(&integer_x, &integer_one, &integer_zero).unwrap();
-    assert!(matches!(
-        (&*poisson as &dyn Any)
-            .downcast_ref::<NdArrayValue>()
-            .unwrap()
-            .storage(),
-        NdArrayStorage::F32(_)
-    ));
+    assert_eq!(dtype_of(&poisson), DType::Float32);
 
     let entropy =
         poisson::entropy(&arr(vec![1.0, 10.0, 100.0]), &arr(vec![0.0, 1.0, 2.0])).unwrap();
@@ -284,42 +243,16 @@ fn scipy_stats_promotes_integer_distribution_inputs() {
     assert_eq!(zero_entropy, [0.0]);
 
     let pareto = pareto::logpdf(&integer_x, &integer_one, &integer_zero, &integer_one).unwrap();
-    assert!(matches!(
-        (&*pareto as &dyn Any)
-            .downcast_ref::<NdArrayValue>()
-            .unwrap()
-            .storage(),
-        NdArrayStorage::F32(_)
-    ));
+    assert_eq!(dtype_of(&pareto), DType::Float32);
 
     let gumbel_l = gumbel_l::logpdf(&integer_x, &integer_zero, &integer_one).unwrap();
-    assert!(matches!(
-        (&*gumbel_l as &dyn Any)
-            .downcast_ref::<NdArrayValue>()
-            .unwrap()
-            .storage(),
-        NdArrayStorage::F32(_)
-    ));
+    assert_eq!(dtype_of(&gumbel_l), DType::Float32);
     let gumbel_r = gumbel_r::logpdf(&integer_x, &integer_zero, &integer_one).unwrap();
-    assert!(matches!(
-        (&*gumbel_r as &dyn Any)
-            .downcast_ref::<NdArrayValue>()
-            .unwrap()
-            .storage(),
-        NdArrayStorage::F32(_)
-    ));
+    assert_eq!(dtype_of(&gumbel_r), DType::Float32);
 
-    let integer_alpha =
-        Arc::new(NdArrayValue::from_storage(vec![2], NdArrayStorage::I32(vec![1, 1])).unwrap())
-            as CoreIrValue;
+    let integer_alpha = int_arr(vec![1, 1]);
     let dirichlet = dirichlet::logpdf(&integer_x, &integer_alpha).unwrap();
-    assert!(matches!(
-        (&*dirichlet as &dyn Any)
-            .downcast_ref::<NdArrayValue>()
-            .unwrap()
-            .storage(),
-        NdArrayStorage::F32(_)
-    ));
+    assert_eq!(dtype_of(&dirichlet), DType::Float32);
 
     let truncnorm = truncnorm::logpdf(
         &integer_x,
@@ -329,30 +262,12 @@ fn scipy_stats_promotes_integer_distribution_inputs() {
         &integer_one,
     )
     .unwrap();
-    assert!(matches!(
-        (&*truncnorm as &dyn Any)
-            .downcast_ref::<NdArrayValue>()
-            .unwrap()
-            .storage(),
-        NdArrayStorage::F32(_)
-    ));
+    assert_eq!(dtype_of(&truncnorm), DType::Float32);
 
     let vonmises = vonmises::logpdf(&integer_x, &integer_one).unwrap();
-    assert!(matches!(
-        (&*vonmises as &dyn Any)
-            .downcast_ref::<NdArrayValue>()
-            .unwrap()
-            .storage(),
-        NdArrayStorage::F32(_)
-    ));
+    assert_eq!(dtype_of(&vonmises), DType::Float32);
     let wrapcauchy = wrapcauchy::logpdf(&integer_x, &integer_one).unwrap();
-    assert!(matches!(
-        (&*wrapcauchy as &dyn Any)
-            .downcast_ref::<NdArrayValue>()
-            .unwrap()
-            .storage(),
-        NdArrayStorage::F32(_)
-    ));
+    assert_eq!(dtype_of(&wrapcauchy), DType::Float32);
 
     let multinomial = multinomial::logpmf(
         &int_arr(vec![2, 1]),
@@ -360,13 +275,7 @@ fn scipy_stats_promotes_integer_distribution_inputs() {
         &arr(vec![0.5, 0.5]),
     )
     .unwrap();
-    assert!(matches!(
-        (&*multinomial as &dyn Any)
-            .downcast_ref::<NdArrayValue>()
-            .unwrap()
-            .storage(),
-        NdArrayStorage::F32(_)
-    ));
+    assert_eq!(dtype_of(&multinomial), DType::Float32);
     let invalid_multinomial = multinomial::logpmf(
         &arr(vec![2.0, 1.0]),
         &int_arr(vec![3]),
@@ -379,13 +288,7 @@ fn scipy_stats_promotes_integer_distribution_inputs() {
     );
 
     let t = t::logpdf(&integer_x, &integer_one, &integer_zero, &integer_one).unwrap();
-    assert!(matches!(
-        (&*t as &dyn Any)
-            .downcast_ref::<NdArrayValue>()
-            .unwrap()
-            .storage(),
-        NdArrayStorage::F32(_)
-    ));
+    assert_eq!(dtype_of(&t), DType::Float32);
 }
 
 #[test]
@@ -745,70 +648,39 @@ fn logistic_promotes_integer_inputs_and_preserves_f64_edges() {
         enable_x64: true,
         ..DtypeConfig::default()
     });
-    let integer_x =
-        Arc::new(NdArrayValue::from_storage(vec![2], NdArrayStorage::I32(vec![-100, 100])).unwrap())
-            as CoreIrValue;
-    let integer_zero =
-        Arc::new(NdArrayValue::scalar(jax::_src::ndarray_host::NdArrayScalar::I64(0)).unwrap())
-            as CoreIrValue;
-    let integer_one =
-        Arc::new(NdArrayValue::scalar(jax::_src::ndarray_host::NdArrayScalar::I64(1)).unwrap())
-            as CoreIrValue;
+    let integer_x = int_arr(vec![-100, 100]);
+    let integer_zero = put(&[0_i64], &[]);
+    let integer_one = put(&[1_i64], &[]);
     let integer_cdf = logistic::cdf(&integer_x, &integer_zero, &integer_one).unwrap();
-    let integer_host = (&*integer_cdf as &dyn Any)
-        .downcast_ref::<NdArrayValue>()
-        .unwrap();
-    assert_eq!(integer_host.dtype(), jax::_src::dtypes::DType::Float64);
-    match integer_host.storage() {
-        NdArrayStorage::F64(values) => {
-            assert!(values[0] < 1e-30);
-            assert!((1.0 - values[1]) < 1e-30);
-        }
-        other => panic!("expected promoted f64 output, got {other:?}"),
-    }
+    assert_eq!(dtype_of(&integer_cdf), DType::Float64);
+    let values = f64_data(&integer_cdf);
+    assert!(values[0] < 1e-30);
+    assert!((1.0 - values[1]) < 1e-30);
 
-    let edges = Arc::new(
-        NdArrayValue::from_storage(
-            vec![5],
-            NdArrayStorage::F64(vec![f64::NEG_INFINITY, -1.0, 0.0, f64::INFINITY, f64::NAN]),
-        )
-        .unwrap(),
-    ) as CoreIrValue;
-    let two = Arc::new(NdArrayValue::scalar(jax::_src::ndarray_host::NdArrayScalar::F64(2.0)).unwrap())
-        as CoreIrValue;
+    let edges = put(
+        &[f64::NEG_INFINITY, -1.0, 0.0, f64::INFINITY, f64::NAN],
+        &[5],
+    );
+    let two = put(&[2.0_f64], &[]);
     let cdf = logistic::cdf(&edges, &integer_zero, &two).unwrap();
     let sf = logistic::sf(&edges, &integer_zero, &two).unwrap();
-    let cdf = (&*cdf as &dyn Any).downcast_ref::<NdArrayValue>().unwrap();
-    let sf = (&*sf as &dyn Any).downcast_ref::<NdArrayValue>().unwrap();
-    assert!(matches!(cdf.storage(), NdArrayStorage::F64(_)));
-    match (cdf.storage(), sf.storage()) {
-        (NdArrayStorage::F64(cdf), NdArrayStorage::F64(sf)) => {
-            assert_eq!(cdf[0], 0.0);
-            assert_eq!(cdf[3], 1.0);
-            assert!(cdf[4].is_nan() && sf[4].is_nan());
-            assert!((cdf[1] - 0.3775406688).abs() < 1e-7, "cdf={}", cdf[1]);
-            assert!((sf[1] - 0.6224593312).abs() < 1e-7, "sf={}", sf[1]);
-        }
-        _ => unreachable!(),
-    }
+    assert_eq!(dtype_of(&cdf), DType::Float64);
+    assert_eq!(dtype_of(&sf), DType::Float64);
+    let cdf = f64_data(&cdf);
+    let sf = f64_data(&sf);
+    assert_eq!(cdf[0], 0.0);
+    assert_eq!(cdf[3], 1.0);
+    assert!(cdf[4].is_nan() && sf[4].is_nan());
+    assert!((cdf[1] - 0.3775406688).abs() < 1e-7, "cdf={}", cdf[1]);
+    assert!((sf[1] - 0.6224593312).abs() < 1e-7, "sf={}", sf[1]);
 
-    let q = Arc::new(
-        NdArrayValue::from_storage(
-            vec![5],
-            NdArrayStorage::F64(vec![0.0, 0.5, 1.0, -0.1, f64::NAN]),
-        )
-        .unwrap(),
-    ) as CoreIrValue;
+    let q = put(&[0.0, 0.5, 1.0, -0.1, f64::NAN], &[5]);
     let ppf = logistic::ppf(&q, &integer_zero, &two).unwrap();
-    let ppf = (&*ppf as &dyn Any).downcast_ref::<NdArrayValue>().unwrap();
-    match ppf.storage() {
-        NdArrayStorage::F64(values) => {
-            assert_eq!(values[0], f64::NEG_INFINITY);
-            assert_eq!(values[2], f64::INFINITY);
-            assert!(values[3].is_nan() && values[4].is_nan());
-        }
-        _ => unreachable!(),
-    }
+    assert_eq!(dtype_of(&ppf), DType::Float64);
+    let values = f64_data(&ppf);
+    assert_eq!(values[0], f64::NEG_INFINITY);
+    assert_eq!(values[2], f64::INFINITY);
+    assert!(values[3].is_nan() && values[4].is_nan());
 }
 
 #[test]
@@ -837,40 +709,39 @@ fn logistic_function_like_macros_share_the_public_functions() {
     let expit = jax::macros::scipy::special::expit!(x.clone()).unwrap();
     let expected = jax::scipy::special::expit(&x).unwrap();
     assert_eq!(f32_data(&expit), f32_data(&expected));
-    let integer = Arc::new(NdArrayValue::scalar(jax::_src::ndarray_host::NdArrayScalar::I64(1)).unwrap())
-        as CoreIrValue;
+    let integer = external_integer(&ndarray::arr0(1_i64).into_dyn());
     let promoted = jax::numpy::logaddexp(&integer, &integer).unwrap();
-    let promoted = (&*promoted as &dyn Any)
-        .downcast_ref::<NdArrayValue>()
-        .unwrap();
-    assert!(matches!(promoted.storage(), NdArrayStorage::F32(_)));
+    assert_eq!(dtype_of(&promoted), DType::Float32);
+}
+
+// JAX dtypes.dtype canonicalizes external NumPy inputs at each call. An
+// already placed device array retains its dtype across x64 mode changes.
+fn external_integer(x: &ArrayD<i64>) -> CoreIrValue {
+    let dtype = jax::_src::dtypes::canonicalize_dtype(&abstract_arrays::dtype_config(), DType::Int64);
+    np::astype(&np::asarray(x).unwrap(), dtype).unwrap()
 }
 
 #[test]
 fn logistic_reads_live_dtype_config_and_strict_promotion() {
-    let x = Arc::new(NdArrayValue::from_storage(vec![1], NdArrayStorage::I64(vec![0])).unwrap())
-        as CoreIrValue;
+    let x = ndarray::arr1(&[0_i64]).into_dyn();
     let _config_guard = DtypeConfigGuard::install(DtypeConfig::default());
     let base = _config_guard.previous;
     abstract_arrays::set_dtype_config(DtypeConfig {
         enable_x64: false,
         ..base
     });
-    let value = jax::macros::scipy::stats::logistic::cdf!(x.clone()).unwrap();
-    let host = (&*value as &dyn Any).downcast_ref::<NdArrayValue>().unwrap();
-    assert!(matches!(host.storage(), NdArrayStorage::F32(_)));
+    let value = jax::macros::scipy::stats::logistic::cdf!(external_integer(&x)).unwrap();
+    assert_eq!(dtype_of(&value), DType::Float32);
 
     abstract_arrays::set_dtype_config(DtypeConfig {
         enable_x64: true,
         ..base
     });
-    let value = jax::macros::scipy::stats::logistic::cdf!(x.clone()).unwrap();
-    let host = (&*value as &dyn Any).downcast_ref::<NdArrayValue>().unwrap();
-    assert!(matches!(host.storage(), NdArrayStorage::F64(_)));
+    let value = jax::macros::scipy::stats::logistic::cdf!(external_integer(&x)).unwrap();
+    assert_eq!(dtype_of(&value), DType::Float64);
 
     let float = arr(vec![0.0]);
-    let integer = Arc::new(NdArrayValue::from_storage(vec![1], NdArrayStorage::I32(vec![0])).unwrap())
-        as CoreIrValue;
+    let integer = int_arr(vec![0]);
     abstract_arrays::set_dtype_config(DtypeConfig {
         numpy_dtype_promotion: jax::_src::dtypes::NumpyDtypePromotion::Strict,
         ..DtypeConfig::default()
@@ -1137,8 +1008,7 @@ fn multinomial_pmf_matches_reference_values() {
     assert_eq!(unsupported, f32::NEG_INFINITY);
 
     // Batched rows use the trailing axis for the support check and sum.
-    let batched: CoreIrValue =
-        Arc::new(NdArrayValue::from_storage(vec![2, 2], NdArrayStorage::I32(vec![2, 1, 3, 0])).unwrap());
+    let batched = put(&[2_i32, 1, 3, 0], &[2, 2]);
     let batched_pmf = f32_data(&multinomial::pmf(&batched, &n, &p).unwrap());
     close(batched_pmf[0], 0.375, 1e-6);
     close(batched_pmf[1], 0.125, 1e-6);
@@ -1166,11 +1036,7 @@ fn dirichlet_logpdf_matches_reference_values() {
     assert_eq!(zero[0], f32::NEG_INFINITY);
 
     // Batched columns share the same alpha.
-    let batched: CoreIrValue = Arc::new(
-        NdArrayValue::from_vec_f32(vec![0.5, 0.25, 0.5, 0.75])
-            .reshape(&[2, 2])
-            .unwrap(),
-    );
+    let batched = put(&[0.5_f32, 0.25, 0.5, 0.75], &[2, 2]);
     let batched_logpdf = f32_data(&dirichlet::logpdf(&batched, &alpha).unwrap());
     close(batched_logpdf[0], logpdf[0], 1e-5);
     // Second column is [0.25, 0.75]: (a-1).log(x) sum minus the same normalizer.
