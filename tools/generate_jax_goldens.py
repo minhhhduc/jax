@@ -815,6 +815,81 @@ def _generated_groups(seed):
             *calls("nanvar nanstd", "nan", dict(ddof=0)), *calls("nancumsum nancumprod", "nan", dict(axis=0))])
 
 
+def _transform_cases(record, reject):
+    from jax.scipy import fft, ndimage, signal
+    from jax.scipy.spatial.transform import Rotation
+    from itertools import product
+
+    rng = _rng("scipy_transforms")
+    def sample(*shape):
+        return jnp.asarray(rng.randint(-8, 9, size=shape), dtype=jnp.float32)
+
+    short, long, matrix = sample(2), sample(4), sample(2, 2)
+    for op in ("convolve", "correlate"):
+        record(op+"_swap", getattr(signal, op)(short, long, "same"), x=short, y=long, options=dict(mode="same"))
+    for mode in ("valid", "same", "full"):
+        record("direct_"+mode, signal.convolve(long[:-1], short, mode),
+               x=long[:-1], y=short, options=dict(mode=mode))
+    record("matrix_conv", signal.convolve(matrix, matrix, "valid"), x=matrix, y=matrix, options=dict(mode="valid"))
+    for name, x, y, mode in (
+            ("conv_incomparable", short[None,:], short[:,None], "valid"),
+            ("conv_rank", short[:1], short[0], "full"), ("conv_empty", short[:0], short[:1], "same"),
+            ("conv_bad_mode", short[:0], short[:0], "bad")):
+        reject(name, lambda x,y: signal.convolve(x, y, mode), dict(mode=mode), x=x, y=y)
+
+    def coords(name, x, points, order, mode, cval=0., error=False):
+        args = {f"axis{i}": jnp.asarray(v, dtype=jnp.float32) for i,v in enumerate(points)}
+        opts = dict(order=order, mode=mode, cval=cval)
+        def apply(a, *cs):
+            return ndimage.map_coordinates(a, cs, **opts)
+        opts_record = dict(opts, coordinates=list(args))
+        if error:
+            reject(name, apply, opts_record, x=x, **args)
+        else:
+            record(name, apply(x, *args.values()), options=opts_record, x=x, **args)
+
+    coords("sample_count", short[:1], [], 3, "bad", error=True)
+    coords("sample_order", short[:1], [[0]], 2, "constant", error=True)
+    coords("sample_broadcast", matrix, [[[0],[.5]], [0,.5,1]], 1, "nearest")
+    coords("sample_cast", jnp.zeros(1, jnp.int32), [[-.4]], 1, "constant", 1.9)
+    coords("sample_ties", jnp.arange(-1,2,dtype=jnp.int32), [[.5,1.5]], 1, "nearest")
+    for mode in ("nearest", "constant", "wrap", "mirror", "reflect"):
+        coords("edge_"+mode, long[:-1], [[-.5,2.5]], 0, mode, float(rng.randint(9, 16)))
+
+    for name, op, opts in (
+            ("dct_type_first", fft.dct, dict(type=1, axis=-1, norm="bad")),
+            ("dct_rank", fft.dctn, dict(type=2, s=(1,1))),
+            *((op+"_norm", getattr(fft,op), dict(type=2, norm="forward", **({} if op.endswith("n") else dict(axis=-1))))
+              for op in ("dct", "idct", "dctn", "idctn"))):
+        reject(name, lambda x: op(x, **opts), opts, x=short[:1])
+
+    zero = jnp.zeros(4, dtype=jnp.float64)
+    record("zero_quat", Rotation.from_quat(zero).quat, x=zero)
+    for seq in ("yz", "xYz", "xxz"):
+        reject("euler_"+seq, lambda: Rotation.identity().as_euler(seq), dict(seq=seq))
+    for axes in product("xyz", repeat=3):
+        if axes[0] == axes[1] or axes[1] == axes[2]:
+            continue
+        seq = "".join(axes)
+        angles = jnp.asarray(rng.uniform([-70, 10, 10], [-10, 70, 70]))
+        for order in (seq, seq.upper()):
+            for degrees in (True, False):
+                a = angles if degrees else jnp.deg2rad(angles)
+                r = Rotation.from_euler(order, a, degrees=degrees)
+                record(f"euler_{order}_{degrees}", r.as_euler(order, degrees=degrees), x=a,
+                       options=dict(seq=order, degrees=degrees), atol=1e-9)
+    for seq, mid in (("xyz", 90.), ("ZYX", -90.), ("zxz", 0.), ("XYX", 180.)):
+        a = angles.at[1].set(mid)
+        r = Rotation.from_euler(seq, a, degrees=True)
+        out = r.as_euler(seq, degrees=True)
+        restored = Rotation.from_euler(seq, out, degrees=True)
+        record("lock_"+seq, jnp.append(out, (r.inv()*restored).magnitude()), x=a, options=dict(seq=seq), atol=1e-9)
+    for i, theta in enumerate((1e-12, .00099, .001, .00101, rng.uniform(2.8, 3.0))):
+        vec = jnp.array([theta, 0., 0.])
+        neg = Rotation.from_quat(-Rotation.from_rotvec(vec).quat)
+        record(f"opposite_{i}", jnp.concatenate([neg.as_rotvec(), neg.as_mrp()]), x=vec, atol=1e-12)
+
+
 def _public_cases():
     """Small public API checks using test_util-style samples and explicit edge conditions."""
     from jax.scipy import linalg, signal, special
@@ -902,6 +977,7 @@ def _public_cases():
         record("hypot", jnp.hypot(left, right), x=left, y=right, atol=0, options=dict(rtol=1e-15))
         reject("hypot_complex", jnp.hypot, {}, x=(a + 1j*b).astype(jnp.complex64), y=left)
 
+        _transform_cases(record, reject)
         from jax.scipy import fft as spfft
         rng = _rng("fft")
         n = 2 ** int(rng.randint(2, 4))

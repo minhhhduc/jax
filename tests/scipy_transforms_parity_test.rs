@@ -1,263 +1,157 @@
-//! JAX 0.12.1 scipy.signal, ndimage and fft frontend contracts.
-use jax::_src::{
-    core::{CoreIrError, CoreIrValue, SourceErrorClass::*},
-    ndarray_host::NdArrayStorage,
-};
-use jax::Array;
-use jax::numpy::lax_numpy::{array_from_f32, array_from_i32};
-use jax::scipy::{fft, ndimage::map_coordinates_nd as sample, signal};
+//! JAX 0.12.1 SciPy signal, interpolation, FFT and spatial contracts.
+#[path = "common/numeric.rs"]
+mod numeric;
+use jax::scipy::{fft, ndimage::map_coordinates_nd, signal};
+use numeric::{operand, run_result};
 
-type Output = Result<CoreIrValue, CoreIrError>;
-fn vector(xs: &[f32]) -> CoreIrValue {
-    array_from_f32(xs, &[xs.len()]).unwrap()
-}
-#[track_caller]
-fn check(out: Output, shape: &[usize], expected: &[f32]) {
-    let a = Array::from_core(out.unwrap()).unwrap().to_host().unwrap();
-    assert_eq!(a.shape(), shape);
-    assert_eq!(a.storage(), &NdArrayStorage::F32(expected.to_vec()));
-}
-#[track_caller]
-fn error(out: Output, class: jax::_src::core::SourceErrorClass, msg: &str) {
-    let CoreIrError::Source(e) = out.unwrap_err() else {
-        panic!("expected a source error")
+macro_rules! cases {
+    ($run:ident; $($name:ident => $($key:literal),+;)+) => {
+        $(#[test] fn $name() { $($run($key);)+ })+
     };
-    assert_eq!(e.class, class);
-    assert_eq!(e.message, msg);
 }
 
-#[test]
-fn same_keeps_first_input_length_after_swap() {
-    check(
-        signal::convolve(&vector(&[2., 1.]), &vector(&[1., 2., 3., 4.]), "same"),
-        &[2],
-        &[5., 8.],
-    );
+fn convolution(name: &str) {
+    run_result(name, |x, s| {
+        let y = operand(s, "y");
+        let mode = s["mode"].as_str().unwrap();
+        if name == "correlate_swap" {
+            signal::correlate(x, &y, mode)
+        } else {
+            signal::convolve(x, &y, mode)
+        }
+    });
 }
-#[test]
-fn correlation_reverses_second_input_before_cropping() {
-    check(
-        signal::correlate(&vector(&[2., 1.]), &vector(&[1., 2., 3., 4.]), "same"),
-        &[2],
-        &[10., 7.],
-    );
+cases! { convolution;
+    same_keeps_first_input_length_after_swap => "convolve_swap";
+    correlation_reverses_second_input_before_cropping => "correlate_swap";
+    direct_modes => "direct_valid","direct_same","direct_full";
+    matrix_convolution => "matrix_conv";
+    valid_requires_comparable_shapes => "conv_incomparable";
+    rank_mismatch => "conv_rank";
+    empty_signal_shapes => "conv_empty";
+    mode_checked_before_empty_signal => "conv_bad_mode";
 }
-#[test]
-fn direct_modes() {
-    let a = vector(&[1., 2., 3.]);
-    let b = vector(&[1., -1.]);
-    for (mode, y) in [
-        ("valid", &[1., 1.][..]),
-        ("same", &[1., 1., 1.]),
-        ("full", &[1., 1., 1., -3.]),
-    ] {
-        check(signal::convolve(&a, &b, mode), &[y.len()], y);
-    }
+
+fn sample(name: &str) {
+    run_result(name, |x, s| {
+        let coords: Vec<_> = s["coordinates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| operand(s, k.as_str().unwrap()))
+            .collect();
+        map_coordinates_nd(
+            x,
+            &coords,
+            s["order"].as_i64().unwrap() as i32,
+            s["mode"].as_str().unwrap(),
+            s["cval"].as_f64().unwrap(),
+        )
+    });
 }
-#[test]
-fn matrix_convolution() {
-    let x = array_from_f32(&[1., 2., 3., 4.], &[2, 2]).unwrap();
-    check(signal::convolve(&x, &x, "valid"), &[1, 1], &[20.]);
+cases! { sample;
+    sample_count_precedes_mode_and_order => "sample_count";
+    sample_order_diagnostic => "sample_order";
+    sample_broadcasts_indices_and_weights => "sample_broadcast";
+    constant_cast_before_integer_interpolation => "sample_cast";
+    sample_rounds_ties_away_from_zero => "sample_ties";
+    sampling_outside_both_edges => "edge_nearest","edge_constant","edge_wrap","edge_mirror","edge_reflect";
 }
-#[test]
-fn valid_requires_comparable_shapes() {
-    let a = array_from_f32(&[1., 2.], &[1, 2]).unwrap();
-    let b = array_from_f32(&[1., 2.], &[2, 1]).unwrap();
-    error(
-        signal::convolve(&a, &b, "valid"),
-        ValueError,
-        "One input must be smaller than the other in every dimension.",
-    );
+
+fn transform(name: &str) {
+    run_result(name, |x, s| {
+        let kind = s["type"].as_i64().unwrap() as i32;
+        let norm = s["norm"].as_str();
+        let axis = || s["axis"].as_i64().unwrap() as isize;
+        let shape: Option<Vec<usize>> = serde_json::from_value(s["s"].clone()).unwrap();
+        match name {
+            "dct_type_first" | "dct_norm" => fft::dct(x, kind, None, axis(), norm),
+            "idct_norm" => fft::idct(x, kind, None, axis(), norm),
+            "dct_rank" | "dctn_norm" => fft::dctn(x, kind, shape.as_deref(), None, norm),
+            "idctn_norm" => fft::idctn(x, kind, None, None, norm),
+            _ => unreachable!(),
+        }
+    });
 }
-#[test]
-fn rank_mismatch() {
-    error(
-        signal::convolve(&vector(&[1.]), &array_from_f32(&[1.], &[]).unwrap(), "full"),
-        ValueError,
-        "in1 and in2 must have the same number of dimensions",
-    );
-}
-#[test]
-fn empty_signal_shapes() {
-    error(
-        signal::convolve(&vector(&[]), &vector(&[1.]), "same"),
-        ValueError,
-        "zero-size arrays not supported in convolutions, got shapes (0,) and (1,).",
-    );
-}
-#[test]
-fn mode_checked_before_empty_signal() {
-    error(
-        signal::convolve(&vector(&[]), &vector(&[]), "bad"),
-        ValueError,
-        "mode must be one of ['full', 'same', 'valid']",
-    );
-}
-#[test]
-fn sample_count_precedes_mode_and_order() {
-    error(
-        sample(&vector(&[1.]), &[], 3, "bad", 0.),
-        ValueError,
-        "coordinates must be a sequence of length input.ndim, but 0 != 1",
-    );
-}
-#[test]
-fn sample_order_diagnostic() {
-    error(
-        sample(&vector(&[1.]), &[vector(&[0.])], 2, "constant", 0.),
-        NotImplementedError,
-        "jax.scipy.ndimage.map_coordinates currently requires order<=1",
-    );
-}
-#[test]
-fn sample_broadcasts_indices_and_weights() {
-    let x = array_from_f32(&[0., 2., 4., 6.], &[2, 2]).unwrap();
-    let rows = array_from_f32(&[0., 0.5], &[2, 1]).unwrap();
-    check(
-        sample(&x, &[rows, vector(&[0., 0.5, 1.])], 1, "nearest", 0.),
-        &[2, 3],
-        &[0., 1., 2., 2., 3., 4.],
-    );
-}
-#[test]
-fn constant_cast_before_integer_interpolation() {
-    let x = array_from_i32(&[0], &[1]).unwrap();
-    let y = sample(&x, &[vector(&[-0.4])], 1, "constant", 1.9).unwrap();
-    assert_eq!(
-        Array::from_core(y).unwrap().to_host().unwrap().storage(),
-        &NdArrayStorage::I32(vec![0])
-    );
-}
-#[test]
-fn sample_rounds_ties_away_from_zero() {
-    let x = array_from_i32(&[-1, 0, 1], &[3]).unwrap();
-    let y = sample(&x, &[vector(&[0.5, 1.5])], 1, "nearest", 0.).unwrap();
-    assert_eq!(
-        Array::from_core(y).unwrap().to_host().unwrap().storage(),
-        &NdArrayStorage::I32(vec![-1, 1])
-    );
-}
-#[test]
-fn sampling_outside_both_edges() {
-    for (mode, y) in [
-        ("nearest", [1., 3.]),
-        ("constant", [9., 9.]),
-        ("wrap", [3., 1.]),
-        ("mirror", [2., 2.]),
-        ("reflect", [1., 3.]),
-    ] {
-        check(
-            sample(&vector(&[1., 2., 3.]), &[vector(&[-0.5, 2.5])], 0, mode, 9.),
-            &[2],
-            &y,
-        );
-    }
-}
-#[test]
-fn dct_type_before_norm() {
-    error(
-        fft::dct(&vector(&[1.]), 1, None, -1, Some("bad")),
-        NotImplementedError,
-        "Only DCT type 2 is implemented.",
-    );
-}
-#[test]
-fn dct_shape_rank() {
-    error(
-        fft::dctn(&vector(&[1.]), 2, Some(&[1, 1]), None, None),
-        ValueError,
-        "s must have at most x.ndim (1) elements, got 2",
-    );
-}
-#[test]
-fn dct_norm_repr() {
-    error(
-        fft::dct(&vector(&[1.]), 2, None, -1, Some("forward")),
-        ValueError,
-        "jax.scipy.fft.dct: norm='forward' is not implemented",
-    );
-}
-#[test]
-fn idct_norm_repr() {
-    error(
-        fft::idct(&vector(&[1.]), 2, None, -1, Some("forward")),
-        ValueError,
-        "jax.scipy.fft.idct: norm='forward' is not implemented",
-    );
-}
-#[test]
-fn dctn_norm_repr() {
-    error(
-        fft::dctn(&vector(&[1.]), 2, None, None, Some("forward")),
-        ValueError,
-        "jax.scipy.fft.dctn: norm='forward' is not implemented",
-    );
-}
-#[test]
-fn idctn_norm_repr() {
-    error(
-        fft::idctn(&vector(&[1.]), 2, None, None, Some("forward")),
-        ValueError,
-        "jax.scipy.fft.idctn: norm='forward' is not implemented",
-    );
+cases! { transform;
+    dct_type_before_norm => "dct_type_first";
+    dct_shape_rank => "dct_rank";
+    dct_norm_repr => "dct_norm";
+    idct_norm_repr => "idct_norm";
+    dctn_norm_repr => "dctn_norm";
+    idctn_norm_repr => "idctn_norm";
 }
 
 mod spatial {
+    use super::numeric::{case, cases, check, input};
     use jax::scipy::spatial::transform::Rotation;
+    use serde_json::Value;
+
+    fn group(prefix: &str, error: bool) -> impl Iterator<Item = &'static Value> + '_ {
+        let mut rows = cases()
+            .iter()
+            .filter(move |(k, s)| k.starts_with(prefix) && s.get("error").is_some() == error)
+            .map(|(_, s)| s)
+            .peekable();
+        assert!(rows.peek().is_some(), "{prefix}");
+        rows
+    }
+
+    fn vector(s: &Value) -> Vec<f64> {
+        input(s, "x").iter().copied().collect()
+    }
+
     #[test]
     fn zero_quaternion_normalizes_to_nan() {
-        let r = Rotation::from_quat([0.; 4]).unwrap();
-        assert!(r.quat.into_iter().all(f64::is_nan));
+        let s = case("zero_quat");
+        let q = Rotation::from_quat(vector(s).try_into().unwrap())
+            .unwrap()
+            .quat;
+        check(s, &q, &[q.len()]);
     }
+
     #[test]
     fn euler_errors() {
-        for (seq, msg) in [
-            ("yz", "Expected 3 axes, got yz."),
-            (
-                "xYz",
-                "Expected axes from `seq` to be from ['x', 'y', 'z'] or ['X', 'Y', 'Z'], got xYz",
-            ),
-            ("xxz", "Expected consecutive axes to be different, got xxz"),
-        ] {
-            assert_eq!(Rotation::identity().as_euler(seq, false).unwrap_err(), msg);
+        for s in group("euler_", true) {
+            let seq = s["seq"].as_str().unwrap();
+            assert_eq!(
+                Rotation::identity().as_euler(seq, false).unwrap_err(),
+                s["error"]["message"]
+            );
         }
     }
+
     #[test]
     fn euler_all_axis_orders() {
-        let mut failures = Vec::new();
-        for axes in [
-            "xyz", "xzy", "yxz", "yzx", "zxy", "zyx", "xyx", "xzx", "yxy", "yzy", "zxz", "zyz",
-        ] {
-            for seq in [axes.to_owned(), axes.to_uppercase()] {
-                for degrees in [true, false] {
-                    let a = [-23_f64, 31., 47.].map(|x| if degrees { x } else { x.to_radians() });
-                    let r = Rotation::from_euler(&seq, &a, degrees).unwrap();
-                    let actual = r.as_euler(&seq, degrees).unwrap();
-                    if !a.iter().zip(actual).all(|(x, y)| (x - y).abs() < 1e-9) {
-                        failures.push((seq.clone(), degrees, actual));
-                    }
-                }
-            }
+        for s in group("euler_", false) {
+            let seq = s["seq"].as_str().unwrap();
+            let degrees = s["degrees"].as_bool().unwrap();
+            let r = Rotation::from_euler(seq, &vector(s), degrees).unwrap();
+            let actual = r.as_euler(seq, degrees).unwrap();
+            check(s, &actual, &[actual.len()]);
         }
-        assert!(failures.is_empty(), "{failures:?}");
     }
+
     #[test]
     fn gimbal_lock_sets_third_angle_to_zero() {
-        for (seq, mid) in [("xyz", 90.), ("ZYX", -90.), ("zxz", 0.), ("XYX", 180.)] {
-            let r = Rotation::from_euler(seq, &[23., mid, 47.], true).unwrap();
-            let a = r.as_euler(seq, true).unwrap();
-            assert!(a[2].abs() < 1e-9, "{seq} {a:?}");
-            let restored = Rotation::from_euler(seq, &a, true).unwrap();
-            assert!(r.inv().mul(&restored).magnitude() < 1e-9, "{seq} {a:?}");
+        for s in group("lock_", false) {
+            let seq = s["seq"].as_str().unwrap();
+            let r = Rotation::from_euler(seq, &vector(s), true).unwrap();
+            let angles = r.as_euler(seq, true).unwrap();
+            let restored = Rotation::from_euler(seq, &angles, true).unwrap();
+            let mut actual = angles.to_vec();
+            actual.push(r.inv().mul(&restored).magnitude());
+            check(s, &actual, &[actual.len()]);
         }
     }
+
     #[test]
     fn opposite_quaternions() {
-        for theta in [1e-12, 0.00099, 0.001, 0.00101, 2.9] {
-            let r = Rotation::from_rotvec([theta, 0., 0.], false);
+        for s in group("opposite_", false) {
+            let r = Rotation::from_rotvec(vector(s).try_into().unwrap(), false);
             let neg = Rotation::from_quat(r.quat.map(|x| -x)).unwrap();
-            assert!((neg.as_rotvec()[0] - theta).abs() < 1e-12);
-            assert!((neg.as_mrp()[0] - (theta / 4.).tan()).abs() < 1e-12);
+            let actual = [neg.as_rotvec(), neg.as_mrp()].concat();
+            check(s, &actual, &[actual.len()]);
         }
     }
 }

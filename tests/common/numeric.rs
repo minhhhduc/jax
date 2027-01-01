@@ -6,8 +6,12 @@ mod absmax;
 #[path = "fixture.rs"]
 mod fixture;
 
+pub fn cases() -> &'static serde_json::Map<String, Value> {
+    fixture::load_fixture()["numeric"].as_object().unwrap()
+}
+
 pub fn case(name: &str) -> &'static Value {
-    fixture::load_fixture()["numeric"]
+    cases()
         .get(name)
         .unwrap_or_else(|| panic!("missing fixture {name}"))
 }
@@ -15,7 +19,11 @@ pub fn case(name: &str) -> &'static Value {
 pub fn input(spec: &Value, index: &str) -> ArrayD<f64> {
     let x = &spec["inputs"][index];
     let shape: Vec<usize> = serde_json::from_value(x["shape"].clone()).unwrap();
-    let values = x["values"]
+    ArrayD::from_shape_vec(IxDyn(&shape), values(x)).unwrap()
+}
+
+fn values(x: &Value) -> Vec<f64> {
+    x["values"]
         .as_array()
         .unwrap()
         .iter()
@@ -25,15 +33,14 @@ pub fn input(spec: &Value, index: &str) -> ArrayD<f64> {
             Some("-Infinity") => f64::NEG_INFINITY,
             _ => v.as_f64().unwrap(),
         })
-        .collect();
-    ArrayD::from_shape_vec(IxDyn(&shape), values).unwrap()
+        .collect()
 }
 
 pub fn check(spec: &Value, actual: &[f64], shape: &[usize]) {
     let expected = &spec["output"];
     assert_eq!(expected["dtype"], spec["dtype"]);
     assert_eq!(expected["shape"], serde_json::json!(shape));
-    let values: Vec<f64> = serde_json::from_value(expected["values"].clone()).unwrap();
+    let values = values(expected);
     assert_eq!(actual.len(), values.len());
     absmax::check(
         actual.iter().copied().zip(values),
@@ -115,6 +122,7 @@ pub fn run_result(
             .unwrap();
             return;
         }
+        "int32" => actual.to_host::<i32>().unwrap().mapv(f64::from),
         "bool" => {
             let y = actual.to_host::<bool>().unwrap();
             assert_eq!(serde_json::json!(y.shape()), spec["output"]["shape"]);
