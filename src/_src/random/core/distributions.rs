@@ -1,5 +1,31 @@
 use super::*;
 
+/// _check_shape requires broadcasting to preserve the requested result shape.
+fn check_shape(name: &str, shape: &[usize], params: &[&[usize]]) -> Result<(), CoreIrError> {
+    use crate::_src::numpy::linalg::py_shape;
+    let shapes = std::iter::once(shape)
+        .chain(params.iter().copied())
+        .collect::<Vec<_>>();
+    let result = jnp::broadcast_shapes(&shapes).map_err(|_| {
+        let list = shapes
+            .iter()
+            .map(|s| py_shape(s))
+            .collect::<Vec<_>>()
+            .join(", ");
+        value_error(format!(
+            "Incompatible shapes for broadcasting: shapes=[{list}]"
+        ))
+    })?;
+    if result != shape {
+        return Err(value_error(format!(
+            "{name} parameter shapes must be broadcast-compatible with shape argument, and the result of broadcasting the shapes must equal the shape argument, but got result {} for shape argument {}.",
+            py_shape(&result),
+            py_shape(shape)
+        )));
+    }
+    Ok(())
+}
+
 /// `random.gamma`.
 pub fn gamma(
     key: &CoreIrValue,
@@ -80,6 +106,7 @@ pub fn dirichlet(
         ));
     };
     let mut out_shape = shape.to_vec();
+    check_shape("dirichlet", shape, &[&dims[..dims.len() - 1]])?;
     out_shape.push(last);
     let samples = loggamma(key, alpha, &out_shape, dtype)?;
     crate::_src::nn::functions::softmax(&samples).map_err(CoreIrError::Source)
@@ -97,6 +124,7 @@ fn gamma_samples(
     use crate::_src::numpy::{array_creation::zeros, reductions::any};
     use lax::{add, div, ge, le, log, mul, select, sub};
     let (width, _, _, _) = check_float("gamma", dtype)?;
+    check_shape("gamma", shape, &[&jnp::shape(alpha)?])?;
     let n = shape.iter().product::<usize>();
     let f = |v| scalar_of_dtype(v, dtype);
     let fill = |v| jnp::broadcast_to(&f(v)?, &[n]);
@@ -537,15 +565,8 @@ pub fn multivariate_normal(
     let mean_batch = &mean_shape[..mean_shape.len() - 1];
     let cov_batch = &cov_shape[..cov_shape.len() - 2];
     let mut out_shape = if let Some(shape) = shape {
-        let result = jnp::broadcast_shapes(&[shape, mean_batch, cov_batch])?;
-        if result != shape {
-            return Err(value_error(format!(
-                "normal parameter shapes must be broadcast-compatible with shape argument, and the result of broadcasting the shapes must equal the shape argument, but got result {} for shape argument {}.",
-                linalg::py_shape(&result),
-                linalg::py_shape(shape)
-            )));
-        }
-        result
+        check_shape("normal", shape, &[mean_batch, cov_batch])?;
+        shape.to_vec()
     } else {
         jnp::broadcast_shapes(&[mean_batch, cov_batch])?
     };
@@ -600,14 +621,7 @@ pub fn categorical(
     let mut batch = logits_shape;
     batch.remove(ax);
     let shape = shape.unwrap_or(&batch);
-    let result = jnp::broadcast_shapes(&[shape, &batch])?;
-    if result != shape {
-        return Err(value_error(format!(
-            "categorical parameter shapes must be broadcast-compatible with shape argument, and the result of broadcasting the shapes must equal the shape argument, but got result {} for shape argument {}.",
-            crate::_src::numpy::linalg::py_shape(&result),
-            crate::_src::numpy::linalg::py_shape(shape)
-        )));
-    }
+    check_shape("categorical", shape, &[&batch])?;
     let axis = shape.len() - batch.len() + ax;
     let mut dims = shape.to_vec();
     dims.insert(axis, num_categories);
@@ -897,6 +911,9 @@ pub fn multinomial(
     let (&categories, batch) = dims
         .split_last()
         .ok_or_else(|| value_error("multinomial requires p.ndim >= 1"))?;
+    if let Some(shape) = shape {
+        check_shape("multinomial", shape, &[&[], batch])?;
+    }
     let shape = shape.unwrap_or(batch);
     let mut out_shape = shape.to_vec();
     out_shape.push(categories);

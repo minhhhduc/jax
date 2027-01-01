@@ -75,19 +75,6 @@ pub fn threefry_2x32(key: [u32; 2], count: &[u32]) -> Vec<u32> {
     out
 }
 
-fn fmt_key_shape(shape: &[usize]) -> String {
-    let inner = shape
-        .iter()
-        .map(usize::to_string)
-        .collect::<Vec<_>>()
-        .join(", ");
-    if shape.len() == 1 {
-        format!("({inner},)")
-    } else {
-        format!("({inner})")
-    }
-}
-
 // JAX _threefry2x32_lowering, unrolled using the translated LAX primitives.
 fn bind_pair(
     key: &CoreIrValue,
@@ -144,7 +131,7 @@ fn check_single_key(key: &CoreIrValue, op: &str) -> Result<(), CoreIrError> {
     if shape.len() != 1 {
         return Err(value_error(format!(
             "{op} accepts a single key, but was given a key array of shape {} != (). Use jax.vmap for batching.",
-            fmt_key_shape(&shape[..shape.len() - 1])
+            crate::_src::numpy::linalg::py_shape(&shape)
         )));
     }
     Ok(())

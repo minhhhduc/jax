@@ -1,10 +1,6 @@
 //! Port checks for the `jax/_src/pallas/mosaic/random.py` helpers.
 
-use std::any::Any;
-use std::sync::Arc;
-
 use jax::_src::core::{CoreIrValue, SourceError};
-use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use jax::_src::pallas::core::GridAxis;
 use jax::_src::pallas::mosaic::random::{
     fold_in, random_bits, sample_block, seed_func, stateful_fold_in_error, to_pallas_key,
@@ -20,29 +16,23 @@ fn source_error(error: jax::_src::core::CoreIrError) -> SourceError {
 }
 
 fn f32_data(value: &CoreIrValue) -> Vec<f32> {
-    let host = (&**value as &dyn Any)
-        .downcast_ref::<NdArrayValue>()
-        .expect("host array");
-    match host.storage() {
-        NdArrayStorage::F32(values) => values.clone(),
-        other => panic!("expected f32 storage, got {other:?}"),
-    }
+    jax::Array::from_core(value.clone())
+        .unwrap()
+        .to_host::<f32>()
+        .unwrap()
+        .into_iter()
+        .collect()
 }
 
 fn shape_of(value: &CoreIrValue) -> Vec<usize> {
-    (&**value as &dyn Any)
-        .downcast_ref::<NdArrayValue>()
-        .expect("host array")
-        .shape()
-        .to_vec()
+    jax::_src::numpy::lax_numpy::shape(value).unwrap()
 }
 
 fn sampler(key: PrngKey, tile: &[usize]) -> Result<CoreIrValue, jax::_src::core::CoreIrError> {
-    let size: usize = tile.iter().product();
-    let data = vec![key.0[1] as f32; size];
-    let dims: Vec<isize> = tile.iter().map(|&dim| dim as isize).collect();
-    let array = NdArrayValue::from_vec_f32(data).reshape(&dims).unwrap();
-    Ok(Arc::new(array) as CoreIrValue)
+    jax::_src::numpy::lax_numpy::asarray(ndarray::ArrayD::from_elem(
+        ndarray::IxDyn(tile),
+        key.0[1] as f32,
+    ))
 }
 
 #[test]
@@ -51,7 +41,10 @@ fn rounds_and_fold_in_follow_threefry() {
     let (v0, v1) = (1u32, 2u32);
     assert_eq!(
         apply_round([v0, v1], 13),
-        [v0.wrapping_add(v1), v0.wrapping_add(v1) ^ v1.rotate_left(13)]
+        [
+            v0.wrapping_add(v1),
+            v0.wrapping_add(v1) ^ v1.rotate_left(13)
+        ]
     );
 
     let key = [10u32, 20u32];
@@ -111,23 +104,33 @@ fn sample_block_uses_program_ids_or_an_explicit_index() {
 
     // Rank mismatch reports the source message.
     let error = sample_block(sampler, [0, 0], &[16], &[8, 128], &total, Some(&[0])).unwrap_err();
-    assert!(source_error(error)
-        .message()
-        .contains("block_size (1) and tile_size (2) must have the same length."));
+    assert!(
+        source_error(error)
+            .message()
+            .contains("block_size (1) and tile_size (2) must have the same length.")
+    );
 }
 
 #[test]
 fn stateful_and_key_conversion_helpers_report_boundaries() {
-    assert!(source_error(random_bits(16).unwrap_err())
-        .message()
-        .contains("Bit width must be 32"));
-    assert!(source_error(random_bits(32).unwrap_err())
-        .message()
-        .contains("stateful prng_seed/random_bits primitives"));
-    assert!(to_pallas_key()
-        .to_string()
-        .contains("typed PRNG key registry"));
-    assert!(stateful_fold_in_error()
-        .to_string()
-        .contains("stateful Pallas keys do not support fold_in"));
+    assert!(
+        source_error(random_bits(16).unwrap_err())
+            .message()
+            .contains("Bit width must be 32")
+    );
+    assert!(
+        source_error(random_bits(32).unwrap_err())
+            .message()
+            .contains("stateful prng_seed/random_bits primitives")
+    );
+    assert!(
+        to_pallas_key()
+            .to_string()
+            .contains("typed PRNG key registry")
+    );
+    assert!(
+        stateful_fold_in_error()
+            .to_string()
+            .contains("stateful Pallas keys do not support fold_in")
+    );
 }
