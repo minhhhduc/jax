@@ -49,7 +49,7 @@ PINNED_JAXLIB_VERSION = "0.12.1"
 # The v1 schema records float32 elementwise cases only; anything else would
 # silently depend on x64 defaults.
 ALLOWED_DTYPES = ("float32",)
-MANIFEST_KEYS = {"schema_version", "jax_version", "jaxlib_version", "seed", "output", "cases", "numeric", "atol"}
+MANIFEST_KEYS = {"schema_version", "jax_version", "jaxlib_version", "seed", "output", "cases", "atol"}
 CASE_KEYS = {"id", "op", "kind", "expect", "gradient", "options", "inputs"}
 INPUT_KEYS = {"shape", "dtype", "sampler"}
 # kind -> expected outcome; regular cases are the only ones with a gradient.
@@ -505,6 +505,67 @@ def _generated_groups(seed):
     def calls(names, *args):
         return [[op, *args] for op in names.split()]
 
+    # lax_numpy_test.py: vary compatible dimensions while retaining edge cases.
+    rng = _rng("numpy_shapes", seed)
+    n, m = rng.randint(2, 5, 2).tolist()
+    k = n + 1
+    square = [n, n]
+    def group(shapes, *ops, **options):
+        return dict(dtype="float32", shapes=shapes, calls=ops, **options)
+
+    yield "triangles", group(dict(matrix=[k,k], vector=[k], left=[m]),
+        *[[op, "matrix", dict(k=d)] for op, step in (("triu", 1), ("tril", -1)) for d in (0, step)],
+        *[["diag", x, dict(k=d)] for x in ("vector", "matrix") for d in (0, 1, -1)],
+        *[["diag", "matrix", dict(k=d)] for d in (k-1, k)],
+        ["trace", "matrix"], ["outer", "left", "vector"], atol=1e-6)
+    yield "predicates", group(dict(x=[4]), *calls("isnan isinf isfinite", "x"), sampler="specials")
+    yield "ranks", group(dict(scalar=[], vector=[k], matrix=square, a=[m], b=[m]),
+        *[[f"atleast_{rank}d", key] for i, key in enumerate(("scalar", "vector", "matrix"))
+          for rank in range(i+1, 4)],
+        *calls("hstack vstack", "a", "b"), ["hstack", "matrix", "matrix"], ["vstack", dict(error=True)])
+    yield "extrema", group(dict(ties=[4], matrix=[n,k], nan=[k], empty=[0]),
+        *calls("argmax argmin", "ties"), ["argmax", "matrix", dict(axis=0)],
+        *calls("argmax argmin", "matrix", dict(axis=1)), *calls("argmax argmin", "nan", dict(axis=0)),
+        ["argmax", "empty", dict(axis=0, error=True)], ["argmax", "ties", dict(axis=k, error=True)],
+        ["argmin", "empty", dict(error=True)], ["argmin", "matrix", dict(axis=-3, error=True)],
+        ["argmin", "matrix", dict(axis=-1)], samplers=dict(ties="tied_max", nan="nan_middle"))
+    yield "products", group(dict(matrix=square, other=square, vector=[n], batched=[1,n,n], identity=[1,n,n]),
+        ["matmul", "matrix", "other"], ["dot", "matrix", "vector"], ["dot", "vector", "matrix"],
+        ["dot", "vector", "vector"], ["matmul", "batched", "identity"], samplers=dict(identity="identity"), atol=1e-6)
+    width = [[n-1, 0]]
+    yield "padding", group(dict(vector=[m], cell=[1,1], fill=[], zero=[]),
+        ["pad", "vector", "fill", dict(pad_width=width)], ["pad", "cell", "zero", dict(pad_width=[[1,1]]*2)],
+        ["pad", "cell", "fill", dict(pad_width=width)], ["eye", dict(N=k, dtype="float32")],
+        ["pad", "vector", "zero", dict(pad_width=width*2, error=True)], samplers=dict(zero="zeros"), atol=1e-6)
+    yield "scans", group(dict(vector=[k], matrix=[n,m]),
+        *calls("cumsum cumprod", "vector", dict(axis=0)),
+        *[["cumsum", "matrix", dict(axis=i)] for i in range(2)], ["cumsum", "matrix"],
+        ["cumsum", "vector", dict(axis=0, dtype="float64")],
+        ["cumsum", "vector", dict(axis=2, error=True)], atol=1e-6)
+    yield "replication", group(dict(vector=[n], matrix=[n,m]),
+        ["repeat", "vector", dict(repeats=m, axis=0)], ["repeat", "matrix", dict(repeats=m, axis=1)],
+        ["repeat", "matrix", dict(repeats=m)], ["tile", "vector", dict(reps=[n])],
+        ["tile", "vector", dict(reps=[m,n])], ["tile", "matrix", dict(reps=[m,1])],
+        ["repeat", "vector", dict(repeats=0, axis=0)], atol=1e-6)
+    yield "moves", group(dict(vector=[k], matrix=[n,m], cube=[n,1,m]),
+        *[["take", "vector", dict(axis=0, indices=i)] for i in ("ends", "negative", "outside")],
+        ["ravel", "matrix"], ["take", "matrix", dict(axis=1, indices="last")],
+        ["take", "matrix", dict(indices="reverse_stride")], ["swapaxes", "matrix", dict(axis1=0, axis2=1)],
+        ["moveaxis", "cube", dict(source=0, destination=2)])
+    if seed == SEED:
+        length = 2*n-1
+        yield "comparisons", dict(dtype="float32", shapes=dict(left=[length], right=[length]), sampler="ordered_pairs")
+        yield "layout", dict(dtype="float32", shapes=dict(matrix=[n,m], narrow=[1,k,1], vector=[k],
+                             scalar=[], left=[m], right=[m]), target=[n*m], infer=[-1], invalid=[-1,-1], expand=1, axis=0)
+        yield "reductions", dict(dtype="float32", shapes=dict(x=[n,m]), columns=0, rows=1, atol=1e-6)
+        yield "transpose", dict(dtype="float64", shapes=dict(x=[n,m]))
+        yield "broadcast_to", dict(dtype="float64", shapes=dict(x=[m]), shape=[n,m])
+        yield "expm", dict(dtype="float64", shapes=dict(x=square), sampler="zeros", atol=1e-12)
+        yield "trace", dict(dtype="float64", shapes=dict(x=square), atol=1e-12)
+        yield "norm", dict(dtype="float64", shapes=dict(x=[m]), atol=1e-12)
+        yield "outer", dict(dtype="float64", shapes=dict(left=[m], right=[n]))
+        yield "svd", dict(dtype="float32", shapes=dict(x=square), full_matrices=False, compute_uv=True, atol=1e-5)
+
     rng = _rng("creation", seed)
     n, m = rng.randint(3, 8, 2).tolist()
     start, stop = sorted(rng.uniform(-1, 1, 2).tolist())
@@ -736,7 +797,7 @@ def _generated_groups(seed):
             *calls("nanvar nanstd", "nan", dict(ddof=0)), *calls("nancumsum nancumprod", "nan", dict(axis=0))])
 
 
-def _numeric_cases(specs: dict, seed=SEED) -> dict:
+def _numeric_cases(seed=SEED) -> dict:
     import jax.scipy.linalg as la
 
     ops = {"transpose": jnp.transpose, "broadcast_to": jnp.broadcast_to,
@@ -745,7 +806,7 @@ def _numeric_cases(specs: dict, seed=SEED) -> dict:
            "layout": _layout_outputs, "reductions": _reduction_outputs}
     records = {}
     with jax.enable_x64(True):
-        for name, spec in {**specs, **dict(_generated_groups(seed))}.items():
+        for name, spec in _generated_groups(seed):
             rng = _rng(name, seed)
             sampler = spec.get("sampler", "default")
             default = "default" if sampler in ("ordered_pairs", "ordered_bins", "clip_bounds") else sampler
@@ -834,9 +895,8 @@ def main() -> int:
         "seed": SEED,
         "cases": cases,
         "atol": manifest["atol"],
-        "numeric": _numeric_cases(manifest["numeric"]),
-        "randomized": [_numeric_cases(
-            {k: v for k, v in manifest["numeric"].items() if "calls" in v}, seed)
+        "numeric": _numeric_cases(),
+        "randomized": [_numeric_cases(seed)
             for seed in np.random.RandomState(SEED).randint(0, 2**31, size=2)],
         "operator_primitives": {"x32": _operator_primitives(False), "x64": _operator_primitives(True)},
     }
