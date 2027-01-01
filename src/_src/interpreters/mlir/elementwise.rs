@@ -15,7 +15,6 @@ pub(super) fn lower(
     let line = match name.as_str() {
         "add"
         | "sub"
-        | "subtract"
         | "mul"
         | "maximum"
         | "minimum"
@@ -70,7 +69,7 @@ pub(super) fn lower(
             }
             let op = match name.as_str() {
                 "mul" => "multiply",
-                "sub" | "subtract" => "subtract",
+                "sub" => "subtract",
                 "div" => "divide",
                 "rem" => "remainder",
                 "max" => "maximum",

@@ -369,6 +369,8 @@ pub(super) fn register_standard_ad_rules() {
     );
     ad::defjvp_zero(&lax::sign_p().as_primitive().expect("sign"));
     ad::defjvp_zero(ad_util::stop_gradient_p());
+    // `jax/_src/lax/lax.py:5016`: `ad.defjvp_zero(floor_p)`.
+    ad::defjvp_zero(&lax::floor_p().as_primitive().expect("floor"));
 
     // Non-differentiable comparison and bitwise primitives
     for prim in [

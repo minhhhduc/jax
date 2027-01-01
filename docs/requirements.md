@@ -38,7 +38,7 @@ The final target covers the entire agreed API scope, beyond a subset such as `ji
 | R-04 | Keep upstream reference source separate from the project's implementation. |
 | R-05 | Store analysis data in `/.gitnexus/` and `/.degraph/` at the workspace root, outside `/jax/`. |
 | R-06 | Connect Rust APIs to native C/C++ through Rust bindings/FFI, without going through Python APIs, CPython, or Python bindings. |
-| R-07 | The Rust implementation's build, tests, benchmarks, tools, and runtime must not require Python. Replace Python dependencies needed for those tasks with alternatives that do not use Python. |
+| R-07 | Rust builds, tests, CI, benchmarks, tools and runtime must remain Python-free. The sole exception is an explicit offline invocation of `tools/generate_jax_goldens.py` to regenerate checked-in JSON fixtures with JAX and jaxlib 0.12.1. This is the only editable Python file. Keep `/jax/` read-only. |
 | R-08 | Keep API usage and syntax as close to upstream Python as Rust allows while preserving behavior. Document every difference required by the language. |
 | R-09 | Do not exclude a Python subsystem from the final target because translation is difficult. Track untranslated parts as incomplete rather than silently removing them from scope. |
 | R-10 | Function APIs provide both functions and function-like macros, such as `jax::jit(f)` and `jax::jit!(f)`. APIs used as Python decorators also provide attribute macros, such as `#[jax::jit]`. |

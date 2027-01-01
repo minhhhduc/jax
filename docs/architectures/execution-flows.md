@@ -20,7 +20,7 @@ These branches illustrate responsibility boundaries, not a complete runtime trac
 - The tracing design for Rust functions/closures must explain how primitives are recorded. Attribute macros must connect to that mechanism and share the core used by function APIs.
 - Preserve shape, dtype, effect, and transformation composition rules across layers.
 - Document and confirm limitations imposed by Rust's language model in the compatibility mapping.
-- The Rust build, tests, CI, and benchmarks must not require Python. Expected test data must not depend on executing a Python oracle.
+- Rust builds, tests, CI, benchmarks and runtime consume checked-in data without Python. R-07 allows only explicit offline fixture regeneration via `tools/generate_jax_goldens.py`. A missing fixture or required PJRT plugin must fail the parity test.
 
 ## Batching and diagnostic boundaries (implemented)
 
