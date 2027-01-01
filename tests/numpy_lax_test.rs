@@ -2,7 +2,7 @@
 
 use jax::Array;
 use jax::_src::array::PjrtElement;
-use jax::_src::core::{CoreIrValue, SourceErrorClass};
+use jax::_src::core::CoreIrValue;
 use jax::_src::dtypes::DType;
 use jax::numpy::lax_numpy as jnp;
 use ndarray::{ArrayD, IxDyn};
@@ -12,10 +12,6 @@ mod jax_goldens;
 
 fn put<T: PjrtElement>(shape: &[usize], data: Vec<T>) -> CoreIrValue {
     jnp::asarray(ArrayD::from_shape_vec(IxDyn(shape), data).unwrap()).unwrap()
-}
-
-fn arr(shape: &[usize], data: Vec<f32>) -> CoreIrValue {
-    put(shape, data)
 }
 
 fn array_of(value: &CoreIrValue) -> Array {
@@ -45,36 +41,12 @@ fn to_vec<T: PjrtElement>(value: &CoreIrValue) -> Vec<T> {
 
 #[test]
 fn reduction_axis_contract_rejects_duplicates_and_out_of_range() {
-    use jax::_src::numpy::reductions;
-
-    let matrix = arr(&[2, 3], vec![1.0; 6]);
-    assert!(reductions::sum(&matrix, Some(&[0, -2]), false).is_err());
-    assert!(reductions::var(&matrix, Some(&[0, 3]), 0.0, false).is_err());
-    assert_eq!(
-        f32_data(&reductions::sum(&matrix, Some(&[-1]), false).unwrap()),
-        vec![3.0, 3.0]
-    );
+    run_group("axes");
 }
 
 #[test]
 fn tensor_contraction_contract_validates_axes_and_dimensions() {
-    use jax::_src::numpy::tensor_contractions::{
-        validate_matmul_shapes, validate_tensordot_axes,
-    };
-
-    validate_tensordot_axes(&[2, 3], &[3, 4], &[1], &[0]).unwrap();
-    assert!(validate_tensordot_axes(&[2, 3], &[4, 2], &[1], &[0]).is_err());
-    assert!(validate_tensordot_axes(&[2, 3], &[3, 4], &[2], &[0]).is_err());
-    assert!(validate_tensordot_axes(&[2, 2], &[2, 2], &[0, 0], &[0, 1]).is_err());
-    validate_matmul_shapes(&[2, 3], &[3, 4]).unwrap();
-    assert!(validate_matmul_shapes(&[2, 3], &[4, 2]).is_err());
-}
-
-fn close(actual: &[f32], expected: &[f32]) {
-    assert_eq!(actual.len(), expected.len());
-    for (a, e) in actual.iter().zip(expected.iter()) {
-        assert!((a - e).abs() < jax_goldens::tolerance(), "{actual:?} != {expected:?}");
-    }
+    run_group("contractions");
 }
 
 #[test]
@@ -391,6 +363,30 @@ fn run_group(group: &str) {
                     np::tril_indices(option!("n"), option!("k"), None).map(|(r, c)| vec![r, c])
                 }
                 key => match key {
+                    ("add", [x, y]) => jax::numpy::add(x, y),
+                    ("reshape", [x]) => jax::numpy::reshape(
+                        x,
+                        &serde_json::from_value::<Vec<_>>(opts["shape"].clone()).unwrap(),
+                    ),
+                    ("sum", [x]) if group == "namespace" => jnp::sum(x, None, false),
+                    ("sum" | "var", [x]) => {
+                        let axes: Vec<_> = option!("axis");
+                        if op == "sum" {
+                            red::sum(x, Some(&axes), false)
+                        } else {
+                            red::var(x, Some(&axes), option!("ddof"), false)
+                        }
+                    }
+                    ("astype", [x]) => jnp::astype(x, dtype.unwrap()),
+                    ("broadcast_to", [x]) => jnp::broadcast_to(
+                        x,
+                        &serde_json::from_value::<Vec<_>>(opts["shape"].clone()).unwrap(),
+                    ),
+                    ("transpose", [x]) => jnp::transpose(
+                        x,
+                        Some(&serde_json::from_value::<Vec<_>>(opts["axes"].clone()).unwrap()),
+                    ),
+                    ("concatenate", xs) => jnp::concatenate(xs, option!("axis")),
                     ("put", [a, v]) => jax::_src::numpy::indexing::put(
                         a,
                         &serde_json::from_value::<Vec<_>>(opts["indices"].clone()).unwrap(),
@@ -680,18 +676,7 @@ fn shape_operations_preserve_data_layout() {
 
 #[test]
 fn astype_and_shape_errors_match_source_diagnostics() {
-    let x = arr(&[2], vec![1.5, -2.5]);
-    let as_f64 = jnp::astype(&x, DType::Float64).unwrap();
-    assert_eq!(array_of(&as_f64).dtype(), DType::Float64);
-
-    let err = jnp::broadcast_to(&arr(&[3], vec![1.0, 2.0, 3.0]), &[2, 2]).unwrap_err();
-    assert_eq!(err.source_class(), Some(SourceErrorClass::ValueError));
-
-    let err = jnp::transpose(&x, Some(&[0, 1])).unwrap_err();
-    assert_eq!(err.source_class(), Some(SourceErrorClass::ValueError));
-
-    let err = jnp::concatenate(&[], 0).unwrap_err();
-    assert_eq!(err.source_class(), Some(SourceErrorClass::ValueError));
+    run_group("casts");
 }
 
 #[test]
@@ -772,18 +757,7 @@ fn atleast_and_stack_helpers_promote_shapes() {
 
 #[test]
 fn numpy_namespace_reexports_the_array_api() {
-    // `jax.numpy` mirrors `jax/numpy/__init__.py` re-exports.
-    let x = arr(&[2], vec![1.0, 2.0]);
-    let y = arr(&[2], vec![3.0, 4.0]);
-    close(&f32_data(&jax::numpy::add(&x, &y).unwrap()), &[4.0, 6.0]);
-    assert_eq!(
-        array_of(&jax::numpy::reshape(&x, &[1, 2]).unwrap()).shape(),
-        &[1, 2]
-    );
-    close(
-        &f32_data(&jax::numpy::lax_numpy::sum(&y, None, false).unwrap()),
-        &[7.0],
-    );
+    run_group("namespace");
 }
 
 #[test]

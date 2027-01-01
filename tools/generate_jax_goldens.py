@@ -422,6 +422,8 @@ def _call(inputs, call):
     if op == "histogram":
         opts["range"] = (float(args[0].min()), float(args[0].max()))
     kwargs = dict(opts)
+    if op == "astype":
+        args.append(kwargs.pop("dtype"))
     if op == "put":
         args.insert(1, jnp.asarray(kwargs.pop("indices")))
     if op == "average" and len(args) > 1:
@@ -452,7 +454,7 @@ def _call(inputs, call):
         kwargs["constant_values"] = args.pop()
     if op == "gradient":
         args.append(kwargs.pop("spacing"))
-    if op in ("hstack", "vstack", "column_stack", "dstack", "ravel_multi_index"):
+    if op in ("hstack", "vstack", "column_stack", "dstack", "ravel_multi_index", "concatenate"):
         args = [args]
     entry = dict(op=op, args=names, options=opts)
     try:
@@ -549,6 +551,26 @@ def _generated_groups(seed):
             *calls("vsplit hsplit", "matrix", dict(indices_or_sections=2)),
             ["dsplit", "cube", dict(indices_or_sections=2)],
             ["split", "matrix", dict(indices_or_sections=n+1, axis=0, error=True)]])
+
+    rng = _rng("contract_shapes", seed)
+    a, b, c = rng.choice(np.arange(2, 7), 3, replace=False).tolist()
+    yield "namespace", dict(dtype="float32", shapes=dict(x=[a], y=[a]), atol=1e-6,
+        calls=[["add", "x", "y"], ["reshape", "x", dict(shape=(1, a))], ["sum", "y"]])
+    yield "casts", dict(dtype="float32", shapes=dict(x=[a]),
+        calls=[["astype", "x", dict(dtype="float64")],
+               ["broadcast_to", "x", dict(shape=(b, b), error=True)],
+               ["transpose", "x", dict(axes=(0, 1), error=True)],
+               ["concatenate", dict(axis=0, error=True)]])
+    yield "axes", dict(dtype="float32", shapes=dict(x=[a, b]),
+        calls=[["sum", "x", dict(axis=(0, -2), error=True)],
+               ["var", "x", dict(axis=(0, 3), ddof=0, error=True)],
+               ["sum", "x", dict(axis=(-1,))]])
+    yield "contractions", dict(dtype="float32", shapes=dict(x=[a, b], y=[b, c], z=[c, a], s=[a, a]),
+        calls=[["tensordot", "x", "y", dict(axes=((1,), (0,)))],
+               ["tensordot", "x", "z", dict(axes=((1,), (0,)), error=True)],
+               ["tensordot", "x", "y", dict(axes=((2,), (0,)), error=True)],
+               ["tensordot", "s", "s", dict(axes=((0, 0), (0, 1)), error=True)],
+               ["matmul", "x", "y"], ["matmul", "x", "z", dict(error=True)]])
 
     rng = _rng("indexing_shapes", seed)
     n = int(rng.randint(4, 9))

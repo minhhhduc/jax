@@ -473,6 +473,14 @@ pub fn var(
     keepdims: bool,
 ) -> Result<CoreIrValue, CoreIrError> {
     let shape = shape(x)?;
+    // _var computes _axis_size by indexing the shape tuple before reduction.
+    let rank = shape.len() as isize;
+    if axis.is_some_and(|axes| axes.iter().any(|a| !(-rank..rank).contains(a))) {
+        use crate::_src::core::{SourceError, SourceErrorClass};
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::IndexError, "tuple index out of range",
+        )));
+    }
     let axes = canonical_reduction_axes(&shape, axis)?;
     let in_dt = value_dtype(x)?;
     let out_dt = var_out_dtype(in_dt);

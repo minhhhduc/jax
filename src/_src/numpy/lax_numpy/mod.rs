@@ -169,12 +169,6 @@ pub(crate) fn canonicalize_axis(axis: isize, rank: usize) -> Result<usize, CoreI
 }
 
 fn canonicalize_permutation(axes: &[isize], rank: usize) -> Result<Vec<usize>, CoreIrError> {
-    if axes.len() != rank {
-        return Err(shape_error(format!(
-            "transpose axes length {} does not match rank {rank}",
-            axes.len()
-        )));
-    }
     let mut permutation = Vec::with_capacity(rank);
     let mut seen = vec![false; rank];
     for &axis in axes {
@@ -184,6 +178,12 @@ fn canonicalize_permutation(axes: &[isize], rank: usize) -> Result<Vec<usize>, C
         }
         seen[axis] = true;
         permutation.push(axis);
+    }
+    if axes.len() != rank {
+        return Err(shape_error(format!(
+            "transpose axes length {} does not match rank {rank}",
+            axes.len()
+        )));
     }
     Ok(permutation)
 }
@@ -405,18 +405,15 @@ pub fn expand_dims(x: &CoreIrValue, axis: isize) -> Result<CoreIrValue, CoreIrEr
 
 pub fn broadcast_to(x: &CoreIrValue, shape: &[usize]) -> Result<CoreIrValue, CoreIrError> {
     let in_shape = array_ops::shape(x)?;
-    if in_shape.len() > shape.len() {
+    if in_shape.len() > shape.len()
+        || in_shape.iter().rev().zip(shape.iter().rev()).any(|(&d, &t)| d != t && d != 1)
+    {
+        let dtype = value_dtype(x)?;
+        let aval = |dims: &[usize]| format!("{dtype}{dims:?}").replace(' ', "");
         return Err(shape_error(format!(
-            "cannot broadcast array with shape {in_shape:?} to a shape with fewer dimensions {shape:?}"
+            "Incompatible types for broadcasting: input type={} and requested type={}",
+            aval(&in_shape), aval(shape)
         )));
-    }
-    for (index, &dim) in in_shape.iter().enumerate() {
-        let target = shape[shape.len() - in_shape.len() + index];
-        if dim != target && dim != 1 {
-            return Err(shape_error(format!(
-                "cannot broadcast array with shape {in_shape:?} to shape {shape:?}"
-            )));
-        }
     }
     let dims: Vec<usize> = (shape.len() - in_shape.len()..shape.len()).collect();
     apply(
