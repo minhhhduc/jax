@@ -314,33 +314,21 @@ pub fn geomspace(
     endpoint: bool,
     dtype: DType,
 ) -> Result<CoreIrValue, CoreIrError> {
-    if start == 0.0 || stop == 0.0 {
-        return Err(shape_error("Geometric sequence cannot include zero"));
+    if matches!(dtype, DType::Complex64 | DType::Complex128) && (start < 0.0) != (stop < 0.0) {
+        return Err(shape_error(
+            "geomspace requires start and stop to have the same sign for real dtypes",
+        ));
     }
-    if (start < 0.0) != (stop < 0.0) {
-        if matches!(dtype, DType::Complex64 | DType::Complex128) {
-            return Err(shape_error(
-                "geomspace requires start and stop to have the same sign for real dtypes",
-            ));
-        }
-        let nans = full(&[num], f64::NAN)?;
-        return astype(&nans, dtype);
-    }
-    let sign = if start < 0.0 { -1.0 } else { 1.0 };
+    let sign = if start == 0.0 { start } else { start.signum() };
     let out = logspace(
-        start.abs().log10(),
-        stop.abs().log10(),
+        (start / sign).log10(),
+        (stop / sign).log10(),
         num,
         10.0,
         endpoint,
         dtype,
     )?;
-    if sign < 0.0 {
-        let neg = full(&[], -1.0_f32)?;
-        super::ufuncs::multiply(&neg, &out)
-    } else {
-        Ok(out)
-    }
+    super::ufuncs::multiply(&astype(&full(&[], sign)?, dtype)?, &out)
 }
 
 /// `jnp.identity`: returns the `n x n` identity matrix.

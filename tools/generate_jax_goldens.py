@@ -440,7 +440,7 @@ def _call(inputs, call):
         kwargs["indices"] = jnp.asarray(opts["indices"])
     if op == "pad":
         kwargs["constant_values"] = args.pop()
-    if op in ("hstack", "vstack"):
+    if op in ("hstack", "vstack", "column_stack", "dstack"):
         args = [args]
     entry = dict(op=op, args=names, options=opts)
     try:
@@ -492,6 +492,25 @@ def _generated_groups(seed):
           for count, endpoint, dtype in ((n, True, "float32"), (m, False, "float32"),
                                          (1, True, "float32"), (0, True, "float32"), (2, True, "float64"))],
         ["logspace", dict(start=start, stop=stop, num=n, base=10., endpoint=True, dtype="float32")]])
+
+    rng = _rng("templates", seed)
+    n = 2 * int(rng.randint(1, 3))
+    lo, hi = sorted(rng.uniform(0.5, 3, 2).tolist())
+    yield "templates", dict(
+        dtype="float32", atol=1e-6, shapes=dict(matrix=[n, n], x=[n], y=[n], cube=[1, n, 2]),
+        calls=[
+            ["zeros_like", "matrix"], ["ones_like", "matrix", dict(dtype="int32")],
+            ["full_like", "matrix", dict(fill_value=lo)],
+            *[["geomspace", dict(start=a, stop=b, num=n+1, endpoint=True, dtype="float32")]
+              for a, b in ((lo, hi), (-lo, -hi), (0., hi), (-lo, hi))],
+            ["identity", dict(n=n, dtype="float32")], ["empty", dict(shape=(n, n+1), dtype="float32")],
+            *calls("empty_like flipud fliplr matrix_transpose", "matrix"), ["fliplr", "x", dict(error=True)],
+            ["diagflat", "matrix", dict(k=0)], ["tri", dict(N=n, M=n+1, k=0, dtype="float32")],
+            *calls("vstack column_stack dstack append", "x", "y"),
+            *[["rot90", "matrix", dict(k=k, axes=(0, 1))] for k in range(1, 5)],
+            *calls("vsplit hsplit", "matrix", dict(indices_or_sections=2)),
+            ["dsplit", "cube", dict(indices_or_sections=2)],
+            ["split", "matrix", dict(indices_or_sections=n+1, axis=0, error=True)]])
 
     rng = _rng("bitwise_shapes", seed)
     shape = rng.randint(2, 9, size=rng.randint(1, 3)).tolist()

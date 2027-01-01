@@ -201,6 +201,7 @@ fn run_group(group: &str) {
             let dtype = match opts["dtype"].as_str() {
                 Some("float64") => Some(DType::Float64),
                 Some("float32") => Some(DType::Float32),
+                Some("int32") => Some(DType::Int32),
                 None => None,
                 other => panic!("unsupported dtype {other:?}"),
             };
@@ -211,6 +212,10 @@ fn run_group(group: &str) {
             }
             use jax::_src::numpy::{lax_numpy as np, reductions as red, ufuncs as uf};
             let output_r = match (op, args.as_slice()) {
+                ("vsplit", [x]) => jnp::vsplit(x, option!("indices_or_sections")),
+                ("hsplit", [x]) => jnp::hsplit(x, option!("indices_or_sections")),
+                ("dsplit", [x]) => jnp::dsplit(x, option!("indices_or_sections")),
+                ("split", [x]) => jnp::split(x, option!("indices_or_sections"), option!("axis")),
                 ("modf", [x]) => np::modf(x).map(|(f, i)| vec![f, i]),
                 ("frexp", [x]) => np::frexp(x).map(|(m, e)| vec![m, e]),
                 ("ix_", xs) => np::ix_(xs),
@@ -233,10 +238,35 @@ fn run_group(group: &str) {
                     np::tril_indices(option!("n"), option!("k"), None).map(|(r, c)| vec![r, c])
                 }
                 key => match key {
-                    ("zeros" | "ones" | "full", []) => {
+                    ("zeros_like", [x]) => jnp::zeros_like(x, dtype),
+                    ("ones_like", [x]) => jnp::ones_like(x, dtype),
+                    ("full_like", [x]) => {
+                        jnp::full_like(x, jax_goldens::parse_value(&opts["fill_value"], op))
+                    }
+                    ("geomspace", []) => jnp::geomspace(
+                        option!("start"),
+                        option!("stop"),
+                        option!("num"),
+                        option!("endpoint"),
+                        dtype.unwrap(),
+                    ),
+                    ("identity", []) => jnp::identity(option!("n"), dtype.unwrap()),
+                    ("empty_like", [x]) => jnp::empty_like(x, dtype),
+                    ("flipud", [x]) => jnp::flipud(x),
+                    ("fliplr", [x]) => jnp::fliplr(x),
+                    ("diagflat", [x]) => jnp::diagflat(x, option!("k")),
+                    ("tri", []) => {
+                        jnp::tri(option!("N"), option!("M"), option!("k"), dtype.unwrap())
+                    }
+                    ("column_stack", xs) => jnp::column_stack(xs),
+                    ("dstack", xs) => jnp::dstack(xs),
+                    ("append", [x, y]) => jnp::append(x, y, axis),
+                    ("rot90", [x]) => jnp::rot90(x, option!("k"), option!("axes")),
+                    ("zeros" | "ones" | "full" | "empty", []) => {
                         let shape: Vec<usize> = option!("shape");
                         match op {
                             "zeros" => jnp::zeros(&shape, dtype.unwrap()),
+                            "empty" => jnp::empty(&shape, dtype.unwrap()),
                             "ones" => jnp::ones(&shape, dtype.unwrap()),
                             _ => {
                                 jnp::full(&shape, jax_goldens::parse_value(&opts["fill_value"], op))
@@ -344,7 +374,12 @@ fn run_group(group: &str) {
                     ("atleast_2d", [x]) => jnp::atleast_2d(x),
                     ("atleast_3d", [x]) => jnp::atleast_3d(x),
                     ("hstack", xs) => jnp::hstack(xs),
+                    ("vstack", [x, y]) if group == "templates" => {
+                        use jax::numpy::NumpyOperand;
+                        jax::numpy::vstack(&[&array_of(x), &array_of(y)]).core_value()
+                    }
                     ("vstack", xs) => jnp::vstack(xs),
+                    ("matrix_transpose", [x]) => jnp::matrix_transpose(x),
                     ("isnan", [x]) => jnp::isnan(x),
                     ("isinf", [x]) => jnp::isinf(x),
                     ("isfinite", [x]) => jnp::isfinite(x),
@@ -587,82 +622,7 @@ fn clip_supports_single_sided_bounds() {
 
 #[test]
 fn creation_like_and_geomspace_helpers() {
-    let template = arr(&[2, 2], vec![1.0, 2.0, 3.0, 4.0]);
-
-    let zl = jnp::zeros_like(&template, None).unwrap();
-    assert_eq!(array_of(&zl).shape(), &[2, 2]);
-    close(&f32_data(&zl), &[0.0, 0.0, 0.0, 0.0]);
-
-    let ol = jnp::ones_like(&template, Some(DType::Int32)).unwrap();
-    assert_eq!(array_of(&ol).shape(), &[2, 2]);
-    match array_of(&ol).dtype() {
-        DType::Int32 => assert_eq!(i32_data(&ol), vec![1, 1, 1, 1]),
-        DType::Int64 => assert_eq!(array_of(&ol).as_i64_vec().unwrap(), vec![1, 1, 1, 1]),
-        other => panic!("expected integer dtype, got {other:?}"),
-    }
-
-    let fl = jnp::full_like(&template, 7.0_f32).unwrap();
-    close(&f32_data(&fl), &[7.0, 7.0, 7.0, 7.0]);
-
-    let gs = jnp::geomspace(1.0, 100.0, 3, true, DType::Float32).unwrap();
-    close(&f32_data(&gs), &[1.0, 10.0, 100.0]);
-    let gs_neg = jnp::geomspace(-1.0, -100.0, 3, true, DType::Float32).unwrap();
-    close(&f32_data(&gs_neg), &[-1.0, -10.0, -100.0]);
-    assert!(jnp::geomspace(0.0, 10.0, 3, true, DType::Float32).is_err());
-    let gs_opp = f32_data(&jnp::geomspace(-1.0, 10.0, 3, true, DType::Float32).unwrap());
-    assert!(gs_opp.iter().all(|v| v.is_nan()));
-
-    let id = jnp::identity(2, DType::Float32).unwrap();
-    assert_eq!(array_of(&id).shape(), &[2, 2]);
-    close(&f32_data(&id), &[1.0, 0.0, 0.0, 1.0]);
-    let emp = jnp::empty(&[2, 3], DType::Float32).unwrap();
-    assert_eq!(array_of(&emp).shape(), &[2, 3]);
-    let emp_l = jnp::empty_like(&emp, None).unwrap();
-    assert_eq!(array_of(&emp_l).shape(), &[2, 3]);
-
-    let m = arr(&[2, 2], vec![1.0, 2.0, 3.0, 4.0]);
-    close(&f32_data(&jnp::flipud(&m).unwrap()), &[3.0, 4.0, 1.0, 2.0]);
-    close(&f32_data(&jnp::fliplr(&m).unwrap()), &[2.0, 1.0, 4.0, 3.0]);
-    assert!(jnp::fliplr(&arr(&[2], vec![1.0, 2.0])).is_err());
-    close(&f32_data(&jnp::diagflat(&m, 0).unwrap()), &[
-        1.0, 0.0, 0.0, 0.0,
-        0.0, 2.0, 0.0, 0.0,
-        0.0, 0.0, 3.0, 0.0,
-        0.0, 0.0, 0.0, 4.0,
-    ]);
-    close(&f32_data(&jnp::tri(2, Some(3), 0, DType::Float32).unwrap()), &[
-        1.0, 0.0, 0.0,
-        1.0, 1.0, 0.0,
-    ]);
-
-    let a1 = arr(&[2], vec![1.0, 2.0]);
-    let b1 = arr(&[2], vec![3.0, 4.0]);
-    close(&f32_data(&jnp::row_stack(&[a1.clone(), b1.clone()]).unwrap()), &[1.0, 2.0, 3.0, 4.0]);
-    let cs = jnp::column_stack(&[a1.clone(), b1.clone()]).unwrap();
-    assert_eq!(array_of(&cs).shape(), &[2, 2]);
-    close(&f32_data(&cs), &[1.0, 3.0, 2.0, 4.0]);
-    let ds = jnp::dstack(&[a1, b1]).unwrap();
-    assert_eq!(array_of(&ds).shape(), &[1, 2, 2]);
-    close(&f32_data(&jnp::rot90(&m, 1, (0, 1)).unwrap()), &[2.0, 4.0, 1.0, 3.0]);
-    close(&f32_data(&jnp::rot90(&m, 2, (0, 1)).unwrap()), &[4.0, 3.0, 2.0, 1.0]);
-    close(&f32_data(&jnp::rot90(&m, 3, (0, 1)).unwrap()), &[3.0, 1.0, 4.0, 2.0]);
-    close(&f32_data(&jnp::rot90(&m, 4, (0, 1)).unwrap()), &[1.0, 2.0, 3.0, 4.0]);
-
-    let vs = jnp::vsplit(&m, 2).unwrap();
-    assert_eq!(vs.len(), 2);
-    close(&f32_data(&vs[0]), &[1.0, 2.0]);
-    close(&f32_data(&vs[1]), &[3.0, 4.0]);
-    let hs = jnp::hsplit(&m, 2).unwrap();
-    close(&f32_data(&hs[0]), &[1.0, 3.0]);
-    close(&f32_data(&hs[1]), &[2.0, 4.0]);
-    let ds_in = jnp::dstack(&[arr(&[2], vec![1.0, 2.0]), arr(&[2], vec![3.0, 4.0])]).unwrap();
-    let ds_out = jnp::dsplit(&ds_in, 2).unwrap();
-    assert_eq!(ds_out.len(), 2);
-    assert!(jnp::split(&m, 3, 0).is_err());
-    close(
-        &f32_data(&jnp::append(&arr(&[2], vec![1.0, 2.0]), &arr(&[2], vec![3.0, 4.0]), None).unwrap()),
-        &[1.0, 2.0, 3.0, 4.0],
-    );
+    run_group("templates");
 
     let deg = arr(&[2], vec![0.0, 180.0]);
     let rad = jnp::deg2rad(&deg).unwrap();
@@ -700,7 +660,6 @@ fn creation_like_and_geomspace_helpers() {
         0.0, 0.0, 3.0, 4.0,
     ]);
 
-    close(&f32_data(&jnp::matrix_transpose(&m).unwrap()), &[1.0, 3.0, 2.0, 4.0]);
     assert_eq!(jnp::broadcast_shapes(&[&[2, 1, 4], &[3, 1]]).unwrap(), vec![2, 3, 4]);
     assert!(jnp::broadcast_shapes(&[&[2, 3], &[4, 3]]).is_err());
     let r3 = arr(&[2, 3, 4], (0..24).map(|i| i as f32).collect());

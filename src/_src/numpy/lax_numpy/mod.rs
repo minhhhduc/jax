@@ -896,10 +896,6 @@ pub fn flipud(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
 
 /// `jnp.fliplr`: reverse the order of elements along axis 1 (left/right).
 pub fn fliplr(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let rank = shape(x)?.len();
-    if rank < 2 {
-        return Err(shape_error("fliplr requires at least a 2-D array"));
-    }
     super::indexing::flip(x, Some(&[1]))
 }
 
@@ -914,11 +910,6 @@ pub fn tri(n: usize, m: Option<usize>, k: isize, dtype: DType) -> Result<CoreIrV
     let cols = m.unwrap_or(n);
     let ones_mat = super::array_creation::ones(&[n, cols], dtype)?;
     tril(&ones_mat, k)
-}
-
-/// `jnp.row_stack`: stack arrays in sequence vertically (alias for `vstack`).
-pub fn row_stack(arrays: &[CoreIrValue]) -> Result<CoreIrValue, CoreIrError> {
-    vstack(arrays)
 }
 
 /// `jnp.column_stack`: stack 1-D arrays as columns into a 2-D array.
