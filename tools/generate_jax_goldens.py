@@ -853,6 +853,18 @@ def _transform_cases(record, reject):
     coords("sample_broadcast", matrix, [[[0],[.5]], [0,.5,1]], 1, "nearest")
     coords("sample_cast", jnp.zeros(1, jnp.int32), [[-.4]], 1, "constant", 1.9)
     coords("sample_ties", jnp.arange(-1,2,dtype=jnp.int32), [[.5,1.5]], 1, "nearest")
+    points = [[-.5, 0, .5, 1.5, 2.5]]
+    for mode in ("nearest", "constant"):
+        coords("linear_"+mode, long[:-1], points, 1, mode)
+    coords("nearest_pixel", long[:-1], [[.4, .6, 2.9]], 0, "nearest")
+    coords("bilinear", matrix, [[.5, 1], [.5, 0]], 1, "reflect")
+    coords("mirrored", matrix, [[-1], [0]], 0, "mirror")
+    coords("unsupported_order", long[:-1], points, 3, "constant", error=True)
+    # A normalized Gaussian preserves a constant signal, including the boundaries.
+    constant = jnp.full((int(rng.randint(8, 16)),), rng.uniform(1, 8), dtype=jnp.float64)
+    sigma = float(rng.uniform(1, 2))
+    record("gaussian_constant", constant, x=constant, atol=1e-12,
+           options=dict(sigma=sigma, zero=0., invalid=-sigma, mode="nearest", cval=0.))
     for mode in ("nearest", "constant", "wrap", "mirror", "reflect"):
         coords("edge_"+mode, long[:-1], [[-.5,2.5]], 0, mode, float(rng.randint(9, 16)))
 
@@ -1030,6 +1042,16 @@ def _public_cases():
         records["simpson_empty"] = dict(inputs=dict(x=_record_array(y[:0])), dx=dx)
 
         _transform_cases(record, reject)
+        host = _sample(_rng("array_metadata"), (2, 3), "float32", "default")
+        for name, device in (("default_array", None), ("placed_array", jax.devices()[0])):
+            arr = jax.device_put(host, device).block_until_ready()
+            meta = dict(size=arr.size, ndim=arr.ndim, nbytes=arr.nbytes, length=len(arr),
+                        committed=arr.committed, addressable=arr.is_fully_addressable,
+                        replicated=arr.is_fully_replicated, deleted=arr.is_deleted())
+            arr.delete()
+            meta["after_delete"] = arr.is_deleted()
+            records[name] = dict(inputs=dict(x=_record_array(host)), **meta)
+        reject("scalar_len", len, {}, x=jnp.asarray(host[0,0]))
         from jax.scipy import fft as spfft
         rng = _rng("fft")
         n = 2 ** int(rng.randint(2, 4))

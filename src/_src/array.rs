@@ -252,6 +252,7 @@ pub struct Array {
     buffer: PjrtBuffer,
     shape: Vec<usize>,
     dtype: DType,
+    pub(crate) committed: bool,
 }
 
 impl fmt::Debug for Array {
@@ -283,6 +284,7 @@ impl Array {
             buffer,
             shape,
             dtype,
+            committed: true,
         }
     }
 
@@ -304,6 +306,7 @@ impl Array {
             buffer,
             shape,
             dtype,
+            committed: true,
         })
     }
 
@@ -333,7 +336,7 @@ impl Array {
         self.shape
             .first()
             .copied()
-            .ok_or_else(|| value_error("len() of unsized object"))
+            .ok_or_else(|| crate::_src::core::type_error("len() of unsized object"))
     }
 
     /// Return the device-side byte size reported by PJRT.
@@ -350,7 +353,7 @@ impl Array {
 
     /// Return whether this array was explicitly placed on a device.
     pub fn committed(&self) -> bool {
-        self.is_on_device()
+        self.committed
     }
 
     /// A device array delegates the addressability decision to its PJRT device.
