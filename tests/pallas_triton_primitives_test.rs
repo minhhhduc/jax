@@ -2,9 +2,8 @@
 
 use std::sync::Arc;
 
-use jax::_src::core::{CoreIrValue, SourceError};
+use jax::_src::core::SourceError;
 use jax::_src::dtypes::DType;
-use jax::_src::ndarray_host::NdArrayValue;
 use jax::_src::pallas::triton::primitives::{
     AtomicOpType, approx_tanh_asm, atomic_abstract_eval, atomic_cas_abstract_eval, barrier_effect,
     build_elementwise_inline_asm_contract, elementwise_inline_asm_abstract_eval,
@@ -185,7 +184,7 @@ fn atomic_cas_requires_scalars() {
 
 #[test]
 fn hints_and_boundaries_behave() {
-    let value = Arc::new(NdArrayValue::from_vec_f32(vec![1.0, 2.0])) as CoreIrValue;
+    let value = jax::_src::numpy::lax_numpy::asarray(ndarray::array![1.0_f32, 2.0].into_dyn()).unwrap();
     let out = max_contiguous(&value, &[2]).unwrap();
     assert!(Arc::ptr_eq(&value, &out));
     assert!(

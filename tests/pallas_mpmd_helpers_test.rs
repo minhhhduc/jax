@@ -12,7 +12,6 @@ use jax::_src::core::{
 };
 use jax::_src::dtypes::DType;
 use jax::_src::effects::EffectValue;
-use jax::_src::ndarray_host::NdArrayValue;
 use jax::_src::pallas::core::{MemorySpace, Mesh};
 use jax::_src::pallas::mpmd::{
     aval_to_ref_aval, dedup_consts_and_unify_jaxpr_signatures, default_memory_space,
@@ -182,8 +181,8 @@ fn non_ref_consts_must_be_scalars() {
 
 #[test]
 fn unique_consts_deduplicate_by_identity() {
-    let first = Arc::new(NdArrayValue::from_vec_f32(vec![1.0])) as CoreIrValue;
-    let second = Arc::new(NdArrayValue::from_vec_f32(vec![2.0])) as CoreIrValue;
+    let first = jax::_src::numpy::lax_numpy::asarray(ndarray::array![1.0_f32].into_dyn()).unwrap();
+    let second = jax::_src::numpy::lax_numpy::asarray(ndarray::array![2.0_f32].into_dyn()).unwrap();
     let groups = vec![
         vec![first.clone(), second.clone()],
         vec![first.clone()],

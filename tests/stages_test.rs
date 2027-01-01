@@ -6,7 +6,6 @@ use jax::_src::core::{
 };
 use jax::_src::dtypes::DType;
 use jax::_src::effects::Effects;
-use jax::_src::ndarray_host::NdArrayValue;
 use jax::_src::source_info_util::new_source_info;
 use jax::_src::stages::{ArgInfo, Wrapped, validate_stage_call_args};
 use jax::Array;
@@ -89,13 +88,9 @@ fn stage_metadata_preserves_aval_and_donation_contracts() {
     assert_eq!(donated.dtype().unwrap(), DType::Float32);
 
     let expected = [ArgInfo::new(lowered.in_avals()[0].clone(), false)];
-    let good = Array::from_host(NdArrayValue::from_vec_f32(vec![1.0, 2.0]));
+    let good = Array::from_host(ndarray::aview1(&[1.0_f32, 2.0]).into_dyn()).unwrap();
     assert!(validate_stage_call_args(&expected, &[&good]).is_ok());
-    let wrong_shape = Array::from_host(
-        NdArrayValue::from_vec_f32(vec![1.0, 2.0, 3.0])
-            .reshape(&[3])
-            .unwrap(),
-    );
+    let wrong_shape = Array::from_host(ndarray::aview1(&[1.0_f32, 2.0, 3.0]).into_dyn()).unwrap();
     let error = validate_stage_call_args(&expected, &[&wrong_shape]).unwrap_err();
     assert!(error.to_string().contains("compiled argument 0 has shape"));
     assert!(validate_stage_call_args(&expected, &[]).is_err());

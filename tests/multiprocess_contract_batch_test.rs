@@ -1,7 +1,6 @@
 use jax::_src::array::{Array, validate_per_device_array_contract};
 use jax::_src::dtypes::DType;
 use jax::_src::hardware_utils::TpuVersion;
-use jax::_src::ndarray_host::NdArrayValue;
 use jax::_src::pmap::PmapOptions;
 use jax::_src::test_multiprocess::{
     get_tpu_bounds, multiprocess_supported_on_current_platform, MultiprocessTestConfig,
@@ -48,10 +47,7 @@ fn multiprocess_tpu_bounds_keep_source_layout_descriptors() {
 
 #[test]
 fn multiprocess_array_and_pmap_frontends_preserve_process_offsets() {
-    let host = NdArrayValue::from_vec_f32(vec![0.0, 1.0, 2.0, 3.0])
-        .reshape(&[2, 2])
-        .unwrap();
-    let array = Array::from_host(host);
+    let array = Array::from_host(ndarray::aview2(&[[0.0_f32, 1.0], [2.0, 3.0]]).into_dyn()).unwrap();
     assert_eq!(array.shape(), &[2, 2]);
     assert_eq!(array.dtype(), DType::Float32);
     assert!(array.is_fully_addressable().unwrap());
