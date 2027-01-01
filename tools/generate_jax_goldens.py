@@ -25,6 +25,7 @@ import json
 import math
 import os
 import sys
+import zlib
 from pathlib import Path
 
 # CPU only, and before `import jax`: the fixture must not depend on an accelerator.
@@ -130,11 +131,18 @@ def _check_environment(manifest: dict) -> None:
         fail(f"only CPU devices are allowed, found {platforms}")
 
 
+def _rng(name, seed=SEED):
+    # Match JaxTestCase's per-method RandomState with the manifest seed as namespace.
+    return np.random.RandomState(zlib.adler32(f"{seed}:{name}".encode()))
+
+
 def _sample(rng, shape, dtype, sampler):
     # Floating-point branches of JAX test_util.rand_default, rand_positive
     # and rand_nonzero. Force the named edge on small arrays deterministically.
     if sampler == "zeros":
         return np.zeros(shape, dtype)
+    if sampler == "identity":
+        return np.broadcast_to(np.eye(shape[-1], dtype=dtype), shape)
     if sampler == "positive":
         return np.asarray(2 * rng.rand(*shape), dtype=dtype) + 1
     x = np.asarray(3 * rng.randn(*shape), dtype=dtype)
@@ -147,6 +155,13 @@ def _sample(rng, shape, dtype, sampler):
         x.flat[1] = abs(x.flat[1])
         if sampler == "signed_zero":
             x.flat[-1] = 0
+    elif sampler == "specials":
+        x.flat[1:] = np.nan, np.inf, -np.inf
+    elif sampler == "tied_max":
+        x.sort()
+        x.flat[1:] = x[-1], x[-1], x[1]
+    elif sampler == "nan_middle":
+        x.flat[x.size // 2] = np.nan
     elif sampler in ("nan", "nan_last"):
         x.flat[0 if sampler == "nan" else -1] = np.nan
     elif sampler == "nan_inf":
@@ -324,10 +339,11 @@ def _operator_primitives(x64: bool) -> dict[str, list[str]]:
     from jax._src.literals import TypedFloat, TypedInt
 
     # The Rust test supplies pre-existing, strongly typed abstract inputs.
+    rng = _rng("core_ops")
     with jax.enable_x64(True):
-        x = jnp.ones(4, dtype=jnp.float32)
-        y = jnp.ones(3, dtype=jnp.float64)
-        z = jnp.ones(3, dtype=jnp.int64)
+        x = jnp.asarray(_sample(rng, (4,), "float32", "nonzero"))
+        y = jnp.asarray(_sample(rng, (3,), "float64", "default"))
+        z = jnp.asarray(_sample(rng, (3,), "int64", "default"))
     one, two, three, four = (TypedFloat(i, x.dtype) for i in range(1, 5))
     with jax.enable_x64(x64):
         return {
@@ -366,7 +382,44 @@ def _reduction_outputs(x, *, columns, rows):
                 any=mask.any(), all=mask.all())
 
 
-def _numeric_cases(specs: dict) -> dict:
+def _record_array(x):
+    values = x.ravel().tolist()
+    if np.issubdtype(x.dtype, np.floating):
+        values = [_json_number(v) for v in values]
+    return {"shape": list(x.shape), "dtype": x.dtype.name, "values": values}
+
+
+def _call(inputs, call):
+    op, *names = call
+    opts = dict(names.pop()) if names and isinstance(names[-1], dict) else {}
+    invalid = opts.pop("error", False)
+    args = [inputs[n] for n in names]
+    kwargs = dict(opts)
+    if op == "take":
+        x, = args
+        n = x.shape[opts["axis"]] if "axis" in opts else x.size
+        indices = {"ends": [n-1, 0], "negative": [-1], "last": [n-1],
+                   "reverse_stride": list(range(n-1, -1, -2)), "outside": [n+2]}
+        opts["indices"] = indices[opts["indices"]]
+        kwargs["indices"] = jnp.asarray(opts["indices"])
+    if op == "pad":
+        kwargs["constant_values"] = args.pop()
+    if op in ("hstack", "vstack"):
+        args = [args]
+    entry = dict(op=op, args=names, options=opts)
+    try:
+        with jax.enable_x64(op not in ("argmax", "argmin")):
+            result = getattr(jnp, op)(*args, **kwargs)
+    except (TypeError, ValueError, IndexError) as exc:
+        if not invalid:
+            raise
+        return dict(entry, error={"class": type(exc).__name__, "message": str(exc)})
+    if invalid:
+        fail(f"invalid {op} case unexpectedly succeeded")
+    return dict(entry, output=_record_array(result))
+
+
+def _numeric_cases(specs: dict, seed=SEED) -> dict:
     import jax.scipy.linalg as la
 
     ops = {"transpose": jnp.transpose, "broadcast_to": jnp.broadcast_to,
@@ -376,29 +429,28 @@ def _numeric_cases(specs: dict) -> dict:
     records = {}
     with jax.enable_x64(True):
         for name, spec in specs.items():
-            rng = np.random.RandomState(SEED)
+            rng = _rng(name, seed)
             sampler = spec.get("sampler", "default")
-            inputs = [jnp.asarray(_sample(rng, shape, spec["dtype"],
-                                          "default" if sampler == "ordered_pairs" else sampler))
-                      for shape in spec["shapes"].values()]
+            default = "default" if sampler == "ordered_pairs" else sampler
+            inputs = {k: jnp.asarray(_sample(rng, shape, spec["dtype"],
+                                             spec.get("samplers", {}).get(k, default)))
+                      for k, shape in spec["shapes"].items()}
             if sampler == "ordered_pairs":
                 # Include less, equal and greater outcomes even for tiny shapes.
-                x = jnp.sort(inputs[0])
-                inputs = [x, x[::-1]]
+                x = jnp.sort(inputs["left"])
+                inputs = dict(left=x, right=x[::-1])
+            records[name] = dict(dtype=spec["dtype"], atol=spec.get("atol"),
+                                 inputs={k: _record_array(x) for k, x in inputs.items()})
+            if "calls" in spec:
+                records[name]["calls"] = [_call(inputs, call) for call in spec["calls"]]
+                continue
             options = {k: v for k, v in spec.items() if k not in ("shapes", "dtype", "atol", "sampler")}
-            result = ops[name](*inputs, **options)
+            result = ops[name](*inputs.values(), **options)
             if name == "svd":
                 result = result[1]
-            def record(x):
-                if isinstance(x, dict):
-                    return x
-                return {"shape": list(x.shape), "dtype": x.dtype.name, "values": x.ravel().tolist()}
-
-            output = {k: record(v) for k, v in result.items()} if isinstance(result, dict) else record(result)
-            records[name] = {**options, "dtype": spec["dtype"], "atol": spec.get("atol"), "inputs": {
-                key: {"shape": list(x.shape), "values": x.ravel().tolist()}
-                for key, x in zip(spec["shapes"], inputs, strict=True)
-            }, "output": output}
+            output = {k: v if isinstance(v, dict) else _record_array(v)
+                      for k, v in result.items()} if isinstance(result, dict) else _record_array(result)
+            records[name].update(options, output=output)
     return records
 
 
@@ -410,7 +462,7 @@ def main() -> int:
     cases: list[dict] = []
     for case in manifest["cases"]:
         # One stream per case: seeded values depend on neither case order nor count.
-        rng = np.random.RandomState(SEED)
+        rng = _rng(case["id"])
         try:
             cases.append(_run_case(case, rng))
         except GenerationError:
@@ -426,6 +478,9 @@ def main() -> int:
         "cases": cases,
         "atol": manifest["atol"],
         "numeric": _numeric_cases(manifest["numeric"]),
+        "randomized": [_numeric_cases(
+            {k: v for k, v in manifest["numeric"].items() if "calls" in v}, seed)
+            for seed in np.random.RandomState(SEED).randint(0, 2**31, size=2)],
         "operator_primitives": {"x32": _operator_primitives(False), "x64": _operator_primitives(True)},
     }
     # allow_nan=False: non-finite values must already be the schema's strings.

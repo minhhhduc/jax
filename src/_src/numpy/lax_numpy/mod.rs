@@ -451,9 +451,7 @@ pub(crate) fn broadcast_to_rank(
 
 pub fn concatenate(arrays: &[CoreIrValue], axis: isize) -> Result<CoreIrValue, CoreIrError> {
     if arrays.is_empty() {
-        return Err(shape_error(
-            "concatenate requires a non-empty sequence of arrays",
-        ));
+        return Err(shape_error("Need at least one array to concatenate."));
     }
     let shape = shape(&arrays[0])?;
     let axis = canonicalize_axis(axis, shape.len())?;
@@ -584,16 +582,14 @@ pub fn pad(
     constant_value: &CoreIrValue,
 ) -> Result<CoreIrValue, CoreIrError> {
     let rank = shape(x)?.len();
-    if pad_width.len() != rank {
-        return Err(shape_error(format!(
-            "pad_width must have one (before, after) pair per dimension, got {} pairs for rank {rank}",
-            pad_width.len()
-        )));
-    }
-    let config: Vec<(isize, isize, isize)> = pad_width
-        .iter()
-        .map(|(before, after)| (*before, *after, 0))
-        .collect();
+    let config = match pad_width {
+        &[(before, after)] => vec![(before, after, 0); rank],
+        pairs if pairs.len() == rank => pairs.iter().map(|&(a, b)| (a, b, 0)).collect(),
+        pairs => return Err(shape_error(format!(
+            "jnp.pad: pad_width with nd={rank} has unsupported shape ({}, 2). Valid shapes are ({rank}, 2), (1, 2), (2,), (1,), or ().",
+            pairs.len()
+        ))),
+    };
     crate::_src::lax::lax::pad(x, constant_value, &config)
 }
 
@@ -716,20 +712,35 @@ pub fn tile(x: &CoreIrValue, reps: &[usize]) -> Result<CoreIrValue, CoreIrError>
     Ok(current)
 }
 
+fn arg_reduction_input(
+    x: &CoreIrValue,
+    axis: Option<isize>,
+    op: &str,
+) -> Result<(CoreIrValue, isize), CoreIrError> {
+    let source = match axis {
+        Some(_) => x.clone(),
+        None => ravel(x)?,
+    };
+    // JAX indexes a.shape[axis] before calling lax.
+    let dims = shape(&source)?;
+    let axis = canonicalize_axis(axis.unwrap_or(0), dims.len()).map_err(|_| {
+        CoreIrError::Source(SourceError::new(
+            SourceErrorClass::IndexError,
+            "tuple index out of range",
+        ))
+    })?;
+    if dims[axis] == 0 {
+        return Err(shape_error(format!("attempt to get {op} of an empty sequence")));
+    }
+    Ok((source, axis as isize))
+}
+
 pub fn argmax(
     x: &CoreIrValue,
     axis: Option<isize>,
     index_dtype: DType,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let source = match axis {
-        Some(_) => x.clone(),
-        None => ravel(x)?,
-    };
-    // Python normalises a negative axis against the operand rank before reducing.
-    let axis = match axis {
-        Some(axis) => canonicalize_axis(axis, shape(&source)?.len())? as isize,
-        None => 0,
-    };
+    let (source, axis) = arg_reduction_input(x, axis, "argmax")?;
     crate::_src::lax::lax::argmax(&source, axis, index_dtype)
 }
 
@@ -738,14 +749,7 @@ pub fn argmin(
     axis: Option<isize>,
     index_dtype: DType,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let source = match axis {
-        Some(_) => x.clone(),
-        None => ravel(x)?,
-    };
-    let axis = match axis {
-        Some(axis) => canonicalize_axis(axis, shape(&source)?.len())? as isize,
-        None => 0,
-    };
+    let (source, axis) = arg_reduction_input(x, axis, "argmin")?;
     crate::_src::lax::lax::argmin(&source, axis, index_dtype)
 }
 
@@ -802,11 +806,6 @@ pub fn hstack(arrays: &[CoreIrValue]) -> Result<CoreIrValue, CoreIrError> {
 }
 
 pub fn vstack(arrays: &[CoreIrValue]) -> Result<CoreIrValue, CoreIrError> {
-    if arrays.is_empty() {
-        return Err(shape_error(
-            "vstack requires a non-empty sequence of arrays",
-        ));
-    }
     let promoted: Vec<CoreIrValue> = arrays.iter().map(atleast_2d).collect::<Result<_, _>>()?;
     concatenate(&promoted, 0)
 }

@@ -70,10 +70,6 @@ fn tensor_contraction_contract_validates_axes_and_dimensions() {
     assert!(validate_matmul_shapes(&[2, 3], &[4, 2]).is_err());
 }
 
-fn close_i32(actual: &[i32], expected: &[i32]) {
-    assert_eq!(actual, expected);
-}
-
 fn close(actual: &[f32], expected: &[f32]) {
     assert_eq!(actual.len(), expected.len());
     for (a, e) in actual.iter().zip(expected.iter()) {
@@ -94,35 +90,149 @@ fn elementwise_ufuncs_match_reference_values() {
 fn operand(spec: &serde_json::Value, i: &str) -> CoreIrValue {
     let x = &spec["inputs"][i];
     let shape: Vec<usize> = serde_json::from_value(x["shape"].clone()).unwrap();
-    arr(&shape, serde_json::from_value(x["values"].clone()).unwrap())
+    arr(
+        &shape,
+        x["values"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| jax_goldens::parse_value(value, i))
+            .collect(),
+    )
 }
 
 fn verify(spec: &serde_json::Value, name: &str, value: CoreIrValue) {
-    let out = &spec["output"][name];
+    verify_output(spec, &spec["output"][name], name, value);
+}
+
+fn verify_output(
+    spec: &serde_json::Value,
+    out: &serde_json::Value,
+    name: &str,
+    value: CoreIrValue,
+) {
     assert_eq!(
         serde_json::json!(array_of(&value).shape()),
         out["shape"],
         "{name}"
     );
     match out["dtype"].as_str().unwrap() {
+        "int32" => assert_eq!(serde_json::json!(i32_data(&value)), out["values"], "{name}"),
         "bool" => assert_eq!(
             serde_json::json!(bool_data(&value)),
             out["values"],
             "{name}"
         ),
-        "float32" => {
-            let expected: Vec<f32> = serde_json::from_value(out["values"].clone()).unwrap();
-            let actual = f32_data(&value);
-            if let Some(tol) = spec["atol"].as_f64() {
-                assert_eq!(actual.len(), expected.len());
-                for (x, y) in actual.iter().zip(expected) {
-                    assert!((x - y).abs() < tol as f32, "{name}: {x} != {y}");
-                }
+        "float32" | "float64" => {
+            let actual = if out["dtype"] == "float32" {
+                f32_data(&value).into_iter().map(f64::from).collect()
             } else {
-                assert_eq!(actual, expected, "{name}");
+                to_vec::<f64>(&value)
+            };
+            let expected = out["values"].as_array().unwrap();
+            assert_eq!(actual.len(), expected.len());
+            for (x, y) in actual.iter().zip(expected) {
+                let y = if out["dtype"] == "float32" {
+                    f64::from(jax_goldens::parse_value(y, name))
+                } else {
+                    y.as_f64().unwrap()
+                };
+                if y.is_nan() {
+                    assert!(x.is_nan(), "{name}: {x} != NaN");
+                } else if let Some(tol) = spec["atol"].as_f64().filter(|_| y.is_finite()) {
+                    assert!((x - y).abs() < tol, "{name}: {x} != {y}");
+                } else {
+                    assert_eq!(*x, y, "{name}");
+                }
             }
         }
         dt => panic!("unsupported output {dt}"),
+    }
+}
+
+fn run_group(group: &str) {
+    let root = jax_goldens::load_fixture();
+    let extra = root["randomized"].as_array().unwrap();
+    assert!(!extra.is_empty());
+    for dataset in std::iter::once(&root["numeric"]).chain(extra) {
+        let spec = &dataset[group];
+        let calls = spec["calls"].as_array().unwrap();
+        assert!(!calls.is_empty());
+        for call in calls {
+            let op = call["op"].as_str().unwrap();
+            let args: Vec<_> = call["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|k| operand(spec, k.as_str().unwrap()))
+                .collect();
+            let opts = &call["options"];
+            let axis = opts["axis"].as_i64().map(|a| a as isize);
+            let dtype = match opts["dtype"].as_str() {
+                Some("float64") => Some(DType::Float64),
+                Some("float32") => Some(DType::Float32),
+                None => None,
+                other => panic!("unsupported dtype {other:?}"),
+            };
+            macro_rules! option {
+                ($key:literal) => {
+                    serde_json::from_value(opts[$key].clone()).unwrap()
+                };
+            }
+            let output_r = match (op, args.as_slice()) {
+                ("dot", [a, b]) => jnp::dot(a, b),
+                ("triu", [x]) => jnp::triu(x, option!("k")),
+                ("tril", [x]) => jnp::tril(x, option!("k")),
+                ("diag", [x]) => jnp::diag(x, option!("k")),
+                ("trace", [x]) => jnp::trace(x),
+                ("outer", [x, y]) => jnp::outer(x, y),
+                ("argmax", [x]) => jnp::argmax(x, axis, DType::Int32),
+                ("argmin", [x]) => jnp::argmin(x, axis, DType::Int32),
+                ("atleast_1d", [x]) => jnp::atleast_1d(x),
+                ("atleast_2d", [x]) => jnp::atleast_2d(x),
+                ("atleast_3d", [x]) => jnp::atleast_3d(x),
+                ("hstack", xs) => jnp::hstack(xs),
+                ("vstack", xs) => jnp::vstack(xs),
+                ("isnan", [x]) => jnp::isnan(x),
+                ("isinf", [x]) => jnp::isinf(x),
+                ("isfinite", [x]) => jnp::isfinite(x),
+                ("matmul", [a, b]) => jnp::matmul(a, b),
+                ("pad", [x, c]) => jnp::pad(
+                    x,
+                    &serde_json::from_value::<Vec<_>>(opts["pad_width"].clone()).unwrap(),
+                    c,
+                ),
+                ("eye", []) => jnp::eye(option!("N"), dtype.unwrap()),
+                ("cumsum", [x]) => jnp::cumsum(x, axis, dtype),
+                ("cumprod", [x]) => jnp::cumprod(x, axis, dtype),
+                ("repeat", [x]) => jnp::repeat(x, option!("repeats"), axis),
+                ("tile", [x]) => jnp::tile(
+                    x,
+                    &serde_json::from_value::<Vec<_>>(opts["reps"].clone()).unwrap(),
+                ),
+                ("take", [x]) => jnp::take(
+                    x,
+                    &serde_json::from_value::<Vec<_>>(opts["indices"].clone()).unwrap(),
+                    axis,
+                ),
+                ("ravel", [x]) => jnp::ravel(x),
+                ("swapaxes", [x]) => jnp::swapaxes(x, option!("axis1"), option!("axis2")),
+                ("moveaxis", [x]) => jnp::moveaxis(x, option!("source"), option!("destination")),
+                _ => panic!("unsupported call {call}"),
+            };
+            if let Some(error) = call.get("error") {
+                let actual = output_r.unwrap_err();
+                assert_eq!(
+                    format!("{:?}", actual.source_class().unwrap()),
+                    error["class"],
+                    "{call}"
+                );
+                assert_eq!(actual.to_string(), error["message"], "{call}");
+            } else {
+                let output_py = &call["output"];
+                verify_output(spec, output_py, op, output_r.unwrap());
+            }
+        }
     }
 }
 
@@ -287,261 +397,37 @@ fn select_clip_and_isfinite_follow_lax_rules() {
 
 #[test]
 fn dot_and_matmul_contract_one_and_two_dimension_operands() {
-    let matrix = arr(&[2, 2], vec![1.0, 2.0, 3.0, 4.0]);
-    let other = arr(&[2, 2], vec![5.0, 6.0, 7.0, 8.0]);
-    let vector = arr(&[2], vec![1.0, 2.0]);
-
-    let product = jnp::matmul(&matrix, &other).unwrap();
-    assert_eq!(array_of(&product).shape(), &[2, 2]);
-    close(&f32_data(&product), &[19.0, 22.0, 43.0, 50.0]);
-
-    let matrix_vector = jnp::dot(&matrix, &vector).unwrap();
-    assert_eq!(array_of(&matrix_vector).shape(), &[2]);
-    close(&f32_data(&matrix_vector), &[5.0, 11.0]);
-
-    let vector_matrix = jnp::dot(&vector, &matrix).unwrap();
-    assert_eq!(array_of(&vector_matrix).shape(), &[2]);
-    close(&f32_data(&vector_matrix), &[7.0, 10.0]);
-
-    let inner = jnp::dot(&vector, &vector).unwrap();
-    assert_eq!(array_of(&inner).shape(), &[] as &[usize]);
-    close(&f32_data(&inner), &[5.0]);
-
-    let batched = jnp::matmul(
-        &arr(&[1, 2, 2], vec![1.0, 2.0, 3.0, 4.0]),
-        &arr(&[1, 2, 2], vec![1.0, 0.0, 0.0, 1.0]),
-    )
-    .unwrap();
-    assert_eq!(array_of(&batched).shape(), &[1, 2, 2]);
-    close(&f32_data(&batched), &[1.0, 2.0, 3.0, 4.0]);
+    run_group("products");
 }
 
 #[test]
 fn pad_and_eye_follow_constant_mode_rules() {
-    let padded = jnp::pad(&arr(&[2], vec![1.0, 2.0]), &[(1, 0)], &arr(&[], vec![9.0])).unwrap();
-    assert_eq!(array_of(&padded).shape(), &[3]);
-    close(&f32_data(&padded), &[9.0, 1.0, 2.0]);
-
-    let padded_2d = jnp::pad(
-        &arr(&[1, 1], vec![5.0]),
-        &[(1, 1), (1, 1)],
-        &arr(&[], vec![0.0]),
-    )
-    .unwrap();
-    assert_eq!(array_of(&padded_2d).shape(), &[3, 3]);
-    close(
-        &f32_data(&padded_2d),
-        &[0.0, 0.0, 0.0, 0.0, 5.0, 0.0, 0.0, 0.0, 0.0],
-    );
-
-    let identity = jnp::eye(3, DType::Float32).unwrap();
-    assert_eq!(array_of(&identity).shape(), &[3, 3]);
-    close(
-        &f32_data(&identity),
-        &[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
-    );
-
-    let err = jnp::pad(
-        &arr(&[2], vec![1.0, 2.0]),
-        &[(1, 0), (1, 0)],
-        &arr(&[], vec![0.0]),
-    )
-    .unwrap_err();
-    assert_eq!(err.source_class(), Some(SourceErrorClass::ValueError));
+    run_group("padding");
 }
 
 #[test]
 fn take_ravel_and_axis_moves_preserve_values() {
-    let vector = arr(&[3], vec![10.0, 20.0, 30.0]);
-    close(
-        &f32_data(&jnp::take(&vector, &[2, 0], Some(0)).unwrap()),
-        &[30.0, 10.0],
-    );
-    close(
-        &f32_data(&jnp::take(&vector, &[-1], Some(0)).unwrap()),
-        &[30.0],
-    );
-    close(
-        &f32_data(&jnp::ravel(&arr(&[2, 2], vec![1.0, 2.0, 3.0, 4.0])).unwrap()),
-        &[1.0, 2.0, 3.0, 4.0],
-    );
-
-    let matrix = arr(&[2, 2], vec![1.0, 2.0, 3.0, 4.0]);
-    let columns = jnp::take(&matrix, &[1], Some(1)).unwrap();
-    assert_eq!(array_of(&columns).shape(), &[2, 1]);
-    close(&f32_data(&columns), &[2.0, 4.0]);
-
-    let flattened_take = jnp::take(&matrix, &[3, 1], None).unwrap();
-    close(&f32_data(&flattened_take), &[4.0, 2.0]);
-
-    let swapped = jnp::swapaxes(&matrix, 0, 1).unwrap();
-    assert_eq!(f32_data(&swapped), vec![1.0, 3.0, 2.0, 4.0]);
-
-    let cube = arr(&[2, 1, 2], vec![1.0, 2.0, 3.0, 4.0]);
-    let moved = jnp::moveaxis(&cube, 0, 2).unwrap();
-    assert_eq!(array_of(&moved).shape(), &[1, 2, 2]);
-    assert_eq!(f32_data(&moved), vec![1.0, 3.0, 2.0, 4.0]);
-
-    let oob = f32_data(&jnp::take(&vector, &[5], Some(0)).unwrap());
-    assert_eq!(oob.len(), 1);
-    assert!(oob[0].is_nan());
+    run_group("moves");
 }
 
 #[test]
 fn repeat_and_tile_interleave_values_like_numpy() {
-    let vector = arr(&[2], vec![1.0, 2.0]);
-    close(
-        &f32_data(&jnp::repeat(&vector, 2, Some(0)).unwrap()),
-        &[1.0, 1.0, 2.0, 2.0],
-    );
-
-    let matrix = arr(&[2, 2], vec![1.0, 2.0, 3.0, 4.0]);
-    let repeated = jnp::repeat(&matrix, 2, Some(1)).unwrap();
-    assert_eq!(array_of(&repeated).shape(), &[2, 4]);
-    close(
-        &f32_data(&repeated),
-        &[1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0],
-    );
-
-    let flattened = jnp::repeat(&matrix, 2, None).unwrap();
-    assert_eq!(array_of(&flattened).shape(), &[8]);
-    close(
-        &f32_data(&flattened),
-        &[1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0],
-    );
-
-    let tiled = jnp::tile(&vector, &[2]).unwrap();
-    close(&f32_data(&tiled), &[1.0, 2.0, 1.0, 2.0]);
-
-    let tiled_rank2 = jnp::tile(&vector, &[2, 2]).unwrap();
-    assert_eq!(array_of(&tiled_rank2).shape(), &[2, 4]);
-    close(
-        &f32_data(&tiled_rank2),
-        &[1.0, 2.0, 1.0, 2.0, 1.0, 2.0, 1.0, 2.0],
-    );
-
-    let tiled_rows = jnp::tile(&matrix, &[2, 1]).unwrap();
-    assert_eq!(array_of(&tiled_rows).shape(), &[4, 2]);
-    close(
-        &f32_data(&tiled_rows),
-        &[1.0, 2.0, 3.0, 4.0, 1.0, 2.0, 3.0, 4.0],
-    );
-
-    let empty_rep = jnp::repeat(&vector, 0, Some(0)).unwrap();
-    assert_eq!(array_of(&empty_rep).shape(), &[0]);
+    run_group("replication");
 }
 
 #[test]
 fn argmax_and_argmin_reduce_with_numpy_tie_and_nan_rules() {
-    let vector = arr(&[4], vec![1.0, 3.0, 3.0, 2.0]);
-    close_i32(
-        &i32_data(&jnp::argmax(&vector, None, DType::Int32).unwrap()),
-        &[1],
-    );
-    close_i32(
-        &i32_data(&jnp::argmin(&vector, None, DType::Int32).unwrap()),
-        &[0],
-    );
-
-    let matrix = arr(&[2, 3], vec![1.0, 5.0, 2.0, 7.0, 4.0, 6.0]);
-    close_i32(
-        &i32_data(&jnp::argmax(&matrix, Some(0), DType::Int32).unwrap()),
-        &[1, 0, 1],
-    );
-    close_i32(
-        &i32_data(&jnp::argmax(&matrix, Some(1), DType::Int32).unwrap()),
-        &[1, 0],
-    );
-    close_i32(
-        &i32_data(&jnp::argmin(&matrix, Some(1), DType::Int32).unwrap()),
-        &[0, 1],
-    );
-
-    // NaNs win both reductions, and ties keep the first index.
-    let with_nan = arr(&[3], vec![1.0, f32::NAN, 2.0]);
-    close_i32(
-        &i32_data(&jnp::argmax(&with_nan, Some(0), DType::Int32).unwrap()),
-        &[1],
-    );
-    close_i32(
-        &i32_data(&jnp::argmin(&with_nan, Some(0), DType::Int32).unwrap()),
-        &[1],
-    );
-
-    let empty = arr(&[0], Vec::new());
-    let err = jnp::argmax(&empty, Some(0), DType::Int32).unwrap_err();
-    assert_eq!(err.source_class(), Some(SourceErrorClass::ValueError));
-
-    let bad_axis = jnp::argmax(&vector, Some(4), DType::Int32).unwrap_err();
-    assert_eq!(bad_axis.source_class(), Some(SourceErrorClass::ValueError));
+    run_group("extrema");
 }
 
 #[test]
 fn cumulative_sums_and_products_scan_each_axis() {
-    let vector = arr(&[4], vec![1.0, 2.0, 3.0, 4.0]);
-    close(
-        &f32_data(&jnp::cumsum(&vector, Some(0), None).unwrap()),
-        &[1.0, 3.0, 6.0, 10.0],
-    );
-    close(
-        &f32_data(&jnp::cumprod(&vector, Some(0), None).unwrap()),
-        &[1.0, 2.0, 6.0, 24.0],
-    );
-
-    let matrix = arr(&[2, 2], vec![1.0, 2.0, 3.0, 4.0]);
-    let along_columns = jnp::cumsum(&matrix, Some(0), None).unwrap();
-    assert_eq!(array_of(&along_columns).shape(), &[2, 2]);
-    close(&f32_data(&along_columns), &[1.0, 2.0, 4.0, 6.0]);
-
-    let along_rows = jnp::cumsum(&matrix, Some(1), None).unwrap();
-    close(&f32_data(&along_rows), &[1.0, 3.0, 3.0, 7.0]);
-
-    let flattened = jnp::cumsum(&matrix, None, None).unwrap();
-    close(&f32_data(&flattened), &[1.0, 3.0, 6.0, 10.0]);
-
-    let as_f64 = jnp::cumsum(&vector, Some(0), Some(DType::Float64)).unwrap();
-    assert_eq!(array_of(&as_f64).dtype(), DType::Float64);
-
-    let err = jnp::cumsum(&vector, Some(2), None).unwrap_err();
-    assert_eq!(err.source_class(), Some(SourceErrorClass::ValueError));
+    run_group("scans");
 }
 
 #[test]
 fn atleast_and_stack_helpers_promote_shapes() {
-    let scalar = arr(&[], vec![3.0]);
-    assert_eq!(array_of(&jnp::atleast_1d(&scalar).unwrap()).shape(), &[1]);
-    assert_eq!(array_of(&jnp::atleast_2d(&scalar).unwrap()).shape(), &[1, 1]);
-    assert_eq!(
-        array_of(&jnp::atleast_3d(&scalar).unwrap()).shape(),
-        &[1, 1, 1]
-    );
-
-    let vector = arr(&[3], vec![1.0, 2.0, 3.0]);
-    assert_eq!(array_of(&jnp::atleast_2d(&vector).unwrap()).shape(), &[1, 3]);
-    assert_eq!(
-        array_of(&jnp::atleast_3d(&vector).unwrap()).shape(),
-        &[1, 3, 1]
-    );
-
-    let matrix = arr(&[2, 2], vec![1.0, 2.0, 3.0, 4.0]);
-    assert_eq!(
-        array_of(&jnp::atleast_3d(&matrix).unwrap()).shape(),
-        &[2, 2, 1]
-    );
-
-    let h_vector = jnp::hstack(&[arr(&[2], vec![1.0, 2.0]), arr(&[2], vec![3.0, 4.0])]).unwrap();
-    assert_eq!(array_of(&h_vector).shape(), &[4]);
-    close(&f32_data(&h_vector), &[1.0, 2.0, 3.0, 4.0]);
-
-    let h_matrix = jnp::hstack(&[matrix.clone(), matrix.clone()]).unwrap();
-    assert_eq!(array_of(&h_matrix).shape(), &[2, 4]);
-
-    let v_matrix = jnp::vstack(&[arr(&[2], vec![1.0, 2.0]), arr(&[2], vec![3.0, 4.0])]).unwrap();
-    assert_eq!(array_of(&v_matrix).shape(), &[2, 2]);
-    close(&f32_data(&v_matrix), &[1.0, 2.0, 3.0, 4.0]);
-
-    let err = jnp::vstack(&[]).unwrap_err();
-    assert_eq!(err.source_class(), Some(SourceErrorClass::ValueError));
+    run_group("ranks");
 }
 
 #[test]
@@ -585,64 +471,12 @@ fn linspace_and_logspace_follow_endpoint_rules() {
 
 #[test]
 fn diagonal_and_triangle_helpers_match_numpy() {
-    let matrix = arr(&[3, 3], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]);
-    close(
-        &f32_data(&jnp::triu(&matrix, 0).unwrap()),
-        &[1.0, 2.0, 3.0, 0.0, 5.0, 6.0, 0.0, 0.0, 9.0],
-    );
-    close(
-        &f32_data(&jnp::triu(&matrix, 1).unwrap()),
-        &[0.0, 2.0, 3.0, 0.0, 0.0, 6.0, 0.0, 0.0, 0.0],
-    );
-    close(
-        &f32_data(&jnp::tril(&matrix, 0).unwrap()),
-        &[1.0, 0.0, 0.0, 4.0, 5.0, 0.0, 7.0, 8.0, 9.0],
-    );
-    close(
-        &f32_data(&jnp::tril(&matrix, -1).unwrap()),
-        &[0.0, 0.0, 0.0, 4.0, 0.0, 0.0, 7.0, 8.0, 0.0],
-    );
-
-    let vector = arr(&[3], vec![1.0, 2.0, 3.0]);
-    close(
-        &f32_data(&jnp::diag(&vector, 0).unwrap()),
-        &[1.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 3.0],
-    );
-    close(
-        &f32_data(&jnp::diag(&vector, 1).unwrap()),
-        &[
-            0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 0.0,
-        ],
-    );
-    close(
-        &f32_data(&jnp::diag(&vector, -1).unwrap()),
-        &[
-            0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0,
-        ],
-    );
-    close(&f32_data(&jnp::diag(&matrix, 0).unwrap()), &[1.0, 5.0, 9.0]);
-    close(&f32_data(&jnp::trace(&matrix).unwrap()), &[15.0]);
-    close(&f32_data(&jnp::diag(&matrix, 1).unwrap()), &[2.0, 6.0]);
-    close(&f32_data(&jnp::diag(&matrix, -1).unwrap()), &[4.0, 8.0]);
-    close(&f32_data(&jnp::diag(&matrix, 2).unwrap()), &[3.0]);
-    close(&f32_data(&jnp::diag(&matrix, 3).unwrap()), &[]);
-
-    let outer = jnp::outer(&arr(&[2], vec![1.0, 2.0]), &arr(&[3], vec![3.0, 4.0, 5.0])).unwrap();
-    assert_eq!(array_of(&outer).shape(), &[2, 3]);
-    close(&f32_data(&outer), &[3.0, 4.0, 5.0, 6.0, 8.0, 10.0]);
+    run_group("triangles");
 }
 
 #[test]
 fn isnan_and_isinf_use_host_predicates() {
-    let values = arr(&[4], vec![1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY]);
-    assert_eq!(
-        bool_data(&jnp::isnan(&values).unwrap()),
-        vec![false, true, false, false]
-    );
-    assert_eq!(
-        bool_data(&jnp::isinf(&values).unwrap()),
-        vec![false, false, true, true]
-    );
+    run_group("predicates");
 }
 
 #[test]

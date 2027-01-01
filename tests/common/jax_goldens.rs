@@ -162,7 +162,7 @@ fn parse_case(v: &Value) -> GoldenCase {
     }
 }
 
-fn parse_value(value: &Value, case: &str) -> f32 {
+pub fn parse_value(value: &Value, case: &str) -> f32 {
     match value {
         Value::Number(number) => number
             .as_f64()

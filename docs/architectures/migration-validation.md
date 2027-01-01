@@ -31,11 +31,16 @@ From the repository root with CPU JAX and jaxlib both at 0.12.1, run
 Builds and tests consume the checked-in JSON without invoking Python.
 
 `tests/fixtures/jax_goldens_manifest_v1.json` describes shapes, dtypes, samplers,
-options and seed 1025. Each case starts a NumPy RandomState at that seed.
+options and seed 1025. Like JAX's JaxTestCase, the generator initializes a
+NumPy RandomState using Adler-32 of a case name, prefixed here by the seed.
+Groups with a list of calls also run with two additional deterministic seeds.
 The generator follows the floating-point branches of `jax/_src/test_util.py`
 (`rand_default`, `rand_positive`, `rand_nonzero`). Named edge samplers force
 zeros, non-finite values or mixed signs to guarantee coverage on small shapes.
-The generator writes inputs and JAX outputs to `tests/fixtures/jax_goldens_v1.json`.
+The generator evaluates the sampled inputs with Python JAX and writes the
+inputs and Python results to `tests/fixtures/jax_goldens_v1.json`. Rust passes
+the recorded inputs and options to its own JAX implementation on PJRT. The
+comparator checks the Rust output against the recorded Python output.
 Change the sampling specification and regenerate, never edit the recorded arrays.
 Compare two runs byte for byte before committing. The Rust runner requires
 a CPU PJRT plugin. It checks float32 values, shapes, dtypes, top-level
@@ -62,11 +67,12 @@ Coverage in `tests/numpy_lax_test.rs`:
 - Generated groups also cover comparisons, logical operations, reshape,
   transpose, squeeze, expand_dims, broadcast_to, concatenate, stack and
   reductions (sum, prod, mean, max, min, any and all).
-- Other examples still use hand-written expectations, including bitwise
-  operations, array creation, indexing, scans, set operations, statistics, signal processing, linear
-  algebra and polynomial roots. This includes separate uses of `true_divide`.
-  To list direct calls in the hand-written tests, run
-  `rg -o --no-filename 'jnp::\w+' tests/numpy_lax_test.rs | sort -u`.
+- Randomized call groups cover dot, matmul, pad, eye, cumsum, cumprod, take,
+  ravel, moveaxis, swapaxes, repeat, tile, triu, tril, diag, trace, outer,
+  argmin, argmax, atleast_1d/2d/3d, hstack, vstack, isnan, isinf and isfinite.
+- Remaining hand-written cases include bitwise operations, array creation,
+  clipping, set operations, statistics, signal processing, further linear
+  algebra and polynomial roots.
 
 ## A separate GitNexus index for Rust
 
