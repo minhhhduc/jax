@@ -30,13 +30,22 @@ From the repository root with CPU JAX and jaxlib both at 0.12.1, run
 `python3 tools/generate_jax_goldens.py`. This manual step is the R-07 exception.
 Builds and tests consume the checked-in JSON without invoking Python.
 
-`tests/fixtures/jax_goldens_manifest_v1.json` specifies inputs, options and
-seed 1025. The generator writes `tests/fixtures/jax_goldens_v1.json` with x64
-disabled. Change the manifest and regenerate, never edit expected results.
+`tests/fixtures/jax_goldens_manifest_v1.json` describes shapes, dtypes, samplers,
+options and seed 1025. Each case starts a NumPy RandomState at that seed.
+The generator follows the floating-point branches of `jax/_src/test_util.py`
+(`rand_default`, `rand_positive`, `rand_nonzero`). Named edge samplers force
+zeros, non-finite values or mixed signs to guarantee coverage on small shapes.
+The generator writes inputs and JAX outputs to `tests/fixtures/jax_goldens_v1.json`.
+Change the sampling specification and regenerate, never edit the recorded arrays.
 Compare two runs byte for byte before committing. The Rust runner requires
 a CPU PJRT plugin. It checks float32 values, shapes, dtypes, top-level
 `make_jaxpr` primitives and exception classes and messages. Regular cases
 also check the gradient of the output sum with respect to the first input.
+
+The elementwise cases use x64 disabled. The `numeric` section enables x64 for
+the float64 tests and preserves explicit float32 for SVD. It covers transpose
+and broadcast_to in `lax_test.rs`, expm, trace, norm and outer in
+`lax_scipy_test.rs`, and singular values in `svd_test.rs`.
 
 The same fixture records `operator_primitives` for `tests/core_ops_test.rs`.
 The generator traces five arithmetic expressions with x64 disabled and enabled.

@@ -1,23 +1,22 @@
-//! Port of core cases from `jax/tests/svd_test.py`.
-use std::any::Any;
-use std::sync::Arc;
-
-use jax::_src::core::CoreIrValue;
-use jax::_src::ndarray_host::NdArrayValue;
-use jax::scipy::linalg::svd;
+#[path = "common/numeric.rs"]
+mod numeric;
+use jax::{Array, numpy};
+use numeric::{case, check, input};
 
 #[test]
-fn faer_svd_reconstructs_matrix() {
-    let a = Arc::new(NdArrayValue::from_vec_f32(vec![3.0, 1.0, 1.0, 3.0]).reshape(&[2, 2]).unwrap())
-        as CoreIrValue;
-    let (_u, s, _vh) = svd(&a, false, true).unwrap();
-    let any = &*s as &dyn Any;
-    let shape = if let Some(host) = any.downcast_ref::<NdArrayValue>() {
-        host.shape().to_vec()
-    } else if let Some(array) = any.downcast_ref::<jax::_src::array::Array>() {
-        array.to_host().unwrap().shape().to_vec()
-    } else {
-        panic!("expected host or device array");
-    };
-    assert_eq!(shape, vec![2]);
+fn svd_singular_values_match_jax() {
+    let spec = case("svd");
+    let a = numpy::asarray(input(&spec, 0).mapv(|v| v as f32)).unwrap();
+    let (_, s, _) = jax::scipy::linalg::svd(
+        &a,
+        spec["full_matrices"].as_bool().unwrap(),
+        spec["compute_uv"].as_bool().unwrap(),
+    )
+    .unwrap();
+    let y = Array::from_core(s)
+        .unwrap()
+        .to_host::<f32>()
+        .unwrap()
+        .mapv(f64::from);
+    check(&spec, y.as_slice().unwrap(), y.shape());
 }

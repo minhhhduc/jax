@@ -24,7 +24,6 @@ from __future__ import annotations
 import json
 import math
 import os
-import random
 import sys
 from pathlib import Path
 
@@ -49,11 +48,9 @@ PINNED_JAXLIB_VERSION = "0.12.1"
 # The v1 schema records float32 elementwise cases only; anything else would
 # silently depend on x64 defaults.
 ALLOWED_DTYPES = ("float32",)
-SPECIAL_VALUES = {"NaN": math.nan, "Infinity": math.inf, "-Infinity": -math.inf}
-MANIFEST_KEYS = {"schema_version", "jax_version", "jaxlib_version", "seed", "output", "cases"}
+MANIFEST_KEYS = {"schema_version", "jax_version", "jaxlib_version", "seed", "output", "cases", "numeric"}
 CASE_KEYS = {"id", "op", "kind", "expect", "gradient", "options", "inputs"}
-INPUT_KEYS = {"shape", "dtype", "values", "random"}
-RANDOM_KEYS = {"distribution", "low", "high"}
+INPUT_KEYS = {"shape", "dtype", "sampler"}
 # kind -> expected outcome; regular cases are the only ones with a gradient.
 KIND_EXPECT = {"regular": "value", "edge": "value", "error": "error"}
 ERROR_CHECKING_FLAGS = (
@@ -133,56 +130,45 @@ def _check_environment(manifest: dict) -> None:
         fail(f"only CPU devices are allowed, found {platforms}")
 
 
-def _parse_value(value: object, where: str) -> float:
-    if isinstance(value, str):
-        if value not in SPECIAL_VALUES:
-            fail(f"{where}: value {value!r} is not one of {sorted(SPECIAL_VALUES)}")
-        return SPECIAL_VALUES[value]
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        fail(f"{where}: value {value!r} is not a JSON number or special value")
-    return float(value)
-
-
-def _random_values(where: str, spec: object, size: int, rng: random.Random) -> list[float]:
-    _fields(spec, RANDOM_KEYS, where, RANDOM_KEYS)
-    if spec["distribution"] != "uniform":
-        fail(f"{where}.distribution {spec['distribution']!r} is unsupported; only 'uniform'")
-    low, high = float(spec["low"]), float(spec["high"])
-    if not (math.isfinite(low) and math.isfinite(high) and low < high):
-        fail(f"{where} needs finite low < high, got {low} and {high}")
-    return [low + (high - low) * rng.random() for _ in range(size)]
-
-
-def _materialize_input(case_id: str, index: int, spec: object, rng: random.Random):
-    where = f"{case_id}.inputs[{index}]"
-    _fields(spec, INPUT_KEYS, where, ("shape", "dtype"))
-    shape = spec["shape"]
-    if not isinstance(shape, list) or any(
-        isinstance(dim, bool) or not isinstance(dim, int) or dim < 0 for dim in shape
-    ):
-        fail(f"{where}.shape must be a list of non-negative integers, got {shape!r}")
-    dtype = spec["dtype"]
-    if dtype not in ALLOWED_DTYPES:
-        fail(f"{where}.dtype {dtype!r} is not in {ALLOWED_DTYPES}")
-    np_dtype = np.dtype(dtype)
-    size = math.prod(shape)
-    has_values, has_random = "values" in spec, "random" in spec
-    if has_values == has_random:
-        fail(f"{where} must have exactly one of 'values' and 'random'")
-    if has_values:
-        if not isinstance(spec["values"], list):
-            fail(f"{where}.values must be a list")
-        values = [_parse_value(value, where) for value in spec["values"]]
+def _sample(rng, shape, dtype, sampler):
+    # Floating-point branches of JAX test_util.rand_default, rand_positive
+    # and rand_nonzero. Force the named edge on small arrays deterministically.
+    if sampler == "zeros":
+        return np.zeros(shape, dtype)
+    if sampler == "positive":
+        return np.asarray(2 * rng.rand(*shape), dtype=dtype) + 1
+    x = np.asarray(3 * rng.randn(*shape), dtype=dtype)
+    if sampler == "default":
+        return x
+    if sampler == "nonzero":
+        return np.where(x == 0, np.ones_like(x), x)
+    if sampler in ("mixed_sign", "signed_zero"):
+        x.flat[0] = -abs(x.flat[0])
+        x.flat[1] = abs(x.flat[1])
+        if sampler == "signed_zero":
+            x.flat[-1] = 0
+    elif sampler in ("nan", "nan_last"):
+        x.flat[0 if sampler == "nan" else -1] = np.nan
+    elif sampler == "nan_inf":
+        x.flat[0], x.flat[1] = np.nan, -np.inf
+    elif sampler == "infinities":
+        x.flat[0], x.flat[1] = np.inf, -np.inf
+    elif sampler in ("pos_inf", "neg_inf", "neg_inf_last"):
+        x.flat[-1] = np.inf if sampler == "pos_inf" else -np.inf
     else:
-        values = _random_values(f"{where}.random", spec["random"], size, rng)
-    if len(values) != size:
-        fail(f"{where} needs {size} values for shape {shape}, got {len(values)}")
-    array = jnp.asarray(np.array(values, dtype=np_dtype).reshape(shape))
-    if array.dtype != np_dtype:
-        fail(f"{where}: jax.numpy produced {array.dtype}, expected {np_dtype}")
-    if array.shape != tuple(shape):
-        fail(f"{where}: jax.numpy produced shape {array.shape}, expected {tuple(shape)}")
-    return array
+        fail(f"unknown sampler {sampler}")
+    return x
+
+
+def _materialize_input(case_id, index, spec, rng):
+    where = f"{case_id}.inputs[{index}]"
+    _fields(spec, INPUT_KEYS, where, INPUT_KEYS)
+    if spec["dtype"] not in ALLOWED_DTYPES:
+        fail(f"{where}: unsupported dtype")
+    shape = spec["shape"]
+    if not isinstance(shape, list) or any(type(d) is not int or d < 0 for d in shape):
+        fail(f"{where}: invalid shape")
+    return jnp.asarray(_sample(rng, shape, spec["dtype"], spec["sampler"]))
 
 
 def _primitives(op, arrays: list) -> list[str]:
@@ -241,7 +227,7 @@ def _capture_error(case_id: str, op, arrays: list) -> dict:
     return recorded
 
 
-def _run_case(case: dict, rng: random.Random) -> dict:
+def _run_case(case: dict, rng: np.random.RandomState) -> dict:
     case_id, op_name = case["id"], case["op"]
     op = getattr(jnp, op_name, None)
     if not callable(op):
@@ -353,6 +339,29 @@ def _operator_primitives(x64: bool) -> dict[str, list[str]]:
         }
 
 
+def _numeric_cases(specs: dict) -> dict:
+    import jax.scipy.linalg as la
+
+    ops = {"transpose": jnp.transpose, "broadcast_to": jnp.broadcast_to,
+           "expm": la.expm, "trace": jnp.trace, "norm": jnp.linalg.norm,
+           "outer": jnp.outer, "svd": la.svd}
+    records = {}
+    with jax.enable_x64(True):
+        for name, spec in specs.items():
+            rng = np.random.RandomState(SEED)
+            inputs = [jnp.asarray(_sample(rng, shape, spec["dtype"], spec.get("sampler", "default")))
+                      for shape in spec["shapes"]]
+            options = {k: v for k, v in spec.items() if k not in ("shapes", "dtype", "atol", "sampler")}
+            result = ops[name](*inputs, **options)
+            if name == "svd":
+                result = result[1]
+            records[name] = {**options, "dtype": spec["dtype"], "atol": spec.get("atol"), "inputs": [
+                {"shape": list(x.shape), "values": x.ravel().tolist()} for x in inputs
+            ], "output": {"shape": list(result.shape), "dtype": result.dtype.name,
+                          "values": result.ravel().tolist()}}
+    return records
+
+
 def main() -> int:
     if len(sys.argv) != 1:
         fail("this generator takes no arguments: python3 tools/generate_jax_goldens.py")
@@ -361,7 +370,7 @@ def main() -> int:
     cases: list[dict] = []
     for case in manifest["cases"]:
         # One stream per case: seeded values depend on neither case order nor count.
-        rng = random.Random(SEED)
+        rng = np.random.RandomState(SEED)
         try:
             cases.append(_run_case(case, rng))
         except GenerationError:
@@ -375,6 +384,7 @@ def main() -> int:
         "jaxlib_version": JAXLIB_VERSION,
         "seed": SEED,
         "cases": cases,
+        "numeric": _numeric_cases(manifest["numeric"]),
         "operator_primitives": {"x32": _operator_primitives(False), "x64": _operator_primitives(True)},
     }
     # allow_nan=False: non-finite values must already be the schema's strings.

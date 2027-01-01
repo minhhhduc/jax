@@ -30,26 +30,6 @@ const FIXTURE_PATH: &str = "tests/fixtures/jax_goldens_v1.json";
 /// in the source logic, never by relaxing this tolerance.
 const ABS_TOLERANCE: f32 = 1e-6;
 
-/// Binary ufuncs migrated from `elementwise_ufuncs_match_reference_values`,
-/// with their original `x = [1.0, -2.0]` / `y = [3.0, 4.0]` inputs.
-const MIGRATED_BINARY: &[&str] = &[
-    "add",
-    "subtract",
-    "multiply",
-    "true_divide",
-    "maximum",
-    "minimum",
-];
-
-/// Unary ufuncs migrated from the same test, keeping the original `x` argument.
-const MIGRATED_UNARY_X: &[&str] = &["negative", "abs", "square", "positive", "sin"];
-
-/// Unary ufuncs migrated from the same test, keeping the original `y` argument.
-const MIGRATED_UNARY_Y: &[&str] = &["log", "sqrt", "floor"];
-
-const ORIGINAL_X: [f32; 2] = [1.0, -2.0];
-const ORIGINAL_Y: [f32; 2] = [3.0, 4.0];
-
 /// Argument count of every supported op, used to validate a case before it runs.
 const OP_ARITIES: &[(&str, usize)] = &[
     ("add", 2),
@@ -93,7 +73,15 @@ pub fn run_fixture() {
     let root = load_fixture();
     assert_header(&root);
     let cases = parse_cases(&root);
-    assert_migrated_inputs_covered(&cases);
+    let manifest: Value =
+        serde_json::from_str(include_str!("../fixtures/jax_goldens_manifest_v1.json")).unwrap();
+    let specs = manifest["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), specs.len());
+    for (case, spec) in cases.iter().zip(specs) {
+        assert_eq!(spec["id"], case.id);
+        assert_eq!(spec["op"], case.op);
+        assert_eq!(spec["gradient"], case.gradient.is_some());
+    }
     // Strict plugin failure: the fixture is worthless without a device, so a
     // missing PJRT plugin aborts instead of skipping the comparison.
     to_device(&[], vec![0.0_f32]).unwrap_or_else(|error| {
@@ -326,40 +314,6 @@ fn string_list(value: &Value, case: &str, what: &str) -> Vec<String> {
                 .to_string()
         })
         .collect()
-}
-
-/// The migrated target cases must keep their original input arrays.
-fn assert_migrated_inputs_covered(cases: &[GoldenCase]) {
-    let covers = |op: &str, inputs: &[[f32; 2]]| {
-        cases.iter().any(|case| {
-            case.op == op
-                && case.error.is_none()
-                && case.inputs.len() == inputs.len()
-                && case
-                    .inputs
-                    .iter()
-                    .zip(inputs)
-                    .all(|(actual, expected)| actual.values.as_slice() == expected.as_slice())
-        })
-    };
-    for &op in MIGRATED_BINARY {
-        assert!(
-            covers(op, &[ORIGINAL_X, ORIGINAL_Y]),
-            "jax golden fixture lost the migrated case {op}({ORIGINAL_X:?}, {ORIGINAL_Y:?})"
-        );
-    }
-    for &op in MIGRATED_UNARY_X {
-        assert!(
-            covers(op, &[ORIGINAL_X]),
-            "jax golden fixture lost the migrated case {op}({ORIGINAL_X:?})"
-        );
-    }
-    for &op in MIGRATED_UNARY_Y {
-        assert!(
-            covers(op, &[ORIGINAL_Y]),
-            "jax golden fixture lost the migrated case {op}({ORIGINAL_Y:?})"
-        );
-    }
 }
 
 fn run_case(case: &GoldenCase) -> Result<(), String> {
