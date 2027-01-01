@@ -1,37 +1,48 @@
-use std::any::Any;
-use std::sync::Arc;
-
+use jax::_src::array::PjrtElement;
 use jax::_src::core::CoreIrValue;
-use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
+use jax::_src::dtypes::DType;
+use jax::_src::numpy::lax_numpy as np;
+use jax::Array;
 use jax::numpy;
+use ndarray::{ArrayD, IxDyn};
+
+fn put<T: PjrtElement>(data: &[T], shape: &[usize]) -> CoreIrValue {
+    let host = ArrayD::from_shape_vec(IxDyn(shape), data.to_vec()).unwrap();
+    np::asarray(jax::device_put_default(host.view()).unwrap()).unwrap()
+}
 
 fn arr(shape: &[usize], data: Vec<i32>) -> CoreIrValue {
-    let dims: Vec<isize> = shape.iter().map(|dim| *dim as isize).collect();
-    Arc::new(NdArrayValue::from_vec_i32(data).reshape(&dims).unwrap()) as CoreIrValue
+    put(&data, shape)
 }
 
 fn farray(data: Vec<f32>) -> CoreIrValue {
-    Arc::new(NdArrayValue::from_vec_f32(data)) as CoreIrValue
+    put(&data, &[data.len()])
 }
 
-fn host(value: &CoreIrValue) -> &NdArrayValue {
-    (&**value as &dyn Any)
-        .downcast_ref::<NdArrayValue>()
-        .expect("expected NdArrayValue")
+fn vals<T: PjrtElement>(value: &CoreIrValue) -> Vec<T> {
+    Array::from_core(value.clone())
+        .unwrap()
+        .to_host::<T>()
+        .unwrap()
+        .iter()
+        .copied()
+        .collect()
 }
 
 fn i32_data(value: &CoreIrValue) -> Vec<i32> {
-    match host(value).storage() {
-        NdArrayStorage::I32(values) => values.clone(),
-        other => panic!("expected i32 storage, got {other:?}"),
-    }
+    vals::<i32>(value)
 }
 
 fn f32_data(value: &CoreIrValue) -> Vec<f32> {
-    match host(value).storage() {
-        NdArrayStorage::F32(values) => values.clone(),
-        other => panic!("expected f32 storage, got {other:?}"),
-    }
+    vals::<f32>(value)
+}
+
+fn shape_of(value: &CoreIrValue) -> Vec<usize> {
+    np::shape(value).unwrap()
+}
+
+fn dtype_of(value: &CoreIrValue) -> DType {
+    Array::from_core(value.clone()).unwrap().dtype()
 }
 
 #[test]
@@ -63,7 +74,7 @@ fn unique_values_and_optional_outputs_match_docstrings() {
 fn unique_along_axis_and_nan_handling() {
     let matrix = arr(&[3, 2], vec![1, 2, 2, 3, 1, 2]);
     let result = numpy::unique(&matrix, true, false, true, Some(0), true, None, None).unwrap();
-    assert_eq!(host(&result.values).shape(), &[2, 2]);
+    assert_eq!(shape_of(&result.values), vec![2, 2]);
     assert_eq!(i32_data(&result.values), vec![1, 2, 2, 3]);
     assert_eq!(i32_data(result.indices.as_ref().unwrap()), vec![0, 1]);
     assert_eq!(i32_data(result.counts.as_ref().unwrap()), vec![2, 1]);
@@ -84,7 +95,7 @@ fn unique_along_axis_and_nan_handling() {
     // Empty input yields empty unique values.
     let empty = arr(&[0], vec![]);
     let result = numpy::unique(&empty, false, false, true, None, true, None, None).unwrap();
-    assert_eq!(host(&result.values).shape(), &[0]);
+    assert_eq!(shape_of(&result.values), vec![0]);
     assert!(i32_data(result.counts.as_ref().unwrap()).is_empty());
 
     // Zero-sized input with a nonzero size requires fill_value.
@@ -96,11 +107,11 @@ fn setops_contract_preserves_common_dtype() {
     let ints = arr(&[3], vec![3, 1, 2]);
     let other_ints = arr(&[2], vec![2, 4]);
     let union = numpy::union1d(&ints, &other_ints).unwrap();
-    assert_eq!(host(&union).dtype(), jax::_src::dtypes::DType::Int32);
+    assert_eq!(dtype_of(&union), DType::Int32);
     assert_eq!(i32_data(&union), vec![1, 2, 3, 4]);
 
-    let left = Arc::new(NdArrayValue::from_vec_f64(vec![1.0, 3.0])) as CoreIrValue;
-    let right = Arc::new(NdArrayValue::from_vec_f64(vec![2.0, 3.0])) as CoreIrValue;
+    let left = put(&[1.0_f64, 3.0], &[2]);
+    let right = put(&[2.0_f64, 3.0], &[2]);
     let diff = numpy::setdiff1d(&left, &right).unwrap();
-    assert_eq!(host(&diff).dtype(), jax::_src::dtypes::DType::Float64);
+    assert_eq!(dtype_of(&diff), DType::Float64);
 }

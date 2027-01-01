@@ -163,14 +163,7 @@ macro_rules! make_getter {
 }
 
 make_getter!(add_p, ADD_P, "add", BINARY_NUM_OR_BOOL, ResultKind::Input, true);
-make_getter!(
-    sub_p,
-    SUB_P,
-    "subtract",
-    BINARY_NUM,
-    ResultKind::Input,
-    true
-);
+make_getter!(sub_p, SUB_P, "sub", BINARY_NUM, ResultKind::Input, true);
 make_getter!(mul_p, MUL_P, "mul", BINARY_NUM_OR_BOOL, ResultKind::Input, true);
 make_getter!(rem_p, REM_P, "rem", BINARY_NUM, ResultKind::Input, true);
 make_getter!(div_p, DIV_P, "div", BINARY_NUM, ResultKind::Input, true);
