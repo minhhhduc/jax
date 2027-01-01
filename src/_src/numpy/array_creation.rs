@@ -135,18 +135,27 @@ pub fn full(shape: &[usize], value: impl IntoArray) -> Result<CoreIrValue, CoreI
 }
 
 pub fn arange(start: f32, stop: f32, step: f32) -> Result<CoreIrValue, CoreIrError> {
-    if !start.is_finite() || !stop.is_finite() || !step.is_finite() {
-        return Err(shape_error("arange arguments must be finite"));
-    }
     if step == 0.0 {
-        return Err(shape_error("arange step must not be zero"));
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ZeroDivisionError,
+            "division by zero".to_string(),
+        )));
     }
     // Upstream `jax/_src/numpy/lax_numpy.py::_arange`:
     // `size = max(0, int(np.ceil((stop - start) / step)))`
     // `lax.add(start, lax.mul(step, lax.broadcasted_iota(dtype, (size,), 0)))`
-    let raw_count = ((stop - start) / step).ceil();
-    if !raw_count.is_finite() {
-        return Err(shape_error("arange size is not finite"));
+    let raw_count = ((f64::from(stop) - f64::from(start)) / f64::from(step)).ceil();
+    if raw_count.is_nan() {
+        return Err(shape_error("cannot convert float NaN to integer"));
+    }
+    if raw_count.is_infinite() {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::OverflowError,
+            "cannot convert float infinity to integer".to_string(),
+        )));
+    }
+    if raw_count >= usize::MAX as f64 {
+        return Err(shape_error("arange size exceeds platform limits"));
     }
     let size = if raw_count <= 0.0 {
         0
@@ -353,33 +362,4 @@ pub fn empty_like(a: &CoreIrValue, dtype: Option<DType>) -> Result<CoreIrValue, 
         None => value_dtype(a)?,
     };
     empty(&shape, target)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::super::lax_numpy::device_to_ndarray;
-    use super::*;
-
-    #[test]
-    fn linspace_and_logspace_preserve_f64_and_arange_avoids_drift() {
-        let ls = linspace(0.0, 1.0, 3, true, DType::Float64).unwrap();
-        let lv: Vec<f64> = device_to_ndarray::<f64>(&ls)
-            .unwrap()
-            .iter()
-            .copied()
-            .collect();
-        assert_eq!(lv, vec![0.0, 0.5, 1.0]);
-
-        let lg = logspace(0.0, 10.0, 2, 10.0, true, DType::Float64).unwrap();
-        let gv: Vec<f64> = device_to_ndarray::<f64>(&lg)
-            .unwrap()
-            .iter()
-            .copied()
-            .collect();
-        assert!((gv[1] - 1e10_f64).abs() < 1e-3);
-
-        let ar = arange(0.0, 1.0, 0.2).unwrap();
-        let av = device_to_ndarray::<f32>(&ar).unwrap();
-        assert_eq!(av.len(), 5);
-    }
 }

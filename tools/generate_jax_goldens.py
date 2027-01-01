@@ -418,6 +418,9 @@ def _call(inputs, call):
         for side in ("left", "right"):
             opts[side] = float(inputs[opts[side]])
     kwargs = dict(opts)
+    if op == "arange":
+        opts = {key: _json_number(value) for key, value in opts.items()}
+        kwargs["dtype"] = jnp.float32
     if op == "where":
         args = [jnp.greater(*args[:2]), *args[2:]]
     if op == "clip" and "side" in opts:
@@ -447,7 +450,7 @@ def _call(inputs, call):
                 result = packed, jnp.unpackbits(packed, **kwargs)
             else:
                 result = getattr(jnp, op)(*args, **kwargs)
-    except (TypeError, ValueError, IndexError) as exc:
+    except (TypeError, ValueError, IndexError, OverflowError, ZeroDivisionError) as exc:
         if not invalid:
             raise
         return dict(entry, error={"class": type(exc).__name__, "message": str(exc)})
@@ -461,6 +464,34 @@ def _call(inputs, call):
 def _generated_groups(seed):
     def calls(names, *args):
         return [[op, *args] for op in names.split()]
+
+    rng = _rng("creation", seed)
+    n, m = rng.randint(3, 8, 2).tolist()
+    start, stop = sorted(rng.uniform(-1, 1, 2).tolist())
+    step = float(rng.uniform(0.25, 1))
+    end = start + step * (n + 0.5)
+    def arange(a, b, delta, error=False):
+        return ["arange", dict(start=float(np.float32(a)), stop=float(np.float32(b)),
+                               step=float(np.float32(delta)), error=error)]
+
+    yield "creation", dict(dtype="float32", shapes=dict(x=[n]), atol=1e-6, calls=[
+        ["zeros", dict(shape=[n, m], dtype="float32")], ["ones", dict(shape=[n], dtype="float32")],
+        ["full", dict(shape=[m], fill_value=float(np.float32(stop)), dtype="float32")],
+        ["array", "x"], arange(start, end, step), arange(end, start, -step),
+        arange(0., 1., 1/n), arange(start, end, 0., True)])
+    yield "double_linear", dict(dtype="float64", shapes={}, calls=[
+        ["linspace", dict(start=start, stop=stop, num=3, endpoint=True, dtype="float64")]])
+    yield "double_log", dict(dtype="float64", shapes={}, atol=1e-3, calls=[
+        ["logspace", dict(start=start, stop=float(rng.uniform(10, 11)), num=2, base=10.,
+                          endpoint=True, dtype="float64")]])
+    yield "invalid_ranges", dict(dtype="float32", shapes={}, calls=[
+        arange(np.inf, end, step, True), arange(start, -np.inf, -step, True),
+        arange(start, end, np.nan, True)])
+    yield "spaces", dict(dtype="float32", shapes={}, atol=1e-6, calls=[
+        *[["linspace", dict(start=start, stop=stop, num=count, endpoint=endpoint, dtype=dtype)]
+          for count, endpoint, dtype in ((n, True, "float32"), (m, False, "float32"),
+                                         (1, True, "float32"), (0, True, "float32"), (2, True, "float64"))],
+        ["logspace", dict(start=start, stop=stop, num=n, base=10., endpoint=True, dtype="float32")]])
 
     rng = _rng("bitwise_shapes", seed)
     shape = rng.randint(2, 9, size=rng.randint(1, 3)).tolist()

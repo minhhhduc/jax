@@ -25,7 +25,7 @@ fn arrays_operators_metadata_and_errors() {
     assert_eq!(a.shape(), &[4]);
     assert_eq!(a.dtype(), jax::dtypes::DType::Float32);
     a.block_until_ready().unwrap();
-    assert_eq!(a.to_host().unwrap().shape(), &[4]);
+    assert_eq!(a.to_host::<f32>().unwrap().shape(), a.shape());
     assert!(format!("{a}").contains("Array"));
     assert!(format!("{a:?}").contains("shape"));
 
@@ -285,7 +285,7 @@ fn live_pjrt_cpu_and_stacked_decorators() {
     }
     let a = jnp::array([1.0, 2.0, 3.0, 4.0]);
     let b = jnp::array([10.0, 20.0, 30.0, 40.0]);
-    let placed: jax::Array = jax::device_put_default(&a.to_host().unwrap()).unwrap();
+    let placed = jax::device_put_default(a.to_host::<f32>().unwrap().view()).unwrap();
     assert!(placed.is_on_device());
     close(&placed, &[1.0, 2.0, 3.0, 4.0]);
     close(&polynomial(&placed, &b), &[13.0, 46.0, 101.0, 178.0]);

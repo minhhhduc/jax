@@ -89,6 +89,9 @@ fn elementwise_ufuncs_match_reference_values() {
 
 fn operand(spec: &serde_json::Value, i: &str) -> CoreIrValue {
     let x = &spec["inputs"][i];
+    if x["dtype"] == "float32" {
+        return jnp::asarray(float_input(x, i)).unwrap();
+    }
     let shape: Vec<usize> = serde_json::from_value(x["shape"].clone()).unwrap();
     if x["dtype"] == "uint8" {
         return put::<u8>(&shape, serde_json::from_value(x["values"].clone()).unwrap());
@@ -96,9 +99,14 @@ fn operand(spec: &serde_json::Value, i: &str) -> CoreIrValue {
     if x["dtype"] == "int32" {
         return put::<i32>(&shape, serde_json::from_value(x["values"].clone()).unwrap());
     }
+    panic!("unsupported input {x}")
+}
+
+fn float_input(x: &serde_json::Value, i: &str) -> ArrayD<f32> {
     assert_eq!(x["dtype"], "float32");
-    arr(
-        &shape,
+    let shape: Vec<usize> = serde_json::from_value(x["shape"].clone()).unwrap();
+    ArrayD::from_shape_vec(
+        IxDyn(&shape),
         x["values"]
             .as_array()
             .unwrap()
@@ -106,6 +114,7 @@ fn operand(spec: &serde_json::Value, i: &str) -> CoreIrValue {
             .map(|value| jax_goldens::parse_value(value, i))
             .collect(),
     )
+    .unwrap()
 }
 
 fn verify(spec: &serde_json::Value, name: &str, value: CoreIrValue) {
@@ -172,6 +181,15 @@ fn run_group(group: &str) {
         assert!(!calls.is_empty());
         for call in calls {
             let op = call["op"].as_str().unwrap();
+            if op == "array" {
+                let [name] = call["args"].as_array().unwrap().as_slice() else {
+                    panic!("{call}")
+                };
+                let key = name.as_str().unwrap();
+                let x = float_input(&spec["inputs"][key], key);
+                verify_output(spec, &call["output"], op, jnp::array(x.view()).unwrap());
+                continue;
+            }
             let args: Vec<_> = call["args"]
                 .as_array()
                 .unwrap()
@@ -215,6 +233,36 @@ fn run_group(group: &str) {
                     np::tril_indices(option!("n"), option!("k"), None).map(|(r, c)| vec![r, c])
                 }
                 key => match key {
+                    ("zeros" | "ones" | "full", []) => {
+                        let shape: Vec<usize> = option!("shape");
+                        match op {
+                            "zeros" => jnp::zeros(&shape, dtype.unwrap()),
+                            "ones" => jnp::ones(&shape, dtype.unwrap()),
+                            _ => {
+                                jnp::full(&shape, jax_goldens::parse_value(&opts["fill_value"], op))
+                            }
+                        }
+                    }
+                    ("arange", []) => jnp::arange(
+                        jax_goldens::parse_value(&opts["start"], op),
+                        jax_goldens::parse_value(&opts["stop"], op),
+                        jax_goldens::parse_value(&opts["step"], op),
+                    ),
+                    ("linspace", []) => jnp::linspace(
+                        option!("start"),
+                        option!("stop"),
+                        option!("num"),
+                        option!("endpoint"),
+                        dtype.unwrap(),
+                    ),
+                    ("logspace", []) => jnp::logspace(
+                        option!("start"),
+                        option!("stop"),
+                        option!("num"),
+                        option!("base"),
+                        option!("endpoint"),
+                        dtype.unwrap(),
+                    ),
                     ("where", [a, b, x, y]) => {
                         jnp::greater(a, b).and_then(|cond| jnp::where_(&cond, x, y))
                     }
@@ -451,40 +499,12 @@ fn reductions_match_host_kernel_values() {
 
 #[test]
 fn creation_helpers_fill_expected_buffers() {
-    let zeros = jnp::zeros(&[2, 2], DType::Float32).unwrap();
-    assert_eq!(array_of(&zeros).shape(), &[2, 2]);
-    close(&f32_data(&zeros), &[0.0, 0.0, 0.0, 0.0]);
-
-    let ones = jnp::ones(&[3], DType::Float32).unwrap();
-    assert_eq!(array_of(&ones).shape(), &[3]);
-    close(&f32_data(&ones), &[1.0, 1.0, 1.0]);
-
-    let full = jnp::full(&[2], 2.5_f32).unwrap();
-    close(&f32_data(&full), &[2.5, 2.5]);
-
-    let literal = jnp::array(ndarray::array![1.0_f32, 2.0, 3.0].into_dyn().view()).unwrap();
-    assert_eq!(array_of(&literal).shape(), &[3]);
-    close(&f32_data(&literal), &[1.0, 2.0, 3.0]);
-
-    let range = jnp::arange(0.0, 3.0, 1.0).unwrap();
-    close(&f32_data(&range), &[0.0, 1.0, 2.0]);
-    let descending = jnp::arange(2.0, -1.0, -1.0).unwrap();
-    close(&f32_data(&descending), &[2.0, 1.0, 0.0]);
-
-    let err = jnp::arange(0.0, 1.0, 0.0).unwrap_err();
-    assert_eq!(err.source_class(), Some(SourceErrorClass::ValueError));
+    run_group("creation");
 }
 
 #[test]
 fn array_creation_arange_rejects_non_finite_contract_inputs() {
-    for args in [
-        (f32::INFINITY, 1.0, 1.0),
-        (0.0, f32::NEG_INFINITY, -1.0),
-        (0.0, 1.0, f32::NAN),
-    ] {
-        let error = jnp::arange(args.0, args.1, args.2).unwrap_err();
-        assert_eq!(error.source_class(), Some(SourceErrorClass::ValueError));
-    }
+    run_group("invalid_ranges");
 }
 
 #[test]
@@ -545,25 +565,9 @@ fn numpy_namespace_reexports_the_array_api() {
 
 #[test]
 fn linspace_and_logspace_follow_endpoint_rules() {
-    let values = jnp::linspace(0.0, 1.0, 5, true, DType::Float32).unwrap();
-    assert_eq!(array_of(&values).shape(), &[5]);
-    close(&f32_data(&values), &[0.0, 0.25, 0.5, 0.75, 1.0]);
-
-    let without_endpoint = jnp::linspace(0.0, 1.0, 4, false, DType::Float32).unwrap();
-    close(&f32_data(&without_endpoint), &[0.0, 0.25, 0.5, 0.75]);
-
-    let single = jnp::linspace(2.0, 3.0, 1, true, DType::Float32).unwrap();
-    close(&f32_data(&single), &[2.0]);
-
-    let empty = jnp::linspace(0.0, 1.0, 0, true, DType::Float32).unwrap();
-    assert_eq!(array_of(&empty).shape(), &[0]);
-    assert_eq!(array_of(&empty).dtype(), DType::Float32);
-
-    let as_f64 = jnp::linspace(0.0, 1.0, 2, true, DType::Float64).unwrap();
-    assert_eq!(array_of(&as_f64).dtype(), DType::Float64);
-
-    let logs = jnp::logspace(0.0, 2.0, 3, 10.0, true, DType::Float32).unwrap();
-    close(&f32_data(&logs), &[1.0, 10.0, 100.0]);
+    run_group("spaces");
+    run_group("double_linear");
+    run_group("double_log");
 }
 
 #[test]

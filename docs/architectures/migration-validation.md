@@ -79,7 +79,9 @@ Coverage in `tests/numpy_lax_test.rs`:
 - Generated cases also check selection, clipping, bit packing, partitioning,
   open meshes and float decomposition. Spacing and nextafter require exact
   float32 results, including the smallest subnormal for spacing at zero.
-- Remaining hand-written cases include array creation,
+- Generated creation cases cover array views, fills, arange diagnostics,
+  fractional steps and linspace/logspace endpoints in float32 and float64.
+- Remaining hand-written cases include creation from templates,
   set operations, statistics, signal processing, further linear
   algebra and polynomial roots.
 
