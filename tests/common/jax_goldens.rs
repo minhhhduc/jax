@@ -20,33 +20,19 @@ use jax::Array;
 use jax::numpy::lax_numpy as jnp;
 use ndarray::{ArrayD, IxDyn};
 use num_bigint::BigInt;
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 /// Fixture path relative to `CARGO_MANIFEST_DIR`, loaded at runtime.
 const FIXTURE_PATH: &str = "tests/fixtures/jax_goldens_v1.json";
 
-/// Absolute tolerance carried over unchanged from the hand-written
-/// `elementwise_ufuncs_match_reference_values` expectations. A mismatch is fixed
-/// in the source logic, never by relaxing this tolerance.
-const ABS_TOLERANCE: f32 = 1e-6;
-
-/// Argument count of every supported op, used to validate a case before it runs.
-const OP_ARITIES: &[(&str, usize)] = &[
-    ("add", 2),
-    ("subtract", 2),
-    ("multiply", 2),
-    ("true_divide", 2),
-    ("maximum", 2),
-    ("minimum", 2),
-    ("negative", 1),
-    ("abs", 1),
-    ("square", 1),
-    ("positive", 1),
-    ("sin", 1),
-    ("log", 1),
-    ("sqrt", 1),
-    ("floor", 1),
-];
+pub fn tolerance() -> f32 {
+    static TOL: std::sync::LazyLock<f32> = std::sync::LazyLock::new(|| {
+        let manifest: Value =
+            serde_json::from_str(include_str!("../fixtures/jax_goldens_manifest_v1.json")).unwrap();
+        manifest["atol"].as_f64().unwrap() as f32
+    });
+    *TOL
+}
 
 struct GoldenArray {
     shape: Vec<usize>,
@@ -71,25 +57,35 @@ struct GoldenCase {
 /// Run every case of the pinned golden fixture, reporting every mismatch.
 pub fn run_fixture() {
     let root = load_fixture();
-    assert_header(&root);
-    let cases = parse_cases(&root);
     let manifest: Value =
         serde_json::from_str(include_str!("../fixtures/jax_goldens_manifest_v1.json")).unwrap();
+    assert_eq!(
+        root["atol"].as_f64().unwrap(),
+        manifest["atol"].as_f64().unwrap()
+    );
+    for key in ["jax_version", "jaxlib_version", "schema_version", "seed"] {
+        assert_eq!(root.get(key).unwrap(), manifest.get(key).unwrap(), "{key}");
+    }
+    let cases = root["cases"].as_array().unwrap();
     let specs = manifest["cases"].as_array().unwrap();
+    assert!(!cases.is_empty());
     assert_eq!(cases.len(), specs.len());
-    for (case, spec) in cases.iter().zip(specs) {
+    let mut ids = HashSet::new();
+    let mut failures = Vec::new();
+    for (record, spec) in cases.iter().zip(specs) {
+        let case = parse_case(record);
+        assert!(ids.insert(case.id.clone()), "duplicate case {}", case.id);
         assert_eq!(spec["id"], case.id);
         assert_eq!(spec["op"], case.op);
         assert_eq!(spec["gradient"], case.gradient.is_some());
-    }
-    // Strict plugin failure: the fixture is worthless without a device, so a
-    // missing PJRT plugin aborts instead of skipping the comparison.
-    to_device(&[], vec![0.0_f32]).unwrap_or_else(|error| {
-        panic!("jax golden runner cannot place a Float32 array on a PJRT device: {error}")
-    });
-    let mut failures = Vec::new();
-    for case in &cases {
-        if let Err(message) = run_case(case) {
+        assert_eq!(spec["expect"] == "error", case.error.is_some());
+        let inputs = spec["inputs"].as_array().unwrap();
+        assert_eq!(inputs.len(), case.inputs.len());
+        for (x, desc) in case.inputs.iter().zip(inputs) {
+            assert_eq!(desc["dtype"], "float32");
+            assert_eq!(desc["shape"], serde_json::json!(x.shape), "{}", case.id);
+        }
+        if let Err(message) = run_case(&case) {
             failures.push(message);
         }
     }
@@ -102,7 +98,7 @@ pub fn run_fixture() {
     );
 }
 
-fn load_fixture() -> Value {
+pub fn load_fixture() -> Value {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE_PATH);
     let text = std::fs::read_to_string(&path).unwrap_or_else(|error| {
         panic!(
@@ -120,129 +116,50 @@ fn load_fixture() -> Value {
     })
 }
 
-fn assert_header(root: &Value) {
-    let object = object_of(root, "fixture root");
-    let schema_version = u64_field(object, "schema_version", "fixture");
-    assert_eq!(
-        schema_version, 1,
-        "jax golden fixture: unsupported schema_version {schema_version}"
-    );
-    assert_eq!(
-        string_field(object, "jax_version", "fixture"),
-        "0.12.1",
-        "jax golden fixture: unexpected jax_version"
-    );
-    assert_eq!(
-        string_field(object, "jaxlib_version", "fixture"),
-        "0.12.1",
-        "jax golden fixture: unexpected jaxlib_version"
-    );
-    assert_eq!(
-        u64_field(object, "seed", "fixture"),
-        1025,
-        "jax golden fixture: unexpected seed"
-    );
-}
-
-fn parse_cases(root: &Value) -> Vec<GoldenCase> {
-    let object = object_of(root, "fixture root");
-    let cases = list_field(object, "cases", "fixture");
-    assert!(
-        !cases.is_empty(),
-        "jax golden fixture: cases must not be empty"
-    );
-    let parsed: Vec<GoldenCase> = cases.iter().map(parse_case).collect();
-    let mut ids = HashSet::new();
-    for case in &parsed {
-        assert!(
-            ids.insert(case.id.clone()),
-            "jax golden fixture: duplicate case id {:?}",
-            case.id
-        );
-    }
-    parsed
-}
-
-fn parse_case(value: &Value) -> GoldenCase {
-    let object = object_of(value, "case");
-    let id = string_field(object, "id", "case");
-    let op = string_field(object, "op", &id);
-    let inputs: Vec<GoldenArray> = list_field(object, "inputs", &id)
-        .iter()
-        .map(|input| parse_array(input, &id, "input"))
-        .collect();
-    let options = object_of(
-        expect_field(object, "options", &id),
-        &format!("{id}: options"),
-    );
-    assert!(
-        options.is_empty(),
-        "{id}: unsupported options {options:?}; the runner implements none"
-    );
-    let output = match expect_field(object, "output", &id) {
-        Value::Null => None,
-        value => Some(parse_array(value, &id, "output")),
+fn parse_case(v: &Value) -> GoldenCase {
+    let id = v["id"].as_str().unwrap();
+    assert!(!id.is_empty());
+    assert_eq!(v["options"], serde_json::json!({}), "{id}");
+    let array = |a: &Value| {
+        assert_eq!(a["dtype"], "float32", "{id}");
+        let shape: Vec<usize> = serde_json::from_value(a["shape"].clone()).unwrap();
+        let values: Vec<_> = a["values"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| parse_value(x, id))
+            .collect();
+        assert_eq!(values.len(), shape.iter().product::<usize>(), "{id}");
+        GoldenArray { shape, values }
     };
-    let error = match expect_field(object, "error", &id) {
+    let optional = |key: &str| match v.get(key).unwrap() {
         Value::Null => None,
-        value => Some(parse_error(value, &id)),
+        a => Some(array(a)),
     };
-    let primitives = string_list(expect_field(object, "primitives", &id), &id, "primitives");
-    let gradient = match expect_field(object, "gradient", &id) {
+    let error = match v.get("error").unwrap() {
         Value::Null => None,
-        value => Some(parse_array(value, &id, "gradient")),
+        e => Some(GoldenError {
+            class: e["class"].as_str().unwrap().to_owned(),
+            message: e["message"].as_str().unwrap().to_owned(),
+        }),
     };
+    let output = optional("output");
+    let gradient = optional("gradient");
+    let primitives: Vec<String> = serde_json::from_value(v["primitives"].clone()).unwrap();
+    assert_ne!(output.is_some(), error.is_some(), "{id}");
     assert!(
-        output.is_some() != error.is_some(),
-        "{id}: exactly one of output and error must be set"
-    );
-    assert!(
-        error.is_none() || gradient.is_none(),
-        "{id}: an error case cannot record a gradient"
-    );
-    assert!(
-        error.is_none() || primitives.is_empty(),
-        "{id}: an error case cannot record jaxpr primitives; make_jaxpr raises with the op"
+        error.is_none() || (gradient.is_none() && primitives.is_empty()),
+        "{id}"
     );
     GoldenCase {
-        id,
-        op,
-        inputs,
+        id: id.to_owned(),
+        op: v["op"].as_str().unwrap().to_owned(),
+        inputs: v["inputs"].as_array().unwrap().iter().map(array).collect(),
         output,
         error,
         primitives,
         gradient,
     }
-}
-
-fn parse_array(value: &Value, case: &str, what: &str) -> GoldenArray {
-    let context = format!("{case}: {what}");
-    let object = object_of(value, &context);
-    let dtype = string_field(object, "dtype", &context);
-    assert_eq!(
-        dtype, "float32",
-        "{context}: unsupported dtype {dtype:?}; the runner handles Float32 only"
-    );
-    let shape: Vec<usize> = list_field(object, "shape", &context)
-        .iter()
-        .map(|dim| {
-            dim.as_u64()
-                .unwrap_or_else(|| panic!("{context}: shape entries must be non-negative integers"))
-                as usize
-        })
-        .collect();
-    let values: Vec<f32> = list_field(object, "values", &context)
-        .iter()
-        .map(|entry| parse_value(entry, &context))
-        .collect();
-    let expected_len: usize = shape.iter().product();
-    assert_eq!(
-        values.len(),
-        expected_len,
-        "{context}: {} values recorded for shape {shape:?}",
-        values.len()
-    );
-    GoldenArray { shape, values }
 }
 
 fn parse_value(value: &Value, case: &str) -> f32 {
@@ -261,75 +178,7 @@ fn parse_value(value: &Value, case: &str) -> f32 {
     }
 }
 
-fn parse_error(value: &Value, case: &str) -> GoldenError {
-    let context = format!("{case}: error");
-    let object = object_of(value, &context);
-    GoldenError {
-        class: string_field(object, "class", &context),
-        message: string_field(object, "message", &context),
-    }
-}
-
-fn object_of<'a>(value: &'a Value, context: &str) -> &'a Map<String, Value> {
-    value
-        .as_object()
-        .unwrap_or_else(|| panic!("jax golden fixture: {context} must be a JSON object"))
-}
-
-fn expect_field<'a>(object: &'a Map<String, Value>, key: &str, context: &str) -> &'a Value {
-    object
-        .get(key)
-        .unwrap_or_else(|| panic!("jax golden fixture: {context} is missing {key}"))
-}
-
-fn string_field(object: &Map<String, Value>, key: &str, context: &str) -> String {
-    let value = expect_field(object, key, context);
-    value
-        .as_str()
-        .unwrap_or_else(|| panic!("jax golden fixture: {context} field {key} must be a string"))
-        .to_string()
-}
-
-fn u64_field(object: &Map<String, Value>, key: &str, context: &str) -> u64 {
-    expect_field(object, key, context)
-        .as_u64()
-        .unwrap_or_else(|| panic!("jax golden fixture: {context} field {key} must be an integer"))
-}
-
-fn list_field<'a>(object: &'a Map<String, Value>, key: &str, context: &str) -> &'a Vec<Value> {
-    expect_field(object, key, context)
-        .as_array()
-        .unwrap_or_else(|| panic!("jax golden fixture: {context} field {key} must be an array"))
-}
-
-fn string_list(value: &Value, case: &str, what: &str) -> Vec<String> {
-    value
-        .as_array()
-        .unwrap_or_else(|| panic!("{case}: {what} must be an array of strings"))
-        .iter()
-        .map(|entry| {
-            entry
-                .as_str()
-                .unwrap_or_else(|| panic!("{case}: {what} entries must be strings"))
-                .to_string()
-        })
-        .collect()
-}
-
 fn run_case(case: &GoldenCase) -> Result<(), String> {
-    let arity = OP_ARITIES
-        .iter()
-        .find(|(name, _)| *name == case.op)
-        .map(|&(_, arity)| arity)
-        .ok_or_else(|| format!("{}: unsupported op {:?}", case.id, case.op))?;
-    if case.inputs.len() != arity {
-        return Err(format!(
-            "{}: {:?} takes {arity} input(s), the fixture records {}",
-            case.id,
-            case.op,
-            case.inputs.len()
-        ));
-    }
     let inputs: Vec<CoreIrValue> = case
         .inputs
         .iter()
@@ -415,10 +264,10 @@ fn sum_gradient(case: &GoldenCase, inputs: &[CoreIrValue]) -> Result<CoreIrValue
         },
     );
     let grads = sum_of_op.call(inputs)?;
-    match grads.len() {
-        1 => Ok(grads.into_iter().next().expect("checked length 1")),
-        other => Err(CoreIrError::ValueError {
-            message: format!("grad with argnums=[0] produced {other} gradients"),
+    match grads.as_slice() {
+        [grad] => Ok(grad.clone()),
+        _ => Err(CoreIrError::ValueError {
+            message: format!("expected a single gradient, got {}", grads.len()),
         }),
     }
 }
@@ -465,7 +314,7 @@ fn apply(op: &str, args: &[CoreIrValue]) -> Result<CoreIrValue, CoreIrError> {
         ("log", [x]) => jnp::log(x),
         ("sqrt", [x]) => jnp::sqrt(x),
         ("floor", [x]) => jnp::floor(x),
-        _ => unreachable!("op name and arity are validated before apply"),
+        _ => panic!("unsupported op or arity: {op}/{}", args.len()),
     }
 }
 
@@ -507,7 +356,7 @@ fn compare_array(
     compare_values(case, what, &values, &expected.values)
 }
 
-/// Exact NaN agreement, exact signed infinity, `ABS_TOLERANCE` elsewhere.
+/// Exact NaN agreement, exact signed infinity, the manifest tolerance elsewhere.
 fn compare_values(case: &str, what: &str, actual: &[f32], expected: &[f32]) -> Result<(), String> {
     if actual.len() != expected.len() {
         return Err(format!(
@@ -523,12 +372,13 @@ fn compare_values(case: &str, what: &str, actual: &[f32], expected: &[f32]) -> R
             // `==` also enforces the sign of the infinity.
             actual == expected
         } else {
-            !actual.is_nan() && !actual.is_infinite() && (actual - expected).abs() < ABS_TOLERANCE
+            !actual.is_nan() && !actual.is_infinite() && (actual - expected).abs() < tolerance()
         };
         if !matches {
             return Err(format!(
                 "{case}: {what}[{index}] mismatch: actual {actual}, expected {expected} \
-                 (absolute tolerance {ABS_TOLERANCE})"
+                 (absolute tolerance {})",
+                tolerance()
             ));
         }
     }

@@ -77,7 +77,7 @@ fn close_i32(actual: &[i32], expected: &[i32]) {
 fn close(actual: &[f32], expected: &[f32]) {
     assert_eq!(actual.len(), expected.len());
     for (a, e) in actual.iter().zip(expected.iter()) {
-        assert!((a - e).abs() < 1e-6, "{actual:?} != {expected:?}");
+        assert!((a - e).abs() < jax_goldens::tolerance(), "{actual:?} != {expected:?}");
     }
 }
 
@@ -91,83 +91,95 @@ fn elementwise_ufuncs_match_reference_values() {
     jax_goldens::run_fixture();
 }
 
+fn operand(spec: &serde_json::Value, i: &str) -> CoreIrValue {
+    let x = &spec["inputs"][i];
+    let shape: Vec<usize> = serde_json::from_value(x["shape"].clone()).unwrap();
+    arr(&shape, serde_json::from_value(x["values"].clone()).unwrap())
+}
+
+fn verify(spec: &serde_json::Value, name: &str, value: CoreIrValue) {
+    let out = &spec["output"][name];
+    assert_eq!(
+        serde_json::json!(array_of(&value).shape()),
+        out["shape"],
+        "{name}"
+    );
+    match out["dtype"].as_str().unwrap() {
+        "bool" => assert_eq!(
+            serde_json::json!(bool_data(&value)),
+            out["values"],
+            "{name}"
+        ),
+        "float32" => {
+            let expected: Vec<f32> = serde_json::from_value(out["values"].clone()).unwrap();
+            let actual = f32_data(&value);
+            if let Some(tol) = spec["atol"].as_f64() {
+                assert_eq!(actual.len(), expected.len());
+                for (x, y) in actual.iter().zip(expected) {
+                    assert!((x - y).abs() < tol as f32, "{name}: {x} != {y}");
+                }
+            } else {
+                assert_eq!(actual, expected, "{name}");
+            }
+        }
+        dt => panic!("unsupported output {dt}"),
+    }
+}
+
 #[test]
 fn comparisons_and_logical_ops_return_bool_arrays() {
-    let x = arr(&[3], vec![1.0, 2.0, 3.0]);
-    let y = arr(&[3], vec![2.0, 2.0, 1.0]);
-
-    let mask = |value: CoreIrValue| bool_data(&value);
-    assert_eq!(mask(jnp::equal(&x, &y).unwrap()), vec![false, true, false]);
-    assert_eq!(
-        mask(jnp::not_equal(&x, &y).unwrap()),
-        vec![true, false, true]
-    );
-    assert_eq!(mask(jnp::less(&x, &y).unwrap()), vec![true, false, false]);
-    assert_eq!(
-        mask(jnp::less_equal(&x, &y).unwrap()),
-        vec![true, true, false]
-    );
-    assert_eq!(
-        mask(jnp::greater(&x, &y).unwrap()),
-        vec![false, false, true]
-    );
-    assert_eq!(
-        mask(jnp::greater_equal(&x, &y).unwrap()),
-        vec![false, true, true]
-    );
-
+    let s = &jax_goldens::load_fixture()["numeric"]["comparisons"];
+    let (x, y) = (operand(s, "left"), operand(s, "right"));
     let left = jnp::greater(&x, &y).unwrap();
-    assert_eq!(
-        mask(jnp::logical_not(&left).unwrap()),
-        vec![true, true, false]
-    );
     let right = jnp::less(&x, &y).unwrap();
-    assert_eq!(
-        mask(jnp::logical_or(&left, &right).unwrap()),
-        vec![true, false, true]
-    );
-    assert_eq!(
-        mask(jnp::logical_and(&left, &right).unwrap()),
-        vec![false, false, false]
-    );
+    verify(s, "equal", jnp::equal(&x, &y).unwrap());
+    verify(s, "not_equal", jnp::not_equal(&x, &y).unwrap());
+    verify(s, "less_equal", jnp::less_equal(&x, &y).unwrap());
+    verify(s, "greater_equal", jnp::greater_equal(&x, &y).unwrap());
+    verify(s, "logical_not", jnp::logical_not(&left).unwrap());
+    verify(s, "logical_or", jnp::logical_or(&left, &right).unwrap());
+    verify(s, "logical_and", jnp::logical_and(&left, &right).unwrap());
+    verify(s, "greater", left);
+    verify(s, "less", right);
 }
 
 #[test]
 fn shape_operations_preserve_data_layout() {
-    let x = arr(&[2, 2], vec![1.0, 2.0, 3.0, 4.0]);
-    let reshaped = jnp::reshape(&x, &[4]).unwrap();
-    assert_eq!(array_of(&reshaped).shape(), &[4]);
-    assert_eq!(f32_data(&reshaped), vec![1.0, 2.0, 3.0, 4.0]);
-
-    let inferred = jnp::reshape(&x, &[-1]).unwrap();
-    assert_eq!(array_of(&inferred).shape(), &[4]);
-    let err = jnp::reshape(&x, &[-1, -1]).unwrap_err();
-    assert_eq!(err.source_class(), Some(SourceErrorClass::ValueError));
-
-    let transposed = jnp::transpose(&x, None).unwrap();
-    assert_eq!(array_of(&transposed).shape(), &[2, 2]);
-    assert_eq!(f32_data(&transposed), vec![1.0, 3.0, 2.0, 4.0]);
-
-    let squeezed = jnp::squeeze(&arr(&[1, 3, 1], vec![1.0, 2.0, 3.0]), None).unwrap();
-    assert_eq!(array_of(&squeezed).shape(), &[3]);
-
-    let expanded = jnp::expand_dims(&arr(&[3], vec![1.0, 2.0, 3.0]), 1).unwrap();
-    assert_eq!(array_of(&expanded).shape(), &[3, 1]);
-
-    let broadcast = jnp::broadcast_to(&arr(&[], vec![2.5]), &[2, 2]).unwrap();
-    assert_eq!(array_of(&broadcast).shape(), &[2, 2]);
-    close(&f32_data(&broadcast), &[2.5, 2.5, 2.5, 2.5]);
-
-    let concatenated = jnp::concatenate(&[x.clone(), x.clone()], 0).unwrap();
-    assert_eq!(array_of(&concatenated).shape(), &[4, 2]);
+    let s = &jax_goldens::load_fixture()["numeric"]["layout"];
+    let x = operand(s, "matrix");
+    let dims = |key: &str| serde_json::from_value::<Vec<isize>>(s[key].clone()).unwrap();
+    verify(s, "reshape", jnp::reshape(&x, &dims("target")).unwrap());
+    verify(s, "inferred", jnp::reshape(&x, &dims("infer")).unwrap());
+    let err = jnp::reshape(&x, &dims("invalid")).unwrap_err();
+    let expected = &s["output"]["invalid"];
     assert_eq!(
-        f32_data(&concatenated),
-        vec![1.0, 2.0, 3.0, 4.0, 1.0, 2.0, 3.0, 4.0]
+        format!("{:?}", err.source_class().unwrap()),
+        expected["class"]
     );
-
-    let stacked = jnp::stack(&[arr(&[2], vec![1.0, 2.0]), arr(&[2], vec![3.0, 4.0])], 0).unwrap();
-    assert_eq!(array_of(&stacked).shape(), &[2, 2]);
-    assert_eq!(f32_data(&stacked), vec![1.0, 2.0, 3.0, 4.0]);
+    assert_eq!(err.to_string(), expected["message"]);
+    verify(s, "transpose", jnp::transpose(&x, None).unwrap());
+    verify(s, "squeeze", jnp::squeeze(&operand(s, "narrow"), None).unwrap());
+    verify(
+        s,
+        "expand",
+        jnp::expand_dims(&operand(s, "vector"), s["expand"].as_i64().unwrap() as isize).unwrap(),
+    );
+    verify(
+        s,
+        "broadcast",
+        jnp::broadcast_to(&operand(s, "scalar"), array_of(&x).shape()).unwrap(),
+    );
+    let axis = s["axis"].as_i64().unwrap() as isize;
+    verify(
+        s,
+        "concatenate",
+        jnp::concatenate(&[x.clone(), x], axis).unwrap(),
+    );
+    verify(
+        s,
+        "stack",
+        jnp::stack(&[operand(s, "left"), operand(s, "right")], axis).unwrap(),
+    );
 }
 
 #[test]
@@ -188,27 +200,28 @@ fn astype_and_shape_errors_match_source_diagnostics() {
 
 #[test]
 fn reductions_match_host_kernel_values() {
-    let x = arr(&[2, 2], vec![1.0, 2.0, 3.0, 4.0]);
-
-    let total = jnp::sum(&x, None, false).unwrap();
-    close(&f32_data(&total), &[10.0]);
-
-    let column_sums = jnp::sum(&x, Some(&[0]), false).unwrap();
-    assert_eq!(array_of(&column_sums).shape(), &[2]);
-    close(&f32_data(&column_sums), &[4.0, 6.0]);
-
-    let row_sums = jnp::sum(&x, Some(&[1]), true).unwrap();
-    assert_eq!(array_of(&row_sums).shape(), &[2, 1]);
-    close(&f32_data(&row_sums), &[3.0, 7.0]);
-
-    close(&f32_data(&jnp::prod(&x, None, false).unwrap()), &[24.0]);
-    close(&f32_data(&jnp::mean(&x, None, false).unwrap()), &[2.5]);
-    close(&f32_data(&jnp::max(&x, None, false).unwrap()), &[4.0]);
-    close(&f32_data(&jnp::min(&x, None, false).unwrap()), &[1.0]);
-
-    let mask = jnp::greater(&x, &arr(&[2, 2], vec![2.0, 2.0, 2.0, 2.0])).unwrap();
-    assert_eq!(bool_data(&jnp::any(&mask, None, false).unwrap()), vec![true]);
-    assert_eq!(bool_data(&jnp::all(&mask, None, false).unwrap()), vec![false]);
+    let s = &jax_goldens::load_fixture()["numeric"]["reductions"];
+    let x = operand(s, "x");
+    let axis = |k: &str| s[k].as_i64().unwrap() as isize;
+    verify(s, "total", jnp::sum(&x, None, false).unwrap());
+    verify(
+        s,
+        "columns",
+        jnp::sum(&x, Some(&[axis("columns")]), false).unwrap(),
+    );
+    verify(
+        s,
+        "rows",
+        jnp::sum(&x, Some(&[axis("rows")]), true).unwrap(),
+    );
+    verify(s, "prod", jnp::prod(&x, None, false).unwrap());
+    let mean = jnp::mean(&x, None, false).unwrap();
+    let mask = jnp::greater(&x, &mean).unwrap();
+    verify(s, "mean", mean);
+    verify(s, "max", jnp::max(&x, None, false).unwrap());
+    verify(s, "min", jnp::min(&x, None, false).unwrap());
+    verify(s, "any", jnp::any(&mask, None, false).unwrap());
+    verify(s, "all", jnp::all(&mask, None, false).unwrap());
 }
 
 #[test]

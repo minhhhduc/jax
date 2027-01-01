@@ -321,11 +321,11 @@ pub(crate) fn i0_impl(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
 pub fn reshape(x: &CoreIrValue, new_shape: &[isize]) -> Result<CoreIrValue, CoreIrError> {
     // NumPy/JAX allow one `-1` entry, inferred from the element count.
     let mut sizes = new_shape.to_vec();
-    if let Some(index) = sizes.iter().position(|&d| d < 0) {
-        if sizes.iter().filter(|&&d| d < 0).count() > 1 {
-            return Err(shape_error(
-                "reshape can only specify one unknown dimension".to_owned(),
-            ));
+    if let Some(index) = sizes.iter().position(|&d| d == -1) {
+        if sizes[index + 1..].contains(&-1) {
+            return Err(crate::_src::core::type_error(format!(
+                "can only specify one unknown axis size with a `-1` value, got {new_shape:?}"
+            )));
         }
         let total: usize = shape(x)?.iter().product();
         let known: usize = sizes.iter().filter(|&&d| d > 0).map(|&d| d as usize).product();

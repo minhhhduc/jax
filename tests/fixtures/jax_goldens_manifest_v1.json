@@ -3,81 +3,18 @@
   "jax_version": "0.12.1",
   "jaxlib_version": "0.12.1",
   "seed": 1025,
+  "atol": 1e-6,
   "numeric": {
-    "transpose": {
-      "dtype": "float64",
-      "shapes": [
-        [
-          2,
-          2
-        ]
-      ]
-    },
-    "broadcast_to": {
-      "shape": [
-        2,
-        2
-      ],
-      "dtype": "float64",
-      "shapes": [
-        [
-          2
-        ]
-      ]
-    },
-    "expm": {
-      "dtype": "float64",
-      "atol": 1e-12,
-      "shapes": [
-        [
-          2,
-          2
-        ]
-      ],
-      "sampler": "zeros"
-    },
-    "trace": {
-      "dtype": "float64",
-      "atol": 1e-12,
-      "shapes": [
-        [
-          2,
-          2
-        ]
-      ]
-    },
-    "norm": {
-      "dtype": "float64",
-      "atol": 1e-12,
-      "shapes": [
-        [
-          2
-        ]
-      ]
-    },
-    "outer": {
-      "dtype": "float64",
-      "shapes": [
-        [
-          2
-        ],
-        [
-          2
-        ]
-      ]
-    },
-    "svd": {
-      "dtype": "float32",
-      "full_matrices": false,
-      "compute_uv": true,
-      "atol": 0.00001,
-      "shapes": [
-        [
-          2,
-          2
-        ]
-      ]
-    }
+    "comparisons": {"dtype":"float32","shapes":{"left":[3],"right":[3]},"sampler":"ordered_pairs"},
+    "layout": {"dtype":"float32","shapes":{"matrix":[2,2],"narrow":[1,3,1],"vector":[3],"scalar":[],"left":[2],"right":[2]},"target":[4],"infer":[-1],"invalid":[-1,-1],"expand":1,"axis":0},
+    "reductions": {"dtype":"float32","shapes":{"x":[2,2]},"columns":0,"rows":1,"atol":0.000001},
+    "transpose": {"dtype":"float64","shapes":{"x":[2,2]}},
+    "broadcast_to": {"shape":[2,2],"dtype":"float64","shapes":{"x":[2]}},
+    "expm": {"dtype":"float64","atol":1e-12,"shapes":{"x":[2,2]},"sampler":"zeros"},
+    "trace": {"dtype":"float64","atol":1e-12,"shapes":{"x":[2,2]}},
+    "norm": {"dtype":"float64","atol":1e-12,"shapes":{"x":[2]}},
+    "outer": {"dtype":"float64","shapes":{"left":[2],"right":[2]}},
+    "svd": {"dtype":"float32","full_matrices":false,"compute_uv":true,"atol":0.00001,"shapes":{"x":[2,2]}}
   },
   "output": "tests/fixtures/jax_goldens_v1.json",
   "cases": [

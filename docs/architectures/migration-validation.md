@@ -59,9 +59,11 @@ Coverage in `tests/numpy_lax_test.rs`:
   `true_divide`, `maximum`, `minimum`, `negative`, `abs`, `square`,
   `positive`, `sin`, `log`, `sqrt` and `floor`. Extra cases exercise
   scalars, empty arrays, NaN, infinities and invalid broadcasting.
-- Other examples still use hand-written expectations, including comparisons,
-  logical and bitwise operations, array creation, shape changes, indexing,
-  reductions, scans, set operations, statistics, signal processing, linear
+- Generated groups also cover comparisons, logical operations, reshape,
+  transpose, squeeze, expand_dims, broadcast_to, concatenate, stack and
+  reductions (sum, prod, mean, max, min, any and all).
+- Other examples still use hand-written expectations, including bitwise
+  operations, array creation, indexing, scans, set operations, statistics, signal processing, linear
   algebra and polynomial roots. This includes separate uses of `true_divide`.
   To list direct calls in the hand-written tests, run
   `rg -o --no-filename 'jnp::\w+' tests/numpy_lax_test.rs | sort -u`.

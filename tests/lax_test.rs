@@ -7,7 +7,7 @@ use numeric::{case, check, input};
 fn lax_transpose_and_broadcast_to_match_reference() {
     for name in ["transpose", "broadcast_to"] {
         let spec = case(name);
-        let x = numpy::asarray(input(&spec, 0)).unwrap();
+        let x = numpy::asarray(input(&spec, "x")).unwrap();
         let result = if name == "transpose" {
             numpy::lax_numpy::transpose(&x, None)
         } else {

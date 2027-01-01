@@ -10,7 +10,7 @@ pub fn case(name: &str) -> Value {
         .clone()
 }
 
-pub fn input(spec: &Value, index: usize) -> ArrayD<f64> {
+pub fn input(spec: &Value, index: &str) -> ArrayD<f64> {
     let x = &spec["inputs"][index];
     let shape: Vec<usize> = serde_json::from_value(x["shape"].clone()).unwrap();
     let values = serde_json::from_value(x["values"].clone()).unwrap();

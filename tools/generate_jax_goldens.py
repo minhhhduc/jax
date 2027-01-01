@@ -48,7 +48,7 @@ PINNED_JAXLIB_VERSION = "0.12.1"
 # The v1 schema records float32 elementwise cases only; anything else would
 # silently depend on x64 defaults.
 ALLOWED_DTYPES = ("float32",)
-MANIFEST_KEYS = {"schema_version", "jax_version", "jaxlib_version", "seed", "output", "cases", "numeric"}
+MANIFEST_KEYS = {"schema_version", "jax_version", "jaxlib_version", "seed", "output", "cases", "numeric", "atol"}
 CASE_KEYS = {"id", "op", "kind", "expect", "gradient", "options", "inputs"}
 INPUT_KEYS = {"shape", "dtype", "sampler"}
 # kind -> expected outcome; regular cases are the only ones with a gradient.
@@ -339,26 +339,66 @@ def _operator_primitives(x64: bool) -> dict[str, list[str]]:
         }
 
 
+def _comparison_outputs(x, y):
+    left, right = x > y, x < y
+    return dict(equal=x == y, not_equal=x != y, less=right, less_equal=x <= y,
+                greater=left, greater_equal=x >= y, logical_not=jnp.logical_not(left),
+                logical_or=jnp.logical_or(left, right), logical_and=jnp.logical_and(left, right))
+
+
+def _layout_outputs(x, narrow, vector, scalar, a, b, *, target, infer, invalid, expand, axis):
+    try:
+        jnp.reshape(x, invalid)
+    except (TypeError, ValueError) as exc:
+        error = {"class": type(exc).__name__, "message": str(exc)}
+    else:
+        fail("invalid reshape unexpectedly succeeded")
+    return dict(reshape=jnp.reshape(x, target), inferred=jnp.reshape(x, infer),
+                invalid=error, transpose=x.T, squeeze=jnp.squeeze(narrow),
+                expand=jnp.expand_dims(vector, expand), broadcast=jnp.broadcast_to(scalar, x.shape),
+                concatenate=jnp.concatenate([x, x], axis), stack=jnp.stack([a, b], axis))
+
+
+def _reduction_outputs(x, *, columns, rows):
+    mask = x > jnp.mean(x)
+    return dict(total=x.sum(), columns=x.sum(columns), rows=x.sum(rows, keepdims=True),
+                prod=x.prod(), mean=x.mean(), max=x.max(), min=x.min(),
+                any=mask.any(), all=mask.all())
+
+
 def _numeric_cases(specs: dict) -> dict:
     import jax.scipy.linalg as la
 
     ops = {"transpose": jnp.transpose, "broadcast_to": jnp.broadcast_to,
            "expm": la.expm, "trace": jnp.trace, "norm": jnp.linalg.norm,
-           "outer": jnp.outer, "svd": la.svd}
+           "outer": jnp.outer, "svd": la.svd, "comparisons": _comparison_outputs,
+           "layout": _layout_outputs, "reductions": _reduction_outputs}
     records = {}
     with jax.enable_x64(True):
         for name, spec in specs.items():
             rng = np.random.RandomState(SEED)
-            inputs = [jnp.asarray(_sample(rng, shape, spec["dtype"], spec.get("sampler", "default")))
-                      for shape in spec["shapes"]]
+            sampler = spec.get("sampler", "default")
+            inputs = [jnp.asarray(_sample(rng, shape, spec["dtype"],
+                                          "default" if sampler == "ordered_pairs" else sampler))
+                      for shape in spec["shapes"].values()]
+            if sampler == "ordered_pairs":
+                # Include less, equal and greater outcomes even for tiny shapes.
+                x = jnp.sort(inputs[0])
+                inputs = [x, x[::-1]]
             options = {k: v for k, v in spec.items() if k not in ("shapes", "dtype", "atol", "sampler")}
             result = ops[name](*inputs, **options)
             if name == "svd":
                 result = result[1]
-            records[name] = {**options, "dtype": spec["dtype"], "atol": spec.get("atol"), "inputs": [
-                {"shape": list(x.shape), "values": x.ravel().tolist()} for x in inputs
-            ], "output": {"shape": list(result.shape), "dtype": result.dtype.name,
-                          "values": result.ravel().tolist()}}
+            def record(x):
+                if isinstance(x, dict):
+                    return x
+                return {"shape": list(x.shape), "dtype": x.dtype.name, "values": x.ravel().tolist()}
+
+            output = {k: record(v) for k, v in result.items()} if isinstance(result, dict) else record(result)
+            records[name] = {**options, "dtype": spec["dtype"], "atol": spec.get("atol"), "inputs": {
+                key: {"shape": list(x.shape), "values": x.ravel().tolist()}
+                for key, x in zip(spec["shapes"], inputs, strict=True)
+            }, "output": output}
     return records
 
 
@@ -384,6 +424,7 @@ def main() -> int:
         "jaxlib_version": JAXLIB_VERSION,
         "seed": SEED,
         "cases": cases,
+        "atol": manifest["atol"],
         "numeric": _numeric_cases(manifest["numeric"]),
         "operator_primitives": {"x32": _operator_primitives(False), "x64": _operator_primitives(True)},
     }
