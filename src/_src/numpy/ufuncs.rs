@@ -140,7 +140,7 @@ fn promote_pair_dtypes(
     Ok((x_dtype, y_dtype, promoted))
 }
 
-fn promote_pair_inexact(
+pub(super) fn promote_pair_inexact(
     x: &CoreIrValue,
     y: &CoreIrValue,
 ) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {

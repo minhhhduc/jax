@@ -502,42 +502,57 @@ pub fn trapezoid(
     x: Option<&CoreIrValue>,
     dx: f32,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let shape = shape(y)?;
-    let len = *shape
-        .last()
-        .ok_or_else(|| shape_error("trapezoid requires at least 1-D input"))?;
-    if len < 2 {
-        return scalar_f32(0.0);
-    }
-    let last_ax = shape.len() - 1;
-    let mut s1 = vec![0usize; shape.len()];
-    let l1 = shape.clone();
-    s1[last_ax] = 1;
-    let s0 = vec![0usize; shape.len()];
-    let mut l0 = shape.clone();
-    l0[last_ax] = len - 1;
-    let y0 = crate::_src::lax::lax::slice(y, &s0, &l0, None)?;
-    let y1 = crate::_src::lax::lax::slice(y, &s1, &l1, None)?;
-    let half = scalar_f32(0.5)?;
-    let avg = ufuncs::multiply(&half, &ufuncs::add(&y0, &y1)?)?;
-    let d = match x {
-        None => scalar_f32(dx)?,
-        Some(xv) => {
-            let xs = self::shape(xv)?;
-            let xax = xs.len().saturating_sub(1);
-            let mut xs1 = vec![0usize; xs.len()];
-            let xl1 = xs.clone();
-            xs1[xax] = 1;
-            let xs0 = vec![0usize; xs.len()];
-            let mut xl0 = xs.clone();
-            xl0[xax] = xs[xax].saturating_sub(1);
-            let x0 = crate::_src::lax::lax::slice(xv, &xs0, &xl0, None)?;
-            let x1 = crate::_src::lax::lax::slice(xv, &xs1, &xl1, None)?;
-            ufuncs::subtract(&x1, &x0)?
-        }
+    trapezoid_axis(y, x, dx.into(), -1)
+}
+
+pub(crate) fn trapezoid_axis(
+    y: &CoreIrValue,
+    x: Option<&CoreIrValue>,
+    dx: f64,
+    axis: isize,
+) -> Result<CoreIrValue, CoreIrError> {
+    let (y, spacing) = if let Some(x) = x {
+        let (y, x) = ufuncs::promote_pair_inexact(y, x)?;
+        let d = if shape(&x)?.len() == 1 {
+            indexing::diff(&x, 1, -1, None, None)?
+        } else {
+            moveaxis(&indexing::diff(&x, 1, axis, None, None)?, axis, -1)?
+        };
+        (y, d)
+    } else {
+        let y = crate::_src::numpy::linalg::promote_inexact(y)?;
+        let d = astype(&scalar_f64(dx)?, value_dtype(&y)?)?;
+        (y, d)
     };
-    let prod = ufuncs::multiply(&avg, &d)?;
-    reductions::sum(&prod, Some(&[last_ax as isize]), false)
+    let y = moveaxis(&y, axis, -1)?;
+    let dims = shape(&y)?;
+    let last = dims.len() - 1;
+    let n = dims[last];
+    let slice = |start, end| {
+        let mut starts = vec![0; dims.len()];
+        let mut limits = dims.clone();
+        starts[last] = start;
+        limits[last] = end;
+        lax::slice(&y, &starts, &limits, None)
+    };
+    let half = astype(&scalar_f64(0.5)?, value_dtype(&y)?)?;
+    let ds = shape(&spacing)?;
+    if ds.is_empty() || ds.last() == Some(&1) {
+        if n == 0 {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::IndexError,
+                format!("index is out of bounds for axis {last} with size 0"),
+            )));
+        }
+        let d = if ds.is_empty() { spacing } else { squeeze(&spacing, Some(&[-1]))? };
+        let ends = ufuncs::add(&slice(0, 1)?, &slice(n-1, n)?)?;
+        let correction = ufuncs::multiply(&half, &squeeze(&ends, Some(&[-1]))?)?;
+        let total = reductions::sum(&y, Some(&[-1]), false)?;
+        return ufuncs::multiply(&d, &ufuncs::subtract(&total, &correction)?);
+    }
+    let pair = ufuncs::add(&slice(n.min(1), n)?, &slice(0, n.saturating_sub(1))?)?;
+    let scaled = ufuncs::multiply(&spacing, &pair)?;
+    ufuncs::multiply(&half, &reductions::sum(&scaled, Some(&[-1]), false)?)
 }
 
 /// Upstream `jax/_src/numpy/lax_numpy.py::_triu_size`.

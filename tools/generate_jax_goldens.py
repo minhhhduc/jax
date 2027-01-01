@@ -977,6 +977,58 @@ def _public_cases():
         record("hypot", jnp.hypot(left, right), x=left, y=right, atol=0, options=dict(rtol=1e-15))
         reject("hypot_complex", jnp.hypot, {}, x=(a + 1j*b).astype(jnp.complex64), y=left)
 
+        from jax.scipy.cluster.vq import vq
+        from jax.scipy.integrate import trapezoid
+
+        rng = _rng("cluster")
+        with jax.enable_x64(False):
+            book = jnp.asarray(rng.randn(4, 3), dtype=jnp.float32)
+            obs = book[::3] + jnp.asarray(rng.normal(scale=.05, size=(2, 3)), dtype=jnp.float32)
+            for key, opts in (("vq", {}), ("vq_unchecked", dict(check_finite=False))):
+                codes, distances = vq(obs, book, **opts)
+                record(key, codes, x=obs, book=book, options=opts)
+                record(key+"_distance", distances, atol=1e-4)
+            reject("vq_rank", vq, {}, x=obs[0], book=book)
+
+        # Rust-only helpers: two separated clusters with a constant feature.
+        centers = jnp.asarray(rng.uniform(5, 10, 2)) * jnp.array([-1., 1.])
+        offsets = jnp.asarray(rng.uniform(.1, .9, 2))
+        data = jnp.stack([centers-offsets, centers+offsets], axis=1).ravel()
+        data = jnp.stack([data, jnp.zeros_like(data)], axis=1)
+        std = data.std(axis=0)
+        record("whiten", data / jnp.where(std == 0, 1, std), x=data, atol=1e-12)
+        initial = data[::2]
+        labels, _ = vq(data, initial)
+        means = jnp.stack([data[labels == i].mean(axis=0) for i in range(len(initial))])
+        record("centroids", means, initial=initial, options=dict(max_iter=20), atol=1e-12)
+        record("distortion", vq(data, means)[1].mean(), atol=1e-12)
+
+        rng = _rng("integrate")
+        y, matrix = (jnp.asarray(rng.randint(-8, 9, shape), dtype=jnp.float32)
+                     for shape in ((7,), (2,3)))
+        for name, values, axis, dx, irregular in (
+                ("regular", y, -1, 1., False), ("irregular", y, -1, 1., True),
+                ("rows", matrix, -1, 1., False), ("columns", matrix, 0, 2., False),
+                ("full_rank", matrix, -1, 1., True)):
+            grid = jnp.asarray(rng.randint(1, 8, values.shape), dtype=jnp.float32).cumsum(axis=-1)
+            args = dict(grid=grid) if irregular else {}
+            opts = dict(dx=dx, axis=axis)
+            record("trap_"+name, trapezoid(values, args.get("grid"), **opts), x=values, options=opts, **args)
+        for key, values in (("spacing", y), ("singleton", y[:1])):
+            grid = jnp.arange(2, dtype=y.dtype)
+            record("trap_"+key, trapezoid(values, grid), x=values, grid=grid, options=dict(axis=-1, dx=1.))
+        reject("trap_invalid", trapezoid, dict(axis=-1, dx=1.), x=y, grid=y[:3])
+        # Simpson is exact for a quadratic. Integrate the polynomial with JAX.
+        dx = float(rng.uniform(.5, 1.5))
+        grid = jnp.arange(5) * dx
+        poly = jnp.asarray(rng.randn(3))
+        integral = jnp.polyint(poly)
+        record("simpson", jnp.polyval(integral, grid[-1])-jnp.polyval(integral, grid[0]),
+               x=jnp.polyval(poly, grid), options=dict(dx=dx), atol=1e-12)
+        for key, size in (("one", 1), ("two", 2)):
+            record("simpson_"+key, trapezoid(y[:size], dx=.5), x=y[:size], options=dict(dx=.5))
+        records["simpson_empty"] = dict(inputs=dict(x=_record_array(y[:0])), dx=dx)
+
         _transform_cases(record, reject)
         from jax.scipy import fft as spfft
         rng = _rng("fft")
