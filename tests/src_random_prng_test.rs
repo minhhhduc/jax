@@ -1,7 +1,4 @@
-use std::any::Any;
-
 use jax::_src::core::CoreIrValue;
-use jax::_src::ndarray_host::NdArrayValue;
 use jax::_src::random::core::{bernoulli_f64, uniform, uniform_f64};
 use jax::_src::random::prng::{PrngKey, key_shape, validate_key_shape};
 use jax::_src::random::stateful_rng::StatefulRng;
@@ -44,19 +41,21 @@ fn prng_key_shape_contract_matches_source_validation() {
 }
 
 fn shape(value: &CoreIrValue) -> Vec<usize> {
-    (&**value as &dyn Any)
-        .downcast_ref::<NdArrayValue>()
-        .expect("expected NdArrayValue")
-        .shape()
-        .to_vec()
+    jax::_src::numpy::lax_numpy::shape(value).unwrap()
 }
 
 #[test]
 fn random_core_facade_preserves_source_key_and_sampler_contracts() {
     let key = jax::_src::random::key(42, None, None).unwrap();
     assert_eq!(shape(&key), vec![2]);
-    assert_eq!(jax::_src::random::key_impl(&key).unwrap().name(), "threefry2x32");
-    assert_eq!(jax::_src::random::key_dtype(Some("fry")).unwrap().tag(), "fry");
+    assert_eq!(
+        jax::_src::random::key_impl(&key).unwrap().name(),
+        "threefry2x32"
+    );
+    assert_eq!(
+        jax::_src::random::key_dtype(Some("fry")).unwrap().tag(),
+        "fry"
+    );
 
     let samples = uniform(&key, 0.0, 1.0, &[4], jax::_src::dtypes::DType::Float32).unwrap();
     assert_eq!(shape(&samples), vec![4]);

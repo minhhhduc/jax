@@ -1,28 +1,12 @@
 //! Front-end contract for `jax/_src/tpu/linalg/svd.py`.
 
-use std::any::Any;
-use std::sync::Arc;
-
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
-use crate::_src::ndarray_host::NdArrayValue;
+use crate::_src::lax::lax::slice;
+use crate::_src::numpy::lax_numpy;
 use crate::scipy::linalg;
 
 fn source_error(class: SourceErrorClass, message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(class, message))
-}
-
-fn host(value: &CoreIrValue) -> Result<&NdArrayValue, CoreIrError> {
-    (&**value as &dyn Any)
-        .downcast_ref::<NdArrayValue>()
-        .ok_or_else(|| source_error(SourceErrorClass::TypeError, "expected a host array"))
-}
-
-fn slice(value: CoreIrValue, ranges: &[(usize, usize)]) -> Result<CoreIrValue, CoreIrError> {
-    let array = host(&value)?;
-    let array = array
-        .slice_ranges(ranges)
-        .map_err(|error| source_error(SourceErrorClass::ValueError, error.to_string()))?;
-    Ok(Arc::new(array) as CoreIrValue)
 }
 
 /// Static arguments accepted by TPU `svd`.
@@ -52,7 +36,7 @@ pub fn svd(
     a: &CoreIrValue,
     options: SvdOptions,
 ) -> Result<(Option<CoreIrValue>, CoreIrValue, Option<CoreIrValue>), CoreIrError> {
-    let shape = host(a)?.shape().to_vec();
+    let shape = lax_numpy::shape(a)?;
     if shape.len() != 2 {
         return Err(source_error(
             SourceErrorClass::ValueError,
@@ -106,7 +90,7 @@ pub fn svd(
     };
     let start = start as usize;
     let end = end as usize;
-    values = slice(values, &[(start, end)])?;
+    values = slice(&values, &[start], &[end], None)?;
     if options.compute_uv {
         let u_value = u.take().ok_or_else(|| {
             source_error(
@@ -120,10 +104,10 @@ pub fn svd(
                 "svd backend did not return Vh",
             )
         })?;
-        let rows = host(&u_value)?.shape()[0];
-        let cols = host(&vh_value)?.shape()[1];
-        u = Some(slice(u_value, &[(0, rows), (start, end)])?);
-        vh = Some(slice(vh_value, &[(start, end), (0, cols)])?);
+        let rows = lax_numpy::shape(&u_value)?[0];
+        let cols = lax_numpy::shape(&vh_value)?[1];
+        u = Some(slice(&u_value, &[0, start], &[rows, end], None)?);
+        vh = Some(slice(&vh_value, &[start, 0], &[end, cols], None)?);
     }
     Ok((u, values, vh))
 }

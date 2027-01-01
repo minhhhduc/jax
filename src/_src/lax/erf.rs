@@ -184,6 +184,34 @@ pub(crate) fn log_ndtr_core(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError>
 
 /// `jax.scipy.special.ndtri` via `erf_inv_core` from `jax/_src/lax/erf.py:1693`.
 pub(crate) fn ndtri_core(p: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let (p, dt, shape) = promote_inexact_real(p)?;
+    let bcast = |v: f64| scalar_bcast(dt, &shape, v);
+    let zero = bcast(0.0)?;
+    let half = bcast(0.5)?;
+    let one = bcast(1.0)?;
+    let two = bcast(2.0)?;
+
+    let is_nan = lax::not(&lax::eq(&p, &p)?)?;
+    let out_of_bounds = lax::bitwise_or(&lax::bitwise_or(&lax::lt(&p, &zero)?, &lax::gt(&p, &one)?)?, &is_nan)?;
+    let is_edge = lax::bitwise_or(&lax::eq(&p, &zero)?, &lax::eq(&p, &one)?)?;
+    let p_safe = lax::select(&lax::bitwise_or(&out_of_bounds, &is_edge)?, &half, &p)?;
+    let a_safe = lax::select(&lax::gt(&p_safe, &half)?, &lax::sub(&one, &p_safe)?, &p_safe)?;
+    let x = lax::mul(&two, &lax::sub(&p_safe, &half)?)?;
+    let q = lax::mul(&two, &a_safe)?;
+    let res = erf_inv_core(&x, &q)?;
+    lax::select(
+        &out_of_bounds,
+        &bcast(f64::NAN)?,
+        &lax::select(
+            &lax::eq(&p, &zero)?,
+            &bcast(f64::NEG_INFINITY)?,
+            &lax::select(&lax::eq(&p, &one)?, &bcast(f64::INFINITY)?, &res)?,
+        )?,
+    )
+}
+
+/// `erf_inv_core(x, q, has_far_tail=True, is_ndtri=True)`.
+pub(crate) fn erf_inv_core(x: &CoreIrValue, q: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     const ERFINV32_W_CUTS: [f32; 2] = [f32::from_bits(0x40600000), f32::from_bits(0x41908000)];
     const ERFINV32_SHIFTS: [f32; 2] = [f32::from_bits(0x40400000), f32::from_bits(0x40e00000)];
     const NDTRI32_K_H: f32 = f32::from_bits(0x3fb50000);
@@ -203,7 +231,8 @@ pub(crate) fn ndtri_core(p: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
         [f64::from_bits(0xbfba7af65743d660), f64::from_bits(0x3f6c45d6cafd81f2), f64::from_bits(0xbf20fd715b65ab27), f64::from_bits(0x3ed51b6a937534b5), f64::from_bits(0xbe8a5167dcb6d500), f64::from_bits(0x3e4024da42857645), f64::from_bits(0xbdf30e0565828cb7), f64::from_bits(0x3da4d5a4d0326a65), f64::from_bits(0xbd53430e913d10b6), f64::from_bits(0x3cf3e08cf0897759), f64::from_bits(0x3caf599e21836bc3), f64::from_bits(0xbc823ec07f0c81c5), f64::from_bits(0x3c46d98804f9ac97), f64::from_bits(0xbc08fcbc70762358), f64::from_bits(0x3bcecf92b25a9dab), f64::from_bits(0xbb8e15c809d29bf6), f64::from_bits(0x3b2d53b0574b4157), f64::from_bits(0xbae6fe0b0aeaa851), f64::from_bits(0x3ad7d21d290ddc3f), f64::from_bits(0xba9553dbd7f1f0af)],
     ];
 
-    let (p, dt, shape) = promote_inexact_real(p)?;
+    let dt = jnp::value_dtype(x)?;
+    let shape = jnp::shape(x)?;
     let int_dt = if dt == DType::Float64 { DType::Int64 } else { DType::Int32 };
     let bcast = |v: f64| scalar_bcast(dt, &shape, v);
     let mask_const = |m: i64| -> Result<CoreIrValue, CoreIrError> {
@@ -215,19 +244,9 @@ pub(crate) fn ndtri_core(p: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
         if shape.is_empty() { Ok(s) } else { lax::broadcast_in_dim(&s, &shape, &[]) }
     };
     let zero = bcast(0.0)?;
-    let half = bcast(0.5)?;
     let one = bcast(1.0)?;
-    let two = bcast(2.0)?;
-
-    let is_nan = lax::not(&lax::eq(&p, &p)?)?;
-    let out_of_bounds = lax::bitwise_or(&lax::bitwise_or(&lax::lt(&p, &zero)?, &lax::gt(&p, &one)?)?, &is_nan)?;
-    let is_edge = lax::bitwise_or(&lax::eq(&p, &zero)?, &lax::eq(&p, &one)?)?;
-    let p_safe = lax::select(&lax::bitwise_or(&out_of_bounds, &is_edge)?, &half, &p)?;
-    let a_safe = lax::select(&lax::gt(&p_safe, &half)?, &lax::sub(&one, &p_safe)?, &p_safe)?;
-    let x = lax::mul(&two, &lax::sub(&p_safe, &half)?)?;
-    let q = lax::mul(&two, &a_safe)?;
-    let ax = lax::abs(&x)?;
-    let w = lax::neg(&lax::log(&lax::mul(&q, &lax::add(&one, &ax)?)?)?)?;
+    let ax = lax::abs(x)?;
+    let w = lax::neg(&lax::log(&lax::mul(q, &lax::add(&one, &ax)?)?)?)?;
 
     let pick_chain = |conds: &[CoreIrValue], vals: &[f64]| -> Result<CoreIrValue, CoreIrError> {
         let mut acc = bcast(*vals.last().expect("non-empty vals"))?;
@@ -282,16 +301,6 @@ pub(crate) fn ndtri_core(p: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let z_l = lax::div(&lax::sub(&shift, &lax::mul(&z_h, &z_h)?)?, &lax::add(&c1, &z_h)?)?;
     let k_h_v = bcast(k_h)?;
     let tail_mag = lax::add(&lax::mul(&k_h_v, &z_h)?, &lax::add(&lax::mul(&k_h_v, &z_l)?, &poly)?)?;
-    let sign_x = lax::select(&lax::lt(&x, &zero)?, &bcast(-1.0)?, &one)?;
-    let res = lax::select(&conds, &lax::mul(&x, &poly)?, &lax::mul(&sign_x, &tail_mag)?)?;
-
-    lax::select(
-        &out_of_bounds,
-        &bcast(f64::NAN)?,
-        &lax::select(
-            &lax::eq(&p, &zero)?,
-            &bcast(f64::NEG_INFINITY)?,
-            &lax::select(&lax::eq(&p, &one)?, &bcast(f64::INFINITY)?, &res)?,
-        )?,
-    )
+    let sign_x = lax::select(&lax::lt(x, &zero)?, &bcast(-1.0)?, &one)?;
+    lax::select(&conds, &lax::mul(x, &poly)?, &lax::mul(&sign_x, &tail_mag)?)
 }

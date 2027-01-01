@@ -13,12 +13,11 @@ use std::sync::{Arc, OnceLock};
 
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::extend::random::{define_prng_impl, PrngSpec};
-use crate::_src::ndarray_host::NdArrayValue;
 
 pub use core::*;
 pub use prng::PrngKey;
 
-/// Source `core.py` key and array aliases at the Rust host-array boundary.
+/// Source `core.py` key and array aliases.
 pub type Key = CoreIrValue;
 pub type RealArray = CoreIrValue;
 pub type IntegerArray = CoreIrValue;
@@ -78,9 +77,8 @@ pub fn key(
         )));
     }
     resolve_prng_impl(dtype_name.or(impl_name))?;
-    Ok(Arc::new(NdArrayValue::from_vec_u32(
-        crate::random::threefry2x32::threefry_seed(seed).to_vec(),
-    )) as Key)
+    let words = crate::random::threefry2x32::threefry_seed(seed);
+    crate::Array::from_host(ndarray::ArrayView1::from(&words[..]).into_dyn())?.to_core()
 }
 
 #[allow(non_snake_case)]
@@ -89,7 +87,7 @@ pub fn PRNGKey(seed: u64, impl_name: Option<&str>) -> Result<Key, CoreIrError> {
 }
 
 pub fn key_impl(keys: &Key) -> Result<PRNGSpec, CoreIrError> {
-    crate::random::threefry2x32::check_key(keys)?;
+    crate::random::threefry2x32::key_shape(keys)?;
     Ok(default_prng_impl())
 }
 

@@ -8,7 +8,7 @@ use jax::_src::core::{
     typeof_value, valid_jaxtype,
 };
 use jax::_src::dtypes::{DType, DtypeConfig};
-use jax::_src::ndarray_host::{NdArrayValue, NdArrayScalar};
+use ndarray::{arr0, array};
 use jax::_src::literals::{TypedInt, TypedNdArray};
 
 /// Serializes tests that change the installed dtype configuration.
@@ -184,18 +184,16 @@ fn host_and_device_arrays_use_source_abstractification_contracts() {
     ensure_registered();
     set_dtype_config(DtypeConfig::default());
 
-    let host = NdArrayValue::from_vec_f32(vec![1.0, 2.0, 3.0, 4.0])
-        .reshape(&[2, 2])
-        .unwrap();
+    let host = array![[1.0_f32, 2.0], [3.0, 4.0]].into_dyn();
     let host_aval = typeof_value(&value_of(host.clone())).unwrap();
     assert_eq!(host_aval.str_short(true, false).unwrap(), "f32[2,2]");
     assert!(!is_literalable(&value_of(host)));
 
-    let scalar = NdArrayValue::scalar(NdArrayScalar::F32(1.0)).unwrap();
+    let scalar = arr0(1.0_f32).into_dyn();
     assert!(is_literalable(&value_of(scalar)));
 
     let typed = TypedNdArray::new(
-        NdArrayValue::from_vec_f64(vec![1.0, 2.0]),
+        array![1.0_f64, 2.0].into_dyn(),
         Some(ShapedArray::new(vec![BigInt::from(2)], DType::Float64, true)),
     );
     let typed_aval = typeof_value(&value_of(typed)).unwrap();

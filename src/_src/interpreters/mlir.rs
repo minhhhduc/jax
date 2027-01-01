@@ -14,7 +14,6 @@ use crate::_src::core::{value_error,
     SourceErrorClass, Var,
 };
 use crate::_src::dtypes::DType;
-use crate::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
 use crate::_src::literals::{TypedFloat, TypedInt, TypedNdArray};
 
 pub(super) fn not_implemented(message: impl Into<String>) -> CoreIrError {
@@ -197,62 +196,6 @@ fn format_int_for_dtype(value: &BigInt, dtype: DType) -> Result<String, CoreIrEr
     Ok(value.to_string())
 }
 
-pub(super) fn format_host_splat(storage: &NdArrayStorage) -> Result<Option<String>, CoreIrError> {
-    fn all_same<T: Copy>(slice: &[T], eq: impl Fn(T, T) -> bool) -> bool {
-        let first = slice[0];
-        slice[1..].iter().all(|&v| eq(first, v))
-    }
-    Ok(match storage {
-        NdArrayStorage::Bool(vs) => all_same(vs, |a, b| a == b)
-            .then(|| if vs[0] { "true" } else { "false" }.to_owned()),
-        NdArrayStorage::I8(vs) => all_same(vs, |a, b| a == b).then(|| vs[0].to_string()),
-        NdArrayStorage::I16(vs) => all_same(vs, |a, b| a == b).then(|| vs[0].to_string()),
-        NdArrayStorage::I32(vs) => all_same(vs, |a, b| a == b).then(|| vs[0].to_string()),
-        NdArrayStorage::I64(vs) => all_same(vs, |a, b| a == b).then(|| vs[0].to_string()),
-        NdArrayStorage::U8(vs) => all_same(vs, |a, b| a == b).then(|| vs[0].to_string()),
-        NdArrayStorage::U16(vs) => all_same(vs, |a, b| a == b).then(|| vs[0].to_string()),
-        NdArrayStorage::U32(vs) => all_same(vs, |a, b| a == b).then(|| vs[0].to_string()),
-        NdArrayStorage::U64(vs) => all_same(vs, |a, b| a == b).then(|| vs[0].to_string()),
-        NdArrayStorage::F32(vs) => {
-            all_same(vs, |a, b| a.to_bits() == b.to_bits()).then(|| format_f32_mlir(vs[0]))
-        }
-        NdArrayStorage::F64(vs) => {
-            all_same(vs, |a, b| a.to_bits() == b.to_bits()).then(|| format_f64_mlir(vs[0]))
-        }
-        NdArrayStorage::C64(_) | NdArrayStorage::C128(_) => {
-            return Err(not_implemented(format!(
-                "mlir lowering: literal constants for dtype {:?} are not yet implemented",
-                storage.dtype()
-            )));
-        }
-    })
-}
-
-fn format_host_storage_elements(storage: &NdArrayStorage) -> Result<Vec<String>, CoreIrError> {
-    Ok(match storage {
-        NdArrayStorage::Bool(vs) => vs
-            .iter()
-            .map(|&v| if v { "true" } else { "false" }.to_owned())
-            .collect(),
-        NdArrayStorage::I8(vs) => vs.iter().map(ToString::to_string).collect(),
-        NdArrayStorage::I16(vs) => vs.iter().map(ToString::to_string).collect(),
-        NdArrayStorage::I32(vs) => vs.iter().map(ToString::to_string).collect(),
-        NdArrayStorage::I64(vs) => vs.iter().map(ToString::to_string).collect(),
-        NdArrayStorage::U8(vs) => vs.iter().map(ToString::to_string).collect(),
-        NdArrayStorage::U16(vs) => vs.iter().map(ToString::to_string).collect(),
-        NdArrayStorage::U32(vs) => vs.iter().map(ToString::to_string).collect(),
-        NdArrayStorage::U64(vs) => vs.iter().map(ToString::to_string).collect(),
-        NdArrayStorage::F32(vs) => vs.iter().map(|&v| format_f32_mlir(v)).collect(),
-        NdArrayStorage::F64(vs) => vs.iter().map(|&v| format_f64_mlir(v)).collect(),
-        NdArrayStorage::C64(_) | NdArrayStorage::C128(_) => {
-            return Err(not_implemented(format!(
-                "mlir lowering: literal constants for dtype {:?} are not yet implemented",
-                storage.dtype()
-            )));
-        }
-    })
-}
-
 fn format_nested(elems: &[String], shape: &[usize]) -> String {
     if shape.is_empty() {
         return elems[0].clone();
@@ -264,42 +207,39 @@ fn format_nested(elems: &[String], shape: &[usize]) -> String {
     format!("[{}]", items.join(", "))
 }
 
-fn ndarray_host_to_dense(
-    array: &NdArrayValue,
+fn ndarray_to_dense<T: crate::_src::array::PjrtElement, K: PartialEq>(
+    array: ndarray::ArrayViewD<'_, T>,
     shape: &[usize],
     dtype: DType,
+    key: impl Fn(T) -> K,
+    format: impl Fn(T) -> String,
 ) -> Result<String, CoreIrError> {
-    if array.dtype() != dtype {
+    if T::DTYPE != dtype {
         return Err(value_error(format!(
             "mlir lowering: literal dtype {:?} does not match abstract dtype {dtype:?}",
-            array.dtype()
+            T::DTYPE
         )));
     }
-    if matches!(dtype, DType::Complex64 | DType::Complex128) {
-        return Err(not_implemented(format!(
-            "mlir lowering: literal constants for dtype {dtype:?} are not yet implemented"
-        )));
-    }
-    if !array.is_scalar() && array.shape() != shape {
+    if array.ndim() != 0 && array.shape() != shape {
         return Err(value_error(format!(
             "mlir lowering: literal shape {:?} does not match abstract shape {shape:?}",
             array.shape()
         )));
     }
-    let storage = array.storage();
-    if storage.is_empty() || shape.contains(&0) {
+    if array.is_empty() || shape.contains(&0) {
         return Ok("dense<>".to_owned());
     }
-    if let Some(splat) = format_host_splat(storage)? {
-        return Ok(format!("dense<{splat}>"));
+    let first = *array.first().expect("nonempty literal");
+    if array.iter().all(|&v| key(v) == key(first)) {
+        return Ok(format!("dense<{}>", format(first)));
     }
-    if storage.len() > MAX_INLINE_LITERAL_ELEMENTS {
+    if array.len() > MAX_INLINE_LITERAL_ELEMENTS {
         return Err(not_implemented(format!(
             "mlir lowering: literal tensor with {} elements exceeds inline constant limit ({MAX_INLINE_LITERAL_ELEMENTS})",
-            storage.len()
+            array.len()
         )));
     }
-    let elems = format_host_storage_elements(storage)?;
+    let elems: Vec<_> = array.iter().copied().map(format).collect();
     Ok(format!("dense<{}>", format_nested(&elems, array.shape())))
 }
 
@@ -318,34 +258,29 @@ fn format_literal_dense(value: &CoreIrValue, aval: &AbstractValueRef) -> Result<
         .collect::<Result<_, _>>()?;
 
     let any = &**value as &dyn Any;
-    if let Some(array) = any.downcast_ref::<NdArrayValue>() {
-        return ndarray_host_to_dense(array, &shape, dtype);
+    // _array_mlir_constant_handler forwards addressable buffers to the ndarray handler.
+    let device = any.downcast_ref::<crate::_src::array::Array>();
+    macro_rules! lower_array {
+        ($t:ty, $key:expr, $format:expr) => {
+            if let Some(array) = any.downcast_ref::<ndarray::ArrayD<$t>>()
+                .or_else(|| any.downcast_ref::<TypedNdArray<$t>>().map(TypedNdArray::val))
+            {
+                return ndarray_to_dense(array.view(), &shape, dtype, $key, $format);
+            }
+            if let Some(array) = device.filter(|_| dtype == <$t as crate::_src::array::PjrtElement>::DTYPE) {
+                return ndarray_to_dense(array.to_host::<$t>()?.view(), &shape, dtype, $key, $format);
+            }
+        };
+        ($($t:ty),+) => { $(lower_array!($t, std::convert::identity, |v| v.to_string());)+ };
     }
-    if let Some(typed) = any.downcast_ref::<TypedNdArray>() {
-        return ndarray_host_to_dense(typed.val(), &shape, dtype);
-    }
+    lower_array!(bool, i8, i16, i32, i64, u8, u16, u32, u64);
+    lower_array!(f32, f32::to_bits, format_f32_mlir);
+    lower_array!(f64, f64::to_bits, format_f64_mlir);
 
-    // JAX _array_mlir_constant_handler materializes scalar literals at lowering.
-    let scalar = if let Some(array) = any.downcast_ref::<crate::_src::array::Array>() {
-        if !shape.is_empty() || !array.shape().is_empty() {
-            return Err(not_implemented("non-scalar device constants require runtime operands"));
-        }
-        let index = ndarray::IxDyn(&[]);
-        match dtype {
-            DType::Bool => array.to_host::<bool>()?[index].to_string(),
-            DType::Int8 => array.to_host::<i8>()?[index].to_string(),
-            DType::Int16 => array.to_host::<i16>()?[index].to_string(),
-            DType::Int32 => array.to_host::<i32>()?[index].to_string(),
-            DType::Int64 => array.to_host::<i64>()?[index].to_string(),
-            DType::Uint8 => array.to_host::<u8>()?[index].to_string(),
-            DType::Uint16 => array.to_host::<u16>()?[index].to_string(),
-            DType::Uint32 => array.to_host::<u32>()?[index].to_string(),
-            DType::Uint64 => array.to_host::<u64>()?[index].to_string(),
-            DType::Float32 => format_f32_mlir(array.to_host::<f32>()?[index]),
-            DType::Float64 => format_f64_mlir(array.to_host::<f64>()?[index]),
-            _ => return Err(not_implemented(format!("unsupported scalar constant dtype {dtype:?}"))),
-        }
-    } else if let Some(&v) = any.downcast_ref::<bool>() {
+    if device.is_some() {
+        return Err(not_implemented(format!("unsupported array constant dtype {dtype:?}")));
+    }
+    let scalar = if let Some(&v) = any.downcast_ref::<bool>() {
         if dtype != DType::Bool {
             return Err(value_error(format!(
                 "mlir lowering: bool literal does not match abstract dtype {dtype:?}"
@@ -878,7 +813,7 @@ fn emit_eqn(
             }
             let k = extract_int(eqn, "k")?;
             format!(
-                "    {} = chlo.top_k {} {{k = {k} : i64}} : ({}) -> ({})",
+                "    {} = \"chlo.top_k\"({}) {{k = {k} : i64}} : ({}) -> ({})",
                 out_names.join(", "),
                 operands[0].0,
                 operands[0].1,

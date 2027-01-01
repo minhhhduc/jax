@@ -148,7 +148,7 @@ pub fn keys_shape<A: RandomKeysShapeOperand + ?Sized>(key: &A) -> A::KeysShapeOu
 /// `random.clone`: return an identical copy of a PRNG key.
 pub fn clone<A: crate::numpy::NumpyOperand + ?Sized>(key: &A) -> A::Output {
     A::finish(key.core_value().and_then(|v| {
-        let _ = fry::check_key(&v)?;
+        fry::key_shape(&v)?;
         Ok(crate::_src::random::clone(&v))
     }))
 }
@@ -224,10 +224,7 @@ pub fn fold_in<A: crate::numpy::NumpyOperand + ?Sized>(key: &A, data: u32) -> A:
 
 /// Build a `jax::Array` PRNG key from a `u64` seed (convenience wrapper over `threefry_seed`).
 pub fn key(seed: u64) -> crate::Array {
-    let pair = fry::threefry_seed(seed);
-    crate::array::or_panic(crate::Array::from_host(
-        ndarray::ArrayView1::from(&pair[..]).into_dyn(),
-    ))
+    crate::array::or_panic(crate::_src::random::key(seed, None, None).and_then(crate::Array::from_core))
 }
 
 /// Build a `jax::Array` PRNG key from a `u64` seed (compatibility alias for [`key`]).

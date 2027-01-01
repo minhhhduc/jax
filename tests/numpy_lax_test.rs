@@ -7,6 +7,9 @@ use jax::_src::dtypes::DType;
 use jax::numpy::lax_numpy as jnp;
 use ndarray::{ArrayD, IxDyn};
 
+#[path = "common/jax_goldens.rs"]
+mod jax_goldens;
+
 fn put<T: PjrtElement>(shape: &[usize], data: Vec<T>) -> CoreIrValue {
     jnp::asarray(ArrayD::from_shape_vec(IxDyn(shape), data).unwrap()).unwrap()
 }
@@ -20,15 +23,15 @@ fn array_of(value: &CoreIrValue) -> Array {
 }
 
 fn i32_data(value: &CoreIrValue) -> Vec<i32> {
-    array_of(value).as_i32_vec().expect("expected i32 array")
+    to_vec::<i32>(value)
 }
 
 fn f32_data(value: &CoreIrValue) -> Vec<f32> {
-    array_of(value).as_f32_vec().expect("expected f32 array")
+    to_vec::<f32>(value)
 }
 
 fn bool_data(value: &CoreIrValue) -> Vec<bool> {
-    array_of(value).as_bool_vec().expect("expected bool array")
+    to_vec::<bool>(value)
 }
 
 fn to_vec<T: PjrtElement>(value: &CoreIrValue) -> Vec<T> {
@@ -80,32 +83,12 @@ fn close(actual: &[f32], expected: &[f32]) {
 
 #[test]
 fn elementwise_ufuncs_match_reference_values() {
-    let x = arr(&[2], vec![1.0, -2.0]);
-    let y = arr(&[2], vec![3.0, 4.0]);
-
-    close(&f32_data(&jnp::add(&x, &y).unwrap()), &[4.0, 2.0]);
-    close(&f32_data(&jnp::subtract(&x, &y).unwrap()), &[-2.0, -6.0]);
-    close(&f32_data(&jnp::multiply(&x, &y).unwrap()), &[3.0, -8.0]);
-    close(
-        &f32_data(&jnp::true_divide(&x, &y).unwrap()),
-        &[1.0 / 3.0, -0.5],
-    );
-    close(&f32_data(&jnp::maximum(&x, &y).unwrap()), &[3.0, 4.0]);
-    close(&f32_data(&jnp::minimum(&x, &y).unwrap()), &[1.0, -2.0]);
-    close(&f32_data(&jnp::negative(&x).unwrap()), &[-1.0, 2.0]);
-    close(&f32_data(&jnp::abs(&x).unwrap()), &[1.0, 2.0]);
-    close(&f32_data(&jnp::square(&x).unwrap()), &[1.0, 4.0]);
-    close(&f32_data(&jnp::positive(&x).unwrap()), &f32_data(&x));
-    close(
-        &f32_data(&jnp::sin(&x).unwrap()),
-        &[1.0_f32.sin(), (-2.0_f32).sin()],
-    );
-    close(
-        &f32_data(&jnp::log(&y).unwrap()),
-        &[3.0_f32.ln(), 4.0_f32.ln()],
-    );
-    close(&f32_data(&jnp::sqrt(&y).unwrap()), &[3.0_f32.sqrt(), 2.0]);
-    close(&f32_data(&jnp::floor(&y).unwrap()), &[3.0, 4.0]);
+    // Expectations live in `tests/fixtures/jax_goldens_v1.json`, generated from
+    // pinned Python JAX 0.12.1 (`Py -> native`): output values/shapes/dtypes,
+    // raise class/message, top-level jaxpr primitives and sum-gradients for
+    // add, subtract, multiply, true_divide, maximum, minimum, negative, abs,
+    // square, positive, sin, log, sqrt and floor.
+    jax_goldens::run_fixture();
 }
 
 #[test]

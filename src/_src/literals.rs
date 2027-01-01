@@ -2,8 +2,7 @@
 //!
 //! `TypedInt`/`TypedFloat`/`TypedComplex` are the source's `int`/`float`/
 //! `complex` subclasses with an attached dtype and weak scalar aval. Only the
-//! value/aval/repr surface is ported: `TypedNdArray` needs the host-array layer,
-//! and the source's dtype-registration calls have no dynamic registry in this
+//! value/aval/repr surface is ported. The source's dtype-registration calls have no dynamic registry in this
 //! port (weak scalars are recognized through `dtypes::DTypeInput`).
 
 use std::any::{Any, TypeId};
@@ -13,7 +12,8 @@ use num_bigint::BigInt;
 
 use super::core::{CoreIrValue, ShapedArray};
 use super::dtypes::DType;
-use super::ndarray_host::NdArrayValue;
+use super::array::PjrtElement;
+use ndarray::ArrayD;
 
 /// Source `TypedInt`.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -103,16 +103,15 @@ pub struct TypedComplex {
 
 /// Source `TypedNdArray`: a host array carrying an explicit JAX aval.
 ///
-/// The backing value stays in the existing host-array substrate; this type
-/// only preserves the tracing metadata that NumPy's ndarray subclass carries.
+/// NumPy's subclass preserves weak typing and bypasses dtype canonicalization.
 #[derive(Clone, Debug, PartialEq)]
-pub struct TypedNdArray {
-    value: NdArrayValue,
+pub struct TypedNdArray<T> {
+    value: ArrayD<T>,
     aval: Option<ShapedArray>,
 }
 
-impl TypedNdArray {
-    pub fn new(value: NdArrayValue, aval: Option<ShapedArray>) -> Self {
+impl<T: PjrtElement> TypedNdArray<T> {
+    pub fn new(value: ArrayD<T>, aval: Option<ShapedArray>) -> Self {
         Self { value, aval }
     }
 
@@ -124,7 +123,7 @@ impl TypedNdArray {
                     .iter()
                     .map(|&dimension| BigInt::from(dimension))
                     .collect(),
-                self.value.dtype(),
+                T::DTYPE,
                 false,
             )
         })
@@ -134,7 +133,7 @@ impl TypedNdArray {
         self.aval().weak_type()
     }
 
-    pub fn val(&self) -> &NdArrayValue {
+    pub fn val(&self) -> &ArrayD<T> {
         &self.value
     }
 }

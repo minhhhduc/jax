@@ -10,7 +10,6 @@ use jax::_src::core::{
     primitive_ref,
 };
 use jax::_src::effects::Effects;
-use jax::_src::ndarray_host::NdArrayValue;
 use jax::_src::jaxpr_util::{
     collect_eqns, eqns_using_var, jaxpr_to_html, primitives, primitives_by_shape,
     var_defs_and_refs,
@@ -68,7 +67,7 @@ fn jaxpr_fixture() -> (Jaxpr, Var) {
 
 #[test]
 fn basearray_exposes_array_contract_without_copying_storage() {
-    let array = Array::from_host(NdArrayValue::from_vec_f32(vec![1.0, 2.0, 3.0, 4.0]));
+    let array = Array::from_host(ndarray::aview1(&[1.0_f32, 2.0, 3.0, 4.0]).into_dyn()).unwrap();
     assert_eq!(<Array as BaseArray>::dtype(&array), AvalDType::new(DType::Float32));
     assert_eq!(<Array as BaseArray>::shape(&array), &[4]);
     assert_eq!(<Array as BaseArray>::ndim(&array), 1);
@@ -76,8 +75,11 @@ fn basearray_exposes_array_contract_without_copying_storage() {
     assert_eq!(array.nbytes().unwrap(), 16);
     assert!(array.is_fully_addressable().unwrap());
     assert!(array.is_fully_replicated());
-    assert!(array.as_host().is_some());
-    assert!(array.as_buffer().is_none());
+    assert!(array.as_buffer().is_some());
+    assert_eq!(
+        array.to_host::<f32>().unwrap(),
+        ndarray::array![1.0_f32, 2.0, 3.0, 4.0].into_dyn()
+    );
 }
 
 #[test]

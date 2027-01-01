@@ -1,8 +1,7 @@
-use std::sync::Arc;
-use jax::random::*;
 use jax::_src::core::{CoreIrError, CoreIrValue};
 use jax::_src::dtypes::DType;
-use jax::_src::ndarray_host::NdArrayValue;
+use jax::_src::numpy::lax_numpy::asarray;
+use jax::random::*;
 
 #[test]
 fn prng_key_and_all_wrapped_samplers_accept_array_and_core_value() {
@@ -17,8 +16,11 @@ fn prng_key_and_all_wrapped_samplers_accept_array_and_core_value() {
 
     let alpha = jax::numpy::array([2.0_f32, 3.0]);
     assert_eq!(beta(&k, 2.0, 5.0, &[4], DType::Float32).shape(), &[4]);
-    assert_eq!(gamma(&k, &alpha, &[4], DType::Float32).shape(), &[4]);
-    assert_eq!(loggamma(&k, &alpha, &[4], DType::Float32).shape(), &[4]);
+    assert_eq!(gamma(&k, &alpha, &[2, 2], DType::Float32).shape(), &[2, 2]);
+    assert_eq!(
+        loggamma(&k, &alpha, &[2, 2], DType::Float32).shape(),
+        &[2, 2]
+    );
     assert_eq!(poisson(&k, 3.0, &[4], DType::Int32).shape(), &[4]);
     assert_eq!(chisquare(&k, 4.0, &[4], DType::Float32).shape(), &[4]);
     assert_eq!(t(&k, 5.0, &[4], DType::Float32).shape(), &[4]);
@@ -47,7 +49,22 @@ fn prng_key_and_all_wrapped_samplers_accept_array_and_core_value() {
     assert_eq!(b2[1].shape(), &[4]);
 
     // Backwards-compatibility with &CoreIrValue
-    let kc: CoreIrValue = Arc::new(NdArrayValue::from_vec_u32(vec![0, 42]));
+    let kc: CoreIrValue =
+        asarray(ndarray::Array1::<u32>::from_vec(vec![0, 42]).into_dyn()).unwrap();
+    let alpha = asarray(ndarray::array![2.0_f32, 3.0].into_dyn()).unwrap();
+    for result in [
+        gamma(&kc, &alpha, &[4], DType::Float32),
+        loggamma(&kc, &alpha, &[4], DType::Float32),
+    ] {
+        let CoreIrError::Source(error) = result.unwrap_err() else {
+            panic!("expected a source error")
+        };
+        assert_eq!(error.class(), jax::_src::core::SourceErrorClass::ValueError);
+        assert_eq!(
+            error.message,
+            "Incompatible shapes for broadcasting: shapes=[(4,), (2,)]"
+        );
+    }
     let bc: Result<Vec<CoreIrValue>, CoreIrError> = bits(&kc, &[3], DType::Uint32, Some(2));
     assert_eq!(bc.unwrap().len(), 2);
     let cc: Result<CoreIrValue, CoreIrError> = choice(&kc, None, 5, &[3], true, None, "low");
@@ -69,43 +86,80 @@ fn audit_wrappers_and_all_new_distributions_work_for_array_and_core() {
     let logits = jax::numpy::array([-1e9_f32, 0.0, -1e9]);
     let cats = categorical(&k, &logits, -1, Some(&[8]));
     assert_eq!(cats.shape(), &[8]);
-    assert!(cats.as_i32_vec().unwrap().iter().all(|&c| c == 1));
+    assert!(cats.to_host::<i32>().unwrap().iter().all(|&c| c == 1));
 
     // weibull_min
     let wb = weibull_min(&k, 2.0, 1.5, &[16], DType::Float32);
     assert_eq!(wb.shape(), &[16]);
-    assert!(wb.as_f32_vec().unwrap().iter().all(|&v| v >= 0.0 && v.is_finite()));
+    assert!(
+        wb.to_host::<f32>()
+            .unwrap()
+            .iter()
+            .all(|&v| v >= 0.0 && v.is_finite())
+    );
 
     // rayleigh
     let ray = rayleigh(&k, 2.5, &[16], DType::Float32);
     assert_eq!(ray.shape(), &[16]);
-    assert!(ray.as_f32_vec().unwrap().iter().all(|&v| v >= 0.0 && v.is_finite()));
+    assert!(
+        ray.to_host::<f32>()
+            .unwrap()
+            .iter()
+            .all(|&v| v >= 0.0 && v.is_finite())
+    );
 
     // lognormal
     let ln = lognormal(&k, 0.5, &[16], DType::Float32);
     assert_eq!(ln.shape(), &[16]);
-    assert!(ln.as_f32_vec().unwrap().iter().all(|&v| v > 0.0 && v.is_finite()));
+    assert!(
+        ln.to_host::<f32>()
+            .unwrap()
+            .iter()
+            .all(|&v| v > 0.0 && v.is_finite())
+    );
 
     // geometric
     let geo = geometric(&k, 0.3, &[16], DType::Int32);
     assert_eq!(geo.shape(), &[16]);
-    assert!(geo.as_i32_vec().unwrap().iter().all(|&v| v >= 1));
+    assert!(geo.to_host::<i32>().unwrap().iter().all(|&v| v >= 1));
     let geo1 = geometric(&k, 1.0, &[4], DType::Int32);
-    assert_eq!(geo1.as_i32_vec().unwrap(), vec![1, 1, 1, 1]);
+    assert_eq!(
+        geo1.to_host::<i32>()
+            .unwrap()
+            .into_iter()
+            .collect::<Vec<_>>(),
+        vec![1, 1, 1, 1]
+    );
 
     // binomial (both BINV small np and BTRS large np)
-    let bin_small = binomial(&k, 10.0, 0.3, &[16], DType::Int32);
+    let bin_small = binomial(&k, 10.0, 0.3, &[16], DType::Float32);
     assert_eq!(bin_small.shape(), &[16]);
-    assert!(bin_small.as_i32_vec().unwrap().iter().all(|&v| (0..=10).contains(&v)));
+    assert!(
+        bin_small
+            .to_host::<f32>()
+            .unwrap()
+            .iter()
+            .all(|&v| (0.0..=10.0).contains(&v))
+    );
     let bin_large = binomial(&k, 100.0, 0.4, &[16], DType::Float32);
     assert_eq!(bin_large.shape(), &[16]);
-    assert!(bin_large.as_f32_vec().unwrap().iter().all(|&v| (0.0..=100.0).contains(&v)));
+    assert!(
+        bin_large
+            .to_host::<f32>()
+            .unwrap()
+            .iter()
+            .all(|&v| (0.0..=100.0).contains(&v))
+    );
 
     // multinomial (row sums == n)
     let probs = jax::numpy::array([0.2_f32, 0.5, 0.3]);
     let mult = multinomial(&k, 25, &probs, Some(&[6]), DType::Int32);
     assert_eq!(mult.shape(), &[6, 3]);
-    let mult_vals = mult.as_i32_vec().unwrap();
+    let mult_vals = mult
+        .to_host::<i32>()
+        .unwrap()
+        .into_iter()
+        .collect::<Vec<_>>();
     for row in mult_vals.chunks(3) {
         assert_eq!(row.iter().sum::<i32>(), 25);
         assert!(row.iter().all(|&c| c >= 0));
@@ -116,8 +170,10 @@ fn audit_wrappers_and_all_new_distributions_work_for_array_and_core() {
     assert_eq!(q.shape(), &[2, 4, 4]);
     let q2 = orthogonal(&k, 3, &[], DType::Float32);
     let qtq = jax::numpy::linalg::matmul(&jax::numpy::linalg::matrix_transpose(&q2), &q2)
-        .as_f32_vec()
-        .unwrap();
+        .to_host::<f32>()
+        .unwrap()
+        .into_iter()
+        .collect::<Vec<_>>();
     for r in 0..3 {
         for c in 0..3 {
             let expected = if r == c { 1.0 } else { 0.0 };
@@ -128,19 +184,32 @@ fn audit_wrappers_and_all_new_distributions_work_for_array_and_core() {
     // ball (L2 and L1 norms <= 1.0)
     let b2 = ball(&k, 3, 2.0, &[16], DType::Float32);
     assert_eq!(b2.shape(), &[16, 3]);
-    for pt in b2.as_f32_vec().unwrap().chunks(3) {
+    for pt in b2
+        .to_host::<f32>()
+        .unwrap()
+        .into_iter()
+        .collect::<Vec<_>>()
+        .chunks(3)
+    {
         let norm = (pt[0] * pt[0] + pt[1] * pt[1] + pt[2] * pt[2]).sqrt();
         assert!(norm <= 1.0 + 1e-5);
     }
     let b1 = ball(&k, 3, 1.0, &[16], DType::Float32);
     assert_eq!(b1.shape(), &[16, 3]);
-    for pt in b1.as_f32_vec().unwrap().chunks(3) {
+    for pt in b1
+        .to_host::<f32>()
+        .unwrap()
+        .into_iter()
+        .collect::<Vec<_>>()
+        .chunks(3)
+    {
         let norm = pt[0].abs() + pt[1].abs() + pt[2].abs();
         assert!(norm <= 1.0 + 1e-5);
     }
 
     // Higher-ranked fn-pointer &CoreIrValue backwards compatibility
-    let kc: CoreIrValue = Arc::new(NdArrayValue::from_vec_u32(vec![0, 123]));
+    let kc: CoreIrValue =
+        asarray(ndarray::Array1::<u32>::from_vec(vec![0, 123]).into_dyn()).unwrap();
     let clone_fn: fn(&CoreIrValue) -> Result<CoreIrValue, CoreIrError> = clone;
     assert!(clone_fn(&kc).is_ok());
     let ks_fn: fn(&CoreIrValue) -> Result<Vec<usize>, CoreIrError> = keys_shape;
@@ -159,17 +228,21 @@ fn audit_wrappers_and_all_new_distributions_work_for_array_and_core() {
     assert!(geo_fn(&kc, 0.5, &[4], DType::Int32).is_ok());
     let bin_fn: fn(&CoreIrValue, f64, f64, &[usize], DType) -> Result<CoreIrValue, CoreIrError> =
         binomial;
-    assert!(bin_fn(&kc, 5.0, 0.5, &[4], DType::Int32).is_ok());
+    assert!(bin_fn(&kc, 5.0, 0.5, &[4], DType::Float32).is_ok());
+    let error = bin_fn(&kc, 5.0, 0.5, &[4], DType::Int32).unwrap_err();
+    let CoreIrError::Source(error) = error else {
+        panic!("{error:?}")
+    };
+    assert_eq!(error.class(), jax::_src::core::SourceErrorClass::ValueError);
+    assert_eq!(
+        error.message,
+        "dtype argument to `binomial` must be a float dtype, got int32"
+    );
     let orth_fn: fn(&CoreIrValue, usize, &[usize], DType) -> Result<CoreIrValue, CoreIrError> =
         orthogonal;
     assert!(orth_fn(&kc, 3, &[], DType::Float32).is_ok());
-    let ball_fn: fn(
-        &CoreIrValue,
-        usize,
-        f64,
-        &[usize],
-        DType,
-    ) -> Result<CoreIrValue, CoreIrError> = ball;
+    let ball_fn: fn(&CoreIrValue, usize, f64, &[usize], DType) -> Result<CoreIrValue, CoreIrError> =
+        ball;
     assert!(ball_fn(&kc, 3, 2.0, &[4], DType::Float32).is_ok());
     let cat_fn: fn(
         &CoreIrValue,
@@ -177,7 +250,8 @@ fn audit_wrappers_and_all_new_distributions_work_for_array_and_core() {
         isize,
         Option<&[usize]>,
     ) -> Result<CoreIrValue, CoreIrError> = categorical;
-    let logits_core: CoreIrValue = Arc::new(NdArrayValue::from_vec_f32(vec![0.0, 1.0, 2.0]));
+    let logits_core: CoreIrValue =
+        asarray(ndarray::Array1::<f32>::from_vec(vec![0.0, 1.0, 2.0]).into_dyn()).unwrap();
     assert!(cat_fn(&kc, &logits_core, -1, Some(&[4])).is_ok());
     let mult_fn: fn(
         &CoreIrValue,
@@ -186,6 +260,7 @@ fn audit_wrappers_and_all_new_distributions_work_for_array_and_core() {
         Option<&[usize]>,
         DType,
     ) -> Result<CoreIrValue, CoreIrError> = multinomial;
-    let p_core: CoreIrValue = Arc::new(NdArrayValue::from_vec_f32(vec![0.2, 0.3, 0.5]));
+    let p_core: CoreIrValue =
+        asarray(ndarray::Array1::<f32>::from_vec(vec![0.2, 0.3, 0.5]).into_dyn()).unwrap();
     assert!(mult_fn(&kc, 10, &p_core, Some(&[3]), DType::Int32).is_ok());
 }

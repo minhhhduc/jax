@@ -206,6 +206,23 @@ pub fn svd<A: ScipyLinalgOperand + ?Sized>(
     )
 }
 
+/// `jax.scipy.linalg.rsf2csf`: convert the real Schur form `(T, Z)` into the
+/// complex Schur form by rotating away the `2x2` blocks of `T`.
+///
+/// `check_finite` is unused by the source (`del check_finite`).
+pub fn rsf2csf<A: ScipyLinalgOperand + ?Sized, B: ScipyLinalgOperand + ?Sized>(
+    t: &A,
+    z: &B,
+    check_finite: bool,
+) -> A::Tuple2 {
+    let _ = check_finite;
+    A::finish_tuple2((|| {
+        let tv = t.core_value()?;
+        let zv = z.core_value()?;
+        rsf2csf_primitives(&tv, &zv)
+    })())
+}
+
 /// Source-compatible modes accepted by `jax.scipy.linalg.qr`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QrMode {
@@ -978,6 +995,337 @@ pub(crate) fn sqrtm_primitives(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrErr
 /// upstream `jax.scipy.linalg.sqrtm`, which uses complex Schur decomposition).
 fn sqrtm_core(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     sqrtm_primitives(a)
+}
+
+// ---------------------------------------------------------------------------
+// `rsf2csf`
+// ---------------------------------------------------------------------------
+
+/// Real component dtype behind an inexact `dtype` (`dtypes.to_real_dtype`).
+fn real_component_dtype(dtype: DType) -> DType {
+    match dtype {
+        DType::Complex64 => DType::Float32,
+        DType::Complex128 => DType::Float64,
+        other => other,
+    }
+}
+
+/// Source `dtypes.finfo(dtype).eps` for the real component of `dtype`.
+fn finfo_eps(dtype: DType) -> f64 {
+    if matches!(real_component_dtype(dtype), DType::Float32) {
+        f32::EPSILON as f64
+    } else {
+        f64::EPSILON
+    }
+}
+
+/// `jax/_src/scipy/linalg.py::promote_dtypes_complex` applied to `(T, Z)`.
+fn promote_dtypes_complex(
+    t: &CoreIrValue,
+    z: &CoreIrValue,
+) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
+    use crate::_src::dtypes::{
+        lattice_builtin_result_type, to_complex_dtype, ArrayDType, DTypeInput,
+    };
+    use crate::_src::numpy::lax_numpy::{astype, value_dtype};
+
+    let t_dt = value_dtype(t)?;
+    let z_dt = value_dtype(z)?;
+    let (promoted, _) = lattice_builtin_result_type(
+        &crate::_src::abstract_arrays::dtype_config(),
+        &[
+            DTypeInput::Array(ArrayDType::strong(t_dt)),
+            DTypeInput::Array(ArrayDType::strong(z_dt)),
+        ],
+    )
+    .map_err(|e| crate::_src::core::type_error(e.to_string()))?;
+    let target = to_complex_dtype(promoted);
+    let t = if t_dt == target {
+        t.clone()
+    } else {
+        astype(t, target)?
+    };
+    let z = if z_dt == target {
+        z.clone()
+    } else {
+        astype(z, target)?
+    };
+    Ok((t, z))
+}
+
+/// Static `matrix[row, col]` of a rank-2 matrix as a rank-0 array.
+fn matrix_cell(matrix: &CoreIrValue, row: usize, col: usize) -> Result<CoreIrValue, CoreIrError> {
+    let block = crate::_src::lax::lax::slice(matrix, &[row, col], &[row + 1, col + 1], None)?;
+    crate::_src::numpy::lax_numpy::reshape(&block, &[])
+}
+
+/// `matrix.at[row, :].set(value)` where `value` is the rank-1 replacement row.
+fn write_row(
+    matrix: &CoreIrValue,
+    arange: &CoreIrValue,
+    row: usize,
+    values: &CoreIrValue,
+) -> Result<CoreIrValue, CoreIrError> {
+    let n = crate::_src::numpy::lax_numpy::shape(matrix)?[0];
+    let hit =
+        crate::_src::numpy::ufuncs::equal(arange, &scalar_core(row as f64, DType::Int32)?)?;
+    let mask = crate::_src::lax::lax::broadcast_in_dim(&hit, &[n, n], &[0])?;
+    let broadcast = crate::_src::lax::lax::broadcast_in_dim(values, &[n, n], &[1])?;
+    crate::_src::numpy::lax_numpy::where_(&mask, &broadcast, matrix)
+}
+
+/// `matrix.at[:, col].set(value)` where `value` is the rank-1 replacement column.
+fn write_col(
+    matrix: &CoreIrValue,
+    arange: &CoreIrValue,
+    col: usize,
+    values: &CoreIrValue,
+) -> Result<CoreIrValue, CoreIrError> {
+    let n = crate::_src::numpy::lax_numpy::shape(matrix)?[0];
+    let hit =
+        crate::_src::numpy::ufuncs::equal(arange, &scalar_core(col as f64, DType::Int32)?)?;
+    let mask = crate::_src::lax::lax::broadcast_in_dim(&hit, &[n, n], &[1])?;
+    let broadcast = crate::_src::lax::lax::broadcast_in_dim(values, &[n, n], &[0])?;
+    crate::_src::numpy::lax_numpy::where_(&mask, &broadcast, matrix)
+}
+
+/// Source `_rsf2csf_2d._update_T_Z`: rotate the trailing `2x2` block at row/column
+/// `m - 1` into complex Schur form, accumulating the rotation into `Z`.
+fn rsf2csf_rotate(
+    t: &CoreIrValue,
+    z: &CoreIrValue,
+    m: usize,
+    n: usize,
+    arange: &CoreIrValue,
+    zero: &CoreIrValue,
+    t_dtype: DType,
+) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
+    use crate::_src::lax::lax;
+    use crate::_src::numpy::lax_numpy as jnp;
+    use crate::_src::numpy::{linalg as jnp_linalg, tensor_contractions, ufuncs};
+
+    let index =
+        |v: usize| -> Result<CoreIrValue, CoreIrError> { scalar_core(v as f64, DType::Int32) };
+    let vec1 = |v: &CoreIrValue, i: usize| -> Result<CoreIrValue, CoreIrError> {
+        let cell = lax::slice(v, &[i], &[i + 1], None)?;
+        jnp::reshape(&cell, &[])
+    };
+
+    // mu = jnp_linalg.eigvals(T[m-1:m+1, m-1:m+1]) - T[m, m]
+    let block = lax::slice(t, &[m - 1, m - 1], &[m + 1, m + 1], None)?;
+    let mu = ufuncs::subtract(&jnp_linalg::eigvals(&block)?, &matrix_cell(t, m, m)?)?;
+    let mu0 = vec1(&mu, 0)?;
+    // r = jnp_linalg.norm(jnp.array([mu[0], T[m, m-1]])).astype(T.dtype)
+    let sub_diag = matrix_cell(t, m, m - 1)?;
+    let pair = jnp::stack(&[mu0.clone(), sub_diag.clone()], 0)?;
+    let r = jnp::astype(&jnp_linalg::norm(&pair, None, None, false)?, t_dtype)?;
+    let c = ufuncs::divide(&mu0, &r)?;
+    let s = ufuncs::divide(&sub_diag, &r)?;
+    // G = jnp.array([[c.conj(), s], [-s, c]], dtype=T.dtype)
+    let g_row0 = jnp::stack(&[lax::conj(&c)?, s.clone()], 0)?;
+    let g_row1 = jnp::stack(&[lax::neg(&s)?, c], 0)?;
+    let g = jnp::astype(&jnp::stack(&[g_row0, g_row1], 0)?, t_dtype)?;
+    let g_adjoint = jnp::transpose(&lax::conj(&g)?, None)?;
+
+    // Rows: rotate the block rows on the columns at or right of `m - 1`.
+    let row_block = lax::slice(t, &[m - 1, 0], &[m + 1, n], None)?;
+    let col_mask = ufuncs::greater_equal(arange, &index(m - 1)?)?;
+    let col_zeroed = jnp::where_(&col_mask, &row_block, zero)?;
+    let row_rotated = tensor_contractions::matmul(&g, &col_zeroed)?;
+    let col_keep = ufuncs::logical_not(&col_mask)?;
+    let row_new = jnp::where_(&col_keep, &row_block, &row_rotated)?;
+    let mut t_new = t.clone();
+    for (offset, row) in [m - 1, m].into_iter().enumerate() {
+        let values = lax::slice(&row_new, &[offset, 0], &[offset + 1, n], None)?;
+        let values = jnp::reshape(&values, &[n as isize])?;
+        t_new = write_row(&t_new, arange, row, &values)?;
+    }
+
+    // Columns: rotate on the rows at or above `m`, restricted to the `2` rotated columns.
+    let col_block = lax::slice(&t_new, &[0, m - 1], &[n, m + 1], None)?;
+    let row_mask = ufuncs::less(arange, &index(m + 1)?)?;
+    let row_mask2 = lax::broadcast_in_dim(&row_mask, &[n, 1], &[0])?;
+    let row_zeroed = jnp::where_(&row_mask2, &col_block, zero)?;
+    let col_rotated = tensor_contractions::matmul(&row_zeroed, &g_adjoint)?;
+    let row_keep = ufuncs::logical_not(&row_mask2)?;
+    let col_new = jnp::where_(&row_keep, &col_block, &col_rotated)?;
+    for (offset, col) in [m - 1, m].into_iter().enumerate() {
+        let values = lax::slice(&col_new, &[0, offset], &[n, offset + 1], None)?;
+        let values = jnp::reshape(&values, &[n as isize])?;
+        t_new = write_col(&t_new, arange, col, &values)?;
+    }
+
+    // Z = lax.dynamic_update_slice_in_dim(Z, Z[:, m-1:m+1] @ G.conj().T, m-1, axis=1)
+    let z_block = lax::slice(z, &[0, m - 1], &[n, m + 1], None)?;
+    let z_rotated = tensor_contractions::matmul(&z_block, &g_adjoint)?;
+    let mut z_new = z.clone();
+    for (offset, col) in [m - 1, m].into_iter().enumerate() {
+        let values = lax::slice(&z_rotated, &[0, offset], &[n, offset + 1], None)?;
+        let values = jnp::reshape(&values, &[n as isize])?;
+        z_new = write_col(&z_new, arange, col, &values)?;
+    }
+    Ok((t_new, z_new))
+}
+
+/// Source `@jit def _rsf2csf_2d` body for a single `(n, n)` pair.
+fn rsf2csf_2d_body(
+    t: &CoreIrValue,
+    z: &CoreIrValue,
+) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
+    use crate::_src::numpy::lax_numpy as jnp;
+
+    let (t, z) = promote_dtypes_complex(t, z)?;
+    let t_dtype = jnp::value_dtype(&t)?;
+    let eps = scalar_core(finfo_eps(t_dtype), real_component_dtype(t_dtype))?;
+    let n = jnp::shape(&t)?[0];
+    if n <= 1 {
+        return Ok((t, z));
+    }
+    let zero = filled_core(0.0, &[], t_dtype)?;
+    let zero_matrix = crate::_src::lax::lax::broadcast_in_dim(&zero, &[n, n], &[])?;
+    let row_grid = crate::_src::lax::lax::iota(DType::Int32, &[n, n], 0)?;
+    let col_grid = crate::_src::lax::lax::iota(DType::Int32, &[n, n], 1)?;
+    let mat_aval = crate::_src::core::ShapedArray::new(
+        vec![num_bigint::BigInt::from(n), num_bigint::BigInt::from(n)],
+        t_dtype,
+        false,
+    );
+    let branch_avals = [mat_aval.clone(), mat_aval];
+    let false_branch = crate::_src::api::make_jaxpr(
+        |args| Ok(vec![args[0].clone(), args[1].clone()]),
+        &branch_avals,
+    )?;
+    let mut t_cur = t;
+    let mut z_cur = z;
+    // `lax.fori_loop(1, N, _rsf2csf_iter, (T, Z))` with a static trip count.
+    for m in (1..n).rev() {
+        let sub_diag = crate::_src::lax::lax::abs(&matrix_cell(&t_cur, m, m - 1)?)?;
+        let diag_prev = crate::_src::lax::lax::abs(&matrix_cell(&t_cur, m - 1, m - 1)?)?;
+        let diag_cur = crate::_src::lax::lax::abs(&matrix_cell(&t_cur, m, m)?)?;
+        let scale = crate::_src::lax::lax::add(&diag_prev, &diag_cur)?;
+        let threshold = crate::_src::lax::lax::mul(&eps, &scale)?;
+        let rotate = crate::_src::lax::lax::gt(&sub_diag, &threshold)?;
+        let true_branch = crate::_src::api::make_jaxpr(
+            |args| {
+                let branch_arange = crate::_src::lax::lax::iota(DType::Int32, &[n], 0)?;
+                let branch_zero = filled_core(0.0, &[], t_dtype)?;
+                let (t_rotated, z_rotated) = rsf2csf_rotate(
+                    &args[0],
+                    &args[1],
+                    m,
+                    n,
+                    &branch_arange,
+                    &branch_zero,
+                    t_dtype,
+                )?;
+                Ok(vec![t_rotated, z_rotated])
+            },
+            &branch_avals,
+        )?;
+        let mut selected = crate::_src::lax::lax::cond_on(
+            &rotate,
+            &[t_cur, z_cur],
+            &[false_branch.clone(), true_branch],
+        )?;
+        z_cur = selected.pop().expect("cond_on returns (T, Z)");
+        t_cur = selected.pop().expect("cond_on returns (T, Z)");
+        // T = T.at[m, m-1].set(0.0)
+        let row_hit = crate::_src::numpy::ufuncs::equal(
+            &row_grid,
+            &scalar_core(m as f64, DType::Int32)?,
+        )?;
+        let col_hit = crate::_src::numpy::ufuncs::equal(
+            &col_grid,
+            &scalar_core((m - 1) as f64, DType::Int32)?,
+        )?;
+        let hit = crate::_src::numpy::ufuncs::logical_and(&row_hit, &col_hit)?;
+        t_cur = jnp::where_(&hit, &zero_matrix, &t_cur)?;
+    }
+    Ok((t_cur, z_cur))
+}
+
+/// Source `_rsf2csf_2d` for a single `(n, n)` pair (`@jit` in source).
+fn rsf2csf_2d(t: &CoreIrValue, z: &CoreIrValue) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
+    use crate::_src::api::JaxCallable;
+
+    if crate::_src::numpy::lax_numpy::shape(t)?[0] <= 1 {
+        return promote_dtypes_complex(t, z);
+    }
+    let mut out = crate::_src::api::jit(
+        |args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
+            let (t_out, z_out) = rsf2csf_2d_body(&args[0], &args[1])?;
+            Ok(vec![t_out, z_out])
+        },
+    )
+    .call_values(&[t.clone(), z.clone()])?;
+    let z_out = out.pop().expect("rsf2csf_2d returns (T, Z)");
+    let t_out = out.pop().expect("rsf2csf_2d returns (T, Z)");
+    Ok((t_out, z_out))
+}
+
+/// Source `jax.scipy.linalg.rsf2csf` composed of primitives.
+pub(crate) fn rsf2csf_primitives(
+    t: &CoreIrValue,
+    z: &CoreIrValue,
+) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
+    use crate::_src::numpy::lax_numpy as jnp;
+
+    let t_shape = jnp::shape(t)?;
+    let z_shape = jnp::shape(z)?;
+    // Source `rsf2csf` validation, in order.
+    if t_shape.len() < 2 || t_shape[t_shape.len() - 1] != t_shape[t_shape.len() - 2] {
+        return Err(value_error("Input 'T' must be square."));
+    }
+    if z_shape.len() < 2 || z_shape[z_shape.len() - 1] != z_shape[z_shape.len() - 2] {
+        return Err(value_error("Input 'Z' must be square."));
+    }
+    let n = t_shape[t_shape.len() - 1];
+    if n != z_shape[z_shape.len() - 1] {
+        return Err(value_error(format!(
+            "Input array shapes must match: Z: {} vs. T: {}",
+            crate::_src::numpy::linalg::py_shape(&z_shape),
+            crate::_src::numpy::linalg::py_shape(&t_shape),
+        )));
+    }
+    // `vectorize(_rsf2csf_2d, signature="(n,n),(n,n)->(n,n),(n,n)")` broadcasts the
+    // leading batch axes and applies the kernel to each matrix.
+    let mut operands = crate::_src::numpy::lax_numpy::broadcast_arrays(&[t.clone(), z.clone()])?;
+    let z_b = operands.pop().expect("broadcast_arrays preserves length");
+    let t_b = operands.pop().expect("broadcast_arrays preserves length");
+    let full_shape = jnp::shape(&t_b)?;
+    if full_shape.len() == 2 {
+        return rsf2csf_2d(&t_b, &z_b);
+    }
+    let batch: usize = full_shape[..full_shape.len() - 2].iter().product();
+    if batch == 0 {
+        let (t_promoted, _) = promote_dtypes_complex(&t_b, &z_b)?;
+        let dtype = jnp::value_dtype(&t_promoted)?;
+        let empty = crate::_src::numpy::array_creation::zeros(&full_shape, dtype)?;
+        return Ok((empty.clone(), empty));
+    }
+    let flat = [batch as isize, n as isize, n as isize];
+    let t_flat = jnp::reshape(&t_b, &flat)?;
+    let z_flat = jnp::reshape(&z_b, &flat)?;
+    let matrix = [n as isize, n as isize];
+    let mut t_parts = Vec::with_capacity(batch);
+    let mut z_parts = Vec::with_capacity(batch);
+    for b in 0..batch {
+        let t_i = jnp::reshape(
+            &crate::_src::lax::lax::slice(&t_flat, &[b, 0, 0], &[b + 1, n, n], None)?,
+            &matrix,
+        )?;
+        let z_i = jnp::reshape(
+            &crate::_src::lax::lax::slice(&z_flat, &[b, 0, 0], &[b + 1, n, n], None)?,
+            &matrix,
+        )?;
+        let (t_out, z_out) = rsf2csf_2d(&t_i, &z_i)?;
+        t_parts.push(t_out);
+        z_parts.push(z_out);
+    }
+    let out_shape: Vec<isize> = full_shape.iter().map(|&d| d as isize).collect();
+    let t_out = jnp::reshape(&jnp::stack(&t_parts, 0)?, &out_shape)?;
+    let z_out = jnp::reshape(&jnp::stack(&z_parts, 0)?, &out_shape)?;
+    Ok((t_out, z_out))
 }
 
 /// Trace of a square row-major `[n, n]` matrix.

@@ -1,6 +1,9 @@
 //! Port of `jax/_src/random/prng.py` (PRNG key type, `split` and `fold_in`).
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass, value_error};
+use crate::_src::dtypes::DType;
+use crate::_src::lax::lax;
+use crate::_src::numpy::lax_numpy as jnp;
 
 use super::threefry2x32::threefry_2x32;
 
@@ -45,5 +48,36 @@ impl PrngKey {
     /// `u32` folds in as the counter `[0, data]`.
     pub fn fold_in(self, data: u32) -> Self {
         Self(threefry_2x32(self.0, [0, data]))
+    }
+}
+
+pub(crate) fn iota_2x32_shape(shape: &[usize]) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
+    if shape.is_empty() {
+        let zero = jnp::asarray(0_u32)?;
+        return Ok((zero.clone(), zero));
+    }
+    let size = shape.iter().try_fold(1usize, |n, &d| n.checked_mul(d))
+        .ok_or_else(|| value_error("random bits array of size exceeding 2 ** 64"))?;
+    let flat = lax::iota(DType::Uint64, &[size], 0)?;
+    let dims: Vec<_> = shape.iter().map(|&d| d as isize).collect();
+    let indices = lax::reshape(&flat, &dims)?;
+    let hi = lax::shift_right_logical(&indices, &jnp::asarray(32_u64)?)?;
+    Ok((lax::convert_element_type(&hi, DType::Uint32)?,
+        lax::convert_element_type(&indices, DType::Uint32)?))
+}
+
+pub(crate) fn raw_bits_to_random_bits(
+    hi: CoreIrValue, lo: CoreIrValue, bit_width: u32,
+) -> Result<CoreIrValue, CoreIrError> {
+    if bit_width == 64 {
+        let hi = lax::convert_element_type(&hi, DType::Uint64)?;
+        let lo = lax::convert_element_type(&lo, DType::Uint64)?;
+        return lax::bitwise_or(&lax::shift_left(&hi, &jnp::asarray(32_u64)?)?, &lo);
+    }
+    let bits = lax::bitwise_xor(&hi, &lo)?;
+    match bit_width {
+        8 => lax::convert_element_type(&bits, DType::Uint8),
+        16 => lax::convert_element_type(&bits, DType::Uint16),
+        _ => Ok(bits),
     }
 }

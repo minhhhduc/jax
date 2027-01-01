@@ -3,111 +3,76 @@
 //! Preserves the upstream mirrored-index trick so symmetric cosine windows
 //! produce identical endpoints and exact odd-size midpoints.
 
-use std::f64::consts::PI;
-use std::sync::Arc;
+use crate::_src::core::{CoreIrError, CoreIrValue, value_error};
+use crate::_src::dtypes::{DType, default_float_dtype};
+use crate::_src::lax::{lax, other::scalar_of_dtype, trig::cospi_core};
+use crate::_src::numpy::array_creation::ones;
+use lax::{add, div, mul, sub};
 
-use crate::_src::core::{value_error, CoreIrError, CoreIrValue};
-use crate::_src::ndarray_host::NdArrayValue;
-
-
-fn vec_to_value(data: Vec<f64>) -> CoreIrValue {
-    let out: Vec<f32> = data.into_iter().map(|v| v as f32).collect();
-    Arc::new(NdArrayValue::from_vec_f32(out)) as CoreIrValue
-}
-
-fn cospi(x: f64) -> f64 {
-    (PI * x).cos()
-}
-
-fn mirrored_iota(m: usize) -> Vec<usize> {
-    (0..m).map(|n| n.min(m - 1 - n)).collect()
-}
-
-fn validate_m(m: isize) -> Result<usize, CoreIrError> {
-    if m < 0 {
-        return Err(value_error(format!("window length M must be non-negative, got {m}")));
+fn window(
+    m: isize,
+    body: impl FnOnce(&CoreIrValue, DType) -> Result<CoreIrValue, CoreIrError>,
+) -> Result<CoreIrValue, CoreIrError> {
+    let dtype = default_float_dtype(&crate::_src::abstract_arrays::dtype_config());
+    let m = usize::try_from(m)
+        .map_err(|_| value_error(format!("window length M must be non-negative, got {m}")))?;
+    if m <= 1 {
+        return ones(&[m], dtype);
     }
-    Ok(m as usize)
+    body(&lax::iota(dtype, &[m], 0)?, dtype)
 }
 
-/// `jax.numpy.blackman`.
+fn mirrored_iota(n: &CoreIrValue, end: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    lax::min(n, &sub(end, n)?)
+}
+
 pub fn blackman(m: isize) -> Result<CoreIrValue, CoreIrError> {
-    let m = validate_m(m)?;
-    if m <= 1 {
-        return Ok(vec_to_value(vec![1.0; m]));
-    }
-    let denom = (m - 1) as f64;
-    let out = mirrored_iota(m)
-        .into_iter()
-        .map(|n| {
-            let nf = n as f64;
-            (0.42 + 0.08 * cospi(4.0 * nf / denom)) - 0.5 * cospi(2.0 * nf / denom)
-        })
-        .collect();
-    Ok(vec_to_value(out))
+    window(m, |n, dtype| {
+        let f = |v| scalar_of_dtype(v, dtype);
+        let end = f((m - 1) as f64)?;
+        let n = mirrored_iota(n, &end)?;
+        let cosine = |k| cospi_core(&div(&mul(&f(k)?, &n)?, &end)?);
+        let base = add(&f(0.42)?, &mul(&f(0.08)?, &cosine(4.0)?)?)?;
+        sub(&base, &mul(&f(0.5)?, &cosine(2.0)?)?)
+    })
 }
 
-/// `jax.numpy.bartlett`.
 pub fn bartlett(m: isize) -> Result<CoreIrValue, CoreIrError> {
-    let m = validate_m(m)?;
-    if m <= 1 {
-        return Ok(vec_to_value(vec![1.0; m]));
-    }
-    let denom = (m - 1) as f64;
-    let mf = m as f64;
-    let out = (0..m)
-        .map(|n| 1.0 - (2.0 * n as f64 + 1.0 - mf).abs() / denom)
-        .collect();
-    Ok(vec_to_value(out))
+    window(m, |n, dtype| {
+        let f = |v| scalar_of_dtype(v, dtype);
+        let delta = sub(&add(&mul(&f(2.0)?, n)?, &f(1.0)?)?, &f(m as f64)?)?;
+        sub(&f(1.0)?, &div(&lax::abs(&delta)?, &f((m - 1) as f64)?)?)
+    })
 }
 
-/// `jax.numpy.hamming`.
 pub fn hamming(m: isize) -> Result<CoreIrValue, CoreIrError> {
-    let m = validate_m(m)?;
-    if m <= 1 {
-        return Ok(vec_to_value(vec![1.0; m]));
-    }
-    let denom = (m - 1) as f64;
-    let out = mirrored_iota(m)
-        .into_iter()
-        .map(|n| 0.54 - 0.46 * cospi(2.0 * n as f64 / denom))
-        .collect();
-    Ok(vec_to_value(out))
+    window(m, |n, dtype| {
+        let f = |v| scalar_of_dtype(v, dtype);
+        let end = f((m - 1) as f64)?;
+        let x = div(&mul(&f(2.0)?, &mirrored_iota(n, &end)?)?, &end)?;
+        sub(&f(0.54)?, &mul(&f(0.46)?, &cospi_core(&x)?)?)
+    })
 }
 
-/// `jax.numpy.hanning`.
 pub fn hanning(m: isize) -> Result<CoreIrValue, CoreIrError> {
-    let m = validate_m(m)?;
-    if m <= 1 {
-        return Ok(vec_to_value(vec![1.0; m]));
-    }
-    let denom = (m - 1) as f64;
-    let out = mirrored_iota(m)
-        .into_iter()
-        .map(|n| 0.5 * (1.0 - cospi(2.0 * n as f64 / denom)))
-        .collect();
-    Ok(vec_to_value(out))
+    window(m, |n, dtype| {
+        let f = |v| scalar_of_dtype(v, dtype);
+        let end = f((m - 1) as f64)?;
+        let x = div(&mul(&f(2.0)?, &mirrored_iota(n, &end)?)?, &end)?;
+        mul(&f(0.5)?, &sub(&f(1.0)?, &cospi_core(&x)?)?)
+    })
 }
 
-fn bessel_i0(x: f64) -> f64 {
-    let ax = x.abs();
-    so_special::bessel_i0e(ax) * ax.exp()
-}
-
-/// `jax.numpy.kaiser`.
 pub fn kaiser(m: isize, beta: f64) -> Result<CoreIrValue, CoreIrError> {
-    let m = validate_m(m)?;
-    if m <= 1 {
-        return Ok(vec_to_value(vec![1.0; m]));
-    }
-    let alpha = 0.5 * (m - 1) as f64;
-    let denom = bessel_i0(beta);
-    let out = (0..m)
-        .map(|n| {
-            let t = (n as f64 - alpha) / alpha;
-            let inner = (1.0 - t * t).max(0.0).sqrt();
-            bessel_i0(beta * inner) / denom
-        })
-        .collect();
-    Ok(vec_to_value(out))
+    window(m, |n, dtype| {
+        let f = |v| scalar_of_dtype(v, dtype);
+        let alpha = f(0.5 * (m - 1) as f64)?;
+        let x = div(&sub(n, &alpha)?, &alpha)?;
+        let beta = f(beta)?;
+        let arg = mul(&beta, &lax::sqrt(&sub(&f(1.0)?, &mul(&x, &x)?)?)?)?;
+        div(
+            &super::lax_numpy::i0_impl(&arg)?,
+            &super::lax_numpy::i0_impl(&beta)?,
+        )
+    })
 }

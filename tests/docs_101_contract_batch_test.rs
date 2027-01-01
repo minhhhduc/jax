@@ -15,12 +15,13 @@ fn docs_101_directory_contract_is_complete() {
 
 #[test]
 fn docs_101_reuses_array_dtype_rusttree_and_random_contracts() {
-    let host = docs::NdArrayValue::from_vec_f32(vec![1.0, 2.0, 3.0]);
-    let array = docs::Array::from_host(host);
+    let host = ndarray::array![1.0_f32, 2.0, 3.0].into_dyn();
+    let array = docs::Array::from_host(host.view()).unwrap();
     assert_eq!(array.shape(), &[3]);
     assert_eq!(array.dtype(), docs::DType::Float32);
     assert_eq!(array.size(), 3);
-    assert!(!array.is_on_device());
+    assert!(array.is_on_device());
+    assert_eq!(array.to_host::<f32>().unwrap(), host);
 
     let config = docs::default_dtype_config();
     assert!(!config.enable_x64);

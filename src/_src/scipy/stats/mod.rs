@@ -37,9 +37,13 @@ pub(crate) fn promote_args_inexact(
         })
         .collect::<Result<Vec<_>, CoreIrError>>()?;
     let config = dtype_config();
-    let (dtype, _) = dtypes::lattice_builtin_result_type(&config, &inputs)
+    let (dtype, _weak) = dtypes::lattice_builtin_result_type(&config, &inputs)
         .map_err(|error| type_error(error.to_string()))?;
-    let dtype = dtypes::canonicalize_dtype(&config, dtypes::to_inexact_dtype(dtype));
+    // Source `promote_dtypes_inexact` converts to the lattice result dtype with
+    // `to_inexact_dtype` and never canonicalizes a pre-existing array dtype, so
+    // an explicit float64 operand stays float64 while integers promote to
+    // float32 (int32/uint32) or float64 (int64/uint64).
+    let dtype = dtypes::to_inexact_dtype(dtype);
     values
         .iter()
         .map(|value| {

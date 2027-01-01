@@ -64,6 +64,13 @@ fn i64_values(val: &CoreIrValue) -> Vec<i64> {
         .unwrap()
 }
 
+fn expected_primitives(case: &str) -> Vec<String> {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/jax_goldens_v1.json")).unwrap();
+    let mode = if dtype_config().enable_x64 { "x64" } else { "x32" };
+    serde_json::from_value(fixture["operator_primitives"][mode][case].clone()).unwrap()
+}
+
 fn prim_names(jaxpr: &jax::_src::core::Jaxpr) -> Vec<String> {
     jaxpr
         .eqns()
@@ -159,10 +166,7 @@ fn traced_all_five_operators_match_jnp_exact() {
     .unwrap();
 
     assert_eq!(prim_names(&op_jaxpr), prim_names(&expected_jaxpr));
-    assert_eq!(
-        prim_names(&op_jaxpr),
-        vec!["add", "subtract", "div", "mul", "neg"]
-    );
+    assert_eq!(prim_names(&op_jaxpr), expected_primitives("five_ops"));
 
     let expected_mlir = lower_jaxpr_to_stablehlo("all_five", &expected_jaxpr).unwrap();
     let op_mlir = lower_jaxpr_to_stablehlo("all_five", &op_jaxpr).unwrap();
@@ -252,21 +256,9 @@ fn traced_scalar_left_and_right_f32_f64_i64() {
         c.downcast_ref::<TypedFloat>()
             .is_some_and(|v| v.dtype() == DType::Float32)
     }));
-    // `lax_numpy::binary` currently broadcasts rank-0 scalars explicitly into the trace.
+    // JAX promote_shapes leaves rank-0 operands to lax scalar promotion.
     assert_eq!(prim_names(&jaxpr_f32), prim_names(&expected_f32));
-    assert_eq!(
-        prim_names(&jaxpr_f32),
-        vec![
-            "broadcast_in_dim",
-            "add",
-            "broadcast_in_dim",
-            "mul",
-            "broadcast_in_dim",
-            "subtract",
-            "broadcast_in_dim",
-            "div",
-        ]
-    );
+    assert_eq!(prim_names(&jaxpr_f32), expected_primitives("f32"));
     let mlir_f32 = lower_jaxpr_to_stablehlo("scalar_f32", &jaxpr_f32).unwrap();
     assert_eq!(
         mlir_f32,
@@ -301,19 +293,7 @@ fn traced_scalar_left_and_right_f32_f64_i64() {
             .is_some_and(|v| v.dtype() == DType::Float64)
     }));
     assert_eq!(prim_names(&jaxpr_f64), prim_names(&expected_f64));
-    let expected_f64_prims: Vec<&str> = if dtype_config().enable_x64 {
-        vec!["broadcast_in_dim", "add", "broadcast_in_dim", "div"]
-    } else {
-        vec![
-            "broadcast_in_dim",
-            "add",
-            "convert_element_type",
-            "convert_element_type",
-            "broadcast_in_dim",
-            "div",
-        ]
-    };
-    assert_eq!(prim_names(&jaxpr_f64), expected_f64_prims);
+    assert_eq!(prim_names(&jaxpr_f64), expected_primitives("f64"));
     let mlir_f64 = lower_jaxpr_to_stablehlo("scalar_f64", &jaxpr_f64).unwrap();
     assert_eq!(
         mlir_f64,
@@ -345,10 +325,7 @@ fn traced_scalar_left_and_right_f32_f64_i64() {
             .is_some_and(|v| v.dtype() == DType::Int64)
     }));
     assert_eq!(prim_names(&jaxpr_i64), prim_names(&expected_i64));
-    assert_eq!(
-        prim_names(&jaxpr_i64),
-        vec!["broadcast_in_dim", "add", "broadcast_in_dim", "mul"]
-    );
+    assert_eq!(prim_names(&jaxpr_i64), expected_primitives("i64"));
     let mlir_i64 = lower_jaxpr_to_stablehlo("scalar_i64", &jaxpr_i64).unwrap();
     assert_eq!(
         mlir_i64,
@@ -526,10 +503,7 @@ fn dynamic_jaxpr_tracer_direct_operators_match_jnp() {
             .is_some_and(|v| v.dtype() == DType::Float32)
     }));
     assert_eq!(prim_names(&scalar_jaxpr), prim_names(&expected_scalar_jaxpr));
-    assert_eq!(
-        prim_names(&scalar_jaxpr),
-        vec!["broadcast_in_dim", "add", "broadcast_in_dim", "mul"]
-    );
+    assert_eq!(prim_names(&scalar_jaxpr), expected_primitives("tracer"));
     assert_eq!(
         lower_jaxpr_to_stablehlo("tracer_scalar", &scalar_jaxpr).unwrap(),
         lower_jaxpr_to_stablehlo("tracer_scalar", &expected_scalar_jaxpr).unwrap()

@@ -5,7 +5,7 @@ use jax::_src::core::{
 };
 use jax::_src::dtypes::DType;
 use jax::_src::effects::Effects;
-use jax::_src::ndarray_host::{NdArrayValue, NdArrayScalar};
+use ndarray::{ArrayD, arr0, array};
 use jax::_src::interpreters::mlir::{
     aval_to_ir_type, dtype_to_ir_type, lower_jaxpr_to_stablehlo,
     lower_jaxpr_to_stablehlo_with_consts,
@@ -463,12 +463,12 @@ fn filecheck_dtype_and_shape_goldens_match_stablehlo_spelling() {
 }
 
 #[test]
-fn lowers_scalar_and_ndarray_host_literals_to_stablehlo_constant() {
+fn lowers_scalar_and_ndarray_literals_to_stablehlo_constant() {
     let f32_aval = AbstractValueRef::new(shaped(&[], DType::Float32));
     let x = Var::new(f32_aval.clone());
     let out = Var::new(f32_aval.clone());
     let two = Literal::new(
-        Arc::new(NdArrayValue::scalar(NdArrayScalar::F32(2.0)).unwrap()) as CoreIrValue,
+        Arc::new(arr0(2.0_f32).into_dyn()) as CoreIrValue,
         f32_aval.clone(),
     );
     let jaxpr = Jaxpr::new_normal(
@@ -494,19 +494,17 @@ fn lowers_scalar_and_ndarray_host_literals_to_stablehlo_constant() {
     let mul_pos = mlir.find("stablehlo.multiply").expect(&mlir);
     assert!(const_pos < mul_pos, "{mlir}");
 
-    // Outvar literals, splat NdArrayValue, TypedNdArray, nested small tensor, bool/int/uint/float.
+    // Outvar literals, splat ArrayD, TypedNdArray, nested small tensor, bool/int/uint/float.
     let splat_aval = AbstractValueRef::new(shaped(&[2, 3], DType::Float32));
-    let splat_arr = NdArrayValue::full(vec![2, 3], NdArrayScalar::F32(0.5)).unwrap();
+    let splat_arr = ArrayD::from_elem(&[2, 3][..], 0.5_f32);
     let small_aval = AbstractValueRef::new(shaped(&[2, 2], DType::Int32));
-    let small_arr = NdArrayValue::from_vec_i32(vec![1, -2, 3, 4])
-        .reshape(&[2, 2])
-        .unwrap();
+    let small_arr = array![[1_i32, -2], [3, 4]].into_dyn();
     let typed_arr = TypedNdArray::new(
-        NdArrayValue::from_vec_u8(vec![7, 8, 9]),
+        array![7_u8, 8, 9].into_dyn(),
         Some(shaped(&[3], DType::Uint8)),
     );
     let empty_aval = AbstractValueRef::new(shaped(&[0], DType::Float32));
-    let empty_arr = NdArrayValue::zeros(vec![0], DType::Float32).unwrap();
+    let empty_arr = ArrayD::<f32>::zeros(&[0][..]);
     let inf_lit = Literal::new(Arc::new(f32::NEG_INFINITY) as CoreIrValue, f32_aval.clone());
     let bool_aval = AbstractValueRef::new(shaped(&[], DType::Bool));
     let uint_aval = AbstractValueRef::new(shaped(&[], DType::Uint64));
@@ -605,7 +603,7 @@ fn unsupported_and_oversized_literals_return_not_implemented() {
     assert!(err.to_string().contains("not yet implemented"), "{err}");
 
     let big_aval = AbstractValueRef::new(shaped(&[100], DType::Int32));
-    let big_arr = NdArrayValue::from_vec_i32((0..100).collect());
+    let big_arr = ndarray::Array1::from_iter(0_i32..100).into_dyn();
     let big_jaxpr = Jaxpr::new_normal(
         &Ctx,
         vec![],
@@ -635,9 +633,9 @@ fn lowers_inline_constvars_and_returns_remaining_runtime_indices() {
     let scaled = Var::new(big_aval.clone());
     let out = Var::new(big_aval.clone());
 
-    let scale_val = Arc::new(NdArrayValue::scalar(NdArrayScalar::F32(2.0)).unwrap()) as CoreIrValue;
+    let scale_val = Arc::new(arr0(2.0_f32).into_dyn()) as CoreIrValue;
     let big_val =
-        Arc::new(NdArrayValue::from_vec_f32((0..100).map(|i| i as f32).collect())) as CoreIrValue;
+        Arc::new(ndarray::Array1::from_iter((0..100).map(|i| i as f32)).into_dyn()) as CoreIrValue;
 
     let jaxpr = Jaxpr::new_normal(
         &Ctx,
@@ -827,7 +825,7 @@ fn lowers_binary_elementwise_with_scalar_and_shape_broadcast() {
     let c = Var::new(col_aval);
     let mul_out = Var::new(mat_aval);
     let cmp_out = Var::new(bool_mat_aval);
-    let s_val = Arc::new(NdArrayValue::scalar(NdArrayScalar::F32(2.0)).unwrap()) as CoreIrValue;
+    let s_val = Arc::new(arr0(2.0_f32).into_dyn()) as CoreIrValue;
 
     let jaxpr = Jaxpr::new_normal(
         &Ctx,
@@ -1304,7 +1302,7 @@ fn while_loop_lowers_to_stablehlo_while_with_cond_and_body_regions() {
     let x = Var::new(AbstractValueRef::new(shaped(&[], DType::Float32)));
     let pred = Var::new(AbstractValueRef::new(shaped(&[], DType::Bool)));
     let five = Literal::new(
-        Arc::new(NdArrayValue::scalar(NdArrayScalar::F32(5.0)).unwrap()) as CoreIrValue,
+        Arc::new(arr0(5.0_f32).into_dyn()) as CoreIrValue,
         AbstractValueRef::new(shaped(&[], DType::Float32)),
     );
     let cond_jaxpr = Jaxpr::new_normal(

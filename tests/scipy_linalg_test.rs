@@ -1,13 +1,42 @@
-use std::any::Any;
-use std::sync::Arc;
-
 use jax::_src::core::CoreIrValue;
-use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
+use jax::_src::dtypes::DType;
+use jax::Array;
 use jax::scipy::linalg;
+use ndarray::{ArrayD, IxDyn};
 
 fn f64_arr(shape: &[usize], data: Vec<f64>) -> CoreIrValue {
-    let dims: Vec<isize> = shape.iter().map(|dim| *dim as isize).collect();
-    Arc::new(NdArrayValue::from_vec_f64(data).reshape(&dims).unwrap()) as CoreIrValue
+    jax::numpy::asarray(ArrayD::from_shape_vec(IxDyn(shape), data).unwrap()).unwrap()
+}
+
+#[test]
+fn rsf2csf_preserves_batched_schur_factorization() {
+    use num_complex::Complex64;
+
+    let input = ndarray::array![[[0., -1.], [1., 0.]], [[1., 0.], [0., 2.]]];
+    let t = jax::numpy::asarray(input.clone().into_dyn()).unwrap();
+    let z = jax::numpy::asarray(ndarray::Array2::<f64>::eye(2).into_dyn()).unwrap();
+    let (t, z) = linalg::rsf2csf(&t, &z, true).unwrap();
+    let read = |v| {
+        Array::from_core(v)
+            .unwrap()
+            .to_host::<Complex64>()
+            .unwrap()
+            .into_dimensionality::<ndarray::Ix3>()
+            .unwrap()
+    };
+    let (t, z) = (read(t), read(z));
+    assert_eq!(t.dim(), input.dim());
+    assert_eq!(z.dim(), input.dim());
+    for ((t, z), a) in t.outer_iter().zip(z.outer_iter()).zip(input.outer_iter()) {
+        assert!(t[[1, 0]].norm() < 1e-12);
+        let reconstructed = z.dot(&t).dot(&z.t().mapv(|x| x.conj()));
+        assert!(
+            reconstructed
+                .iter()
+                .zip(a)
+                .all(|(x, y)| (*x - *y).norm() < 1e-12)
+        );
+    }
 }
 
 #[test]
@@ -21,29 +50,17 @@ fn scipy_qr_mode_contract_matches_source() {
 }
 
 fn data(value: &CoreIrValue) -> Vec<f64> {
-    let any = &**value as &dyn Any;
-    let host = if let Some(host) = any.downcast_ref::<NdArrayValue>() {
-        host.clone()
-    } else if let Some(array) = any.downcast_ref::<jax::_src::array::Array>() {
-        array.to_host().unwrap()
-    } else {
-        panic!("expected host or device array");
-    };
-    match host.storage() {
-        NdArrayStorage::F64(values) => values.clone(),
-        NdArrayStorage::F32(values) => values.iter().map(|&value| value as f64).collect(),
+    let array = Array::from_core(value.clone()).unwrap();
+    match array.dtype() {
+        DType::Float32 => array
+            .to_host::<f32>()
+            .unwrap()
+            .iter()
+            .copied()
+            .map(f64::from)
+            .collect(),
+        DType::Float64 => array.to_host::<f64>().unwrap().iter().copied().collect(),
         other => panic!("expected float storage, got {other:?}"),
-    }
-}
-
-fn host_value(value: &CoreIrValue) -> NdArrayValue {
-    let any = &**value as &dyn Any;
-    if let Some(host) = any.downcast_ref::<NdArrayValue>() {
-        host.clone()
-    } else if let Some(array) = any.downcast_ref::<jax::_src::array::Array>() {
-        array.to_host().unwrap()
-    } else {
-        panic!("expected host or device array");
     }
 }
 
@@ -176,10 +193,8 @@ fn eigh_and_qr_factorizations() {
     let tall = f64_arr(&[3, 2], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
     let (q, r) = linalg::qr(&tall, "economic", false).unwrap();
     let q = q.unwrap();
-    let host_q = host_value(&q);
-    let host_r = host_value(&r);
-    assert_eq!(host_q.shape(), &[3, 2]);
-    assert_eq!(host_r.shape(), &[2, 2]);
+    assert_eq!(Array::from_core(q.clone()).unwrap().shape(), &[3, 2]);
+    assert_eq!(Array::from_core(r.clone()).unwrap().shape(), &[2, 2]);
     let product = matmul(&data(&q), &data(&r), 3, 2, 2);
     close(&product, &data(&tall));
 
@@ -236,21 +251,25 @@ fn svd_expm_and_sqrtm() {
     // which differs by ~2.2e-8 due to the degree-13 Padé approximation).
     let large = f64_arr(&[2, 2], vec![10.0, 0.0, 0.0, 0.0]);
     let exponentiated = data(&linalg::expm(&large).unwrap());
-    assert!(
-        (exponentiated[0] - 22026.46628041247_f64).abs() / 22026.46628041247_f64 < 1e-12
-    );
+    assert!((exponentiated[0] - 22026.46628041247_f64).abs() / 22026.46628041247_f64 < 1e-12);
     close1(exponentiated[1], 0.0);
 
     // sqrtm returns complex storage and squares back to the input for a positive definite matrix.
     let positive = f64_arr(&[2, 2], vec![4.0, 1.0, 1.0, 3.0]);
     let root_val = linalg::sqrtm(&positive).unwrap();
-    let root_host = host_value(&root_val);
-    let root: Vec<f64> = match root_host.storage() {
-        NdArrayStorage::C128(values) => {
+    let root_array = Array::from_core(root_val).unwrap();
+    let root: Vec<f64> = match root_array.dtype() {
+        DType::Complex128 => {
+            let values = root_array.to_host::<num_complex::Complex64>().unwrap();
             assert!(values.iter().all(|c| c.im.abs() <= 1e-9));
             values.iter().map(|c| c.re).collect()
         }
-        NdArrayStorage::F64(values) => values.clone(),
+        DType::Float64 => root_array
+            .to_host::<f64>()
+            .unwrap()
+            .iter()
+            .copied()
+            .collect(),
         other => panic!("unexpected sqrtm storage: {other:?}"),
     };
     close(&matmul(&root, &root, 2, 2, 2), &data(&positive));

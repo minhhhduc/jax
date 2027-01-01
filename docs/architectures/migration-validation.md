@@ -24,6 +24,39 @@
 
 Depgraph is optional for read-only upstream dependency lookup. Preserve all graph states. GitHub issues and linked PRs track current work. Verify affected callers and tests against the issue acceptance criteria before closing it.
 
+## Regenerating elementwise goldens
+
+From the repository root with CPU JAX and jaxlib both at 0.12.1, run
+`python3 tools/generate_jax_goldens.py`. This manual step is the R-07 exception.
+Builds and tests consume the checked-in JSON without invoking Python.
+
+`tests/fixtures/jax_goldens_manifest_v1.json` specifies inputs, options and
+seed 1025. The generator writes `tests/fixtures/jax_goldens_v1.json` with x64
+disabled. Change the manifest and regenerate, never edit expected results.
+Compare two runs byte for byte before committing. The Rust runner requires
+a CPU PJRT plugin. It checks float32 values, shapes, dtypes, top-level
+`make_jaxpr` primitives and exception classes and messages. Regular cases
+also check the gradient of the output sum with respect to the first input.
+
+The same fixture records `operator_primitives` for `tests/core_ops_test.rs`.
+The generator traces five arithmetic expressions with x64 disabled and enabled.
+It creates the typed array inputs before switching modes so float64 and int64
+operands retain their original dtypes. The Rust test selects the corresponding
+trace using the active dtype configuration.
+
+Coverage in `tests/numpy_lax_test.rs`:
+
+- Generated elementwise examples cover `add`, `subtract`, `multiply`,
+  `true_divide`, `maximum`, `minimum`, `negative`, `abs`, `square`,
+  `positive`, `sin`, `log`, `sqrt` and `floor`. Extra cases exercise
+  scalars, empty arrays, NaN, infinities and invalid broadcasting.
+- Other examples still use hand-written expectations, including comparisons,
+  logical and bitwise operations, array creation, shape changes, indexing,
+  reductions, scans, set operations, statistics, signal processing, linear
+  algebra and polynomial roots. This includes separate uses of `true_divide`.
+  To list direct calls in the hand-written tests, run
+  `rg -o --no-filename 'jnp::\w+' tests/numpy_lax_test.rs | sort -u`.
+
 ## A separate GitNexus index for Rust
 
 - Analyze this repository, excluding `/jax/` even while the clone exists locally. Do not accidentally exclude this repository's `/jaxlib/` or `/jax_plugins/` implementations.
