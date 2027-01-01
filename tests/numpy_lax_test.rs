@@ -211,6 +211,14 @@ fn run_group(group: &str) {
                 };
             }
             use jax::_src::numpy::{lax_numpy as np, reductions as red, ufuncs as uf};
+            macro_rules! dispatch {
+                ($($module:ident { $($name:ident),+ $(,)? })+) => {
+                    match op {
+                        $($(stringify!($name) => $module::$name,)+)+
+                        _ => panic!("unsupported call {call}"),
+                    }
+                };
+            }
             let output_r = match (op, args.as_slice()) {
                 ("broadcast_shapes", []) => {
                     let shapes: Vec<Vec<usize>> = option!("shapes");
@@ -223,14 +231,22 @@ fn run_group(group: &str) {
                         Err(e) => Err(e),
                     }
                 }
-                ("shape" | "ndim" | "size", [x]) => {
+                ("shape" | "ndim" | "size" | "isscalar", [x]) => {
                     let value = match op {
+                        "isscalar" => serde_json::json!(np::isscalar(x).unwrap()),
                         "shape" => serde_json::json!(jnp::shape(x).unwrap()),
                         "ndim" => serde_json::json!(jnp::ndim(x).unwrap()),
                         _ => serde_json::json!(jnp::size(x, axis).unwrap()),
                     };
                     assert_eq!(value, call["metadata"], "{op}");
                     continue;
+                }
+                ("diag_indices_from", [x]) => np::diag_indices_from(x),
+                ("triu_indices_from", [x]) => {
+                    np::triu_indices_from(x, option!("k")).map(|(r, c)| vec![r, c])
+                }
+                ("tril_indices_from", [x]) => {
+                    np::tril_indices_from(x, option!("k")).map(|(r, c)| vec![r, c])
                 }
                 ("vsplit", [x]) => jnp::vsplit(x, option!("indices_or_sections")),
                 ("hsplit", [x]) => jnp::hsplit(x, option!("indices_or_sections")),
@@ -258,24 +274,12 @@ fn run_group(group: &str) {
                     np::tril_indices(option!("n"), option!("k"), None).map(|(r, c)| vec![r, c])
                 }
                 key => match key {
-                    ("deg2rad", [x]) => jnp::deg2rad(x),
-                    ("rad2deg", [x]) => jnp::rad2deg(x),
-                    ("radians", [x]) => jnp::radians(x),
-                    ("degrees", [x]) => jnp::degrees(x),
-                    ("fabs", [x]) => jnp::fabs(x),
-                    ("absolute", [x]) => jnp::absolute(x),
-                    ("log10", [x]) => jnp::log10(x),
-                    ("signbit", [x]) => jnp::signbit(x),
-                    ("sinc", [x]) => jnp::sinc(x),
-                    ("hypot", [x, y]) => jnp::hypot(x, y),
-                    ("logaddexp2", [x, y]) => jnp::logaddexp2(x, y),
-                    ("fmax", [x, y]) => jnp::fmax(x, y),
-                    ("fmin", [x, y]) => jnp::fmin(x, y),
-                    ("vdot", [x, y]) => jnp::vdot(x, y),
-                    ("inner", [x, y]) => jnp::inner(x, y),
-                    ("kron", [x, y]) => jnp::kron(x, y),
-                    ("heaviside", [x, y]) => jnp::heaviside(x, y),
-                    ("copysign", [x, y]) => jnp::copysign(x, y),
+                    ("indices", []) => np::indices(
+                        &serde_json::from_value::<Vec<_>>(opts["dimensions"].clone()).unwrap(),
+                    ),
+                    ("compress", [mask, x]) => np::compress(mask, x, axis),
+                    ("trim_zeros", [x]) => np::trim_zeros(x, opts["trim"].as_str().unwrap()),
+                    ("count_nonzero", [x]) => red::count_nonzero(x, None, false),
                     ("trunc", [x]) => {
                         verify_output(spec, &call["output"], "fix", jnp::fix(x).unwrap());
                         jnp::trunc(x)
@@ -303,8 +307,6 @@ fn run_group(group: &str) {
                     ),
                     ("identity", []) => jnp::identity(option!("n"), dtype.unwrap()),
                     ("empty_like", [x]) => jnp::empty_like(x, dtype),
-                    ("flipud", [x]) => jnp::flipud(x),
-                    ("fliplr", [x]) => jnp::fliplr(x),
                     ("diagflat", [x]) => jnp::diagflat(x, option!("k")),
                     ("tri", []) => {
                         jnp::tri(option!("N"), option!("M"), option!("k"), dtype.unwrap())
@@ -354,8 +356,6 @@ fn run_group(group: &str) {
                         side => panic!("unknown clip bound {side}"),
                     },
                     ("clip", [x]) => jnp::clip(x, None, None),
-                    ("nextafter", [x, y]) => np::nextafter(x, y),
-                    ("spacing", [x]) => np::spacing(x),
                     ("histogram_bin_edges", [x]) => {
                         np::histogram_bin_edges(x, option!("bins"), option!("range"))
                     }
@@ -376,27 +376,6 @@ fn run_group(group: &str) {
                     ("argpartition", [x]) => {
                         jax::_src::numpy::sorting::argpartition(x, option!("kth"), option!("axis"))
                     }
-                    ("bitwise_and", [x, y]) => uf::bitwise_and(x, y),
-                    ("bitwise_or", [x, y]) => uf::bitwise_or(x, y),
-                    ("bitwise_xor", [x, y]) => uf::bitwise_xor(x, y),
-                    ("invert", [x]) => uf::invert(x),
-                    ("bitwise_not", [x]) => uf::bitwise_not(x),
-                    ("bitwise_invert", [x]) => uf::bitwise_invert(x),
-                    ("left_shift", [x, y]) => uf::left_shift(x, y),
-                    ("right_shift", [x, y]) => uf::right_shift(x, y),
-                    ("arcsinh", [x]) => uf::arcsinh(x),
-                    ("arccosh", [x]) => uf::arccosh(x),
-                    ("arctanh", [x]) => uf::arctanh(x),
-                    ("real", [x]) => uf::real(x),
-                    ("imag", [x]) => uf::imag(x),
-                    ("conj", [x]) => uf::conj(x),
-                    ("conjugate", [x]) => uf::conjugate(x),
-                    ("rint", [x]) => uf::rint(x),
-                    ("arctan2", [x, y]) => uf::arctan2(x, y),
-                    ("floor_divide", [x, y]) => uf::floor_divide(x, y),
-                    ("fmod", [x, y]) => uf::fmod(x, y),
-                    ("ldexp", [x, y]) => uf::ldexp(x, y),
-                    ("float_power", [x, y]) => uf::float_power(x, y),
                     ("round", [x]) => np::round(x, option!("decimals")),
                     ("around", [x]) => np::around(x, option!("decimals")),
                     ("angle", [x]) => np::angle(x, option!("deg")),
@@ -413,28 +392,17 @@ fn run_group(group: &str) {
                     ("nanstd", [x]) => red::nanstd(x, None, option!("ddof"), false),
                     ("nancumsum", [x]) => red::nancumsum(x, axis),
                     ("nancumprod", [x]) => red::nancumprod(x, axis),
-                    ("dot", [a, b]) => jnp::dot(a, b),
                     ("triu", [x]) => jnp::triu(x, option!("k")),
                     ("tril", [x]) => jnp::tril(x, option!("k")),
                     ("diag", [x]) => jnp::diag(x, option!("k")),
-                    ("trace", [x]) => jnp::trace(x),
-                    ("outer", [x, y]) => jnp::outer(x, y),
                     ("argmax", [x]) => jnp::argmax(x, axis, DType::Int32),
                     ("argmin", [x]) => jnp::argmin(x, axis, DType::Int32),
-                    ("atleast_1d", [x]) => jnp::atleast_1d(x),
-                    ("atleast_2d", [x]) => jnp::atleast_2d(x),
-                    ("atleast_3d", [x]) => jnp::atleast_3d(x),
                     ("hstack", xs) => jnp::hstack(xs),
                     ("vstack", [x, y]) if group == "templates" => {
                         use jax::numpy::NumpyOperand;
                         jax::numpy::vstack(&[&array_of(x), &array_of(y)]).core_value()
                     }
                     ("vstack", xs) => jnp::vstack(xs),
-                    ("matrix_transpose", [x]) => jnp::matrix_transpose(x),
-                    ("isnan", [x]) => jnp::isnan(x),
-                    ("isinf", [x]) => jnp::isinf(x),
-                    ("isfinite", [x]) => jnp::isfinite(x),
-                    ("matmul", [a, b]) => jnp::matmul(a, b),
                     ("pad", [x, c]) => jnp::pad(
                         x,
                         &serde_json::from_value::<Vec<_>>(opts["pad_width"].clone()).unwrap(),
@@ -453,11 +421,25 @@ fn run_group(group: &str) {
                         &serde_json::from_value::<Vec<_>>(opts["indices"].clone()).unwrap(),
                         axis,
                     ),
-                    ("ravel", [x]) => jnp::ravel(x),
                     ("swapaxes", [x]) => jnp::swapaxes(x, option!("axis1"), option!("axis2")),
                     ("moveaxis", [x]) => {
                         jnp::moveaxis(x, option!("source"), option!("destination"))
                     }
+                    (_, [x]) => (dispatch!(
+                        np { isreal, iscomplex, ediff1d, flatnonzero, spacing }
+                        jnp { deg2rad, rad2deg, radians, degrees, fabs, absolute, log10, signbit,
+                            sinc, flipud, fliplr, trace, atleast_1d, atleast_2d, atleast_3d,
+                            matrix_transpose, isnan, isinf, isfinite, ravel }
+                        uf { invert, bitwise_not, bitwise_invert, arcsinh, arccosh, arctanh, real,
+                            imag, conj, conjugate, rint }
+                    ))(x),
+                    (_, [x, y]) => (dispatch!(
+                        np { extract, nextafter }
+                        jnp { hypot, logaddexp2, fmax, fmin, vdot, inner, kron, heaviside,
+                            copysign, dot, outer, matmul }
+                        uf { bitwise_and, bitwise_or, bitwise_xor, left_shift, right_shift,
+                            arctan2, floor_divide, fmod, ldexp, float_power }
+                    ))(x, y),
                     _ => panic!("unsupported call {call}"),
                 }
                 .map(|x| vec![x]),
@@ -798,48 +780,7 @@ fn batch_linalg_and_tensor_contractions() {
 
 #[test]
 fn batch_indices_and_filters() {
-    use jax::_src::numpy::{lax_numpy, reductions};
-
-    assert!(lax_numpy::isscalar(&arr(&[], vec![1.0])).unwrap());
-    assert!(!lax_numpy::isscalar(&arr(&[1], vec![1.0])).unwrap());
-    let ic = lax_numpy::iscomplex(&arr(&[2], vec![1.0, 2.0])).unwrap();
-    assert_eq!(bool_data(&ic), vec![false, false]);
-    let ir = lax_numpy::isreal(&arr(&[2], vec![1.0, 2.0])).unwrap();
-    assert_eq!(bool_data(&ir), vec![true, true]);
-    close(&f32_data(&lax_numpy::ediff1d(&arr(&[4], vec![1.0, 2.0, 4.0, 7.0])).unwrap()), &[1.0, 2.0, 3.0]);
-    assert_eq!(i32_data(&lax_numpy::flatnonzero(&arr(&[5], vec![0.0, 3.0, 0.0, -1.0, 0.0])).unwrap()), vec![1, 3]);
-    let grid = lax_numpy::indices(&[2, 3]).unwrap();
-    assert_eq!(array_of(&grid).shape(), &[2, 2, 3]);
-    assert_eq!(i32_data(&grid), vec![0, 0, 0, 1, 1, 1, 0, 1, 2, 0, 1, 2]);
-
-    let m = arr(&[2, 2], vec![1.0, 2.0, 3.0, 4.0]);
-    let dif = lax_numpy::diag_indices_from(&m).unwrap();
-    assert_eq!(dif.len(), 2);
-    assert_eq!(i32_data(&dif[0]), vec![0, 1]);
-    let (ur, uc) = lax_numpy::triu_indices_from(&m, 0).unwrap();
-    assert_eq!(i32_data(&ur), vec![0, 0, 1]);
-    assert_eq!(i32_data(&uc), vec![0, 1, 1]);
-    let (lr, lc) = lax_numpy::tril_indices_from(&m, 0).unwrap();
-    assert_eq!(i32_data(&lr), vec![0, 1, 1]);
-    assert_eq!(i32_data(&lc), vec![0, 0, 1]);
-    close(
-        &f32_data(&lax_numpy::trim_zeros(&arr(&[6], vec![0.0, 0.0, 1.0, 2.0, 0.0, 0.0]), "fb").unwrap()),
-        &[1.0, 2.0],
-    );
-    close(
-        &f32_data(&lax_numpy::extract(&arr(&[4], vec![0.0, 1.0, 0.0, 1.0]), &arr(&[4], vec![10.0, 20.0, 30.0, 40.0])).unwrap()),
-        &[20.0, 40.0],
-    );
-    close(
-        &f32_data(&lax_numpy::compress(&arr(&[2], vec![0.0, 1.0]), &m, Some(0)).unwrap()),
-        &[3.0, 4.0],
-    );
-    let nz = reductions::count_nonzero(&arr(&[4], vec![0.0, 1.0, 0.0, 2.0]), None, false).unwrap();
-    match array_of(&nz).dtype() {
-        DType::Int32 => assert_eq!(i32_data(&nz), vec![2]),
-        DType::Int64 => assert_eq!(array_of(&nz).as_i64_vec().unwrap(), vec![2]),
-        other => panic!("expected int dtype, got {other:?}"),
-    }
+    run_group("filters");
 }
 
 #[test]

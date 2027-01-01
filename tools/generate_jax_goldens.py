@@ -448,7 +448,8 @@ def _call(inputs, call):
         args = [args]
     entry = dict(op=op, args=names, options=opts)
     try:
-        with jax.enable_x64(op not in ("argmax", "argmin", "digitize", "float_power") and not op.endswith("_indices")):
+        use_x64 = op not in ("argmax", "argmin", "digitize", "float_power", "flatnonzero", "count_nonzero")
+        with jax.enable_x64(use_x64 and "indices" not in op):
             if op == "packbits":
                 packed = jnp.packbits(*args, **kwargs)
                 result = packed, jnp.unpackbits(packed, **kwargs)
@@ -460,7 +461,7 @@ def _call(inputs, call):
         return dict(entry, error={"class": type(exc).__name__, "message": str(exc)})
     if invalid:
         fail(f"invalid {op} case unexpectedly succeeded")
-    if op in ("shape", "size", "ndim", "broadcast_shapes"):
+    if op in ("shape", "size", "ndim", "broadcast_shapes", "isscalar"):
         return dict(entry, metadata=result)
     if isinstance(result, (tuple, list)):
         return dict(entry, outputs=[_record_array(x) for x in result])
@@ -517,6 +518,19 @@ def _generated_groups(seed):
             *calls("vsplit hsplit", "matrix", dict(indices_or_sections=2)),
             ["dsplit", "cube", dict(indices_or_sections=2)],
             ["split", "matrix", dict(indices_or_sections=n+1, axis=0, error=True)]])
+
+    rng = _rng("filter_shapes", seed)
+    n, m = rng.randint(2, 6, 2).tolist()
+    yield "filters", dict(
+        dtype="float32", atol=1e-6, sampler="nonzero",
+        shapes=dict(scalar=[], singleton=[1], x=[n*m], matrix=[n, n], rows=[n]),
+        calls=[["isscalar", "scalar"], ["isscalar", "singleton"],
+               *calls("iscomplex isreal ediff1d", "x"),
+               *calls("flatnonzero count_nonzero", "mask"),
+               ["indices", dict(dimensions=(n, m))], ["diag_indices_from", "matrix"],
+               *calls("triu_indices_from tril_indices_from", "matrix", dict(k=0)),
+               ["trim_zeros", "padded", dict(trim="fb")], ["extract", "mask", "x"],
+               ["compress", "rows", "matrix", dict(axis=0)]])
 
     rng = _rng("math_shapes", seed)
     a, b, c = rng.randint(2, 5, 3).tolist()
@@ -638,6 +652,10 @@ def _numeric_cases(specs: dict, seed=SEED) -> dict:
                     inputs["zero"] = jnp.zeros((), dtype=jnp.int32)
                 else:
                     inputs.update(x=ordered, reverse=ordered[::-1])
+            if name == "filters":
+                x = inputs["x"]
+                inputs.update(mask=x.at[::2].set(0), rows=inputs["rows"].at[::2].set(0),
+                              padded=jnp.pad(x, int(rng.randint(1, 4))))
             if name == "math":
                 x = inputs["x"]
                 near = x + np.float32(rng.uniform(1e-7, 1e-6))
