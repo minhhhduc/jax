@@ -12,6 +12,7 @@
 //! plugin, or an unsupported fixture entry fails the test.
 
 use std::collections::HashSet;
+pub mod absmax;
 
 use jax::_src::api::{grad, make_jaxpr};
 use jax::_src::core::{CoreIrError, CoreIrValue, Jaxpr, ShapedArray};
@@ -356,6 +357,19 @@ fn compare_array(
     compare_values(case, what, &values, &expected.values)
 }
 
+#[test]
+fn absmax_rejects_the_tolerance_boundary() {
+    let root = load_fixture();
+    let zeros = root["numeric"]["creation"]["calls"].as_array().unwrap()
+        .iter().find(|c| c["op"] == "zeros").unwrap();
+    let expected = zeros["output"]["values"].as_array().unwrap()
+        .iter().map(|v| parse_value(v, "zeros")).collect::<Vec<_>>();
+    let mut actual = expected.clone();
+    *actual.last_mut().unwrap() += tolerance();
+    let error = compare_values("zeros", "output", &actual, &expected).unwrap_err();
+    assert!(error.contains("absmax"));
+}
+
 /// Exact NaN agreement, exact signed infinity, the manifest tolerance elsewhere.
 fn compare_values(case: &str, what: &str, actual: &[f32], expected: &[f32]) -> Result<(), String> {
     if actual.len() != expected.len() {
@@ -365,24 +379,12 @@ fn compare_values(case: &str, what: &str, actual: &[f32], expected: &[f32]) -> R
             expected.len()
         ));
     }
-    for (index, (&actual, &expected)) in actual.iter().zip(expected).enumerate() {
-        let matches = if expected.is_nan() {
-            actual.is_nan()
-        } else if expected.is_infinite() {
-            // `==` also enforces the sign of the infinity.
-            actual == expected
-        } else {
-            !actual.is_nan() && !actual.is_infinite() && (actual - expected).abs() < tolerance()
-        };
-        if !matches {
-            return Err(format!(
-                "{case}: {what}[{index}] mismatch: actual {actual}, expected {expected} \
-                 (absolute tolerance {})",
-                tolerance()
-            ));
-        }
-    }
-    Ok(())
+    absmax::check(
+        actual.iter().zip(expected).map(|(&a, &b)| (a.into(), b.into())),
+        Some(tolerance().into()),
+        None,
+    )
+    .map_err(|e| format!("{case}: {what} {e}"))
 }
 
 fn expect_eq<T: PartialEq + std::fmt::Debug>(

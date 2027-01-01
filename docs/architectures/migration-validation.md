@@ -44,6 +44,11 @@ The generator evaluates the sampled inputs with Python JAX and writes the
 inputs and Python results to `tests/fixtures/jax_goldens_v1.json`. Rust passes
 the recorded inputs and options to its own JAX implementation on PJRT. The
 comparator checks the Rust output against the recorded Python output.
+For finite floats with absolute tolerance only, the maximum absolute
+difference must be strictly below `atol`. With relative tolerance, each
+difference must be below `atol + rtol * abs(expected)`. Failures report
+the maximum absolute difference and its flat index. NaN positions and
+infinity signs must agree. Outputs without a tolerance require exact equality.
 Change the sampling specification and regenerate, never edit the recorded arrays.
 Compare two runs byte for byte before committing. The Rust runner requires
 a CPU PJRT plugin. It checks float32 values, shapes, dtypes, top-level
@@ -89,8 +94,9 @@ Coverage in `tests/numpy_lax_test.rs`:
   against identity with absolute and relative tolerances of 300e.
   Direct comparisons of previously shape-only decompositions additionally
   use relative tolerance ne. The generator records the limits in JSON.
-- Remaining hand-written cases include set operations, statistics, signal
-  processing and polynomial roots.
+- Generated statistics cases include set operations, signal processing,
+  histograms, index round trips and covariance. Polynomial roots still
+  use hand-written examples.
 
 ## A separate GitNexus index for Rust
 

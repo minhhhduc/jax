@@ -152,21 +152,16 @@ fn verify_output(
             };
             let expected = out["values"].as_array().unwrap();
             assert_eq!(actual.len(), expected.len());
-            for (x, y) in actual.iter().zip(expected) {
+            let pairs = actual.into_iter().zip(expected).map(|(x, y)| {
                 let y = if out["dtype"] == "float32" {
                     f64::from(jax_goldens::parse_value(y, name))
                 } else {
                     y.as_f64().unwrap()
                 };
-                if y.is_nan() {
-                    assert!(x.is_nan(), "{name}: {x} != NaN");
-                } else if let Some(tol) = spec["atol"].as_f64().filter(|_| y.is_finite()) {
-                    let bound = tol + out["rtol"].as_f64().unwrap_or_default() * y.abs();
-                    assert!((x - y).abs() < bound, "{name}: {x} != {y}");
-                } else {
-                    assert_eq!(*x, y, "{name}");
-                }
-            }
+                (x, y)
+            });
+            jax_goldens::absmax::check(pairs, spec["atol"].as_f64(), out["rtol"].as_f64())
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
         }
         dt => panic!("unsupported output {dt}"),
     }

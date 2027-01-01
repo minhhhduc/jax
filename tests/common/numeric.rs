@@ -1,5 +1,6 @@
 use ndarray::{ArrayD, IxDyn};
 use serde_json::Value;
+mod absmax;
 
 pub fn case(name: &str) -> Value {
     let root: Value =
@@ -23,11 +24,5 @@ pub fn check(spec: &Value, actual: &[f64], shape: &[usize]) {
     assert_eq!(expected["shape"], serde_json::json!(shape));
     let values: Vec<f64> = serde_json::from_value(expected["values"].clone()).unwrap();
     assert_eq!(actual.len(), values.len());
-    if let Some(tol) = spec["atol"].as_f64() {
-        for (a, b) in actual.iter().zip(values) {
-            assert!((a - b).abs() < tol, "{a} != {b}");
-        }
-    } else {
-        assert_eq!(actual, values);
-    }
+    absmax::check(actual.iter().copied().zip(values), spec["atol"].as_f64(), None).unwrap();
 }
