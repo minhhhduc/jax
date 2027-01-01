@@ -5,20 +5,6 @@
   "seed": 1025,
   "atol": 1e-6,
   "numeric": {
-    "helpers": {"sampler":"ordered_bins","dtype":"float32","atol":1e-6,
-      "shapes":{"x":[4],"acosh":[4],"left":[],"right":[],"unit":[4],"positive":[4],"den":[1],"exp":[4],"half":[8],"row":[1,3],"col":[2,1],"v":[5],"m":[2,2],"bins":[3],"y":[3],"phase":[3],"nan":[4]},
-      "samplers":{"x":"mixed_sign","acosh":"acosh","unit":"unit","positive":"positive","den":"positive","exp":"exponents","half":"halfway","phase":"phase","nan":"nan_middle"},
-      "calls":[
-        ["arcsinh","unit"],["arccosh","acosh"],["arctanh","unit"],["arctan2","unit","den"],
-        ["real","x"],["imag","x"],["conj","x"],["conjugate","x"],["floor_divide","x","den"],["fmod","x","den"],
-        ["divmod","x","den"],["ldexp","x","exp"],["rint","half"],["float_power","positive","den"],
-        ["round","x",{"decimals":2}],["around","x",{"decimals":1}],["angle","x",{"deg":false}],["angle","x",{"deg":true}],
-        ["broadcast_arrays","row","col"],["array_split","v",{"indices_or_sections":3,"axis":0}],["unstack","m",{"axis":0}],
-        ["trapezoid","y",{"dx":1.0}],["diag_indices",{"n":3,"ndim":2}],["triu_indices",{"n":2,"k":0}],["tril_indices",{"n":2,"k":0}],
-        ["digitize","query","bins",{"right":false}],["interp","query","bins","y",{"left":"left","right":"right"}],["unwrap","phase",{"period":6.283185307179586}],
-        ["nansum","nan"],["nanprod","nan"],["nanmin","nan"],["nanmax","nan"],["nanmean","nan"],
-        ["nanvar","nan",{"ddof":0}],["nanstd","nan",{"ddof":0}],["nancumsum","nan",{"axis":0}],["nancumprod","nan",{"axis":0}]
-      ]},
     "triangles": {"dtype":"float32","shapes":{"matrix":[3,3],"vector":[3],"left":[2]},"atol":1e-6,"calls":[
       ["triu","matrix",{"k":0}],["triu","matrix",{"k":1}],["tril","matrix",{"k":0}],["tril","matrix",{"k":-1}],
       ["diag","vector",{"k":0}],["diag","vector",{"k":1}],["diag","vector",{"k":-1}],

@@ -137,6 +137,12 @@ def _rng(name, seed=SEED):
 
 
 def _sample(rng, shape, dtype, sampler):
+    # lax_numpy_operators_test.py uses jtu.rand_fullrange and rand_int(high=8).
+    if sampler == "fullrange":
+        size = np.dtype(dtype).itemsize * int(np.prod(shape))
+        return rng.randint(0, np.iinfo(np.uint8).max, size, dtype=np.uint8).view(dtype).reshape(shape)
+    if sampler == "shift":
+        return rng.randint(0, 8, size=shape, dtype=np.dtype(dtype))
     # Floating-point branches of JAX test_util.rand_default, rand_positive
     # and rand_nonzero. Force the named edge on small arrays deterministically.
     if sampler == "zeros":
@@ -436,6 +442,46 @@ def _call(inputs, call):
     return dict(entry, output=_record_array(result))
 
 
+def _generated_groups(seed):
+    def calls(names, *args):
+        return [[op, *args] for op in names.split()]
+
+    rng = _rng("bitwise_shapes", seed)
+    shape = rng.randint(2, 9, size=rng.randint(1, 3)).tolist()
+    yield "bitwise", dict(
+        dtype="int32", shapes=dict(x=shape, y=shape, shift=shape),
+        sampler="fullrange", samplers=dict(shift="shift"),
+        calls=calls("bitwise_and bitwise_or bitwise_xor", "x", "y")
+              + calls("invert bitwise_not bitwise_invert", "x")
+              + calls("left_shift right_shift", "x", "shift"))
+
+    rng = _rng("helper_shapes", seed)
+    rows, cols = rng.randint(2, 5, size=2).tolist()
+    n = int(rng.randint(4, 9))
+    yield "helpers", dict(
+        dtype="float32", atol=1e-6, sampler="ordered_bins",
+        shapes=dict(x=[n], acosh=[n], left=[], right=[], unit=[n], positive=[n],
+                    den=[1], exp=[n], half=[2*n], row=[1, cols], col=[rows, 1],
+                    v=[2*cols-1], m=[rows, cols], bins=[cols+1], y=[cols+1],
+                    phase=[n], nan=[4]),
+        samplers=dict(x="mixed_sign", acosh="acosh", unit="unit", positive="positive",
+                      den="positive", exp="exponents", half="halfway", phase="phase", nan="nan_middle"),
+        calls=[
+            *calls("arcsinh arctanh", "unit"), ["arccosh", "acosh"], ["arctan2", "unit", "den"],
+            *calls("real imag conj conjugate", "x"), *calls("floor_divide fmod divmod", "x", "den"),
+            ["ldexp", "x", "exp"], ["rint", "half"], ["float_power", "positive", "den"],
+            ["round", "x", dict(decimals=2)], ["around", "x", dict(decimals=1)],
+            *[["angle", "x", dict(deg=deg)] for deg in (False, True)],
+            ["broadcast_arrays", "row", "col"], ["array_split", "v", dict(indices_or_sections=cols, axis=0)],
+            ["unstack", "m", dict(axis=0)], ["trapezoid", "y", dict(dx=1.)],
+            ["diag_indices", dict(n=cols, ndim=2)], *calls("triu_indices tril_indices", dict(n=rows, k=0)),
+            ["digitize", "query", "bins", dict(right=False)],
+            ["interp", "query", "bins", "y", dict(left="left", right="right")],
+            ["unwrap", "phase", dict(period=2*np.pi)],
+            *calls("nansum nanprod nanmin nanmax nanmean", "nan"),
+            *calls("nanvar nanstd", "nan", dict(ddof=0)), *calls("nancumsum nancumprod", "nan", dict(axis=0))])
+
+
 def _numeric_cases(specs: dict, seed=SEED) -> dict:
     import jax.scipy.linalg as la
 
@@ -445,7 +491,7 @@ def _numeric_cases(specs: dict, seed=SEED) -> dict:
            "layout": _layout_outputs, "reductions": _reduction_outputs}
     records = {}
     with jax.enable_x64(True):
-        for name, spec in specs.items():
+        for name, spec in {**specs, **dict(_generated_groups(seed))}.items():
             rng = _rng(name, seed)
             sampler = spec.get("sampler", "default")
             default = "default" if sampler in ("ordered_pairs", "ordered_bins") else sampler

@@ -34,6 +34,9 @@ Builds and tests consume the checked-in JSON without invoking Python.
 options and seed 1025. Like JAX's JaxTestCase, the generator initializes a
 NumPy RandomState using Adler-32 of a case name, prefixed here by the seed.
 Groups with a list of calls also run with two additional deterministic seeds.
+Python builds the helper and bitwise groups directly from these seeds,
+including compatible operand shapes and operation lists. Bitwise inputs
+follow JAX's `rand_fullrange` and shift counts use `rand_int(high=8)`.
 The generator follows the floating-point branches of `jax/_src/test_util.py`
 (`rand_default`, `rand_positive`, `rand_nonzero`). Named edge samplers force
 zeros, non-finite values or mixed signs to guarantee coverage on small shapes.
@@ -73,7 +76,7 @@ Coverage in `tests/numpy_lax_test.rs`:
 - The helpers group covers inverse hyperbolic functions, rounding, division,
   interpolation, indexing, splitting and NaN reductions. For tuple and list
   results Rust checks the output count, then compares each result in order.
-- Remaining hand-written cases include bitwise operations, array creation,
+- Remaining hand-written cases include array creation,
   clipping, set operations, statistics, signal processing, further linear
   algebra and polynomial roots.
 

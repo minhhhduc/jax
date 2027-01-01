@@ -199,6 +199,14 @@ fn run_group(group: &str) {
                     np::tril_indices(option!("n"), option!("k"), None).map(|(r, c)| vec![r, c])
                 }
                 key => match key {
+                    ("bitwise_and", [x, y]) => uf::bitwise_and(x, y),
+                    ("bitwise_or", [x, y]) => uf::bitwise_or(x, y),
+                    ("bitwise_xor", [x, y]) => uf::bitwise_xor(x, y),
+                    ("invert", [x]) => uf::invert(x),
+                    ("bitwise_not", [x]) => uf::bitwise_not(x),
+                    ("bitwise_invert", [x]) => uf::bitwise_invert(x),
+                    ("left_shift", [x, y]) => uf::left_shift(x, y),
+                    ("right_shift", [x, y]) => uf::right_shift(x, y),
                     ("arcsinh", [x]) => uf::arcsinh(x),
                     ("arccosh", [x]) => uf::arccosh(x),
                     ("arctanh", [x]) => uf::arctanh(x),
@@ -878,20 +886,7 @@ fn batch_indices_and_filters() {
 
 #[test]
 fn bitwise_and_shift_ufuncs() {
-    use jax::_src::numpy::ufuncs;
-
-    let a = put(&[2], vec![6_i32, 3]);
-    let b = put(&[2], vec![3_i32, 5]);
-    let s = put(&[2], vec![1_i32, 2]);
-
-    assert_eq!(i32_data(&ufuncs::bitwise_and(&a, &b).unwrap()), vec![2, 1]);
-    assert_eq!(i32_data(&ufuncs::bitwise_or(&a, &b).unwrap()), vec![7, 7]);
-    assert_eq!(i32_data(&ufuncs::bitwise_xor(&a, &b).unwrap()), vec![5, 6]);
-    assert_eq!(i32_data(&ufuncs::invert(&a).unwrap()), vec![!6, !3]);
-    assert_eq!(i32_data(&ufuncs::bitwise_not(&a).unwrap()), vec![!6, !3]);
-    assert_eq!(i32_data(&ufuncs::bitwise_invert(&a).unwrap()), vec![!6, !3]);
-    assert_eq!(i32_data(&ufuncs::left_shift(&a, &s).unwrap()), vec![12, 12]);
-    assert_eq!(i32_data(&ufuncs::right_shift(&a, &s).unwrap()), vec![3, 0]);
+    run_group("bitwise");
 }
 
 #[test]
