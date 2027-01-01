@@ -417,6 +417,8 @@ def _call(inputs, call):
     if op == "interp":
         for side in ("left", "right"):
             opts[side] = float(inputs[opts[side]])
+    if op == "histogram":
+        opts["range"] = (float(args[0].min()), float(args[0].max()))
     kwargs = dict(opts)
     if op == "average" and len(args) > 1:
         kwargs["weights"] = args.pop()
@@ -444,15 +446,21 @@ def _call(inputs, call):
         kwargs["indices"] = jnp.asarray(opts["indices"])
     if op == "pad":
         kwargs["constant_values"] = args.pop()
-    if op in ("hstack", "vstack", "column_stack", "dstack"):
+    if op == "gradient":
+        args.append(kwargs.pop("spacing"))
+    if op in ("hstack", "vstack", "column_stack", "dstack", "ravel_multi_index"):
         args = [args]
     entry = dict(op=op, args=names, options=opts)
     try:
-        use_x64 = op not in ("argmax", "argmin", "digitize", "float_power", "flatnonzero", "count_nonzero")
+        use_x64 = op not in ("argmax", "argmin", "digitize", "float_power", "flatnonzero",
+                             "count_nonzero", "bincount", "ravel_multi_index", "nanargmax", "nanargmin")
         with jax.enable_x64(use_x64 and "indices" not in op):
             if op == "packbits":
                 packed = jnp.packbits(*args, **kwargs)
                 result = packed, jnp.unpackbits(packed, **kwargs)
+            elif op == "ravel_multi_index":
+                flat = jnp.ravel_multi_index(*args, **kwargs)
+                result = flat, *jnp.unravel_index(flat, kwargs["dims"])
             elif op.startswith("linalg."):
                 result = getattr(jnp.linalg, op.removeprefix("linalg."))(*args, **kwargs)
             else:
@@ -537,6 +545,31 @@ def _generated_groups(seed):
             *calls("vsplit hsplit", "matrix", dict(indices_or_sections=2)),
             ["dsplit", "cube", dict(indices_or_sections=2)],
             ["split", "matrix", dict(indices_or_sections=n+1, axis=0, error=True)]])
+
+    rng = _rng("stats_shapes", seed)
+    n = int(rng.randint(5, 9))
+    dims = rng.randint(2, 6, 2).tolist()
+    yield "stats", dict(
+        dtype="float32", atol=1e-6,
+        dims=dims, shapes=dict(x=[n], y=[n], kernel=[n-1], a=[3], b=[3], nan=[n], samples=[2, n], empty=[0]),
+        samplers=dict(nan="nan_middle"),
+        calls=[
+            *calls("union1d intersect1d setdiff1d setxor1d", "left", "right"),
+            ["isin", "left", "right", dict(invert=False)], ["median", "x"],
+            ["quantile", "x", dict(q=0.25)], ["percentile", "x", dict(q=75.)],
+            *calls("nanmedian nanargmax nanargmin", "nan"),
+            ["convolve", "x", "kernel", dict(mode="full")],
+            *calls("convolve correlate", "kernel", "x", dict(mode="same")),
+            ["convolve", "x", "empty", dict(mode="full", error=True)],
+            ["correlate", "samples", "x", dict(mode="valid", error=True)],
+            ["convolve", "x", "kernel", dict(mode="invalid", error=True)],
+            ["correlate", "x", "y", dict(mode="valid")], ["cross", "a", "b"],
+            ["bincount", "counts", dict(minlength=0)],
+            ["histogram", "x", dict(bins=2)],
+            ["ravel_multi_index", "rows", "cols", dict(dims=dims)],
+            ["meshgrid", "x", "kernel", dict(indexing="xy")],
+            ["gradient", "x", dict(spacing=1.)], ["cov", "samples", dict(ddof=1)],
+            ["corrcoef", "samples"]])
 
     n = 2 if seed == SEED else int(_rng("linalg_shape", seed).randint(2, 5))
     yield "linalg", dict(
@@ -683,6 +716,13 @@ def _numeric_cases(specs: dict, seed=SEED) -> dict:
                     inputs["zero"] = jnp.zeros((), dtype=jnp.int32)
                 else:
                     inputs.update(x=ordered, reverse=ordered[::-1])
+            if name == "stats":
+                x = inputs["x"]
+                counts = rng.randint(0, x.size, x.size, dtype=np.int32)
+                counts[-1] = counts[0]
+                inputs.update(left=jnp.append(x[:-1], x[1]), right=x[1:], counts=jnp.asarray(counts))
+                for key, dim in zip(("rows", "cols"), spec["dims"]):
+                    inputs[key] = jnp.asarray(rng.randint(dim, size=x.size, dtype=np.int32))
             if name == "linalg":
                 m = inputs["matrix"]
                 inputs["spd"] = m @ m.T + inputs["eye"]

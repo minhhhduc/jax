@@ -807,27 +807,50 @@ pub fn unwrap(p: &CoreIrValue, discont: Option<f64>, period: f64) -> Result<Core
 
 /// `jnp.convolve`: discrete, linear convolution of two 1-D sequences (`mode`: "full", "same", "valid").
 pub fn convolve(a: &CoreIrValue, v: &CoreIrValue, mode: &str) -> Result<CoreIrValue, CoreIrError> {
-    use crate::_src::lax::{convolution, lax};
-    let a_shape = shape(a)?;
-    let v_shape = shape(v)?;
-    let n: usize = a_shape.iter().product();
-    let m: usize = v_shape.iter().product();
+    conv(a, v, mode, "convolve")
+}
+
+pub fn correlate(a: &CoreIrValue, v: &CoreIrValue, mode: &str) -> Result<CoreIrValue, CoreIrError> {
+    conv(a, v, mode, "correlate")
+}
+
+fn conv(a: &CoreIrValue, v: &CoreIrValue, mode: &str, op: &str) -> Result<CoreIrValue, CoreIrError> {
+    use crate::_src::lax::convolution;
+    use crate::_src::numpy::linalg::promote_inexact;
+
+    let (&[mut n], &[mut m]) = (shape(a)?.as_slice(), shape(v)?.as_slice()) else {
+        return Err(shape_error(format!("{op}() only support 1-dimensional inputs.")));
+    };
+    let (a, v) = promote_binary_args(a, v)?;
+    let (mut x, mut y) = (promote_inexact(&a)?, promote_inexact(&v)?);
     if n == 0 || m == 0 {
-        return Err(shape_error("convolve inputs cannot be empty"));
+        return Err(shape_error(format!(
+            "{op}: inputs cannot be empty, got shapes ({n},) and ({m},)."
+        )));
     }
-    if !matches!(mode, "full" | "same" | "valid") {
-        return Err(shape_error(format!("unsupported convolve mode: {mode}")));
+    let reverse = op == "correlate" && n < m;
+    if op == "correlate" {
+        y = ufuncs::conj(&y)?;
     }
-    let a_f = astype(&ravel(a)?, DType::Float32)?;
-    let v_rev = indexing::flip(&astype(&ravel(v)?, DType::Float32)?, None)?;
-    let lhs = reshape(&a_f, &[1, 1, n as isize])?;
-    let rhs = reshape(&v_rev, &[1, 1, m as isize])?;
-    let pad = (m - 1) as isize;
-    let conv = convolution::conv_general_dilated(
-        &lhs,
-        &rhs,
+    if n < m {
+        std::mem::swap(&mut x, &mut y);
+        std::mem::swap(&mut n, &mut m);
+    }
+    if op == "convolve" {
+        y = indexing::flip(&y, None)?;
+    }
+    let k = m as isize;
+    let padding = match mode {
+        "valid" => (0, 0),
+        "same" => (k / 2, k - k / 2 - 1),
+        "full" => (k - 1, k - 1),
+        _ => return Err(shape_error("mode must be one of ['full', 'same', 'valid']")),
+    };
+    let out = convolution::conv_general_dilated(
+        &reshape(&x, &[1, 1, n as isize])?,
+        &reshape(&y, &[1, 1, k])?,
         &[1],
-        &convolution::PaddingSpec::Explicit(&[(pad, pad)]),
+        &convolution::PaddingSpec::Explicit(&[padding]),
         None,
         None,
         None,
@@ -835,28 +858,8 @@ pub fn convolve(a: &CoreIrValue, v: &CoreIrValue, mode: &str) -> Result<CoreIrVa
         1,
         None,
     )?;
-    let full_len = n + m - 1;
-    let full = reshape(&conv, &[full_len as isize])?;
-    match mode {
-        "full" => Ok(full),
-        "same" => {
-            let out_len = n.max(m);
-            let start = (full_len - out_len) / 2;
-            lax::slice(&full, &[start], &[start + out_len], None)
-        }
-        "valid" => {
-            let out_len = n.max(m) - n.min(m) + 1;
-            let start = n.min(m) - 1;
-            lax::slice(&full, &[start], &[start + out_len], None)
-        }
-        _ => unreachable!(),
-    }
-}
-
-/// `jnp.correlate`: cross-correlation of two 1-D sequences (`mode`: "full", "same", "valid").
-pub fn correlate(a: &CoreIrValue, v: &CoreIrValue, mode: &str) -> Result<CoreIrValue, CoreIrError> {
-    let v_rev = indexing::flip(v, None)?;
-    convolve(a, &v_rev, mode)
+    let out = ravel(&out)?;
+    if reverse { indexing::flip(&out, None) } else { Ok(out) }
 }
 
 /// `jnp.cross`: cross product of two 3-D vectors (broadcast across leading batch dimensions).
