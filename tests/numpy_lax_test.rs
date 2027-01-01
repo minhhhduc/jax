@@ -40,16 +40,6 @@ fn to_vec<T: PjrtElement>(value: &CoreIrValue) -> Vec<T> {
 }
 
 #[test]
-fn reduction_axis_contract_rejects_duplicates_and_out_of_range() {
-    run_group("axes");
-}
-
-#[test]
-fn tensor_contraction_contract_validates_axes_and_dimensions() {
-    run_group("contractions");
-}
-
-#[test]
 fn elementwise_ufuncs_match_reference_values() {
     // Expectations live in `tests/fixtures/jax_goldens_v1.json`, generated from
     // pinned Python JAX 0.12.1 (`Py -> native`): output values/shapes/dtypes,
@@ -210,13 +200,7 @@ fn check_factors(call: &serde_json::Value, spec: &serde_json::Value, result: &[C
 }
 
 fn run_group(group: &str) {
-    let root = jax_goldens::load_fixture();
-    let extra = root["randomized"].as_array().unwrap();
-    assert!(!extra.is_empty());
-    for dataset in std::iter::once(&root["numeric"]).chain(extra) {
-        let spec = &dataset[group];
-        let calls = spec["calls"].as_array().unwrap();
-        assert!(!calls.is_empty());
+    for (spec, calls) in jax_goldens::groups(group) {
         for call in calls {
             let op = call["op"].as_str().unwrap();
             if op == "roots" {
@@ -675,11 +659,6 @@ fn shape_operations_preserve_data_layout() {
 }
 
 #[test]
-fn astype_and_shape_errors_match_source_diagnostics() {
-    run_group("casts");
-}
-
-#[test]
 fn reductions_match_host_kernel_values() {
     let s = &jax_goldens::load_fixture()["numeric"]["reductions"];
     let x = operand(s, "x");
@@ -705,125 +684,33 @@ fn reductions_match_host_kernel_values() {
     verify(s, "all", jnp::all(&mask, None, false).unwrap());
 }
 
-#[test]
-fn creation_helpers_fill_expected_buffers() {
-    run_group("creation");
-}
-
-#[test]
-fn array_creation_arange_rejects_non_finite_contract_inputs() {
-    run_group("invalid_ranges");
-}
-
-#[test]
-fn select_clip_and_isfinite_follow_lax_rules() {
-    run_group("selection");
-}
-
-#[test]
-fn dot_and_matmul_contract_one_and_two_dimension_operands() {
-    run_group("products");
-}
-
-#[test]
-fn pad_and_eye_follow_constant_mode_rules() {
-    run_group("padding");
-}
-
-#[test]
-fn take_ravel_and_axis_moves_preserve_values() {
-    run_group("moves");
-}
-
-#[test]
-fn repeat_and_tile_interleave_values_like_numpy() {
-    run_group("replication");
-}
-
-#[test]
-fn argmax_and_argmin_reduce_with_numpy_tie_and_nan_rules() {
-    run_group("extrema");
-}
-
-#[test]
-fn cumulative_sums_and_products_scan_each_axis() {
-    run_group("scans");
-}
-
-#[test]
-fn atleast_and_stack_helpers_promote_shapes() {
-    run_group("ranks");
-}
-
-#[test]
-fn numpy_namespace_reexports_the_array_api() {
-    run_group("namespace");
-}
-
-#[test]
-fn linspace_and_logspace_follow_endpoint_rules() {
-    run_group("spaces");
-    run_group("double_linear");
-    run_group("double_log");
-}
-
-#[test]
-fn diagonal_and_triangle_helpers_match_numpy() {
-    run_group("triangles");
-}
-
-#[test]
-fn isnan_and_isinf_use_host_predicates() {
-    run_group("predicates");
-}
-
-#[test]
-fn clip_supports_single_sided_bounds() {
-    run_group("single_bounds");
-}
-
-#[test]
-fn creation_like_and_geomspace_helpers() {
-    run_group("templates");
-    run_group("math");
-}
-
-#[test]
-fn batch_ufuncs_lax_helpers_and_nan_reductions() {
-    run_group("helpers");
-}
-
-#[test]
-fn batch_setops_stats_signal_and_grid() {
-    run_group("stats");
-}
-
-#[test]
-fn batch_linalg_and_tensor_contractions() {
-    run_group("linalg");
-}
-
-#[test]
-fn batch_indices_and_filters() {
-    run_group("filters");
-}
-
-#[test]
-fn bitwise_and_shift_ufuncs() {
-    run_group("bitwise");
-}
-
-#[test]
-fn batch_shape_bits_and_partition() {
-    run_group("shape_bits");
-}
-
-#[test]
-fn batch_indexing_and_polynomial_roots() {
-    run_group("updates");
-}
-
-#[test]
-fn batch_float_decomp_and_ix() {
-    run_group("decomposition");
+jax_goldens::parity_tests! {
+    run_group;
+    reduction_axis_contract_rejects_duplicates_and_out_of_range => "axes";
+    tensor_contraction_contract_validates_axes_and_dimensions => "contractions";
+    astype_and_shape_errors_match_source_diagnostics => "casts";
+    creation_helpers_fill_expected_buffers => "creation";
+    array_creation_arange_rejects_non_finite_contract_inputs => "invalid_ranges";
+    select_clip_and_isfinite_follow_lax_rules => "selection";
+    dot_and_matmul_contract_one_and_two_dimension_operands => "products";
+    pad_and_eye_follow_constant_mode_rules => "padding";
+    take_ravel_and_axis_moves_preserve_values => "moves";
+    repeat_and_tile_interleave_values_like_numpy => "replication";
+    argmax_and_argmin_reduce_with_numpy_tie_and_nan_rules => "extrema";
+    cumulative_sums_and_products_scan_each_axis => "scans";
+    atleast_and_stack_helpers_promote_shapes => "ranks";
+    numpy_namespace_reexports_the_array_api => "namespace";
+    linspace_and_logspace_follow_endpoint_rules => "spaces", "double_linear", "double_log";
+    diagonal_and_triangle_helpers_match_numpy => "triangles";
+    isnan_and_isinf_use_host_predicates => "predicates";
+    clip_supports_single_sided_bounds => "single_bounds";
+    creation_like_and_geomspace_helpers => "templates", "math";
+    batch_ufuncs_lax_helpers_and_nan_reductions => "helpers";
+    batch_setops_stats_signal_and_grid => "stats";
+    batch_linalg_and_tensor_contractions => "linalg";
+    batch_indices_and_filters => "filters";
+    bitwise_and_shift_ufuncs => "bitwise";
+    batch_shape_bits_and_partition => "shape_bits";
+    batch_indexing_and_polynomial_roots => "updates";
+    batch_float_decomp_and_ix => "decomposition";
 }

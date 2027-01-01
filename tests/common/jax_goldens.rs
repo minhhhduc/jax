@@ -23,8 +23,9 @@ use ndarray::{ArrayD, IxDyn};
 use num_bigint::BigInt;
 use serde_json::Value;
 
-/// Fixture path relative to `CARGO_MANIFEST_DIR`, loaded at runtime.
-const FIXTURE_PATH: &str = "tests/fixtures/jax_goldens_v1.json";
+#[path = "fixture.rs"]
+mod fixture;
+pub use fixture::load_fixture;
 
 pub fn tolerance() -> f32 {
     static TOL: std::sync::LazyLock<f32> = std::sync::LazyLock::new(|| {
@@ -99,23 +100,24 @@ pub fn run_fixture() {
     );
 }
 
-pub fn load_fixture() -> Value {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE_PATH);
-    let text = std::fs::read_to_string(&path).unwrap_or_else(|error| {
-        panic!(
-            "jax golden fixture {} is unavailable ({error}); it is generated from pinned JAX 0.12.1 \
-             by tools/generate_jax_goldens.py and must never be produced by Rust",
-            path.display()
-        )
-    });
-    serde_json::from_str(&text).unwrap_or_else(|error| {
-        panic!(
-            "jax golden fixture {} is not valid JSON ({error}); non-finite values must be encoded as \
-             the strings \"NaN\", \"Infinity\" and \"-Infinity\"",
-            path.display()
-        )
+pub fn groups(name: &str) -> impl Iterator<Item = (&'static Value, &'static [Value])> {
+    let root = load_fixture();
+    let extra = root["randomized"].as_array().unwrap();
+    assert!(!extra.is_empty());
+    std::iter::once(&root["numeric"]).chain(extra).map(move |dataset| {
+        let spec = &dataset[name];
+        let calls = spec["calls"].as_array().unwrap();
+        assert!(!calls.is_empty(), "{name}");
+        (spec, calls.as_slice())
     })
 }
+
+macro_rules! parity_tests {
+    ($run:path; $($test:ident => $($group:literal),+;)+) => {
+        $(#[test] fn $test() { $($run($group);)+ })+
+    };
+}
+pub(crate) use parity_tests;
 
 fn parse_case(v: &Value) -> GoldenCase {
     let id = v["id"].as_str().unwrap();

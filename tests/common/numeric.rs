@@ -2,13 +2,11 @@ use ndarray::{ArrayD, IxDyn};
 use serde_json::Value;
 mod absmax;
 
-pub fn case(name: &str) -> Value {
-    let root: Value =
-        serde_json::from_str(include_str!("../fixtures/jax_goldens_v1.json")).unwrap();
-    root["numeric"]
-        .get(name)
-        .expect("missing numerical fixture")
-        .clone()
+#[path = "fixture.rs"]
+mod fixture;
+
+pub fn case(name: &str) -> &'static Value {
+    fixture::load_fixture()["numeric"].get(name).unwrap_or_else(|| panic!("missing fixture {name}"))
 }
 
 pub fn input(spec: &Value, index: &str) -> ArrayD<f64> {
