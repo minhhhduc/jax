@@ -12,8 +12,22 @@ pub fn matrix_transpose(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
 }
 
 /// `jnp.broadcast_shapes`: computes the NumPy-broadcasted output shape of `shapes`.
+///
+/// Source `lax/_src/lax.py::_broadcast_shapes_uncached`: shapes that only need
+/// rank promotion are accepted first; otherwise ranks are padded with ones and
+/// singleton broadcasting decides, raising the source's backward-compatible
+/// `ValueError` diagnostic on failure.
 pub fn broadcast_shapes(shapes: &[&[usize]]) -> Result<Vec<usize>, CoreIrError> {
-    let max_rank = shapes.iter().map(|s| s.len()).max().unwrap_or(0);
+    let Some(result_shape) = shapes.iter().copied().max_by_key(|shape| shape.len()) else {
+        return Ok(Vec::new());
+    };
+    let max_rank = result_shape.len();
+    if shapes
+        .iter()
+        .all(|shape| result_shape[max_rank - shape.len()..] == **shape)
+    {
+        return Ok(result_shape.to_vec());
+    }
     let mut out = vec![1usize; max_rank];
     for &shape in shapes {
         let offset = max_rank - shape.len();
@@ -22,8 +36,14 @@ pub fn broadcast_shapes(shapes: &[&[usize]]) -> Result<Vec<usize>, CoreIrError> 
             if cur == 1 {
                 out[offset + i] = dim;
             } else if dim != 1 && dim != cur {
+                let rendered: Vec<String> = shapes
+                    .iter()
+                    .copied()
+                    .map(crate::_src::numpy::linalg::py_shape)
+                    .collect();
                 return Err(shape_error(format!(
-                    "Incompatible shapes for broadcasting: {cur} vs {dim}"
+                    "Incompatible shapes for broadcasting: shapes=[{}]",
+                    rendered.join(", ")
                 )));
             }
         }
