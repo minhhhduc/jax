@@ -902,6 +902,47 @@ def _transform_cases(record, reject):
         record(f"opposite_{i}", jnp.concatenate([neg.as_rotvec(), neg.as_mrp()]), x=vec, atol=1e-12)
 
 
+def _numpy_index_cases(record, reject):
+    rng = _rng("numpy_index")
+    n, m = rng.randint(4, 8, 2).tolist()
+    grid = jnp.asarray(rng.randint(-9, 10, (n, m)), dtype=jnp.int32)
+    x = grid[0]
+    mask = (grid > 0).astype(jnp.int32)
+    count = int(mask.sum())
+    assert 0 < count < mask.size
+    for mode in ("x32", "x64"):
+        with jax.enable_x64(mode == "x64"):
+            for key, opts in (("plain", {}), ("padded", dict(size=count+1, fill_value=-int(rng.randint(1, 9))))):
+                indices = jnp.nonzero(mask, **opts)
+                record(f"nonzero_{mode}_{key}", jnp.stack(indices), x=mask, options=dict(axis=0, **opts))
+            for key, a in (("mask", mask), ("zero", mask.min()), ("one", mask.max())):
+                record(f"argwhere_{mode}_{key}", jnp.argwhere(a), x=a)
+            reject(f"nonzero_{mode}_scalar", jnp.nonzero, {}, x=mask.max())
+
+    def diff(key, a, order, axis, **extra):
+        opts = dict(n=order, axis=axis)
+        record("diff_"+key, jnp.diff(a, **opts, **extra), x=a, options=opts, **extra)
+    diff("first", x, 1, -1)
+    diff("second", x, 2, -1)
+    diff("rows", grid, 1, 0)
+    diff("prepend", x, 1, -1, prepend=grid[-1,:1])
+    diff("scalar", grid, 1, 1, prepend=grid[-1,0])
+    diff("zero", x, 0, 0, prepend=grid[-1,:1], append=grid[-1,-1:])
+    for order in range(x.size, x.size+3):
+        diff(f"past_{order}", x, order, -1)
+    diff("boolean", mask.ravel().astype(bool), 1, 0)
+    diff("unsigned", jnp.sort(mask.ravel().astype(jnp.uint8), descending=True), 1, 0)
+    for key, a, shift, axis in (("forward", x, int(rng.randint(1,m)), None),
+                                 ("back", x, -int(rng.randint(1,m)), None),
+                                 ("rows", grid, int(rng.randint(1,n)), (0,)),
+                                 ("flat", grid, int(rng.randint(1,m)), None),
+                                 ("scalar", x[0], int(rng.randint(1,m)), None),
+                                 ("broadcast", grid, int(rng.randint(1,min(n,m))), (0,1))):
+        record("roll_"+key, jnp.roll(a, (shift,), axis), x=a, options=dict(shift=[shift], axis=axis))
+    for key, axis in (("all", None), ("columns", (1,)), ("last", (-1,))):
+        record("flip_"+key, jnp.flip(grid, axis), x=grid, options=dict(axis=axis))
+
+
 def _indexing_conv_cases(record, reject):
     lax = jax.lax
     rng = _rng("indexing_conv")
@@ -1167,6 +1208,7 @@ def _public_cases():
 
         _hijax_cases(record, reject)
         _indexing_conv_cases(record, reject)
+        _numpy_index_cases(record, reject)
         _transform_cases(record, reject)
         host = _sample(_rng("array_metadata"), (2, 3), "float32", "default")
         for name, device in (("default_array", None), ("placed_array", jax.devices()[0])):

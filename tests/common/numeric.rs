@@ -64,14 +64,19 @@ pub fn check(spec: &Value, actual: &[f64], shape: &[usize]) {
 
 pub fn operand(spec: &Value, key: &str) -> CoreIrValue {
     let x = &spec["inputs"][key];
+    macro_rules! array {
+        ($t:ty) => {{
+            let shape = dims(x, "shape");
+            let values = serde_json::from_value(x["values"].clone()).unwrap();
+            jax::numpy::asarray(ArrayD::<$t>::from_shape_vec(IxDyn(&shape), values).unwrap())
+        }};
+    }
     match x["dtype"].as_str().unwrap() {
         "float32" => jax::numpy::asarray(input(spec, key).mapv(|v| v as f32)),
         "float64" => jax::numpy::asarray(input(spec, key)),
-        "int32" => {
-            let shape: Vec<usize> = serde_json::from_value(x["shape"].clone()).unwrap();
-            let values = serde_json::from_value(x["values"].clone()).unwrap();
-            jax::numpy::asarray(ArrayD::<i32>::from_shape_vec(IxDyn(&shape), values).unwrap())
-        }
+        "int32" => array!(i32),
+        "bool" => array!(bool),
+        "uint8" => array!(u8),
         "complex64" => {
             let shape: Vec<usize> = serde_json::from_value(x["shape"].clone()).unwrap();
             let pairs: Vec<(f32, f32)> = serde_json::from_value(x["values"].clone()).unwrap();
@@ -157,14 +162,23 @@ pub fn check_result(name: &str, value: CoreIrValue) {
             .unwrap();
             return;
         }
-        "int32" => actual.to_host::<i32>().unwrap().mapv(f64::from),
-        "bool" => {
-            let y = actual.to_host::<bool>().unwrap();
-            assert_eq!(serde_json::json!(y.shape()), spec["output"]["shape"]);
-            assert_eq!(
-                serde_json::json!(y.as_slice().unwrap()),
-                spec["output"]["values"]
-            );
+        kind @ ("bool" | "int32" | "int64" | "uint8") => {
+            macro_rules! exact {
+                ($t:ty) => {{
+                    let y = actual.to_host::<$t>().unwrap();
+                    assert_eq!(serde_json::json!(y.shape()), spec["output"]["shape"]);
+                    assert_eq!(
+                        serde_json::json!(y.as_slice().unwrap()),
+                        spec["output"]["values"]
+                    );
+                }};
+            }
+            match kind {
+                "uint8" => exact!(u8),
+                "int32" => exact!(i32),
+                "int64" => exact!(i64),
+                _ => exact!(bool),
+            }
             return;
         }
         dtype => panic!("{name}: unsupported output {dtype}"),

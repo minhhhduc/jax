@@ -339,6 +339,7 @@ pub fn nonzero(
         let zero = super::array_creation::zeros(&[], dtype)?;
         super::lax_numpy::binary(crate::_src::lax::lax::ne_p(), &flat, &zero)?
     };
+    let index_dtype = crate::_src::dtypes::default_int_dtype(&crate::_src::abstract_arrays::dtype_config());
     let size = match size {
         Some(size) => size,
         None => {
@@ -351,27 +352,31 @@ pub fn nonzero(
             if n == 0 {
                 0
             } else {
-                let count =
-                    crate::_src::lax::lax::reduce_sum(&astype(&mask, DType::Int32)?, &[0])?;
-                *device_to_ndarray::<i32>(&count)?
-                    .iter()
-                    .next()
-                    .ok_or_else(|| value_error("nonzero count reduction returned empty result"))?
-                    as usize
+                let count = crate::_src::lax::lax::reduce_sum(&astype(&mask, index_dtype)?, &[0])?;
+                if index_dtype == DType::Int64 {
+                    device_to_ndarray::<i64>(&count)?[[]] as usize
+                } else {
+                    device_to_ndarray::<i32>(&count)?[[]] as usize
+                }
             }
         }
     };
     if size == 0 {
-        let empty = super::array_creation::zeros(&[0], DType::Int32)?;
+        let empty = super::array_creation::zeros(&[0], index_dtype)?;
         return Ok(vec![empty; rank]);
     }
-    let int_scalar = |value: usize| -> Result<CoreIrValue, CoreIrError> {
-        scalar_i32_val(value as i32)
+    let scalar = |value: i64| {
+        if index_dtype == DType::Int64 {
+            scalar_i64(value)
+        } else {
+            scalar_i32_val(value as i32)
+        }
     };
+    let int_scalar = |value: usize| scalar(value as i64);
     let mut keys = if n == 0 {
         super::lax_numpy::broadcast_to(&int_scalar(0)?, &[size])?
     } else {
-        let positions = crate::_src::lax::lax::iota(DType::Int32, &[n], 0)?;
+        let positions = crate::_src::lax::lax::iota(index_dtype, &[n], 0)?;
         let sentinel = super::lax_numpy::broadcast_to(&int_scalar(n)?, &[n])?;
         let mut keys = super::lax_numpy::where_(&mask, &positions, &sentinel)?;
         if size > n {
@@ -390,7 +395,7 @@ pub fn nonzero(
         &selected,
         &int_scalar(n)?,
     )?;
-    let fill = fill_value.unwrap_or(0) as i32;
+    let fill = super::lax_numpy::broadcast_to(&scalar(fill_value.unwrap_or(0))?, &[size])?;
     let mut results = Vec::with_capacity(rank);
     for dim in 0..rank {
         let stride: usize = shape[dim + 1..].iter().product();
@@ -408,8 +413,7 @@ pub fn nonzero(
         } else {
             super::ufuncs::remainder(&coordinate, &int_scalar(shape[dim])?)?
         };
-        let fill_array = super::lax_numpy::broadcast_to(&int_scalar(fill as usize)?, &[size])?;
-        results.push(super::lax_numpy::where_(&valid, &wrapped, &fill_array)?);
+        results.push(super::lax_numpy::where_(&valid, &wrapped, &fill)?);
     }
     Ok(results)
 }
@@ -429,7 +433,8 @@ pub fn argwhere(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
             .copied()
             .unwrap_or(false);
         let rows = usize::from(truthy);
-        return super::array_creation::zeros(&[rows, 0], DType::Int32);
+        let dtype = crate::_src::dtypes::default_int_dtype(&crate::_src::abstract_arrays::dtype_config());
+        return super::array_creation::zeros(&[rows, 0], dtype);
     }
     let columns = nonzero(a, None, None)?;
     let count = crate::_src::numpy::lax_numpy::shape(&columns[0])?[0];
