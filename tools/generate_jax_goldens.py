@@ -418,6 +418,10 @@ def _call(inputs, call):
         for side in ("left", "right"):
             opts[side] = float(inputs[opts[side]])
     kwargs = dict(opts)
+    if op == "average" and len(args) > 1:
+        kwargs["weights"] = args.pop()
+    if op == "broadcast_shapes":
+        args = [tuple(s) for s in kwargs.pop("shapes")]
     if op == "arange":
         opts = {key: _json_number(value) for key, value in opts.items()}
         kwargs["dtype"] = jnp.float32
@@ -456,6 +460,8 @@ def _call(inputs, call):
         return dict(entry, error={"class": type(exc).__name__, "message": str(exc)})
     if invalid:
         fail(f"invalid {op} case unexpectedly succeeded")
+    if op in ("shape", "size", "ndim", "broadcast_shapes"):
+        return dict(entry, metadata=result)
     if isinstance(result, (tuple, list)):
         return dict(entry, outputs=[_record_array(x) for x in result])
     return dict(entry, output=_record_array(result))
@@ -511,6 +517,30 @@ def _generated_groups(seed):
             *calls("vsplit hsplit", "matrix", dict(indices_or_sections=2)),
             ["dsplit", "cube", dict(indices_or_sections=2)],
             ["split", "matrix", dict(indices_or_sections=n+1, axis=0, error=True)]])
+
+    rng = _rng("math_shapes", seed)
+    a, b, c = rng.randint(2, 5, 3).tolist()
+    n = a+b
+    limit = float(rng.uniform(1, 10))
+    yield "math", dict(
+        dtype="float32", atol=1e-6,
+        shapes=dict(x=[n], y=[n], weights=[n], special=[4], half=[1],
+                    matrix=[a, a], eye=[a, a], cube=[a, b, c]),
+        samplers=dict(x="signed_zero", y="mixed_sign", weights="positive",
+                      special="specials", eye="identity"),
+        calls=[
+            *calls("deg2rad radians", "x"), *calls("rad2deg degrees", "rad"),
+            *calls("hypot fmax fmin vdot inner kron copysign", "x", "y"),
+            ["logaddexp2", "x", "x"], ["log10", "weights"], ["kron", "eye", "matrix"],
+            *calls("fabs absolute signbit sinc trunc ptp average", "x"),
+            ["average", "x", "weights"], ["heaviside", "x", "half"],
+            ["nan_to_num", "special", dict(nan=0., posinf=limit, neginf=-limit)],
+            ["isclose", "x", "mixed", dict(atol=1e-5, rtol=1e-5)],
+            ["allclose", "x", "near", dict(atol=1e-5, rtol=1e-5)],
+            ["broadcast_shapes", dict(shapes=[[a, 1, c], [b, 1]])],
+            ["broadcast_shapes", dict(shapes=[[a, b], [a+1, b]], error=True)],
+            ["rollaxis", "cube", dict(axis=2, start=0)],
+            *calls("shape ndim size", "cube"), ["size", "cube", dict(axis=-1)]])
 
     rng = _rng("bitwise_shapes", seed)
     shape = rng.randint(2, 9, size=rng.randint(1, 3)).tolist()
@@ -608,6 +638,10 @@ def _numeric_cases(specs: dict, seed=SEED) -> dict:
                     inputs["zero"] = jnp.zeros((), dtype=jnp.int32)
                 else:
                     inputs.update(x=ordered, reverse=ordered[::-1])
+            if name == "math":
+                x = inputs["x"]
+                near = x + np.float32(rng.uniform(1e-7, 1e-6))
+                inputs.update(rad=jnp.deg2rad(x), near=near, mixed=near.at[-1].add(1))
             if sampler == "ordered_pairs":
                 # Include less, equal and greater outcomes even for tiny shapes.
                 x = jnp.sort(inputs["left"])

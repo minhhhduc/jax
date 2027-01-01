@@ -212,6 +212,26 @@ fn run_group(group: &str) {
             }
             use jax::_src::numpy::{lax_numpy as np, reductions as red, ufuncs as uf};
             let output_r = match (op, args.as_slice()) {
+                ("broadcast_shapes", []) => {
+                    let shapes: Vec<Vec<usize>> = option!("shapes");
+                    let refs: Vec<_> = shapes.iter().map(Vec::as_slice).collect();
+                    match jnp::broadcast_shapes(&refs) {
+                        Ok(shape) => {
+                            assert_eq!(serde_json::json!(shape), call["metadata"]);
+                            continue;
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                ("shape" | "ndim" | "size", [x]) => {
+                    let value = match op {
+                        "shape" => serde_json::json!(jnp::shape(x).unwrap()),
+                        "ndim" => serde_json::json!(jnp::ndim(x).unwrap()),
+                        _ => serde_json::json!(jnp::size(x, axis).unwrap()),
+                    };
+                    assert_eq!(value, call["metadata"], "{op}");
+                    continue;
+                }
                 ("vsplit", [x]) => jnp::vsplit(x, option!("indices_or_sections")),
                 ("hsplit", [x]) => jnp::hsplit(x, option!("indices_or_sections")),
                 ("dsplit", [x]) => jnp::dsplit(x, option!("indices_or_sections")),
@@ -238,6 +258,37 @@ fn run_group(group: &str) {
                     np::tril_indices(option!("n"), option!("k"), None).map(|(r, c)| vec![r, c])
                 }
                 key => match key {
+                    ("deg2rad", [x]) => jnp::deg2rad(x),
+                    ("rad2deg", [x]) => jnp::rad2deg(x),
+                    ("radians", [x]) => jnp::radians(x),
+                    ("degrees", [x]) => jnp::degrees(x),
+                    ("fabs", [x]) => jnp::fabs(x),
+                    ("absolute", [x]) => jnp::absolute(x),
+                    ("log10", [x]) => jnp::log10(x),
+                    ("signbit", [x]) => jnp::signbit(x),
+                    ("sinc", [x]) => jnp::sinc(x),
+                    ("hypot", [x, y]) => jnp::hypot(x, y),
+                    ("logaddexp2", [x, y]) => jnp::logaddexp2(x, y),
+                    ("fmax", [x, y]) => jnp::fmax(x, y),
+                    ("fmin", [x, y]) => jnp::fmin(x, y),
+                    ("vdot", [x, y]) => jnp::vdot(x, y),
+                    ("inner", [x, y]) => jnp::inner(x, y),
+                    ("kron", [x, y]) => jnp::kron(x, y),
+                    ("heaviside", [x, y]) => jnp::heaviside(x, y),
+                    ("copysign", [x, y]) => jnp::copysign(x, y),
+                    ("trunc", [x]) => {
+                        verify_output(spec, &call["output"], "fix", jnp::fix(x).unwrap());
+                        jnp::trunc(x)
+                    }
+                    ("rollaxis", [x]) => jnp::rollaxis(x, option!("axis"), option!("start")),
+                    ("ptp", [x]) => jnp::ptp(x, None, false),
+                    ("average", [x]) => jnp::average(x, None, None, false),
+                    ("average", [x, w]) => jnp::average(x, None, Some(w), false),
+                    ("isclose", [x, y]) => jnp::isclose(x, y, option!("rtol"), option!("atol")),
+                    ("allclose", [x, y]) => jnp::allclose(x, y, option!("rtol"), option!("atol")),
+                    ("nan_to_num", [x]) => {
+                        jnp::nan_to_num(x, option!("nan"), option!("posinf"), option!("neginf"))
+                    }
                     ("zeros_like", [x]) => jnp::zeros_like(x, dtype),
                     ("ones_like", [x]) => jnp::ones_like(x, dtype),
                     ("full_like", [x]) => {
@@ -623,81 +674,7 @@ fn clip_supports_single_sided_bounds() {
 #[test]
 fn creation_like_and_geomspace_helpers() {
     run_group("templates");
-
-    let deg = arr(&[2], vec![0.0, 180.0]);
-    let rad = jnp::deg2rad(&deg).unwrap();
-    close(&f32_data(&rad), &[0.0, std::f32::consts::PI]);
-    close(&f32_data(&jnp::rad2deg(&rad).unwrap()), &[0.0, 180.0]);
-    close(&f32_data(&jnp::radians(&deg).unwrap()), &[0.0, std::f32::consts::PI]);
-    close(&f32_data(&jnp::degrees(&rad).unwrap()), &[0.0, 180.0]);
-    close(
-        &f32_data(&jnp::hypot(&arr(&[1], vec![3.0]), &arr(&[1], vec![4.0])).unwrap()),
-        &[5.0],
-    );
-    close(
-        &f32_data(&jnp::logaddexp2(&arr(&[1], vec![1.0]), &arr(&[1], vec![1.0])).unwrap()),
-        &[2.0],
-    );
-    close(&f32_data(&jnp::fabs(&arr(&[2], vec![-3.0, 4.0])).unwrap()), &[3.0, 4.0]);
-    close(&f32_data(&jnp::absolute(&arr(&[2], vec![-3.0, 4.0])).unwrap()), &[3.0, 4.0]);
-    close(&f32_data(&jnp::log10(&arr(&[2], vec![1.0, 100.0])).unwrap()), &[0.0, 2.0]);
-    close(&f32_data(&jnp::fmax(&arr(&[1], vec![2.0]), &arr(&[1], vec![5.0])).unwrap()), &[5.0]);
-    close(&f32_data(&jnp::fmin(&arr(&[1], vec![2.0]), &arr(&[1], vec![5.0])).unwrap()), &[2.0]);
-
-    let va = arr(&[2], vec![1.0, 2.0]);
-    let vb = arr(&[2], vec![3.0, 4.0]);
-    close(&f32_data(&jnp::vdot(&va, &vb).unwrap()), &[11.0]);
-    close(&f32_data(&jnp::inner(&va, &vb).unwrap()), &[11.0]);
-    close(&f32_data(&jnp::kron(&va, &vb).unwrap()), &[3.0, 4.0, 6.0, 8.0]);
-    let ka = arr(&[2, 2], vec![1.0, 0.0, 0.0, 1.0]);
-    let kb = arr(&[2, 2], vec![1.0, 2.0, 3.0, 4.0]);
-    let k2 = jnp::kron(&ka, &kb).unwrap();
-    assert_eq!(array_of(&k2).shape(), &[4, 4]);
-    close(&f32_data(&k2), &[
-        1.0, 2.0, 0.0, 0.0,
-        3.0, 4.0, 0.0, 0.0,
-        0.0, 0.0, 1.0, 2.0,
-        0.0, 0.0, 3.0, 4.0,
-    ]);
-
-    assert_eq!(jnp::broadcast_shapes(&[&[2, 1, 4], &[3, 1]]).unwrap(), vec![2, 3, 4]);
-    assert!(jnp::broadcast_shapes(&[&[2, 3], &[4, 3]]).is_err());
-    let r3 = arr(&[2, 3, 4], (0..24).map(|i| i as f32).collect());
-    assert_eq!(array_of(&jnp::rollaxis(&r3, 2, 0).unwrap()).shape(), &[4, 2, 3]);
-    assert_eq!(jnp::ndim(&r3).unwrap(), 3);
-    assert_eq!(jnp::shape(&r3).unwrap(), vec![2, 3, 4]);
-    assert_eq!(jnp::size(&r3, None).unwrap(), 24);
-    assert_eq!(jnp::size(&r3, Some(-1)).unwrap(), 4);
-    close(&f32_data(&jnp::ptp(&arr(&[3], vec![2.0, 9.0, 4.0]), None, false).unwrap()), &[7.0]);
-
-    let av_a = arr(&[3], vec![1.0, 2.0, 3.0]);
-    let av_w = arr(&[3], vec![1.0, 2.0, 1.0]);
-    close(&f32_data(&jnp::average(&av_a, None, None, false).unwrap()), &[2.0]);
-    close(&f32_data(&jnp::average(&av_a, None, Some(&av_w), false).unwrap()), &[2.0]);
-    let ic = jnp::isclose(&arr(&[2], vec![1.0, 2.0]), &arr(&[2], vec![1.0 + 1e-6, 3.0]), 1e-5, 1e-5).unwrap();
-    assert_eq!(bool_data(&ic), vec![true, false]);
-    let ac = jnp::allclose(&arr(&[2], vec![1.0, 2.0]), &arr(&[2], vec![1.0 + 1e-6, 2.0]), 1e-5, 1e-5).unwrap();
-    assert_eq!(bool_data(&ac), vec![true]);
-
-    let sb = jnp::signbit(&arr(&[3], vec![-1.0, 0.0, 2.0])).unwrap();
-    assert_eq!(bool_data(&sb), vec![true, false, false]);
-    close(&f32_data(&jnp::sinc(&arr(&[2], vec![0.0, 1.0])).unwrap()), &[1.0, 0.0]);
-    close(
-        &f32_data(&jnp::heaviside(&arr(&[3], vec![-2.0, 0.0, 2.0]), &arr(&[1], vec![0.5])).unwrap()),
-        &[0.0, 0.5, 1.0],
-    );
-
-    let special = arr(&[4], vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 3.0]);
-    close(
-        &f32_data(&jnp::nan_to_num(&special, 0.0, 9.0, -9.0).unwrap()),
-        &[0.0, 9.0, -9.0, 3.0],
-    );
-    close(
-        &f32_data(&jnp::copysign(&arr(&[2], vec![3.0, -4.0]), &arr(&[2], vec![-1.0, 1.0])).unwrap()),
-        &[-3.0, 4.0],
-    );
-    close(&f32_data(&jnp::fix(&arr(&[3], vec![-2.7, 0.5, 3.9])).unwrap()), &[-2.0, 0.0, 3.0]);
-    close(&f32_data(&jnp::trunc(&arr(&[3], vec![-2.7, 0.5, 3.9])).unwrap()), &[-2.0, 0.0, 3.0]);
+    run_group("math");
 }
 
 #[test]
