@@ -91,6 +91,30 @@ pub fn run_result(
     let y = match spec["output"]["dtype"].as_str().unwrap() {
         "float32" => actual.to_host::<f32>().unwrap().mapv(f64::from),
         "float64" => actual.to_host::<f64>().unwrap(),
+        dtype @ ("complex64" | "complex128") => {
+            let y = if dtype == "complex64" {
+                actual
+                    .to_host::<num_complex::Complex32>()
+                    .unwrap()
+                    .mapv(|v| num_complex::Complex64::new(v.re.into(), v.im.into()))
+            } else {
+                actual.to_host::<num_complex::Complex64>().unwrap()
+            };
+            let gold: Vec<(f64, f64)> =
+                serde_json::from_value(spec["output"]["values"].clone()).unwrap();
+            assert_eq!(serde_json::json!(y.shape()), spec["output"]["shape"]);
+            assert_eq!(y.len(), gold.len());
+            let epsilon = spec["atol"].as_f64().unwrap();
+            absmax::check_errors(y.iter().zip(gold).map(|(z, (re, im))| {
+                let error = (z.re - re).hypot(z.im - im);
+                if !error.is_finite() {
+                    return Err(format!("{name}: {z} != ({re}, {im})"));
+                }
+                Ok((error, epsilon))
+            }))
+            .unwrap();
+            return;
+        }
         "bool" => {
             let y = actual.to_host::<bool>().unwrap();
             assert_eq!(serde_json::json!(y.shape()), spec["output"]["shape"]);

@@ -245,15 +245,15 @@ def _capture_error(case_id: str, op, arrays: list) -> dict:
     """Record the real validation failure class and message, verbatim."""
     try:
         result = op(*arrays)
-    except (TypeError, ValueError) as error:
+    except (TypeError, ValueError, NotImplementedError) as error:
         recorded = {"class": type(error).__name__, "message": str(error)}
     except Exception as error:  # noqa: BLE001 - any other class breaks the contract
-        fail(f"{case_id}: expected a TypeError/ValueError, got {type(error).__name__}: {error}")
+        fail(f"{case_id}: expected a source validation error, got {type(error).__name__}: {error}")
     else:
         fail(f"{case_id}: expected an error, but the op returned {np.asarray(result).shape}")
     try:
         jax.make_jaxpr(op)(*arrays)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, NotImplementedError):
         pass
     else:
         fail(f"{case_id}: expected jax.make_jaxpr to reject the same inputs")
@@ -901,6 +901,63 @@ def _public_cases():
         left, right = a * 1e200, abs(b) * 1e200
         record("hypot", jnp.hypot(left, right), x=left, y=right, atol=0, options=dict(rtol=1e-15))
         reject("hypot_complex", jnp.hypot, {}, x=(a + 1j*b).astype(jnp.complex64), y=left)
+
+        from jax.scipy import fft as spfft
+        rng = _rng("fft")
+        n = 2 ** int(rng.randint(2, 4))
+        def signal_input(*shape):
+            return jnp.asarray(_sample(rng, shape, "float32", "default"))
+
+        x = signal_input(n)
+        matrix = signal_input(2, n)
+        for name, data, kind in (("lax_rfft", x, "RFFT"), ("lax_fft", matrix, "FFT")):
+            record(name, jax.lax.fft(data, kind, data.shape), x=data, atol=1e-5,
+                   options=dict(lengths=data.shape))
+        for name, data, kind, lengths in (
+                ("fft_bad_length", x, "FFT", (n-1,)), ("fft_bad_rank", x, "FFT", matrix.shape),
+                ("rfft_bad_length", x, "RFFT", (n+1,)), ("irfft_bad_length", matrix, "IRFFT", (n,n)),
+                ("rfft_complex", jax.lax.complex(x, x), "RFFT", x.shape)):
+            reject(name, lambda a: jax.lax.fft(a, kind, lengths), dict(lengths=lengths), x=data)
+        record("fft_rank_zero", jax.lax.fft(x, "FFT", ()), x=x, options=dict(lengths=[]), atol=1e-5)
+        norm = "backward"
+        for op in ("fft", "rfft"):
+            spectrum = getattr(jnp.fft, op)(x, norm=norm)
+            record(op, spectrum, x=x, atol=1e-4, options=dict(norm=norm))
+            size = n if op == "rfft" else None
+            record("i"+op, getattr(jnp.fft, "i"+op)(spectrum, n=size, norm=norm),
+                   x=x, atol=1e-4, options=dict(norm=norm, n=size))
+        for mode in ("x32", "x64"):
+            with jax.enable_x64(mode == "x64"):
+                values = jnp.asarray(np.asarray(x, dtype=np.float64))
+                for norm in ("forward", "ortho"):
+                    restored = jnp.fft.ifft(jnp.fft.fft(values, norm=norm), norm=norm)
+                    record(f"ifft_{norm}_{mode}", restored, x=values, atol=1e-6, options=dict(norm=norm))
+                for op in ("fftfreq", "rfftfreq"):
+                    opts = dict(n=n, d=1/n)
+                    record(f"{op}_{mode}", getattr(jnp.fft, op)(**opts), options=opts)
+        reject("fft_bad_norm", lambda a: jnp.fft.fft(a, norm="bogus"), dict(norm="bogus"), x=values)
+        odd = signal_input(n+1)
+        shifted = jnp.fft.fftshift(odd)
+        record("fftshift", shifted, x=odd)
+        record("ifftshift", jnp.fft.ifftshift(shifted), x=odd)
+        for op in ("fftshift", "ifftshift"):
+            record(op+"_scalar", getattr(jnp.fft, op)(x[0]), x=x[0])
+
+        for suffix, data, norm in (("", x, None), ("_ortho", x, "ortho"), ("_long", signal_input(2*n), "ortho")):
+            opts = dict(type=2, axis=-1, norm=norm)
+            coeffs = spfft.dct(data, **opts)
+            record("dct"+suffix, coeffs, x=data, options=opts, atol=1e-4)
+            record("idct"+suffix, spfft.idct(coeffs, **opts), x=data, options=opts, atol=1e-4)
+        for key, size in (("short", n//2), ("padded", n+n//2)):
+            opts = dict(type=2, axis=-1, n=size)
+            record("dct_"+key, spfft.dct(x, **opts), x=x, options=opts, atol=1e-4)
+        for key, kind, norm in (("type", 3, None), ("norm", 2, "bogus"), ("none", 2, "none")):
+            opts = dict(type=kind, axis=-1, norm=norm)
+            reject("dct_bad_"+key, lambda a: spfft.dct(a, **opts), opts, x=x)
+        matrix = signal_input(2, n-1)
+        coeffs = spfft.dctn(matrix, type=2)
+        record("dctn", coeffs, x=matrix, options=dict(type=2), atol=1e-4)
+        record("idctn", spfft.idctn(coeffs, type=2), x=matrix, options=dict(type=2), atol=1e-4)
     return records
 
 
