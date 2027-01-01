@@ -193,6 +193,9 @@ fn run_group(group: &str) {
             }
             use jax::_src::numpy::{lax_numpy as np, reductions as red, ufuncs as uf};
             let output_r = match (op, args.as_slice()) {
+                ("modf", [x]) => np::modf(x).map(|(f, i)| vec![f, i]),
+                ("frexp", [x]) => np::frexp(x).map(|(m, e)| vec![m, e]),
+                ("ix_", xs) => np::ix_(xs),
                 ("packbits", [x]) => {
                     let order = opts["bitorder"].as_str().unwrap();
                     np::packbits(x, order)
@@ -212,6 +215,18 @@ fn run_group(group: &str) {
                     np::tril_indices(option!("n"), option!("k"), None).map(|(r, c)| vec![r, c])
                 }
                 key => match key {
+                    ("where", [a, b, x, y]) => {
+                        jnp::greater(a, b).and_then(|cond| jnp::where_(&cond, x, y))
+                    }
+                    ("clip", [x, lo, hi]) => jnp::clip(x, Some(lo), Some(hi)),
+                    ("clip", [x, bound]) => match opts["side"].as_str().unwrap() {
+                        "min" => jnp::clip(x, Some(bound), None),
+                        "max" => jnp::clip(x, None, Some(bound)),
+                        side => panic!("unknown clip bound {side}"),
+                    },
+                    ("clip", [x]) => jnp::clip(x, None, None),
+                    ("nextafter", [x, y]) => np::nextafter(x, y),
+                    ("spacing", [x]) => np::spacing(x),
                     ("histogram_bin_edges", [x]) => {
                         np::histogram_bin_edges(x, option!("bins"), option!("range"))
                     }
@@ -474,25 +489,7 @@ fn array_creation_arange_rejects_non_finite_contract_inputs() {
 
 #[test]
 fn select_clip_and_isfinite_follow_lax_rules() {
-    let condition = jnp::greater(&arr(&[2], vec![1.0, 3.0]), &arr(&[2], vec![2.0, 2.0])).unwrap();
-    let selected = jnp::where_(
-        &condition,
-        &arr(&[2], vec![1.0, 2.0]),
-        &arr(&[2], vec![3.0, 4.0]),
-    )
-    .unwrap();
-    close(&f32_data(&selected), &[3.0, 2.0]);
-
-    let clipped = jnp::clip(
-        &arr(&[3], vec![-2.0, 0.5, 3.0]),
-        Some(&arr(&[], vec![-1.0])),
-        Some(&arr(&[], vec![1.0])),
-    )
-    .unwrap();
-    close(&f32_data(&clipped), &[-1.0, 0.5, 1.0]);
-
-    let finite = jnp::isfinite(&arr(&[3], vec![1.0, f32::INFINITY, f32::NAN])).unwrap();
-    assert_eq!(bool_data(&finite), vec![true, false, false]);
+    run_group("selection");
 }
 
 #[test]
@@ -581,19 +578,7 @@ fn isnan_and_isinf_use_host_predicates() {
 
 #[test]
 fn clip_supports_single_sided_bounds() {
-    let values = arr(&[3], vec![-2.0, 0.5, 3.0]);
-    let lower_only = jnp::clip(&values, Some(&arr(&[], vec![0.0])), None).unwrap();
-    close(&f32_data(&lower_only), &[0.0, 0.5, 3.0]);
-    let upper_only = jnp::clip(&values, None, Some(&arr(&[], vec![1.0]))).unwrap();
-    close(&f32_data(&upper_only), &[-2.0, 0.5, 1.0]);
-
-    let ints = put(&[3], vec![-5_i32, 0, 7]);
-    let int_zero = jnp::astype(&arr(&[], vec![0.0]), DType::Int32).unwrap();
-    let clipped = jnp::clip(&ints, Some(&int_zero), None).unwrap();
-    assert_eq!(i32_data(&clipped), vec![0, 0, 7]);
-
-    let clipped_none = jnp::clip(&values, None, None).unwrap();
-    assert_eq!(f32_data(&clipped_none), f32_data(&values));
+    run_group("single_bounds");
 }
 
 #[test]
@@ -1008,22 +993,5 @@ fn batch_indexing_and_polynomial_roots() {
 
 #[test]
 fn batch_float_decomp_and_ix() {
-    use jax::_src::numpy::lax_numpy;
-
-    let (frac, integ) = lax_numpy::modf(&arr(&[2], vec![2.75, -1.5])).unwrap();
-    close(&f32_data(&frac), &[0.75, -0.5]);
-    close(&f32_data(&integ), &[2.0, -1.0]);
-
-    let (m, e) = lax_numpy::frexp(&arr(&[2], vec![8.0, 0.0])).unwrap();
-    close(&f32_data(&m), &[0.5, 0.0]);
-    assert_eq!(i32_data(&e), vec![4, 0]);
-
-    let na = lax_numpy::nextafter(&arr(&[1], vec![1.0]), &arr(&[1], vec![2.0])).unwrap();
-    assert!(f32_data(&na)[0] > 1.0);
-    let sp = lax_numpy::spacing(&arr(&[1], vec![1.0])).unwrap();
-    assert!((f32_data(&sp)[0] - f32::EPSILON).abs() < 1e-10);
-
-    let ix = lax_numpy::ix_(&[arr(&[2], vec![1.0, 2.0]), arr(&[3], vec![10.0, 20.0, 30.0])]).unwrap();
-    assert_eq!(array_of(&ix[0]).shape(), &[2, 1]);
-    assert_eq!(array_of(&ix[1]).shape(), &[1, 3]);
+    run_group("decomposition");
 }

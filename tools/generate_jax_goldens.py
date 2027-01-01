@@ -418,6 +418,10 @@ def _call(inputs, call):
         for side in ("left", "right"):
             opts[side] = float(inputs[opts[side]])
     kwargs = dict(opts)
+    if op == "where":
+        args = [jnp.greater(*args[:2]), *args[2:]]
+    if op == "clip" and "side" in opts:
+        kwargs = {opts["side"]: args.pop()}
     if op == "delete":
         kwargs["obj"] = jnp.asarray(opts["obj"])
     if op == "insert":
@@ -466,6 +470,25 @@ def _generated_groups(seed):
         calls=calls("bitwise_and bitwise_or bitwise_xor", "x", "y")
               + calls("invert bitwise_not bitwise_invert", "x")
               + calls("left_shift right_shift", "x", "shift"))
+
+    n = int(_rng("decomposition_shape", seed).randint(3, 9))
+    yield "decomposition", dict(
+        dtype="float32", shapes=dict(x=[n], y=[n], z=[n+1]),
+        samplers=dict(x="signed_zero", y="mixed_sign"),
+        calls=[*calls("modf frexp", "x"), ["nextafter", "y", "x"],
+               ["spacing", "y"], ["spacing", "x"], ["ix_", "x", "z"]])
+
+    n = int(_rng("clip_shape", seed).randint(5, 10))
+    yield "selection", dict(
+        dtype="float32", shapes=dict(x=[n], y=[n], special=[4]),
+        sampler="clip_bounds", samplers=dict(special="specials"),
+        calls=[["where", "x", "reverse", "x", "y"], ["clip", "x", "lo", "hi"],
+               ["isfinite", "special"]])
+    yield "single_bounds", dict(
+        dtype="float32", shapes=dict(x=[n], ints=[n]), sampler="clip_bounds",
+        samplers=dict(ints="exponents"),
+        calls=[["clip", "x", "lo", dict(side="min")], ["clip", "x", "hi", dict(side="max")],
+               ["clip", "ints", "zero", dict(side="min")], ["clip", "x"]])
 
     rng = _rng("shape_bits", seed)
     n = int(rng.randint(4, 10))
@@ -524,10 +547,17 @@ def _numeric_cases(specs: dict, seed=SEED) -> dict:
         for name, spec in {**specs, **dict(_generated_groups(seed))}.items():
             rng = _rng(name, seed)
             sampler = spec.get("sampler", "default")
-            default = "default" if sampler in ("ordered_pairs", "ordered_bins") else sampler
+            default = "default" if sampler in ("ordered_pairs", "ordered_bins", "clip_bounds") else sampler
             inputs = {k: jnp.asarray(_sample(rng, shape, spec["dtype"],
                                              spec.get("samplers", {}).get(k, default)))
                       for k, shape in spec["shapes"].items()}
+            if sampler == "clip_bounds":
+                ordered = jnp.sort(inputs["x"])
+                inputs.update(lo=ordered[1], hi=ordered[-2])
+                if "ints" in inputs:
+                    inputs["zero"] = jnp.zeros((), dtype=jnp.int32)
+                else:
+                    inputs.update(x=ordered, reverse=ordered[::-1])
             if sampler == "ordered_pairs":
                 # Include less, equal and greater outcomes even for tiny shapes.
                 x = jnp.sort(inputs["left"])

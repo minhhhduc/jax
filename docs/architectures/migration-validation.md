@@ -76,8 +76,11 @@ Coverage in `tests/numpy_lax_test.rs`:
 - The helpers group covers inverse hyperbolic functions, rounding, division,
   interpolation, indexing, splitting and NaN reductions. For tuple and list
   results Rust checks the output count, then compares each result in order.
+- Generated cases also check selection, clipping, bit packing, partitioning,
+  open meshes and float decomposition. Spacing and nextafter require exact
+  float32 results, including the smallest subnormal for spacing at zero.
 - Remaining hand-written cases include array creation,
-  clipping, set operations, statistics, signal processing, further linear
+  set operations, statistics, signal processing, further linear
   algebra and polynomial roots.
 
 ## A separate GitNexus index for Rust

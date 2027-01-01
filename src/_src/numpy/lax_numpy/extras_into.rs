@@ -721,10 +721,10 @@ pub fn spacing(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
             lax::broadcast_in_dim(&s, &shape, &[])
         }
     };
-    let ax = lax::abs(&xf)?;
-    let next = lax::nextafter(&ax, &f32_b(f32::INFINITY)?)?;
-    let diff = lax::sub(&next, &ax)?;
-    lax::select(&lax::is_finite(&ax)?, &diff, &f32_b(f32::NAN)?)
+    let inf = copysign(&f32_b(f32::INFINITY)?, &xf)?;
+    let diff = lax::sub(&lax::nextafter(&xf, &inf)?, &xf)?;
+    let tiny = copysign(&f32_b(f32::from_bits(1))?, &xf)?;
+    lax::select(&lax::eq(&diff, &f32_b(0.0)?)?, &tiny, &diff)
 }
 
 /// `jnp.ix_`: construct an open mesh from multiple 1-D sequences.
