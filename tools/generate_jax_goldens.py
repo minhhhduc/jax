@@ -354,25 +354,43 @@ def _check_required_ops(cases: list[dict]) -> None:
         fail(f"no recorded value case for required pilot ops {missing}")
 
 
-def _operator_primitives(x64: bool) -> dict[str, list[str]]:
-    """Trace the typed operands from core_ops_test in both x64 modes."""
+def _operators():
     from jax._src.literals import TypedFloat, TypedInt
 
-    # The Rust test supplies pre-existing, strongly typed abstract inputs.
     rng = _rng("core_ops")
+    n, m = rng.randint(3, 9, 2).tolist()
     with jax.enable_x64(True):
-        x = jnp.asarray(_sample(rng, (4,), "float32", "nonzero"))
-        y = jnp.asarray(_sample(rng, (3,), "float64", "default"))
-        z = jnp.asarray(_sample(rng, (3,), "int64", "default"))
-    one, two, three, four = (TypedFloat(i, x.dtype) for i in range(1, 5))
-    with jax.enable_x64(x64):
-        return {
-            "five_ops": _primitives(lambda a, b: -(((a + b) - a) * (b / a)), [x, x]),
-            "f32": _primitives(lambda a: (two * (a + one) - three) / four, [x]),
-            "f64": _primitives(lambda a: TypedFloat(10, y.dtype) / (TypedFloat(1, y.dtype) + a), [y]),
-            "i64": _primitives(lambda a: TypedInt(2, z.dtype) * (a + TypedInt(3, z.dtype)), [z]),
-            "tracer": _primitives(lambda a: two * (a + one), [x]),
-        }
+        def sample(*shape):
+            return jnp.asarray(_sample(rng, shape, "float32", "nonzero"))
+
+        x, y = sample(n), sample(n)
+        matrix, bad = sample(m, n), sample(m+1, n+1)
+        d = jnp.asarray(rng.randn(m), dtype=jnp.float64)
+        k = jnp.asarray(rng.randint(-64, 64, size=m), dtype=jnp.int64)
+        p, q, r, s = rng.choice(np.arange(1, 17), 4, replace=False).tolist()
+        u, v = rng.choice(np.arange(1, 17), 2, replace=False).tolist()
+        i, j = rng.choice(np.arange(1, 17), 2, replace=False).tolist()
+        inputs = dict(x=x, y=y, d=d, k=k, matrix=matrix, bad=bad, other=sample(m, n))
+        outputs = dict(product=(x+y)*x, neg_sum=-(x+y), difference=y-x, quotient=y/x,
+                       product_diff=(x+y)*(y-x), scaled=q*(x+p), sub_left=r-x, div_left=s/x,
+                       double=(d+u)*v, integer=-(i*(k-j)), sub_div=(y-x)/x, neg=-x, sin=jnp.sin(x))
+        record = dict(inputs={a: _record_array(b) for a, b in inputs.items()},
+                      output={a: _record_array(b) for a, b in outputs.items()},
+                      f32=[p,q,r,s], f64=[u,v], i64=[i,j], atol=1e-6,
+                      error=_capture_error("core_ops", jnp.add, [matrix, bad]))
+    p, q, r, s = (TypedFloat(a, x.dtype) for a in record["f32"])
+    for mode in ("x32", "x64"):
+        with jax.enable_x64(mode == "x64"):
+            record[mode] = {
+                "add_mul": _primitives(lambda a, b: (a+b)*a, [x, y]),
+                "broadcast": _primitives(lambda a, b: a+b, [matrix, x]),
+                "five_ops": _primitives(lambda a, b: -(((a+b)-a)*(b/a)), [x, y]),
+                "f32": _primitives(lambda a: (q*(a+p)-r)/s, [x]),
+                "f64": _primitives(lambda a: TypedFloat(v, d.dtype)/(TypedFloat(u, d.dtype)+a), [d]),
+                "i64": _primitives(lambda a: TypedInt(i, k.dtype)*(a+TypedInt(j, k.dtype)), [k]),
+                "tracer": _primitives(lambda a: q*(a+p), [x]),
+            }
+    return record
 
 
 def _comparison_outputs(x, y):
@@ -898,7 +916,7 @@ def main() -> int:
         "numeric": _numeric_cases(),
         "randomized": [_numeric_cases(seed)
             for seed in np.random.RandomState(SEED).randint(0, 2**31, size=2)],
-        "operator_primitives": {"x32": _operator_primitives(False), "x64": _operator_primitives(True)},
+        "operator_primitives": _operators(),
     }
     # allow_nan=False: non-finite values must already be the schema's strings.
     text = json.dumps(payload, allow_nan=False, ensure_ascii=True, separators=(",", ":")) + "\n"
