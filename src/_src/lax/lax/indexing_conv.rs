@@ -149,10 +149,24 @@ pub fn gather_abstract_eval(
             ),
         ));
     }
+    let batch = &numbers.operand_batching_dims;
+    for (name, dims) in [
+        ("collapsed_slice_dims", &numbers.collapsed_slice_dims),
+        ("start_index_map", &numbers.start_index_map),
+    ] {
+        if dims.iter().any(|d| batch.contains(d)) {
+            use crate::_src::numpy::linalg::py_shape;
+            return Err(SourceError::new(
+                SourceErrorClass::TypeError,
+                format!("{name} and operand_batching_dims in gather op must be disjoint; got: {} and {}.",
+                        py_shape(dims), py_shape(batch)),
+            ));
+        }
+    }
     if slice_sizes.len() != operand_rank {
         return Err(SourceError::new(
             SourceErrorClass::TypeError,
-            "Gather op must have one slice size for every input dimension",
+            format!("Gather op must have one slice size for every input dimension; got: len(slice_sizes)={}, input_shape.rank={operand_rank}", slice_sizes.len()),
         ));
     }
     for &dim in &numbers.collapsed_slice_dims {
@@ -817,6 +831,26 @@ pub fn conv_general_dilated_abstract_eval(
             })
     };
     let (lhs_spec, rhs_spec, out_spec) = (spec("lhs_spec")?, spec("rhs_spec")?, spec("out_spec")?);
+    let groups = param_int(params, "feature_group_count")?.unwrap_or_else(|| BigInt::from(1));
+    let invalid = |msg: String| SourceError::new(SourceErrorClass::ValueError, msg);
+    if groups <= BigInt::from(0) {
+        return Err(invalid(format!("conv_general_dilated feature_group_count must be a positive integer, got {groups}.")));
+    }
+    if let Some(channels) = lhs_spec.find('C').and_then(|i| lhs.shape.get(i)) {
+        if channels % &groups != BigInt::from(0) {
+            return Err(invalid(format!("conv_general_dilated feature_group_count must divide lhs feature dimension size, but {groups} does not divide {channels}.")));
+        }
+        if let Some(inputs) = rhs_spec.find('I').and_then(|i| rhs.shape.get(i)) {
+            if channels / &groups != *inputs {
+                return Err(invalid(format!("conv_general_dilated lhs feature dimension size divided by feature_group_count must equal the rhs input feature dimension size, but {channels} // {groups} != {inputs}.")));
+            }
+        }
+    }
+    if let Some(outputs) = rhs_spec.find('O').and_then(|i| rhs.shape.get(i)) {
+        if outputs % &groups != BigInt::from(0) {
+            return Err(invalid(format!("conv_general_dilated rhs output feature dimension size must be a multiple of feature_group_count, but {outputs} is not a multiple of {groups}.")));
+        }
+    }
     let ints = |key: &str, count: usize, default: usize| -> Vec<usize> {
         match param_ints(params, key) {
             Ok(Some(values)) => values

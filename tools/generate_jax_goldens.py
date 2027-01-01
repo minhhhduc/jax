@@ -902,6 +902,75 @@ def _transform_cases(record, reject):
         record(f"opposite_{i}", jnp.concatenate([neg.as_rotvec(), neg.as_mrp()]), x=vec, atol=1e-12)
 
 
+def _indexing_conv_cases(record, reject):
+    lax = jax.lax
+    rng = _rng("indexing_conv")
+    n, m = rng.randint(3, 8, 2).tolist()
+
+    def sample(*shape):
+        return jnp.asarray(rng.randint(1, 9, shape), dtype=jnp.float32)
+
+    for name, channels, inputs, outputs, groups, stride, pad in (
+        ("valid", 1, 1, 1, 1, 1, 0), ("padded", 1, 1, 1, 1, 1, 1),
+        ("mix", 2, 2, 1, 1, 1, 0), ("groups", 2, 1, 2, 2, 1, 0),
+        ("stride", 1, 1, 1, 1, 2, 0), ("bad_divisor", 1, 1, 1, 3, 1, 0),
+        ("bad_zero", 1, 1, 1, 0, 1, 0), ("bad_inputs", 2, 2, 2, 2, 1, 0),
+        ("bad_outputs", 2, 1, 1, 2, 1, 0),
+    ):
+        x = sample(1, n, channels)
+        y = sample(2, inputs, outputs)
+        opts = dict(window_strides=(stride,), padding=((pad, pad),), lhs_dilation=(1,),
+                    rhs_dilation=(1,), dimension_numbers=("N0C", "0IO", "N0C"),
+                    feature_group_count=groups)
+        def conv(x, y):
+            return lax.conv_general_dilated(x, y, **opts)
+        if name.startswith("bad_"):
+            reject("lax_conv_"+name, conv, opts, x=x, y=y)
+        else:
+            record("lax_conv_"+name, conv(x,y), options=opts, x=x, y=y)
+
+    vector, matrix = sample(n), sample(n,m)
+    rows = jnp.asarray(rng.choice(n, 2, replace=False)[:, None], dtype=jnp.int32)
+    outside = jnp.asarray([[n+rng.randint(n)], [-rng.randint(1,n)]], dtype=jnp.int32)
+    promise = "promise_in_bounds"
+
+    def gather(name, x, indices, mode=promise, bad_rank=False, batch=()):
+        dims = lax.GatherDimensionNumbers((indices.ndim-1,) if x.ndim > 1 else (),
+                                          (0,), (0,), batch, batch)
+        sizes = (1, 1) if bad_rank else (1, *x.shape[1:])
+        opts = dict(mode=mode, slice_sizes=sizes, **dims._asdict())
+        def op(x, indices):
+            return lax.gather(x, indices, dims, sizes, mode=mode)
+        if bad_rank or batch:
+            reject("lax_gather_"+name, op, opts, x=x, indices=indices)
+        else:
+            record("lax_gather_"+name, op(x, indices), options=opts, x=x, indices=indices)
+
+    gather("rows", matrix, rows)
+    gather("scalar", vector, rows)
+    gather("take", matrix, jnp.stack([rows, rows[::-1]]))
+    for mode in ("clip", "fill", promise):
+        gather(mode, vector, outside, mode)
+    gather("int_fill", vector.astype(jnp.int32), outside, "fill")
+    gather("rank", vector, rows[:1], bad_rank=True)
+    gather("batch", vector, rows[:1], batch=(0,))
+
+    def scatter(name, x, indices, op=lax.scatter, mode=promise):
+        dims = lax.ScatterDimensionNumbers((1,) if x.ndim > 1 else (), (0,), (0,))
+        updates = sample(len(indices), *x.shape[1:])
+        result = op(x, indices, updates, dims, mode=mode)
+        record("lax_scatter_"+name, result, x=x, indices=indices, updates=updates,
+               options=dict(op=op.__name__, mode=mode, **dims._asdict()))
+
+    scatter("rows", matrix, rows)
+    repeated = jnp.repeat(rows[:1], 2, axis=0)
+    scatter("add", vector, repeated, lax.scatter_add)
+    scatter("mul", vector, repeated, lax.scatter_mul)
+    scatter("last", vector, outside[:1], mode="clip")
+    for mode in ("clip", "fill", "drop", promise):
+        scatter(mode, vector, outside, mode=mode)
+
+
 def _hijax_cases(record, reject):
     from jax._src.numpy import hijax, util
 
@@ -1097,6 +1166,7 @@ def _public_cases():
         records["simpson_empty"] = dict(inputs=dict(x=_record_array(y[:0])), dx=dx)
 
         _hijax_cases(record, reject)
+        _indexing_conv_cases(record, reject)
         _transform_cases(record, reject)
         host = _sample(_rng("array_metadata"), (2, 3), "float32", "default")
         for name, device in (("default_array", None), ("placed_array", jax.devices()[0])):

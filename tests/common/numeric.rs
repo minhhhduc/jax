@@ -16,6 +16,18 @@ pub fn case(name: &str) -> &'static Value {
         .unwrap_or_else(|| panic!("missing fixture {name}"))
 }
 
+pub fn dims(s: &Value, key: &str) -> Vec<usize> {
+    serde_json::from_value(s[key].clone()).unwrap()
+}
+
+pub fn index_mode(s: &Value) -> jax::_src::lax::lax::GatherScatterMode {
+    use jax::_src::lax::lax::GatherScatterMode::*;
+    [Clip, Fill, Drop, PromiseInBounds]
+        .into_iter()
+        .find(|m| m.as_str() == s["mode"])
+        .unwrap()
+}
+
 pub fn input(spec: &Value, index: &str) -> ArrayD<f64> {
     let x = &spec["inputs"][index];
     let shape: Vec<usize> = serde_json::from_value(x["shape"].clone()).unwrap();
@@ -76,6 +88,21 @@ pub fn operand(spec: &Value, key: &str) -> CoreIrValue {
 
 pub fn run(name: &str, op: impl FnOnce(&CoreIrValue, &Value) -> CoreIrValue) {
     run_result(name, |x, spec| Ok(op(x, spec)));
+}
+
+pub fn run_group(
+    prefix: &str,
+    op: impl Fn(&CoreIrValue, &Value) -> Result<CoreIrValue, jax::_src::core::CoreIrError>,
+) {
+    let mut names = cases()
+        .keys()
+        .filter(|name| name.starts_with(prefix))
+        .peekable();
+    assert!(names.peek().is_some(), "missing fixtures for {prefix}");
+    for name in names {
+        eprintln!("{name}");
+        run_result(name, &op);
+    }
 }
 
 pub fn run_result(
