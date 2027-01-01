@@ -902,6 +902,61 @@ def _transform_cases(record, reject):
         record(f"opposite_{i}", jnp.concatenate([neg.as_rotvec(), neg.as_mrp()]), x=vec, atol=1e-12)
 
 
+def _hijax_cases(record, reject):
+    from jax._src.numpy import hijax, util
+
+    rng = _rng("hijax")
+    n, m = rng.randint(2, 6, 2).tolist()
+    def sample(*shape):
+        return jnp.asarray(_sample(rng, shape, "float32", "default"))
+
+    for batch, side, invalid in ((0, "left", "middle"), (1, "right", "bad")):
+        prefix = "batched_" if batch else ""
+        shape = (n,) if batch else ()
+        x = jnp.sort(sample(*shape, m))
+        q = sample(*shape, 1 if batch else n)
+        opts = dict(dimension=batch, batch_dims=batch, method="scan")
+        def search(x, q, side):
+            return hijax.SearchSorted(jax.typeof(x), jax.typeof(q), side=side,
+                                      out_dtype=np.dtype("int32"), **opts)
+        search_spec = search(x, q, side)
+        result = jax.vmap(lambda a,b: jnp.searchsorted(a,b,side=side))(x,q) if batch else jnp.searchsorted(x,q,side=side)
+        assert result.shape == search_spec.out_aval.shape
+        record(prefix+"search", result, x=x, query=q, options=dict(opts, side=side))
+        reject(prefix+"bad_side", lambda: search(x,q,invalid), dict(side=invalid))
+
+        a = sample(n,m).at[:, 1:].set(0)
+        fill = jnp.int32(-rng.randint(1, 9))
+        axes = tuple(range(-a.ndim, 0)) if batch else None
+        normalized = util.canonicalize_axis_tuple(axes, a.ndim) if batch else tuple(range(a.ndim))
+        size = n + 2 - batch
+        def nonzero(axes, *fills):
+            return hijax.Nonzero(jax.typeof(a), *fills, size=size, axes=axes, out_dtype=fill.dtype)
+        nz = nonzero(normalized, *(jax.typeof(fill) for _ in normalized))
+        record(prefix+"nonzero", jnp.nonzero(a, size=size, fill_value=fill)[0], x=a, fill=fill,
+               options=dict(size=size, axes=axes, normalized=nz.params["axes"]))
+        if not batch:
+            duplicate = (normalized[0],)*2
+            reject("duplicate_axes", lambda: nonzero(duplicate), dict(axes=duplicate))
+
+        subs = "ij,jk->ik" if batch else "ij, jk -> ik"
+        left, right = (jnp.asarray(rng.randint(-8, 9, shape), dtype=jnp.float64)
+                       for shape in ((n,m), (m,n)))
+        eq = hijax.Einsum(jax.typeof(left), jax.typeof(right), subscripts=subs)
+        record(prefix+"einsum", jnp.einsum(subs, left, right), x=left, y=right,
+               options=dict(subscripts=subs, normalized=eq.subscripts))
+
+    coeff = jnp.asarray(rng.randint(-8, 9, 2), dtype=jnp.float64)
+    point = float(rng.randint(1, 8))
+    record("polyval", jnp.polyval(coeff, point), x=coeff, options=dict(point=point))
+    x = sample(m)
+    record("add_zeros", jnp.add(x, jnp.zeros_like(x)), x=x,
+           options=dict(nin=jnp.add.nin, nout=jnp.add.nout, nargs=jnp.add.nargs))
+    for mode in ("x32", "x64"):
+        with jax.enable_x64(mode == "x64"):
+            record("blackman_"+mode, jnp.blackman(n+m), options=dict(length=n+m), atol=1e-6)
+
+
 def _public_cases():
     """Small public API checks using test_util-style samples and explicit edge conditions."""
     from jax.scipy import linalg, signal, special
@@ -1041,6 +1096,7 @@ def _public_cases():
             record("simpson_"+key, trapezoid(y[:size], dx=.5), x=y[:size], options=dict(dx=.5))
         records["simpson_empty"] = dict(inputs=dict(x=_record_array(y[:0])), dx=dx)
 
+        _hijax_cases(record, reject)
         _transform_cases(record, reject)
         host = _sample(_rng("array_metadata"), (2, 3), "float32", "default")
         for name, device in (("default_array", None), ("placed_array", jax.devices()[0])):

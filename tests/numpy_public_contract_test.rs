@@ -1,9 +1,10 @@
-use std::any::Any;
-
+#[path = "common/numeric.rs"]
+mod numeric;
 use jax::{
-    _src::{core::CoreIrError, dtypes::DType, ndarray_host::NdArrayValue},
+    _src::{core::CoreIrError, dtypes::DType},
     numpy,
 };
+use numeric::{case, check, check_result, input, run_result};
 
 #[test]
 fn public_numpy_facade_reexports_source_modules_and_contracts() {
@@ -11,18 +12,35 @@ fn public_numpy_facade_reexports_source_modules_and_contracts() {
     assert!(numpy::has_numpy_module("linalg"));
     assert!(!numpy::has_numpy_module("scipy"));
 
-    let values = numpy::lax_numpy::array(vec![1.0, 2.0]);
-    let zeros = numpy::lax_numpy::zeros(&[2], DType::Float32).unwrap();
-    let sum = numpy::add(&values, &zeros).unwrap();
-    assert_eq!(numpy::shape(&sum).unwrap(), vec![2]);
-
-    assert_eq!(numpy::polyval(&[2.0, 1.0], 3.0), 7.0);
-    let window = numpy::blackman(3).unwrap();
-    let host = (&*window as &dyn Any)
-        .downcast_ref::<NdArrayValue>()
-        .expect("expected NdArrayValue");
-    assert_eq!(host.shape(), &[3]);
-    assert_eq!(numpy::UfuncInfo::new("add", 2, 1, None).nargs(), 2);
+    run_result("add_zeros", |x, s| {
+        let zeros = numpy::lax_numpy::zeros(&numpy::shape(x)?, DType::Float32)?;
+        let y = numpy::add(x, &zeros)?;
+        assert_eq!(serde_json::json!(numpy::shape(&y)?), s["output"]["shape"]);
+        Ok(y)
+    });
+    let s = case("polyval");
+    let y = numpy::polyval(
+        input(s, "x").as_slice().unwrap(),
+        s["point"].as_f64().unwrap(),
+    );
+    check(s, &[y], &[]);
+    let name = if jax::_src::abstract_arrays::dtype_config().enable_x64 {
+        "blackman_x64"
+    } else {
+        "blackman_x32"
+    };
+    check_result(
+        name,
+        numpy::blackman(case(name)["length"].as_u64().unwrap() as _).unwrap(),
+    );
+    let add = case("add_zeros");
+    let info = numpy::UfuncInfo::new(
+        "add",
+        add["nin"].as_u64().unwrap() as _,
+        add["nout"].as_u64().unwrap() as _,
+        None,
+    );
+    assert_eq!(serde_json::json!(info.nargs()), add["nargs"]);
 }
 
 #[test]

@@ -84,17 +84,25 @@ pub fn run_result(
 ) {
     let spec = case(name);
     let result = op(&operand(spec, "x"), spec);
-    if let Some(error) = spec.get("error") {
-        let err = result.unwrap_err();
-        assert_eq!(
-            format!("{:?}", err.source_class().unwrap()),
-            error["class"],
-            "{name}: {err}"
-        );
-        assert_eq!(err.to_string(), error["message"], "{name}");
-        return;
+    if spec.get("error").is_some() {
+        return check_error(spec, result.unwrap_err());
     }
-    let actual = jax::Array::from_core(result.unwrap()).unwrap();
+    check_result(name, result.unwrap());
+}
+
+pub fn check_error(spec: &Value, err: jax::_src::core::CoreIrError) {
+    let error = &spec["error"];
+    assert_eq!(
+        format!("{:?}", err.source_class().unwrap()),
+        error["class"],
+        "{err}"
+    );
+    assert_eq!(err.to_string(), error["message"]);
+}
+
+pub fn check_result(name: &str, value: CoreIrValue) {
+    let spec = case(name);
+    let actual = jax::Array::from_core(value).unwrap();
     let y = match spec["output"]["dtype"].as_str().unwrap() {
         "float32" => actual.to_host::<f32>().unwrap().mapv(f64::from),
         "float64" => actual.to_host::<f64>().unwrap(),
