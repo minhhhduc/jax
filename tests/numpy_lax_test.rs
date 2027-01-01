@@ -90,6 +90,10 @@ fn elementwise_ufuncs_match_reference_values() {
 fn operand(spec: &serde_json::Value, i: &str) -> CoreIrValue {
     let x = &spec["inputs"][i];
     let shape: Vec<usize> = serde_json::from_value(x["shape"].clone()).unwrap();
+    if x["dtype"] == "int32" {
+        return put::<i32>(&shape, serde_json::from_value(x["values"].clone()).unwrap());
+    }
+    assert_eq!(x["dtype"], "float32");
     arr(
         &shape,
         x["values"]
@@ -179,46 +183,94 @@ fn run_group(group: &str) {
                     serde_json::from_value(opts[$key].clone()).unwrap()
                 };
             }
+            use jax::_src::numpy::{lax_numpy as np, reductions as red, ufuncs as uf};
             let output_r = match (op, args.as_slice()) {
-                ("dot", [a, b]) => jnp::dot(a, b),
-                ("triu", [x]) => jnp::triu(x, option!("k")),
-                ("tril", [x]) => jnp::tril(x, option!("k")),
-                ("diag", [x]) => jnp::diag(x, option!("k")),
-                ("trace", [x]) => jnp::trace(x),
-                ("outer", [x, y]) => jnp::outer(x, y),
-                ("argmax", [x]) => jnp::argmax(x, axis, DType::Int32),
-                ("argmin", [x]) => jnp::argmin(x, axis, DType::Int32),
-                ("atleast_1d", [x]) => jnp::atleast_1d(x),
-                ("atleast_2d", [x]) => jnp::atleast_2d(x),
-                ("atleast_3d", [x]) => jnp::atleast_3d(x),
-                ("hstack", xs) => jnp::hstack(xs),
-                ("vstack", xs) => jnp::vstack(xs),
-                ("isnan", [x]) => jnp::isnan(x),
-                ("isinf", [x]) => jnp::isinf(x),
-                ("isfinite", [x]) => jnp::isfinite(x),
-                ("matmul", [a, b]) => jnp::matmul(a, b),
-                ("pad", [x, c]) => jnp::pad(
-                    x,
-                    &serde_json::from_value::<Vec<_>>(opts["pad_width"].clone()).unwrap(),
-                    c,
-                ),
-                ("eye", []) => jnp::eye(option!("N"), dtype.unwrap()),
-                ("cumsum", [x]) => jnp::cumsum(x, axis, dtype),
-                ("cumprod", [x]) => jnp::cumprod(x, axis, dtype),
-                ("repeat", [x]) => jnp::repeat(x, option!("repeats"), axis),
-                ("tile", [x]) => jnp::tile(
-                    x,
-                    &serde_json::from_value::<Vec<_>>(opts["reps"].clone()).unwrap(),
-                ),
-                ("take", [x]) => jnp::take(
-                    x,
-                    &serde_json::from_value::<Vec<_>>(opts["indices"].clone()).unwrap(),
-                    axis,
-                ),
-                ("ravel", [x]) => jnp::ravel(x),
-                ("swapaxes", [x]) => jnp::swapaxes(x, option!("axis1"), option!("axis2")),
-                ("moveaxis", [x]) => jnp::moveaxis(x, option!("source"), option!("destination")),
-                _ => panic!("unsupported call {call}"),
+                ("divmod", [x, y]) => uf::divmod(x, y).map(|(q, r)| vec![q, r]),
+                ("broadcast_arrays", xs) => np::broadcast_arrays(xs),
+                ("array_split", [x]) => {
+                    np::array_split(x, option!("indices_or_sections"), option!("axis"))
+                }
+                ("unstack", [x]) => np::unstack(x, option!("axis")),
+                ("diag_indices", []) => np::diag_indices(option!("n"), option!("ndim")),
+                ("triu_indices", []) => {
+                    np::triu_indices(option!("n"), option!("k"), None).map(|(r, c)| vec![r, c])
+                }
+                ("tril_indices", []) => {
+                    np::tril_indices(option!("n"), option!("k"), None).map(|(r, c)| vec![r, c])
+                }
+                key => match key {
+                    ("arcsinh", [x]) => uf::arcsinh(x),
+                    ("arccosh", [x]) => uf::arccosh(x),
+                    ("arctanh", [x]) => uf::arctanh(x),
+                    ("real", [x]) => uf::real(x),
+                    ("imag", [x]) => uf::imag(x),
+                    ("conj", [x]) => uf::conj(x),
+                    ("conjugate", [x]) => uf::conjugate(x),
+                    ("rint", [x]) => uf::rint(x),
+                    ("arctan2", [x, y]) => uf::arctan2(x, y),
+                    ("floor_divide", [x, y]) => uf::floor_divide(x, y),
+                    ("fmod", [x, y]) => uf::fmod(x, y),
+                    ("ldexp", [x, y]) => uf::ldexp(x, y),
+                    ("float_power", [x, y]) => uf::float_power(x, y),
+                    ("round", [x]) => np::round(x, option!("decimals")),
+                    ("around", [x]) => np::around(x, option!("decimals")),
+                    ("angle", [x]) => np::angle(x, option!("deg")),
+                    ("trapezoid", [x]) => np::trapezoid(x, None, option!("dx")),
+                    ("digitize", [x, b]) => np::digitize(x, b, option!("right")),
+                    ("interp", [x, b, y]) => np::interp(x, b, y, option!("left"), option!("right")),
+                    ("unwrap", [x]) => np::unwrap(x, None, option!("period")),
+                    ("nansum", [x]) => red::nansum(x, None, false),
+                    ("nanprod", [x]) => red::nanprod(x, None, false),
+                    ("nanmin", [x]) => red::nanmin(x, None, false),
+                    ("nanmax", [x]) => red::nanmax(x, None, false),
+                    ("nanmean", [x]) => red::nanmean(x, None, false),
+                    ("nanvar", [x]) => red::nanvar(x, None, option!("ddof"), false),
+                    ("nanstd", [x]) => red::nanstd(x, None, option!("ddof"), false),
+                    ("nancumsum", [x]) => red::nancumsum(x, axis),
+                    ("nancumprod", [x]) => red::nancumprod(x, axis),
+                    ("dot", [a, b]) => jnp::dot(a, b),
+                    ("triu", [x]) => jnp::triu(x, option!("k")),
+                    ("tril", [x]) => jnp::tril(x, option!("k")),
+                    ("diag", [x]) => jnp::diag(x, option!("k")),
+                    ("trace", [x]) => jnp::trace(x),
+                    ("outer", [x, y]) => jnp::outer(x, y),
+                    ("argmax", [x]) => jnp::argmax(x, axis, DType::Int32),
+                    ("argmin", [x]) => jnp::argmin(x, axis, DType::Int32),
+                    ("atleast_1d", [x]) => jnp::atleast_1d(x),
+                    ("atleast_2d", [x]) => jnp::atleast_2d(x),
+                    ("atleast_3d", [x]) => jnp::atleast_3d(x),
+                    ("hstack", xs) => jnp::hstack(xs),
+                    ("vstack", xs) => jnp::vstack(xs),
+                    ("isnan", [x]) => jnp::isnan(x),
+                    ("isinf", [x]) => jnp::isinf(x),
+                    ("isfinite", [x]) => jnp::isfinite(x),
+                    ("matmul", [a, b]) => jnp::matmul(a, b),
+                    ("pad", [x, c]) => jnp::pad(
+                        x,
+                        &serde_json::from_value::<Vec<_>>(opts["pad_width"].clone()).unwrap(),
+                        c,
+                    ),
+                    ("eye", []) => jnp::eye(option!("N"), dtype.unwrap()),
+                    ("cumsum", [x]) => jnp::cumsum(x, axis, dtype),
+                    ("cumprod", [x]) => jnp::cumprod(x, axis, dtype),
+                    ("repeat", [x]) => jnp::repeat(x, option!("repeats"), axis),
+                    ("tile", [x]) => jnp::tile(
+                        x,
+                        &serde_json::from_value::<Vec<_>>(opts["reps"].clone()).unwrap(),
+                    ),
+                    ("take", [x]) => jnp::take(
+                        x,
+                        &serde_json::from_value::<Vec<_>>(opts["indices"].clone()).unwrap(),
+                        axis,
+                    ),
+                    ("ravel", [x]) => jnp::ravel(x),
+                    ("swapaxes", [x]) => jnp::swapaxes(x, option!("axis1"), option!("axis2")),
+                    ("moveaxis", [x]) => {
+                        jnp::moveaxis(x, option!("source"), option!("destination"))
+                    }
+                    _ => panic!("unsupported call {call}"),
+                }
+                .map(|x| vec![x]),
             };
             if let Some(error) = call.get("error") {
                 let actual = output_r.unwrap_err();
@@ -229,8 +281,15 @@ fn run_group(group: &str) {
                 );
                 assert_eq!(actual.to_string(), error["message"], "{call}");
             } else {
-                let output_py = &call["output"];
-                verify_output(spec, output_py, op, output_r.unwrap());
+                let output_py = call["outputs"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_else(|| std::slice::from_ref(&call["output"]));
+                let output_r = output_r.unwrap_or_else(|e| panic!("{op}: {e}"));
+                assert_eq!(output_py.len(), output_r.len(), "{op}");
+                for (expected, actual) in output_py.iter().zip(output_r) {
+                    verify_output(spec, expected, op, actual);
+                }
             }
         }
     }
@@ -654,113 +713,7 @@ fn creation_like_and_geomspace_helpers() {
 
 #[test]
 fn batch_ufuncs_lax_helpers_and_nan_reductions() {
-    use jax::_src::numpy::{lax_numpy, reductions, ufuncs};
-
-    // ufuncs batch
-    close(&f32_data(&ufuncs::arcsinh(&arr(&[1], vec![0.0])).unwrap()), &[0.0]);
-    close(&f32_data(&ufuncs::arccosh(&arr(&[1], vec![1.0])).unwrap()), &[0.0]);
-    close(&f32_data(&ufuncs::arctanh(&arr(&[1], vec![0.0])).unwrap()), &[0.0]);
-    close(
-        &f32_data(&ufuncs::arctan2(&arr(&[1], vec![0.0]), &arr(&[1], vec![1.0])).unwrap()),
-        &[0.0],
-    );
-    close(&f32_data(&ufuncs::real(&arr(&[2], vec![1.0, -2.0])).unwrap()), &[1.0, -2.0]);
-    close(&f32_data(&ufuncs::imag(&arr(&[2], vec![1.0, -2.0])).unwrap()), &[0.0, 0.0]);
-    close(&f32_data(&ufuncs::conj(&arr(&[2], vec![1.0, -2.0])).unwrap()), &[1.0, -2.0]);
-    close(&f32_data(&ufuncs::conjugate(&arr(&[2], vec![1.0, -2.0])).unwrap()), &[1.0, -2.0]);
-    close(
-        &f32_data(&ufuncs::floor_divide(&arr(&[2], vec![7.0, -7.0]), &arr(&[1], vec![2.0])).unwrap()),
-        &[3.0, -4.0],
-    );
-    close(
-        &f32_data(&ufuncs::fmod(&arr(&[2], vec![7.0, -7.0]), &arr(&[1], vec![2.0])).unwrap()),
-        &[1.0, -1.0],
-    );
-    let (dq, dr) = ufuncs::divmod(&arr(&[1], vec![7.0]), &arr(&[1], vec![2.0])).unwrap();
-    close(&f32_data(&dq), &[3.0]);
-    close(&f32_data(&dr), &[1.0]);
-    close(
-        &f32_data(&ufuncs::ldexp(&arr(&[2], vec![1.0, 3.0]), &put(&[2], vec![2_i32, 1])).unwrap()),
-        &[4.0, 6.0],
-    );
-    close(
-        &f32_data(&ufuncs::rint(&arr(&[4], vec![0.5, 1.5, 2.5, -2.5])).unwrap()),
-        &[0.0, 2.0, 2.0, -2.0],
-    );
-    close(
-        &f32_data(&ufuncs::float_power(&arr(&[2], vec![2.0, 3.0]), &arr(&[1], vec![2.0])).unwrap()),
-        &[4.0, 9.0],
-    );
-
-    // lax_numpy helpers batch
-    close(&f32_data(&lax_numpy::round(&arr(&[2], vec![1.234, 5.678]), 2).unwrap()), &[1.23, 5.68]);
-    close(&f32_data(&lax_numpy::around(&arr(&[2], vec![1.234, 5.678]), 1).unwrap()), &[1.2, 5.7]);
-    close(&f32_data(&lax_numpy::angle(&arr(&[2], vec![1.0, -1.0]), false).unwrap()), &[0.0, std::f32::consts::PI]);
-    close(&f32_data(&lax_numpy::angle(&arr(&[2], vec![1.0, -1.0]), true).unwrap()), &[0.0, 180.0]);
-    let ba = lax_numpy::broadcast_arrays(&[
-        arr(&[1, 3], vec![1.0, 2.0, 3.0]),
-        arr(&[2, 1], vec![10.0, 20.0]),
-    ])
-    .unwrap();
-    assert_eq!(array_of(&ba[0]).shape(), &[2, 3]);
-    assert_eq!(array_of(&ba[1]).shape(), &[2, 3]);
-    let as_parts = lax_numpy::array_split(&arr(&[5], vec![1.0, 2.0, 3.0, 4.0, 5.0]), 3, 0).unwrap();
-    assert_eq!(as_parts.len(), 3);
-    assert_eq!(array_of(&as_parts[0]).shape(), &[2]);
-    assert_eq!(array_of(&as_parts[1]).shape(), &[2]);
-    assert_eq!(array_of(&as_parts[2]).shape(), &[1]);
-    let us = lax_numpy::unstack(&arr(&[2, 2], vec![1.0, 2.0, 3.0, 4.0]), 0).unwrap();
-    assert_eq!(us.len(), 2);
-    close(&f32_data(&us[0]), &[1.0, 2.0]);
-    close(&f32_data(&us[1]), &[3.0, 4.0]);
-    close(&f32_data(&lax_numpy::trapezoid(&arr(&[3], vec![1.0, 2.0, 3.0]), None, 1.0).unwrap()), &[4.0]);
-    let di = lax_numpy::diag_indices(3, 2).unwrap();
-    assert_eq!(di.len(), 2);
-    assert_eq!(i32_data(&di[0]), vec![0, 1, 2]);
-    let (ur, uc) = lax_numpy::triu_indices(2, 0, None).unwrap();
-    assert_eq!(i32_data(&ur), vec![0, 0, 1]);
-    assert_eq!(i32_data(&uc), vec![0, 1, 1]);
-    let (lr, lc) = lax_numpy::tril_indices(2, 0, None).unwrap();
-    assert_eq!(i32_data(&lr), vec![0, 1, 1]);
-    assert_eq!(i32_data(&lc), vec![0, 0, 1]);
-    let dg = lax_numpy::digitize(
-        &arr(&[4], vec![0.2, 1.5, 2.0, 3.5]),
-        &arr(&[3], vec![1.0, 2.0, 3.0]),
-        false,
-    )
-    .unwrap();
-    assert_eq!(i32_data(&dg), vec![0, 1, 2, 3]);
-    let ip = lax_numpy::interp(
-        &arr(&[3], vec![0.5, 1.5, 5.0]),
-        &arr(&[3], vec![1.0, 2.0, 3.0]),
-        &arr(&[3], vec![10.0, 20.0, 30.0]),
-        Some(-1.0),
-        Some(99.0),
-    )
-    .unwrap();
-    close(&f32_data(&ip), &[-1.0, 15.0, 99.0]);
-    let uw = lax_numpy::unwrap(
-        &arr(&[3], vec![0.0, 3.0, -3.0]),
-        None,
-        2.0 * std::f64::consts::PI,
-    )
-    .unwrap();
-    assert!(f32_data(&uw)[2] > 3.0);
-
-    // nan reductions batch
-    let nan_arr = arr(&[4], vec![1.0, f32::NAN, 3.0, 5.0]);
-    close(&f32_data(&reductions::nansum(&nan_arr, None, false).unwrap()), &[9.0]);
-    close(&f32_data(&reductions::nanprod(&nan_arr, None, false).unwrap()), &[15.0]);
-    close(&f32_data(&reductions::nanmin(&nan_arr, None, false).unwrap()), &[1.0]);
-    close(&f32_data(&reductions::nanmax(&nan_arr, None, false).unwrap()), &[5.0]);
-    close(&f32_data(&reductions::nanmean(&nan_arr, None, false).unwrap()), &[3.0]);
-    close(&f32_data(&reductions::nanvar(&nan_arr, None, 0.0, false).unwrap()), &[8.0 / 3.0]);
-    close(
-        &f32_data(&reductions::nanstd(&nan_arr, None, 0.0, false).unwrap()),
-        &[(8.0_f32 / 3.0).sqrt()],
-    );
-    close(&f32_data(&reductions::nancumsum(&nan_arr, Some(0)).unwrap()), &[1.0, 1.0, 4.0, 9.0]);
-    close(&f32_data(&reductions::nancumprod(&nan_arr, Some(0)).unwrap()), &[1.0, 1.0, 3.0, 15.0]);
+    run_group("helpers");
 }
 
 #[test]

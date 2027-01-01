@@ -70,6 +70,9 @@ Coverage in `tests/numpy_lax_test.rs`:
 - Randomized call groups cover dot, matmul, pad, eye, cumsum, cumprod, take,
   ravel, moveaxis, swapaxes, repeat, tile, triu, tril, diag, trace, outer,
   argmin, argmax, atleast_1d/2d/3d, hstack, vstack, isnan, isinf and isfinite.
+- The helpers group covers inverse hyperbolic functions, rounding, division,
+  interpolation, indexing, splitting and NaN reductions. For tuple and list
+  results Rust checks the output count, then compares each result in order.
 - Remaining hand-written cases include bitwise operations, array creation,
   clipping, set operations, statistics, signal processing, further linear
   algebra and polynomial roots.

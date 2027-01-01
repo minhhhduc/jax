@@ -146,6 +146,18 @@ def _sample(rng, shape, dtype, sampler):
     if sampler == "positive":
         return np.asarray(2 * rng.rand(*shape), dtype=dtype) + 1
     x = np.asarray(3 * rng.randn(*shape), dtype=dtype)
+    if sampler == "exponents":
+        return rng.randint(-3, 4, size=shape, dtype=np.int32)
+    if sampler == "unit":
+        x.flat[0] = 0
+        return np.tanh(x / 3)
+    if sampler == "acosh":
+        x.flat[0] = 0
+        return np.abs(x) + 1
+    if sampler == "halfway":
+        return np.floor(x) + 0.5
+    if sampler == "phase":
+        return np.copysign(rng.uniform(2, np.pi, shape), (-1.) ** np.arange(x.size)).astype(dtype)
     if sampler == "default":
         return x
     if sampler == "nonzero":
@@ -394,6 +406,9 @@ def _call(inputs, call):
     opts = dict(names.pop()) if names and isinstance(names[-1], dict) else {}
     invalid = opts.pop("error", False)
     args = [inputs[n] for n in names]
+    if op == "interp":
+        for side in ("left", "right"):
+            opts[side] = float(inputs[opts[side]])
     kwargs = dict(opts)
     if op == "take":
         x, = args
@@ -408,7 +423,7 @@ def _call(inputs, call):
         args = [args]
     entry = dict(op=op, args=names, options=opts)
     try:
-        with jax.enable_x64(op not in ("argmax", "argmin")):
+        with jax.enable_x64(op not in ("argmax", "argmin", "digitize", "float_power") and not op.endswith("_indices")):
             result = getattr(jnp, op)(*args, **kwargs)
     except (TypeError, ValueError, IndexError) as exc:
         if not invalid:
@@ -416,6 +431,8 @@ def _call(inputs, call):
         return dict(entry, error={"class": type(exc).__name__, "message": str(exc)})
     if invalid:
         fail(f"invalid {op} case unexpectedly succeeded")
+    if isinstance(result, (tuple, list)):
+        return dict(entry, outputs=[_record_array(x) for x in result])
     return dict(entry, output=_record_array(result))
 
 
@@ -431,7 +448,7 @@ def _numeric_cases(specs: dict, seed=SEED) -> dict:
         for name, spec in specs.items():
             rng = _rng(name, seed)
             sampler = spec.get("sampler", "default")
-            default = "default" if sampler == "ordered_pairs" else sampler
+            default = "default" if sampler in ("ordered_pairs", "ordered_bins") else sampler
             inputs = {k: jnp.asarray(_sample(rng, shape, spec["dtype"],
                                              spec.get("samplers", {}).get(k, default)))
                       for k, shape in spec["shapes"].items()}
@@ -439,6 +456,9 @@ def _numeric_cases(specs: dict, seed=SEED) -> dict:
                 # Include less, equal and greater outcomes even for tiny shapes.
                 x = jnp.sort(inputs["left"])
                 inputs = dict(left=x, right=x[::-1])
+            if sampler == "ordered_bins":
+                bins = jnp.sort(inputs["bins"])
+                inputs.update(bins=bins, query=jnp.concatenate((bins[:1]-1, (bins[:-1]+bins[1:])/2, bins[-1:]+1, bins[1:2])))
             records[name] = dict(dtype=spec["dtype"], atol=spec.get("atol"),
                                  inputs={k: _record_array(x) for k, x in inputs.items()})
             if "calls" in spec:
