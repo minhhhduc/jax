@@ -725,36 +725,12 @@ pub fn put_along_axis(
     use crate::_src::lax::lax;
     let shape = shape(arr)?;
     let rank = shape.len();
-    let ax = canonicalize_axis(axis, rank)?;
-    let idx_dt = value_dtype(indices)?;
-    if !matches!(
-        idx_dt,
-        DType::Int8
-            | DType::Int16
-            | DType::Int32
-            | DType::Int64
-            | DType::Uint8
-            | DType::Uint16
-            | DType::Uint32
-            | DType::Uint64
-    ) {
-        return Err(CoreIrError::Source(SourceError::new(
-            SourceErrorClass::TypeError,
-            format!("put_along_axis indices must be of integer type, got {idx_dt}"),
-        )));
-    }
     let idx_shape = crate::_src::numpy::lax_numpy::shape(indices)?;
     if idx_shape.len() != rank {
-        return Err(value_error("indices and arr must have the same number of dimensions"));
-    }
-    if idx_shape
-        .iter()
-        .enumerate()
-        .any(|(dim, &size)| dim != ax && shape[dim] != 1 && size > shape[dim])
-    {
-        return Err(value_error(
-            "indices shape cannot exceed arr shape outside the indexed axis",
-        ));
+        return Err(value_error(format!(
+            "put_along_axis arguments 'arr' and 'indices' must have same ndim. Got arr.ndim={rank} and indices.ndim={}.",
+            idx_shape.len()
+        )));
     }
     let val_shape = crate::_src::numpy::lax_numpy::shape(values)?;
     let format_shape = |s: &[usize]| match s {
@@ -772,6 +748,33 @@ pub fn put_along_axis(
             format_shape(&val_shape),
             format_shape(&idx_shape),
         )));
+    }
+    let ax = canonicalize_axis(axis, rank)?;
+    let idx_dt = value_dtype(indices)?;
+    if !matches!(
+        idx_dt,
+        DType::Int8
+            | DType::Int16
+            | DType::Int32
+            | DType::Int64
+            | DType::Uint8
+            | DType::Uint16
+            | DType::Uint32
+            | DType::Uint64
+    ) {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::TypeError,
+            format!("Indexer must have integer or boolean type, got indexer with type {idx_dt}"),
+        )));
+    }
+    if idx_shape
+        .iter()
+        .enumerate()
+        .any(|(dim, &size)| dim != ax && shape[dim] != 1 && size > shape[dim])
+    {
+        return Err(value_error(
+            "indices shape cannot exceed arr shape outside the indexed axis",
+        ));
     }
     let idx_size: usize = idx_shape.iter().product();
     let arr_size: usize = shape.iter().product();

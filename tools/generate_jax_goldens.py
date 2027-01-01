@@ -867,6 +867,40 @@ def _public_cases():
         slope, intercept = rng.randn(2)
         line = slope * jnp.arange(n+2) + intercept
         record("detrend", signal.detrend(line, type="linear"), x=line, atol=1e-12)
+
+        def reject(name, op, options, **inputs):
+            records[name] = dict(error=_capture_error(name, op, list(inputs.values())),
+                                 inputs={k: _record_array(v) for k, v in inputs.items()}, **options)
+
+        b = matrix[0]
+        shape = [1, n]
+        expanded = jnp.reshape(a, shape)
+        record("squeeze", jnp.squeeze(expanded, axis=0), x=a, options=dict(shape=shape, axes=[0]))
+        record("expand", jnp.expand_dims(a, axis=0), x=a, options=dict(axis=0))
+        for name in ("concatenate", "stack"):
+            record(name, getattr(jnp, name)([a,b], axis=0), x=a, y=b, options=dict(axis=0))
+        axes = (0, 0)
+        reject("transpose_duplicate", lambda x: jnp.transpose(x, axes), dict(axes=axes), x=matrix)
+        reject("squeeze_duplicate", lambda x: jnp.squeeze(x, axes), dict(axes=axes), x=matrix)
+        reject("concatenate_invalid", lambda x,y: jnp.concatenate([x,y], axis=0), dict(axis=0),
+               x=matrix, y=matrix[:,:-1])
+        opts = dict(shift=[int(rng.randint(1, n))], axis=[0])
+        record("roll", jnp.roll(a, **opts), x=a, options=opts)
+        idx = jnp.asarray(rng.randint(n, size=(n,1)), dtype=jnp.int32)
+        def put(x, indices, values):
+            return jnp.put_along_axis(x, indices, values, axis=1, inplace=False)
+        reject("put_float", put, dict(axis=1), x=matrix, indices=idx.astype(jnp.float32), values=a[:,None])
+        reject("put_empty", put, dict(axis=1), x=matrix, indices=idx, values=a[:0])
+
+        pair = b.at[0].set(0)
+        record("logaddexp", jnp.logaddexp(pair, pair), x=pair, atol=1e-5)
+        record("positive", jnp.positive(pair), x=pair)
+        special_values = jnp.array([jnp.nan, jnp.inf, -jnp.inf, p])
+        for op in ("isnan", "isinf"):
+            record(op, getattr(jnp, op)(special_values), x=special_values)
+        left, right = a * 1e200, abs(b) * 1e200
+        record("hypot", jnp.hypot(left, right), x=left, y=right, atol=0, options=dict(rtol=1e-15))
+        reject("hypot_complex", jnp.hypot, {}, x=(a + 1j*b).astype(jnp.complex64), y=left)
     return records
 
 

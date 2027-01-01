@@ -168,26 +168,6 @@ pub(crate) fn canonicalize_axis(axis: isize, rank: usize) -> Result<usize, CoreI
     Ok(axis as usize)
 }
 
-fn canonicalize_permutation(axes: &[isize], rank: usize) -> Result<Vec<usize>, CoreIrError> {
-    let mut permutation = Vec::with_capacity(rank);
-    let mut seen = vec![false; rank];
-    for &axis in axes {
-        let axis = canonicalize_axis(axis, rank)?;
-        if seen[axis] {
-            return Err(shape_error("transpose axes must be a permutation"));
-        }
-        seen[axis] = true;
-        permutation.push(axis);
-    }
-    if axes.len() != rank {
-        return Err(shape_error(format!(
-            "transpose axes length {} does not match rank {rank}",
-            axes.len()
-        )));
-    }
-    Ok(permutation)
-}
-
 pub(crate) fn is_tracing() -> bool {
     current_active_dynamic_trace().is_some()
 }
@@ -347,7 +327,7 @@ pub fn transpose(x: &CoreIrValue, axes: Option<&[isize]>) -> Result<CoreIrValue,
     let shape = shape(x)?;
     let permutation: Vec<usize> = match axes {
         None => (0..shape.len()).rev().collect(),
-        Some(axes) => canonicalize_permutation(axes, shape.len())?,
+        Some(axes) => axes.iter().map(|&a| canonicalize_axis(a, shape.len())).collect::<Result<_, _>>()?,
     };
     apply(
         lax::transpose_p(),
@@ -364,25 +344,7 @@ pub fn squeeze(x: &CoreIrValue, axis: Option<&[isize]>) -> Result<CoreIrValue, C
             .enumerate()
             .filter_map(|(index, &size)| (size == 1).then_some(index))
             .collect(),
-        Some(axes) => {
-            let mut dims = Vec::with_capacity(axes.len());
-            let mut seen = vec![false; shape.len()];
-            for value in axes {
-                let axis = canonicalize_axis(*value, shape.len())?;
-                if seen[axis] {
-                    return Err(shape_error("squeeze axes must be unique"));
-                }
-                seen[axis] = true;
-                if shape[axis] != 1 {
-                    return Err(shape_error(format!(
-                        "cannot select an axis to squeeze out which has size not equal to one, \
-                         got shape={shape:?} and dimensions={axes:?}"
-                    )));
-                }
-                dims.push(axis);
-            }
-            dims
-        }
+        Some(axes) => axes.iter().map(|&a| canonicalize_axis(a, shape.len())).collect::<Result<_, _>>()?,
     };
     apply(
         lax::squeeze_p(),
@@ -452,19 +414,6 @@ pub fn concatenate(arrays: &[CoreIrValue], axis: isize) -> Result<CoreIrValue, C
     }
     let shape = shape(&arrays[0])?;
     let axis = canonicalize_axis(axis, shape.len())?;
-    for array in &arrays[1..] {
-        let other = array_ops::shape(array)?;
-        if other.len() != shape.len()
-            || other
-                .iter()
-                .enumerate()
-                .any(|(dimension, &size)| dimension != axis && size != shape[dimension])
-        {
-            return Err(shape_error(format!(
-                "all input arrays must have the same shape except along axis {axis}"
-            )));
-        }
-    }
     apply(
         lax::concatenate_p(),
         arrays,

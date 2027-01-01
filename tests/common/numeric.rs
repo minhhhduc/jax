@@ -7,13 +7,25 @@ mod absmax;
 mod fixture;
 
 pub fn case(name: &str) -> &'static Value {
-    fixture::load_fixture()["numeric"].get(name).unwrap_or_else(|| panic!("missing fixture {name}"))
+    fixture::load_fixture()["numeric"]
+        .get(name)
+        .unwrap_or_else(|| panic!("missing fixture {name}"))
 }
 
 pub fn input(spec: &Value, index: &str) -> ArrayD<f64> {
     let x = &spec["inputs"][index];
     let shape: Vec<usize> = serde_json::from_value(x["shape"].clone()).unwrap();
-    let values = serde_json::from_value(x["values"].clone()).unwrap();
+    let values = x["values"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| match v.as_str() {
+            Some("NaN") => f64::NAN,
+            Some("Infinity") => f64::INFINITY,
+            Some("-Infinity") => f64::NEG_INFINITY,
+            _ => v.as_f64().unwrap(),
+        })
+        .collect();
     ArrayD::from_shape_vec(IxDyn(&shape), values).unwrap()
 }
 
@@ -23,25 +35,69 @@ pub fn check(spec: &Value, actual: &[f64], shape: &[usize]) {
     assert_eq!(expected["shape"], serde_json::json!(shape));
     let values: Vec<f64> = serde_json::from_value(expected["values"].clone()).unwrap();
     assert_eq!(actual.len(), values.len());
-    absmax::check(actual.iter().copied().zip(values), spec["atol"].as_f64(), None).unwrap();
+    absmax::check(
+        actual.iter().copied().zip(values),
+        spec["atol"].as_f64(),
+        spec["rtol"].as_f64(),
+    )
+    .unwrap();
+}
+
+pub fn operand(spec: &Value, key: &str) -> CoreIrValue {
+    let x = &spec["inputs"][key];
+    match x["dtype"].as_str().unwrap() {
+        "float32" => jax::numpy::asarray(input(spec, key).mapv(|v| v as f32)),
+        "float64" => jax::numpy::asarray(input(spec, key)),
+        "int32" => {
+            let shape: Vec<usize> = serde_json::from_value(x["shape"].clone()).unwrap();
+            let values = serde_json::from_value(x["values"].clone()).unwrap();
+            jax::numpy::asarray(ArrayD::<i32>::from_shape_vec(IxDyn(&shape), values).unwrap())
+        }
+        "complex64" => {
+            let shape: Vec<usize> = serde_json::from_value(x["shape"].clone()).unwrap();
+            let pairs: Vec<(f32, f32)> = serde_json::from_value(x["values"].clone()).unwrap();
+            let values = pairs
+                .into_iter()
+                .map(|(r, i)| num_complex::Complex32::new(r, i))
+                .collect();
+            jax::numpy::asarray(ArrayD::from_shape_vec(IxDyn(&shape), values).unwrap())
+        }
+        dtype => panic!("{key}: unsupported input {dtype}"),
+    }
+    .unwrap()
 }
 
 pub fn run(name: &str, op: impl FnOnce(&CoreIrValue, &Value) -> CoreIrValue) {
+    run_result(name, |x, spec| Ok(op(x, spec)));
+}
+
+pub fn run_result(
+    name: &str,
+    op: impl FnOnce(&CoreIrValue, &Value) -> Result<CoreIrValue, jax::_src::core::CoreIrError>,
+) {
     let spec = case(name);
-    let host = input(spec, "x");
-    let x = match spec["inputs"]["x"]["dtype"].as_str().unwrap() {
-        "float32" => jax::numpy::asarray(host.mapv(|v| v as f32)),
-        "float64" => jax::numpy::asarray(host),
-        dtype => panic!("{name}: unsupported input {dtype}"),
-    }.unwrap();
-    let actual = jax::Array::from_core(op(&x, spec)).unwrap();
+    let result = op(&operand(spec, "x"), spec);
+    if let Some(error) = spec.get("error") {
+        let err = result.unwrap_err();
+        assert_eq!(
+            format!("{:?}", err.source_class().unwrap()),
+            error["class"],
+            "{name}: {err}"
+        );
+        assert_eq!(err.to_string(), error["message"], "{name}");
+        return;
+    }
+    let actual = jax::Array::from_core(result.unwrap()).unwrap();
     let y = match spec["output"]["dtype"].as_str().unwrap() {
         "float32" => actual.to_host::<f32>().unwrap().mapv(f64::from),
         "float64" => actual.to_host::<f64>().unwrap(),
         "bool" => {
             let y = actual.to_host::<bool>().unwrap();
             assert_eq!(serde_json::json!(y.shape()), spec["output"]["shape"]);
-            assert_eq!(serde_json::json!(y.as_slice().unwrap()), spec["output"]["values"]);
+            assert_eq!(
+                serde_json::json!(y.as_slice().unwrap()),
+                spec["output"]["values"]
+            );
             return;
         }
         dtype => panic!("{name}: unsupported output {dtype}"),
