@@ -815,6 +815,61 @@ def _generated_groups(seed):
             *calls("nanvar nanstd", "nan", dict(ddof=0)), *calls("nancumsum nancumprod", "nan", dict(axis=0))])
 
 
+def _public_cases():
+    """Small public API checks using test_util-style samples and explicit edge conditions."""
+    from jax.scipy import linalg, signal, special
+
+    rng = _rng("public_api")
+    n = int(rng.randint(3, 7))
+    records = {}
+
+    def record(name, result, *, atol=None, options=None, **inputs):
+        records[name] = dict(dtype=result.dtype.name, output=_record_array(result), atol=atol,
+                             inputs={k: _record_array(v) for k, v in inputs.items()}, **(options or {}))
+
+    with jax.enable_x64(True):
+        x = jnp.asarray(_sample(rng, [n], "float32", "default"))
+        record("device_get", jax.device_get(jax.block_until_ready(jax.device_put(x))), x=x)
+        x = jnp.sort(jnp.asarray(_sample(rng, [n], "float64", "default")))
+        x = x.at[0].set(-abs(x[0])).at[1].set(0).at[-1].set(abs(x[-1]))
+        record("square", jnp.square(x), x=x)
+        record("isfinite", jnp.isfinite(x), x=x)
+        a = jnp.asarray(_sample(rng, [n], "float64", "positive"))
+        for op in ("sum", "prod", "min", "max", "mean"):
+            record("reduce_" + op, getattr(jnp, op)(a), x=a, atol=1e-12)
+
+        p = rng.uniform(0.01, 0.49)
+        prob = jnp.asarray([p, 0.5, 1-p])
+        record("ndtr_roundtrip", special.ndtr(special.ndtri(prob)), x=prob, atol=1e-8)
+        zero = jnp.zeros_like(prob[:1])
+        for op in ("bessel_i0e", "bessel_i1e"):
+            record(op, getattr(jax.lax, op)(zero), x=zero, atol=1e-10)
+
+        matrix = jnp.asarray(_sample(rng, [n,n], "float64", "default"))
+        sym = matrix @ matrix.T
+        opts = dict(lower=True, eigvals_only=True)
+        record("eigh", linalg.eigh(sym, **opts), x=sym, options=opts, atol=1e-9)
+        diag = jnp.diag(jnp.sort(a))
+        opts = dict(mode="full", pivoting=False)
+        record("qr_diag", abs(linalg.qr(diag, **opts)[1]), x=diag, options=opts, atol=1e-9)
+        opts = dict(full_matrices=False, compute_uv=True)
+        record("svd_diag", linalg.svd(diag, **opts)[1], x=diag, options=opts, atol=1e-9)
+
+        # Dyadic inputs keep the convolution exact across accumulation orders.
+        x, y = jnp.asarray(rng.randint(-8, 9, (2, n)), dtype=jnp.float32) / 2
+        y = y.at[0].set(0)
+        for mode in ("full", "same", "valid"):
+            record("convolve_" + mode, signal.convolve(x, y, mode), x=x, y=y, options=dict(mode=mode))
+        record("correlate_full", signal.correlate(x, y, "full"), x=x, y=y, options=dict(mode="full"))
+        mode = "invalid"
+        records["convolve_invalid"] = dict(mode=mode, error=_capture_error(
+            "convolve_invalid", lambda a, b: signal.convolve(a, b, mode), [x,y]))
+        slope, intercept = rng.randn(2)
+        line = slope * jnp.arange(n+2) + intercept
+        record("detrend", signal.detrend(line, type="linear"), x=line, atol=1e-12)
+    return records
+
+
 def _numeric_cases(seed=SEED) -> dict:
     import jax.scipy.linalg as la
 
@@ -913,7 +968,7 @@ def main() -> int:
         "seed": SEED,
         "cases": cases,
         "atol": manifest["atol"],
-        "numeric": _numeric_cases(),
+        "numeric": {**_numeric_cases(), **_public_cases()},
         "randomized": [_numeric_cases(seed)
             for seed in np.random.RandomState(SEED).randint(0, 2**31, size=2)],
         "operator_primitives": _operators(),

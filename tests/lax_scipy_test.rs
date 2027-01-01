@@ -1,17 +1,10 @@
 #[path = "common/numeric.rs"]
 mod numeric;
 use jax::scipy::linalg::{expm, frobenius_norm, outer, trace_square};
-use jax::{Array, numpy};
-use numeric::{case, check, input};
+use numeric::{case, check, input, run};
 #[test]
 fn expm_zero_is_identity_and_helpers_match() {
-    let spec = case("expm");
-    let a = numpy::asarray(input(spec, "x")).unwrap();
-    let y = Array::from_core(expm(&a).unwrap())
-        .unwrap()
-        .to_host::<f64>()
-        .unwrap();
-    check(spec, y.as_slice().unwrap(), y.shape());
+    run("expm", |x, _| expm(x).unwrap());
     let spec = case("trace");
     let x = input(spec, "x");
     check(
