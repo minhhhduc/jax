@@ -711,10 +711,13 @@ pub fn fmod(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError
         DTypeInput::Array(ArrayDType::strong(x_dt)),
         DTypeInput::Array(ArrayDType::strong(y_dt)),
     ];
-    let (raw_target, _) = dtypes::lattice_builtin_result_type(&cfg, &inputs)
+    let (raw_target, _weak) = dtypes::lattice_builtin_result_type(&cfg, &inputs)
         .map_err(|e| type_error(e.to_string()))?;
     let is_bool_pair = raw_target == DType::Bool;
-    let target = dtypes::canonicalize_dtype(&cfg, to_numeric_dtype(raw_target));
+    // Upstream `promote_args_numeric` converts to the lattice result dtype and
+    // never canonicalizes a pre-existing array dtype, so an explicit float64
+    // operand stays float64 even when x64 promotion is disabled.
+    let target = to_numeric_dtype(raw_target);
     let lhs = if x_dt == target {
         Arc::clone(x)
     } else {
