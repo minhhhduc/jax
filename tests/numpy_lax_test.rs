@@ -90,6 +90,9 @@ fn elementwise_ufuncs_match_reference_values() {
 fn operand(spec: &serde_json::Value, i: &str) -> CoreIrValue {
     let x = &spec["inputs"][i];
     let shape: Vec<usize> = serde_json::from_value(x["shape"].clone()).unwrap();
+    if x["dtype"] == "uint8" {
+        return put::<u8>(&shape, serde_json::from_value(x["values"].clone()).unwrap());
+    }
     if x["dtype"] == "int32" {
         return put::<i32>(&shape, serde_json::from_value(x["values"].clone()).unwrap());
     }
@@ -121,6 +124,11 @@ fn verify_output(
         "{name}"
     );
     match out["dtype"].as_str().unwrap() {
+        "uint8" => assert_eq!(
+            serde_json::json!(to_vec::<u8>(&value)),
+            out["values"],
+            "{name}"
+        ),
         "int32" => assert_eq!(serde_json::json!(i32_data(&value)), out["values"], "{name}"),
         "bool" => assert_eq!(
             serde_json::json!(bool_data(&value)),
@@ -185,6 +193,11 @@ fn run_group(group: &str) {
             }
             use jax::_src::numpy::{lax_numpy as np, reductions as red, ufuncs as uf};
             let output_r = match (op, args.as_slice()) {
+                ("packbits", [x]) => {
+                    let order = opts["bitorder"].as_str().unwrap();
+                    np::packbits(x, order)
+                        .and_then(|p| np::unpackbits(&p, order).map(|u| vec![p, u]))
+                }
                 ("divmod", [x, y]) => uf::divmod(x, y).map(|(q, r)| vec![q, r]),
                 ("broadcast_arrays", xs) => np::broadcast_arrays(xs),
                 ("array_split", [x]) => {
@@ -199,6 +212,26 @@ fn run_group(group: &str) {
                     np::tril_indices(option!("n"), option!("k"), None).map(|(r, c)| vec![r, c])
                 }
                 key => match key {
+                    ("histogram_bin_edges", [x]) => {
+                        np::histogram_bin_edges(x, option!("bins"), option!("range"))
+                    }
+                    ("resize", [x]) => np::resize(
+                        x,
+                        &serde_json::from_value::<Vec<_>>(opts["new_shape"].clone()).unwrap(),
+                    ),
+                    ("vander", [x]) => np::vander(x, option!("N"), option!("increasing")),
+                    ("delete", [x]) => np::delete(
+                        x,
+                        &serde_json::from_value::<Vec<_>>(opts["obj"].clone()).unwrap(),
+                    ),
+                    ("insert", [x, v]) => np::insert(x, option!("obj"), v),
+                    ("choose", [x, rest @ ..]) => np::choose(x, rest),
+                    ("partition", [x]) => {
+                        jax::_src::numpy::sorting::partition(x, option!("kth"), option!("axis"))
+                    }
+                    ("argpartition", [x]) => {
+                        jax::_src::numpy::sorting::argpartition(x, option!("kth"), option!("axis"))
+                    }
                     ("bitwise_and", [x, y]) => uf::bitwise_and(x, y),
                     ("bitwise_or", [x, y]) => uf::bitwise_or(x, y),
                     ("bitwise_xor", [x, y]) => uf::bitwise_xor(x, y),
@@ -891,31 +924,7 @@ fn bitwise_and_shift_ufuncs() {
 
 #[test]
 fn batch_shape_bits_and_partition() {
-    use jax::_src::numpy::{lax_numpy, sorting};
-
-    close(
-        &f32_data(&lax_numpy::histogram_bin_edges(&arr(&[3], vec![0.0, 1.0, 2.0]), 2, Some((0.0, 2.0))).unwrap()),
-        &[0.0, 1.0, 2.0],
-    );
-    let r = lax_numpy::resize(&arr(&[2], vec![1.0, 2.0]), &[2, 3]).unwrap();
-    assert_eq!(array_of(&r).shape(), &[2, 3]);
-    close(&f32_data(&r), &[1.0, 2.0, 1.0, 2.0, 1.0, 2.0]);
-    let v = lax_numpy::vander(&arr(&[2], vec![2.0, 3.0]), Some(3), true).unwrap();
-    assert_eq!(array_of(&v).shape(), &[2, 3]);
-    close(&f32_data(&v), &[1.0, 2.0, 4.0, 1.0, 3.0, 9.0]);
-    let bits_in = put(&[8], vec![1_u8, 0, 1, 0, 0, 0, 0, 1]);
-    let packed = lax_numpy::packbits(&bits_in, "big").unwrap();
-    assert_eq!(to_vec::<u8>(&packed), vec![0b1010_0001]);
-    let unpacked = lax_numpy::unpackbits(&packed, "big").unwrap();
-    assert_eq!(to_vec::<u8>(&unpacked), vec![1, 0, 1, 0, 0, 0, 0, 1]);
-    close(&f32_data(&lax_numpy::delete(&arr(&[4], vec![1.0, 2.0, 3.0, 4.0]), &[1, -1]).unwrap()), &[1.0, 3.0]);
-    close(&f32_data(&lax_numpy::insert(&arr(&[3], vec![1.0, 2.0, 3.0]), 1, &arr(&[2], vec![9.0, 8.0])).unwrap()), &[1.0, 9.0, 8.0, 2.0, 3.0]);
-    close(
-        &f32_data(&lax_numpy::choose(&arr(&[3], vec![0.0, 1.0, 0.0]), &[arr(&[3], vec![10.0, 20.0, 30.0]), arr(&[3], vec![100.0, 200.0, 300.0])]).unwrap()),
-        &[10.0, 200.0, 30.0],
-    );
-    close(&f32_data(&sorting::partition(&arr(&[4], vec![3.0, 1.0, 4.0, 2.0]), 2, 0).unwrap()), &[1.0, 2.0, 3.0, 4.0]);
-    assert_eq!(i32_data(&sorting::argpartition(&arr(&[4], vec![3.0, 1.0, 4.0, 2.0]), 2, 0).unwrap()), vec![1, 3, 0, 2]);
+    run_group("shape_bits");
 }
 
 #[test]

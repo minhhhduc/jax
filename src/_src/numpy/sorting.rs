@@ -222,30 +222,57 @@ pub fn searchsorted(
     reshape(&counts, &out_dims)
 }
 
-/// `jnp.partition`: return a partitioned copy of an array along `axis` (reuses `sort`).
+/// `jnp.partition`.
 pub fn partition(a: &CoreIrValue, kth: isize, axis: isize) -> Result<CoreIrValue, CoreIrError> {
-    if matches!(value_dtype(a)?, DType::Complex64 | DType::Complex128) {
-        return Err(CoreIrError::Source(SourceError::new(
-            crate::_src::core::SourceErrorClass::NotImplementedError,
-            "jnp.partition for complex dtype is not implemented.".to_string(),
-        )));
-    }
-    let shape = shape(a)?;
-    let axis_idx = canonicalize_axis(axis, shape.len())?;
-    canonicalize_axis(kth, shape[axis_idx])?;
-    sort(a, Some(axis), true, false)
+    partition_impl(a, kth, axis, false)
 }
 
-/// `jnp.argpartition`: return indices that would partition an array along `axis` (reuses `argsort`).
+/// `jnp.argpartition`.
 pub fn argpartition(a: &CoreIrValue, kth: isize, axis: isize) -> Result<CoreIrValue, CoreIrError> {
-    if matches!(value_dtype(a)?, DType::Complex64 | DType::Complex128) {
+    partition_impl(a, kth, axis, true)
+}
+
+fn partition_impl(
+    a: &CoreIrValue,
+    kth: isize,
+    axis: isize,
+    indices: bool,
+) -> Result<CoreIrValue, CoreIrError> {
+    use super::array_creation::{ones, zeros};
+    use super::lax_numpy::swapaxes;
+
+    let dtype = value_dtype(a)?;
+    if matches!(dtype, DType::Complex64 | DType::Complex128) {
+        let op = if indices { "argpartition" } else { "partition" };
         return Err(CoreIrError::Source(SourceError::new(
             crate::_src::core::SourceErrorClass::NotImplementedError,
-            "jnp.argpartition for complex dtype is not implemented.".to_string(),
+            format!("jnp.{op} for complex dtype is not implemented."),
         )));
     }
-    let shape = shape(a)?;
-    let axis_idx = canonicalize_axis(axis, shape.len())?;
-    canonicalize_axis(kth, shape[axis_idx])?;
-    argsort(a, Some(axis), true, false)
+    let dims = shape(a)?;
+    let ax = canonicalize_axis(axis, dims.len())?;
+    let count = canonicalize_axis(kth, dims[ax])? + 1;
+    let rest = dims[ax] - count;
+    let arr = swapaxes(a, axis, -1)?;
+    let invert = |x: &CoreIrValue| {
+        if crate::_src::dtypes::is_inexact(dtype) {
+            lax::neg(x)
+        } else {
+            lax::not(x)
+        }
+    };
+    let (values, bottom) = lax::top_k(&invert(&arr)?, count)?;
+    let parts = if indices {
+        // JAX masks selected positions so equal values cannot duplicate indices.
+        let proxy = super::indexing::put_along_axis(
+            &ones(&shape(&arr)?, DType::Float32)?,
+            &bottom,
+            &zeros(&[], DType::Float32)?,
+            -1,
+        )?;
+        [bottom, lax::top_k(&proxy, rest)?.1]
+    } else {
+        [invert(&values)?, lax::top_k(&arr, rest)?.0]
+    };
+    swapaxes(&lax::concatenate(&parts, dims.len() - 1)?, -1, axis)
 }

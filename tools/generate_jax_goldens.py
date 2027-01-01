@@ -143,6 +143,8 @@ def _sample(rng, shape, dtype, sampler):
         return rng.randint(0, np.iinfo(np.uint8).max, size, dtype=np.uint8).view(dtype).reshape(shape)
     if sampler == "shift":
         return rng.randint(0, 8, size=shape, dtype=np.dtype(dtype))
+    if sampler in ("bits", "choices"):
+        return rng.randint(0, 2, size=shape, dtype=np.uint8 if sampler == "bits" else np.int32)
     # Floating-point branches of JAX test_util.rand_default, rand_positive
     # and rand_nonzero. Force the named edge on small arrays deterministically.
     if sampler == "zeros":
@@ -416,6 +418,12 @@ def _call(inputs, call):
         for side in ("left", "right"):
             opts[side] = float(inputs[opts[side]])
     kwargs = dict(opts)
+    if op == "delete":
+        kwargs["obj"] = jnp.asarray(opts["obj"])
+    if op == "insert":
+        kwargs["values"] = args.pop()
+    if op == "choose":
+        args = [args[0], args[1:]]
     if op == "take":
         x, = args
         n = x.shape[opts["axis"]] if "axis" in opts else x.size
@@ -430,7 +438,11 @@ def _call(inputs, call):
     entry = dict(op=op, args=names, options=opts)
     try:
         with jax.enable_x64(op not in ("argmax", "argmin", "digitize", "float_power") and not op.endswith("_indices")):
-            result = getattr(jnp, op)(*args, **kwargs)
+            if op == "packbits":
+                packed = jnp.packbits(*args, **kwargs)
+                result = packed, jnp.unpackbits(packed, **kwargs)
+            else:
+                result = getattr(jnp, op)(*args, **kwargs)
     except (TypeError, ValueError, IndexError) as exc:
         if not invalid:
             raise
@@ -454,6 +466,24 @@ def _generated_groups(seed):
         calls=calls("bitwise_and bitwise_or bitwise_xor", "x", "y")
               + calls("invert bitwise_not bitwise_invert", "x")
               + calls("left_shift right_shift", "x", "shift"))
+
+    rng = _rng("shape_bits", seed)
+    n = int(rng.randint(4, 10))
+    pos = int(rng.randint(1, n-1))
+    bounds = sorted(rng.uniform(-3, 3, size=2).tolist())
+    yield "shape_bits", dict(
+        dtype="float32", atol=1e-6,
+        shapes=dict(x=[n], y=[n], v=[2], bits=[8], choices=[n], ties=[n, 2]),
+        samplers=dict(bits="bits", choices="choices", ties="choices"),
+        calls=[
+            ["histogram_bin_edges", "x", dict(bins=2, range=bounds)],
+            ["resize", "v", dict(new_shape=(2, n))],
+            ["vander", "v", dict(N=3, increasing=True)],
+            *[["packbits", "bits", dict(bitorder=order)] for order in ("big", "little")],
+            ["delete", "x", dict(obj=[pos, -1])], ["insert", "x", "v", dict(obj=pos)],
+            ["choose", "choices", "x", "y"],
+            *calls("partition argpartition", "x", dict(kth=n//2, axis=0)),
+            *calls("partition argpartition", "ties", dict(kth=-2, axis=0))])
 
     rng = _rng("helper_shapes", seed)
     rows, cols = rng.randint(2, 5, size=2).tolist()
