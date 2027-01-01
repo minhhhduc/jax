@@ -12,7 +12,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::LazyLock;
 use std::time::Instant;
 
-use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
+use ndarray::{ArrayD, IxDyn};
+use num_complex::Complex32;
 use jax::dtypes::DType;
 use jax::numpy as jnp;
 use jax::numpy::{fft as nfft, linalg as nla};
@@ -61,72 +62,37 @@ fn numbers(v: &Value) -> (&str, Vec<usize>, &Vec<Value>) {
     (dtype, shape, data)
 }
 
-fn decode(v: &Value) -> NdArrayValue {
+fn complex(p: &Value) -> Complex64 {
+    let [re, im] = p.as_array().unwrap().as_slice() else { panic!("complex pair") };
+    Complex64::new(decode_f64(re), decode_f64(im))
+}
+
+fn decode(v: &Value) -> Array {
     let (dtype, shape, data) = numbers(v);
-    let storage = match dtype {
-        "bool" => NdArrayStorage::Bool(data.iter().map(|x| x.as_bool().expect("bool")).collect()),
-        "i8" => NdArrayStorage::I8(data.iter().map(|x| x.as_i64().expect("i8") as i8).collect()),
-        "i16" => NdArrayStorage::I16(data.iter().map(|x| x.as_i64().expect("i16") as i16).collect()),
-        "i32" => NdArrayStorage::I32(data.iter().map(|x| x.as_i64().expect("i32") as i32).collect()),
-        "i64" => NdArrayStorage::I64(data.iter().map(|x| x.as_i64().expect("i64")).collect()),
-        "u8" => NdArrayStorage::U8(data.iter().map(|x| x.as_u64().expect("u8") as u8).collect()),
-        "u16" => NdArrayStorage::U16(data.iter().map(|x| x.as_u64().expect("u16") as u16).collect()),
-        "u32" => NdArrayStorage::U32(data.iter().map(|x| x.as_u64().expect("u32") as u32).collect()),
-        "u64" => NdArrayStorage::U64(data.iter().map(|x| x.as_u64().expect("u64")).collect()),
-        "f32" => NdArrayStorage::F32(data.iter().map(|x| decode_f64(x) as f32).collect()),
-        "f64" => NdArrayStorage::F64(data.iter().map(decode_f64).collect()),
-        "c64" => NdArrayStorage::C64(
-            data.iter()
-                .map(|p| {
-                    let a = p.as_array().expect("complex pair");
-                    num_complex::Complex32::new(decode_f64(&a[0]) as f32, decode_f64(&a[1]) as f32)
-                })
-                .collect(),
-        ),
-        "c128" => NdArrayStorage::C128(
-            data.iter()
-                .map(|p| {
-                    let a = p.as_array().expect("complex pair");
-                    Complex64::new(decode_f64(&a[0]), decode_f64(&a[1]))
-                })
-                .collect(),
-        ),
-        other => panic!("unexpected dtype {other}"),
-    };
-    NdArrayValue::from_storage(shape, storage).expect("host array")
-}
-
-/// Sample view used by every metric: real value plus imaginary part (0 for real dtypes).
-#[derive(Clone, Copy, Debug)]
-struct Sample {
-    re: f64,
-    im: f64,
-}
-
-fn samples(h: &NdArrayValue) -> Vec<Sample> {
-    fn real(v: f64) -> Sample {
-        Sample { re: v, im: 0.0 }
+    macro_rules! put {
+        ($values:expr) => {{
+            let host = ArrayD::from_shape_vec(IxDyn(&shape), $values).unwrap();
+            jax::device_put_default(host.view()).unwrap()
+        }};
     }
-    match h.storage() {
-        NdArrayStorage::Bool(v) => v.iter().map(|&b| real(b as u8 as f64)).collect(),
-        NdArrayStorage::I8(v) => v.iter().map(|&x| real(x as f64)).collect(),
-        NdArrayStorage::I16(v) => v.iter().map(|&x| real(x as f64)).collect(),
-        NdArrayStorage::I32(v) => v.iter().map(|&x| real(x as f64)).collect(),
-        NdArrayStorage::I64(v) => v.iter().map(|&x| real(x as f64)).collect(),
-        NdArrayStorage::U8(v) => v.iter().map(|&x| real(x as f64)).collect(),
-        NdArrayStorage::U16(v) => v.iter().map(|&x| real(x as f64)).collect(),
-        NdArrayStorage::U32(v) => v.iter().map(|&x| real(x as f64)).collect(),
-        NdArrayStorage::U64(v) => v.iter().map(|&x| real(x as f64)).collect(),
-        NdArrayStorage::F32(v) => v.iter().map(|&x| real(x as f64)).collect(),
-        NdArrayStorage::F64(v) => v.iter().map(|&x| real(x)).collect(),
-        NdArrayStorage::C64(v) => v
-            .iter()
-            .map(|x| Sample { re: x.re as f64, im: x.im as f64 })
-            .collect(),
-        NdArrayStorage::C128(v) => v
-            .iter()
-            .map(|x| Sample { re: x.re, im: x.im })
-            .collect(),
+    macro_rules! exact {
+        ($t:ty) => { put!(serde_json::from_value::<Vec<$t>>(v["data"].clone()).unwrap()) };
+    }
+    match dtype {
+        "bool" => exact!(bool),
+        "i8" => exact!(i8),
+        "i16" => exact!(i16),
+        "i32" => exact!(i32),
+        "i64" => exact!(i64),
+        "u8" => exact!(u8),
+        "u16" => exact!(u16),
+        "u32" => exact!(u32),
+        "u64" => exact!(u64),
+        "f32" => put!(data.iter().map(|x| decode_f64(x) as f32).collect()),
+        "f64" => put!(data.iter().map(decode_f64).collect()),
+        "c64" => put!(data.iter().map(complex).map(|z| Complex32::new(z.re as _, z.im as _)).collect()),
+        "c128" => put!(data.iter().map(complex).collect()),
+        other => panic!("unexpected dtype {other}"),
     }
 }
 
@@ -169,46 +135,73 @@ struct Metrics {
     n: usize,
 }
 
-fn metrics(actual: &NdArrayValue, expected: &NdArrayValue, dtype: &str) -> Result<Metrics, String> {
-    if actual.shape() != expected.shape() {
-        return Err(format!(
-            "shape {:?} != {:?}",
-            actual.shape(),
-            expected.shape()
-        ));
-    }
-    let a = samples(actual);
-    let e = samples(expected);
+fn discrete_metrics<'a, T: PartialEq + Default + 'a>(a: impl Iterator<Item = &'a T>, e: Vec<T>) -> Metrics {
     let n = e.len().max(1);
     let mut m = Metrics { n, ..Default::default() };
-
-    if is_discrete(dtype) {
-        let mut equal = 0usize;
-        let (mut tp, mut fp, mut fneg) = (0usize, 0usize, 0usize);
-        for (x, y) in a.iter().zip(e.iter()) {
-            let same = x.re == y.re;
-            if same {
-                equal += 1;
-            }
-            let pos = y.re != 0.0;
-            if pos && same {
-                tp += 1;
-            } else if !pos && !same {
-                fp += 1;
-            } else if pos && !same {
-                fneg += 1;
-            }
+    let mut equal = 0usize;
+    let (mut tp, mut fp, mut fneg) = (0usize, 0usize, 0usize);
+    for (x, y) in a.zip(e) {
+        let same = *x == y;
+        if same {
+            equal += 1;
         }
-        m.exact = equal as f64 / n as f64;
-        m.precision = if tp + fp == 0 { 1.0 } else { tp as f64 / (tp + fp) as f64 };
-        m.recall = if tp + fneg == 0 { 1.0 } else { tp as f64 / (tp + fneg) as f64 };
-        m.f1 = if m.precision + m.recall == 0.0 {
-            0.0
-        } else {
-            2.0 * m.precision * m.recall / (m.precision + m.recall)
-        };
-        return Ok(m);
+        let pos = y != T::default();
+        if pos && same {
+            tp += 1;
+        } else if !pos && !same {
+            fp += 1;
+        } else if pos && !same {
+            fneg += 1;
+        }
     }
+    m.exact = equal as f64 / n as f64;
+    m.precision = if tp + fp == 0 { 1.0 } else { tp as f64 / (tp + fp) as f64 };
+    m.recall = if tp + fneg == 0 { 1.0 } else { tp as f64 / (tp + fneg) as f64 };
+    m.f1 = if m.precision + m.recall == 0.0 {
+        0.0
+    } else {
+        2.0 * m.precision * m.recall / (m.precision + m.recall)
+    };
+    m
+}
+
+fn metrics(op: &str, idx: usize, actual: &Array, expected: &Value) -> Result<Metrics, String> {
+    let (dtype, shape, data) = numbers(expected);
+    if actual.shape() != shape || shape.iter().product::<usize>() != data.len() {
+        return Err(format!("shape {:?} != {shape:?} or invalid data length", actual.shape()));
+    }
+    macro_rules! read {
+        ($t:ty) => { actual.to_host::<$t>().map_err(|e| e.to_string())? };
+    }
+    macro_rules! discrete {
+        ($t:ty) => {{
+            let host = read!($t);
+            let gold: Vec<$t> = serde_json::from_value(expected["data"].clone()).unwrap();
+            return Ok(discrete_metrics(host.iter(), gold))
+        }};
+    }
+    let (mut a, e): (Vec<Complex64>, Vec<Complex64>) = match dtype {
+        "bool" => discrete!(bool),
+        "i8" => discrete!(i8),
+        "i16" => discrete!(i16),
+        "i32" => discrete!(i32),
+        "i64" => discrete!(i64),
+        "u8" => discrete!(u8),
+        "u16" => discrete!(u16),
+        "u32" => discrete!(u32),
+        "u64" => discrete!(u64),
+        "f32" => (read!(f32).iter().map(|&x| Complex64::from(x as f64)).collect(),
+                  data.iter().map(|x| Complex64::from(decode_f64(x) as f32 as f64)).collect()),
+        "f64" => (read!(f64).iter().copied().map(Complex64::from).collect(),
+                  data.iter().map(decode_f64).map(Complex64::from).collect()),
+        "c64" => (read!(Complex32).iter().map(|z| Complex64::new(z.re.into(), z.im.into())).collect(),
+                  data.iter().map(complex).collect()),
+        "c128" => (read!(Complex64).iter().copied().collect(), data.iter().map(complex).collect()),
+        other => return Err(format!("unexpected dtype {other}")),
+    };
+    align_decomp_sign_phase(op, idx, &shape, &mut a, &e);
+    let n = e.len().max(1);
+    let mut m = Metrics { n, ..Default::default() };
 
     let is_f32 = dtype.ends_with("32");
     let mut sum_abs = 0.0f64;
@@ -701,133 +694,25 @@ fn call_scalar(op: &str, a: &[Array], params: &Value) -> Result<Array, String> {
     Ok(r)
 }
 
-fn align_decomp_sign_phase(op: &str, idx: usize, host: NdArrayValue, exp: &NdArrayValue) -> NdArrayValue {
+fn align_decomp_sign_phase(op: &str, idx: usize, shape: &[usize], a: &mut [Complex64], e: &[Complex64]) {
     let by_row = op == "la_svd" && idx == 2;
     let is_vec = by_row
         || (op == "la_svd" && idx == 0)
         || (op == "la_eigh" && idx == 1)
         || (op == "la_eig" && idx == 1);
-    if !is_vec || host.shape().len() < 2 || host.shape() != exp.shape() {
-        return host;
+    let &[.., rows, cols] = shape else { return };
+    if !is_vec || rows * cols == 0 { return; }
+    let (outer, inner) = if by_row { (rows, cols) } else { (cols, rows) };
+    for (x, y) in a.chunks_mut(rows * cols).zip(e.chunks(rows * cols)) {
+        for o in 0..outer {
+            let indices = (0..inner).map(|i| if by_row { o * cols + i } else { i * cols + o });
+            let dot: Complex64 = indices.clone().map(|k| y[k] * x[k].conj()).sum();
+            if dot.norm() > 0.0 {
+                let phase = dot / dot.norm();
+                for k in indices { x[k] *= phase; }
+            }
+        }
     }
-    let shape = host.shape().to_vec();
-    let rows = shape[shape.len() - 2];
-    let cols = shape[shape.len() - 1];
-    let mat_len = rows * cols;
-    if mat_len == 0 {
-        return host;
-    }
-    let storage = match (host.storage(), exp.storage()) {
-        (NdArrayStorage::F32(h), NdArrayStorage::F32(e)) => {
-            let mut out = h.clone();
-            for b in (0..out.len()).step_by(mat_len) {
-                if by_row {
-                    for r in 0..rows {
-                        let s: f64 = (0..cols)
-                            .map(|c| f64::from(out[b + r * cols + c]) * f64::from(e[b + r * cols + c]))
-                            .sum();
-                        if s < 0.0 {
-                            for c in 0..cols {
-                                out[b + r * cols + c] = -out[b + r * cols + c];
-                            }
-                        }
-                    }
-                } else {
-                    for c in 0..cols {
-                        let s: f64 = (0..rows)
-                            .map(|r| f64::from(out[b + r * cols + c]) * f64::from(e[b + r * cols + c]))
-                            .sum();
-                        if s < 0.0 {
-                            for r in 0..rows {
-                                out[b + r * cols + c] = -out[b + r * cols + c];
-                            }
-                        }
-                    }
-                }
-            }
-            NdArrayStorage::F32(out)
-        }
-        (NdArrayStorage::F64(h), NdArrayStorage::F64(e)) => {
-            let mut out = h.clone();
-            for b in (0..out.len()).step_by(mat_len) {
-                if by_row {
-                    for r in 0..rows {
-                        let s: f64 = (0..cols)
-                            .map(|c| out[b + r * cols + c] * e[b + r * cols + c])
-                            .sum();
-                        if s < 0.0 {
-                            for c in 0..cols {
-                                out[b + r * cols + c] = -out[b + r * cols + c];
-                            }
-                        }
-                    }
-                } else {
-                    for c in 0..cols {
-                        let s: f64 = (0..rows)
-                            .map(|r| out[b + r * cols + c] * e[b + r * cols + c])
-                            .sum();
-                        if s < 0.0 {
-                            for r in 0..rows {
-                                out[b + r * cols + c] = -out[b + r * cols + c];
-                            }
-                        }
-                    }
-                }
-            }
-            NdArrayStorage::F64(out)
-        }
-        (NdArrayStorage::C64(h), NdArrayStorage::C64(e)) => {
-            let mut out = h.clone();
-            for b in (0..out.len()).step_by(mat_len) {
-                let outer = if by_row { rows } else { cols };
-                let inner = if by_row { cols } else { rows };
-                for o in 0..outer {
-                    let mut dot = num_complex::Complex64::new(0.0, 0.0);
-                    for i in 0..inner {
-                        let k = if by_row { b + o * cols + i } else { b + i * cols + o };
-                        let hv = num_complex::Complex64::new(f64::from(out[k].re), f64::from(out[k].im));
-                        let ev = num_complex::Complex64::new(f64::from(e[k].re), f64::from(e[k].im));
-                        dot += ev * hv.conj();
-                    }
-                    let n = dot.norm();
-                    if n > 0.0 {
-                        let phase = dot / n;
-                        for i in 0..inner {
-                            let k = if by_row { b + o * cols + i } else { b + i * cols + o };
-                            let hv = num_complex::Complex64::new(f64::from(out[k].re), f64::from(out[k].im)) * phase;
-                            out[k] = num_complex::Complex32::new(hv.re as f32, hv.im as f32);
-                        }
-                    }
-                }
-            }
-            NdArrayStorage::C64(out)
-        }
-        (NdArrayStorage::C128(h), NdArrayStorage::C128(e)) => {
-            let mut out = h.clone();
-            for b in (0..out.len()).step_by(mat_len) {
-                let outer = if by_row { rows } else { cols };
-                let inner = if by_row { cols } else { rows };
-                for o in 0..outer {
-                    let mut dot = num_complex::Complex64::new(0.0, 0.0);
-                    for i in 0..inner {
-                        let k = if by_row { b + o * cols + i } else { b + i * cols + o };
-                        dot += e[k] * out[k].conj();
-                    }
-                    let n = dot.norm();
-                    if n > 0.0 {
-                        let phase = dot / n;
-                        for i in 0..inner {
-                            let k = if by_row { b + o * cols + i } else { b + i * cols + o };
-                            out[k] *= phase;
-                        }
-                    }
-                }
-            }
-            NdArrayStorage::C128(out)
-        }
-        _ => return host,
-    };
-    NdArrayValue::from_storage(shape, storage).unwrap_or(host)
 }
 
 fn abs_tol(dtype: &str) -> f64 {
@@ -901,11 +786,11 @@ fn array_public_parity_per_op_per_dtype() {
                 .as_array()
                 .expect("inputs")
                 .iter()
-                .map(|v| Array::from_host(decode(v)))
+                .map(decode)
                 .collect();
-            let expected: Vec<NdArrayValue> = match &case["output"] {
-                Value::Array(items) => items.iter().map(decode).collect(),
-                other => vec![decode(other)],
+            let expected: &[Value] = match &case["output"] {
+                Value::Array(items) => items,
+                other => std::slice::from_ref(other),
             };
 
             let t0 = Instant::now();
@@ -940,25 +825,12 @@ fn array_public_parity_per_op_per_dtype() {
                         ));
                     }
                     for (idx, (arr, exp)) in outs.iter().zip(expected.iter()).enumerate() {
-                        let host = match arr.to_host().map_err(|e| e.to_string()) {
-                            Ok(host) => host,
-                            Err(err) => {
-                                group_fail.push(format!("{op}/{dtype} out{idx}: {err}"));
-                                continue;
-                            }
-                        };
-                        if std::mem::discriminant(host.storage())
-                            != std::mem::discriminant(exp.storage())
-                        {
-                            dtype_gap = Some(format!(
-                                "{} != {}",
-                                host.storage().dtype(),
-                                exp.storage().dtype()
-                            ));
+                        let out_dtype = exp["dtype"].as_str().unwrap();
+                        if arr.dtype() != dtype_of(out_dtype) {
+                            dtype_gap = Some(format!("{:?} != {out_dtype}", arr.dtype()));
                             break;
                         }
-                        let host = align_decomp_sign_phase(op, idx, host, exp);
-                        let m = match metrics(&host, exp, out_dtype) {
+                        let m = match metrics(op, idx, arr, exp) {
                             Ok(m) => m,
                             Err(err) => {
                                 group_fail.push(format!("{op}/{dtype} out{idx}: {err}"));
@@ -980,7 +852,7 @@ fn array_public_parity_per_op_per_dtype() {
                         worst.n = worst.n.max(m.n);
                         checked += 1;
 
-                        if discrete {
+                        if is_discrete(out_dtype) {
                             if m.exact < 1.0 {
                                 group_fail.push(format!("{op}/{dtype} out{idx}: exact {:.4} (< 1)", m.exact));
                             }
@@ -990,7 +862,7 @@ fn array_public_parity_per_op_per_dtype() {
                                 m.nonfinite
                             ));
                         } else if m.max_abs
-                            > abs_tol(out_dtype) + rel_tol(out_dtype) * m.scale.max(1.0)
+                            >= abs_tol(out_dtype) + rel_tol(out_dtype) * m.scale.max(1.0)
                             || m.rel_frob > rel_tol(out_dtype)
                         {
                             group_fail.push(format!(
@@ -1107,7 +979,7 @@ fn latency_report() {
     }
 
     fn f32_array_of(data: Vec<f32>, shape: Vec<usize>) -> Array {
-        Array::from_host(NdArrayValue::from_storage(shape, NdArrayStorage::F32(data)).expect("host"))
+        jax::device_put_default(ArrayD::from_shape_vec(IxDyn(&shape), data).unwrap().view()).unwrap()
     }
 
     let n = 65_536usize;
@@ -1157,8 +1029,8 @@ fn latency_report_xla() {
     }
 
     fn put(data: Vec<f32>, shape: Vec<usize>) -> Array {
-        let host = NdArrayValue::from_storage(shape, NdArrayStorage::F32(data)).expect("host");
-        jax::device_put_default(&host).expect("device_put")
+        let host = ArrayD::from_shape_vec(IxDyn(&shape), data).unwrap();
+        jax::device_put_default(host.view()).unwrap()
     }
 
     fn timed<F: FnMut() -> Array>(mut run: F) -> (f64, f64, f64, f64) {
@@ -1175,11 +1047,10 @@ fn latency_report_xla() {
         }
         let out = run();
         out.block_until_ready().expect("ready");
-        let host = out.to_host().expect("to_host");
-        let values: Vec<f32> = match host.storage() {
-            NdArrayStorage::F32(v) => v.clone(),
-            NdArrayStorage::C64(v) => v.iter().map(|c| c.re).collect(),
-            other => panic!("unexpected dtype {:?}", other.dtype()),
+        let values: Vec<f32> = match out.dtype() {
+            DType::Float32 => out.to_host::<f32>().unwrap().iter().copied().collect(),
+            DType::Complex64 => out.to_host::<Complex32>().unwrap().iter().map(|c| c.re).collect(),
+            other => panic!("unexpected dtype {other:?}"),
         };
         let sum: f64 = values.iter().map(|v| *v as f64).sum();
         let min = values.iter().cloned().fold(f32::INFINITY, f32::min) as f64;
