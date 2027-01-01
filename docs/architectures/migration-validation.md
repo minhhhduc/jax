@@ -95,8 +95,9 @@ Coverage in `tests/numpy_lax_test.rs`:
   Direct comparisons of previously shape-only decompositions additionally
   use relative tolerance ne. The generator records the limits in JSON.
 - Generated statistics cases include set operations, signal processing,
-  histograms, index round trips and covariance. Polynomial roots still
-  use hand-written examples.
+  histograms, index round trips and covariance. The updates group covers
+  indexed writes, complex division, integer arithmetic and cubic roots.
+  Root comparisons sort both outputs before comparing real and imaginary parts.
 
 ## A separate GitNexus index for Rust
 

@@ -87,6 +87,13 @@ fn elementwise_ufuncs_match_reference_values() {
     jax_goldens::run_fixture();
 }
 
+fn complex_values(x: &serde_json::Value, name: &str) -> Vec<num_complex::Complex32> {
+    x["values"].as_array().unwrap().iter().map(|pair| {
+        let [re,im] = pair.as_array().unwrap().as_slice() else {panic!("{name}")};
+        num_complex::Complex32::new(jax_goldens::parse_value(re,name),jax_goldens::parse_value(im,name))
+    }).collect()
+}
+
 fn operand(spec: &serde_json::Value, i: &str) -> CoreIrValue {
     let x = &spec["inputs"][i];
     if x["dtype"] == "float32" {
@@ -95,6 +102,9 @@ fn operand(spec: &serde_json::Value, i: &str) -> CoreIrValue {
     let shape: Vec<usize> = serde_json::from_value(x["shape"].clone()).unwrap();
     if x["dtype"] == "uint8" {
         return put::<u8>(&shape, serde_json::from_value(x["values"].clone()).unwrap());
+    }
+    if x["dtype"] == "complex64" {
+        return put(&shape, complex_values(x, i));
     }
     if x["dtype"] == "int32" {
         return put::<i32>(&shape, serde_json::from_value(x["values"].clone()).unwrap());
@@ -133,6 +143,11 @@ fn verify_output(
         "{name}"
     );
     match out["dtype"].as_str().unwrap() {
+        "complex64" => assert_eq!(
+            to_vec::<num_complex::Complex32>(&value),
+            complex_values(out, name),
+            "{name}"
+        ),
         "uint8" => assert_eq!(
             serde_json::json!(to_vec::<u8>(&value)),
             out["values"],
@@ -232,6 +247,27 @@ fn run_group(group: &str) {
         assert!(!calls.is_empty());
         for call in calls {
             let op = call["op"].as_str().unwrap();
+            if op == "roots" {
+                let coeffs: Vec<f64> =
+                    serde_json::from_value(spec["inputs"]["coeffs"]["values"].clone()).unwrap();
+                let mut actual = jax::_src::numpy::polynomial::roots(
+                    &coeffs,
+                    call["options"]["strip_zeros"].as_bool().unwrap(),
+                );
+                assert_eq!(call["output"]["dtype"], "complex128");
+                assert_eq!(call["output"]["shape"], serde_json::json!([actual.len()]));
+                let mut expected: Vec<(f64, f64)> =
+                    serde_json::from_value(call["output"]["values"].clone()).unwrap();
+                assert_eq!(actual.len(), expected.len());
+                actual.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                expected.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let parts = actual
+                    .into_iter()
+                    .zip(expected)
+                    .flat_map(|((a, b), (c, d))| [(a, c), (b, d)]);
+                jax_goldens::absmax::check(parts, spec["atol"].as_f64(), None).unwrap();
+                continue;
+            }
             if op == "array" {
                 let [name] = call["args"].as_array().unwrap().as_slice() else {
                     panic!("{call}")
@@ -355,6 +391,17 @@ fn run_group(group: &str) {
                     np::tril_indices(option!("n"), option!("k"), None).map(|(r, c)| vec![r, c])
                 }
                 key => match key {
+                    ("put", [a, v]) => jax::_src::numpy::indexing::put(
+                        a,
+                        &serde_json::from_value::<Vec<_>>(opts["indices"].clone()).unwrap(),
+                        v,
+                        opts["mode"].as_str().unwrap_or_default(),
+                    ),
+                    ("place", [a, m, v]) => jax::_src::numpy::indexing::place(a, m, v),
+                    ("put_along_axis", [a, i, v]) => {
+                        jax::_src::numpy::indexing::put_along_axis(a, i, v, option!("axis"))
+                    }
+                    ("mod", [a, b]) => jnp::mod_(a, b),
                     ("isin", [x, y]) => setops::isin(x, y, option!("invert")),
                     ("quantile", [x]) => red::quantile(x, option!("q"), false),
                     ("percentile", [x]) => red::percentile(x, option!("q"), false),
@@ -539,6 +586,7 @@ fn run_group(group: &str) {
                     (_, [x, y]) => (dispatch!(
                         setops { union1d, intersect1d, setdiff1d, setxor1d }
                         np { extract, nextafter, cross }
+                        jnp { true_divide, remainder }
                         jnp { hypot, logaddexp2, fmax, fmin, vdot, inner, kron, heaviside,
                             copysign, dot, outer, matmul }
                         uf { bitwise_and, bitwise_or, bitwise_xor, left_shift, right_shift,
@@ -798,81 +846,7 @@ fn batch_shape_bits_and_partition() {
 
 #[test]
 fn batch_indexing_and_polynomial_roots() {
-    use jax::_src::numpy::{indexing, polynomial};
-
-    let a = arr(&[4], vec![1.0, 2.0, 3.0, 4.0]);
-    // Upstream `jnp.put` only accepts mode=None (""), "clip", or "wrap";
-    // "raise" -> NotImplementedError, anything else (including "drop") -> ValueError.
-    assert!(matches!(
-        indexing::put(&a, &[0, 3], &arr(&[2], vec![9.0, 8.0]), "raise"),
-        Err(jax::_src::core::CoreIrError::Source(err))
-            if err.class == jax::_src::core::SourceErrorClass::NotImplementedError
-    ));
-    assert!(matches!(
-        indexing::put(&a, &[0], &arr(&[1], vec![9.0]), "bogus"),
-        Err(jax::_src::core::CoreIrError::Source(err))
-            if err.class == jax::_src::core::SourceErrorClass::ValueError
-    ));
-    assert!(matches!(
-        indexing::put(&a, &[0], &arr(&[1], vec![9.0]), "drop"),
-        Err(jax::_src::core::CoreIrError::Source(err))
-            if err.class == jax::_src::core::SourceErrorClass::ValueError
-    ));
-    close(
-        &f32_data(&indexing::put(&a, &[0, 3, 99], &arr(&[3], vec![9.0, 8.0, 7.0]), "").unwrap()),
-        &[9.0, 2.0, 3.0, 8.0],
-    );
-
-    // Mixed complex / real true_divide splits real and imag (no NaN from complex division by inf).
-    let c_inf = put(&[], vec![num_complex::Complex32::new(1.0, f32::INFINITY)]);
-    let r_two = put(&[], vec![2.0_f32]);
-    let c_div = jnp::true_divide(&c_inf, &r_two).unwrap();
-    assert_eq!(
-        to_vec::<num_complex::Complex32>(&c_div),
-        vec![num_complex::Complex32::new(0.5, f32::INFINITY)]
-    );
-
-    // remainder / mod_ / divmod / true_divide / linspace int32 / quantile complex regressions
-    let i_neg7 = put(&[], vec![-7_i32]);
-    let i_3 = put(&[], vec![3_i32]);
-    let i_2 = put(&[], vec![2_i32]);
-    assert_eq!(i32_data(&jnp::remainder(&i_neg7, &i_3).unwrap()), vec![2]);
-    assert_eq!(i32_data(&jnp::mod_(&i_neg7, &i_3).unwrap()), vec![2]);
-    let (q_dm, r_dm) = jnp::divmod(&i_neg7, &i_3).unwrap();
-    assert_eq!(i32_data(&q_dm), vec![-3]);
-    assert_eq!(i32_data(&r_dm), vec![2]);
-    close(&f32_data(&jnp::true_divide(&i_3, &i_2).unwrap()), &[1.5]);
-    assert_eq!(
-        i32_data(&jnp::linspace(-1.0, 0.0, 3, true, DType::Int32).unwrap()),
-        vec![-1, -1, 0]
-    );
-    let c_arr = put(
-        &[2],
-        vec![
-            num_complex::Complex32::new(1.0, 2.0),
-            num_complex::Complex32::new(3.0, 4.0),
-        ],
-    );
-    let q_err = jax::_src::numpy::reductions::quantile(&c_arr, 0.5, false).unwrap_err();
-    assert!(q_err.to_string().contains("quantile does not support complex input"));
-    close(
-        &f32_data(&indexing::place(&a, &arr(&[4], vec![0.0, 1.0, 0.0, 1.0]), &arr(&[2], vec![7.0, 6.0])).unwrap()),
-        &[1.0, 7.0, 3.0, 6.0],
-    );
-    let m = arr(&[2, 2], vec![1.0, 2.0, 3.0, 4.0]);
-    let idx = put(&[2, 1], vec![1_i32, 0]);
-    let vals = arr(&[2, 1], vec![9.0, 8.0]);
-    close(
-        &f32_data(&indexing::put_along_axis(&m, &idx, &vals, 1).unwrap()),
-        &[1.0, 9.0, 8.0, 4.0],
-    );
-
-    // (x - 1)(x - 2)(x - 3) = x^3 - 6x^2 + 11x - 6
-    let r = polynomial::roots(&[1.0, -6.0, 11.0, -6.0], true);
-    assert_eq!(r.len(), 3);
-    assert!((r[0].0 - 1.0).abs() < 1e-6 && r[0].1.abs() < 1e-6);
-    assert!((r[1].0 - 2.0).abs() < 1e-6 && r[1].1.abs() < 1e-6);
-    assert!((r[2].0 - 3.0).abs() < 1e-6 && r[2].1.abs() < 1e-6);
+    run_group("updates");
 }
 
 #[test]

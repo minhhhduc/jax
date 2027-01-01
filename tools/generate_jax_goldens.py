@@ -404,6 +404,8 @@ def _reduction_outputs(x, *, columns, rows):
 
 def _record_array(x):
     values = x.ravel().tolist()
+    if np.issubdtype(x.dtype, np.complexfloating):
+        values = [[_json_number(z.real), _json_number(z.imag)] for z in values]
     if np.issubdtype(x.dtype, np.floating):
         values = [_json_number(v) for v in values]
     return {"shape": list(x.shape), "dtype": x.dtype.name, "values": values}
@@ -420,6 +422,8 @@ def _call(inputs, call):
     if op == "histogram":
         opts["range"] = (float(args[0].min()), float(args[0].max()))
     kwargs = dict(opts)
+    if op == "put":
+        args.insert(1, jnp.asarray(kwargs.pop("indices")))
     if op == "average" and len(args) > 1:
         kwargs["weights"] = args.pop()
     if op == "broadcast_shapes":
@@ -452,7 +456,7 @@ def _call(inputs, call):
         args = [args]
     entry = dict(op=op, args=names, options=opts)
     try:
-        use_x64 = op not in ("argmax", "argmin", "digitize", "float_power", "flatnonzero",
+        use_x64 = op not in ("argmax", "argmin", "digitize", "float_power", "flatnonzero", "true_divide",
                              "count_nonzero", "bincount", "ravel_multi_index", "nanargmax", "nanargmin")
         with jax.enable_x64(use_x64 and "indices" not in op):
             if op == "packbits":
@@ -465,7 +469,7 @@ def _call(inputs, call):
                 result = getattr(jnp.linalg, op.removeprefix("linalg."))(*args, **kwargs)
             else:
                 result = getattr(jnp, op)(*args, **kwargs)
-    except (TypeError, ValueError, IndexError, OverflowError, ZeroDivisionError) as exc:
+    except (TypeError, ValueError, IndexError, OverflowError, ZeroDivisionError, NotImplementedError) as exc:
         if not invalid:
             raise
         return dict(entry, error={"class": type(exc).__name__, "message": str(exc)})
@@ -545,6 +549,23 @@ def _generated_groups(seed):
             *calls("vsplit hsplit", "matrix", dict(indices_or_sections=2)),
             ["dsplit", "cube", dict(indices_or_sections=2)],
             ["split", "matrix", dict(indices_or_sections=n+1, axis=0, error=True)]])
+
+    rng = _rng("indexing_shapes", seed)
+    n = int(rng.randint(4, 9))
+    yield "updates", dict(
+        dtype="float32", atol=1e-6,
+        shapes=dict(x=[n], values=[3], matrix=[n, n], column=[n, 1], real=[n], imag=[n]),
+        calls=[
+            *[["put", "x", "values", dict(indices=[0, n-2 if mode == "clip" else n-1, n+1], mode=mode, inplace=False,
+                                          error=mode in ("raise", "bogus", "drop"))]
+              for mode in ("raise", "bogus", "drop", None, "clip", "wrap")],
+            ["place", "x", "mask", "values", dict(inplace=False)],
+            ["put_along_axis", "matrix", "idx", "column", dict(axis=1, inplace=False)],
+            ["true_divide", "infinite", "divisor"], ["true_divide", "den", "other"],
+            *calls("remainder mod divmod", "neg", "den"),
+            ["linspace", dict(start=-n, stop=0, num=n+2, endpoint=True, dtype="int32")],
+            ["quantile", "complex", dict(q=0.5, error=True)],
+            ["roots", "coeffs", dict(strip_zeros=True)]])
 
     rng = _rng("stats_shapes", seed)
     n = int(rng.randint(5, 9))
@@ -716,6 +737,18 @@ def _numeric_cases(specs: dict, seed=SEED) -> dict:
                     inputs["zero"] = jnp.zeros((), dtype=jnp.int32)
                 else:
                     inputs.update(x=ordered, reverse=ordered[::-1])
+            if name == "updates":
+                n = inputs["x"].size
+                den = int(rng.randint(3, 10))
+                roots = np.sort(rng.choice(np.arange(1, 10), 3, replace=False))
+                inputs.update(
+                    coeffs=jnp.poly(jnp.asarray(roots, dtype=jnp.float64)),
+                    idx=jnp.asarray(rng.randint(n, size=(n, 1), dtype=np.int32)),
+                    mask=jnp.asarray(np.arange(n) % 2, dtype=jnp.float32),
+                    complex=jax.lax.complex(inputs["real"], inputs["imag"]),
+                    infinite=jnp.asarray(complex(rng.randn(), np.inf), dtype=jnp.complex64),
+                    divisor=jnp.float32(den),
+                    neg=jnp.int32(-den*n-1), den=jnp.int32(den), other=jnp.int32(den-1))
             if name == "stats":
                 x = inputs["x"]
                 counts = rng.randint(0, x.size, x.size, dtype=np.int32)

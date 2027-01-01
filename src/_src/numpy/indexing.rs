@@ -615,16 +615,11 @@ pub fn put(
             "clip" => idx.clamp(0, (n - 1) as isize) as i32,
             _ => {
                 let p = if idx < 0 { idx + n as isize } else { idx };
-                if p < 0 || p >= n as isize {
-                    continue;
-                }
-                p as i32
+                // JAX unravels flat indices before scatter, clipping both ends.
+                p.clamp(0, (n - 1) as isize) as i32
             }
         };
         last_write.insert(pos, (k % v_len) as i32);
-    }
-    if last_write.is_empty() {
-        return Ok(Arc::clone(a));
     }
     let m = last_write.len();
     let (positions, src_indices): (Vec<i32>, Vec<i32>) = last_write.into_iter().unzip();
