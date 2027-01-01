@@ -333,6 +333,26 @@ def _check_required_ops(cases: list[dict]) -> None:
         fail(f"no recorded value case for required pilot ops {missing}")
 
 
+def _operator_primitives(x64: bool) -> dict[str, list[str]]:
+    """Trace the typed operands from core_ops_test in both x64 modes."""
+    from jax._src.literals import TypedFloat, TypedInt
+
+    # The Rust test supplies pre-existing, strongly typed abstract inputs.
+    with jax.enable_x64(True):
+        x = jnp.ones(4, dtype=jnp.float32)
+        y = jnp.ones(3, dtype=jnp.float64)
+        z = jnp.ones(3, dtype=jnp.int64)
+    one, two, three, four = (TypedFloat(i, x.dtype) for i in range(1, 5))
+    with jax.enable_x64(x64):
+        return {
+            "five_ops": _primitives(lambda a, b: -(((a + b) - a) * (b / a)), [x, x]),
+            "f32": _primitives(lambda a: (two * (a + one) - three) / four, [x]),
+            "f64": _primitives(lambda a: TypedFloat(10, y.dtype) / (TypedFloat(1, y.dtype) + a), [y]),
+            "i64": _primitives(lambda a: TypedInt(2, z.dtype) * (a + TypedInt(3, z.dtype)), [z]),
+            "tracer": _primitives(lambda a: two * (a + one), [x]),
+        }
+
+
 def main() -> int:
     if len(sys.argv) != 1:
         fail("this generator takes no arguments: python3 tools/generate_jax_goldens.py")
@@ -355,6 +375,7 @@ def main() -> int:
         "jaxlib_version": JAXLIB_VERSION,
         "seed": SEED,
         "cases": cases,
+        "operator_primitives": {"x32": _operator_primitives(False), "x64": _operator_primitives(True)},
     }
     # allow_nan=False: non-finite values must already be the schema's strings.
     text = json.dumps(payload, allow_nan=False, ensure_ascii=True, separators=(",", ":")) + "\n"

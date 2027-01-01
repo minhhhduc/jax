@@ -38,6 +38,12 @@ a CPU PJRT plugin. It checks float32 values, shapes, dtypes, top-level
 `make_jaxpr` primitives and exception classes and messages. Regular cases
 also check the gradient of the output sum with respect to the first input.
 
+The same fixture records `operator_primitives` for `tests/core_ops_test.rs`.
+The generator traces five arithmetic expressions with x64 disabled and enabled.
+It creates the typed array inputs before switching modes so float64 and int64
+operands retain their original dtypes. The Rust test selects the corresponding
+trace using the active dtype configuration.
+
 Coverage in `tests/numpy_lax_test.rs`:
 
 - Generated elementwise examples cover `add`, `subtract`, `multiply`,
