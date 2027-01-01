@@ -1,3 +1,5 @@
+#[path = "absmax.rs"]
+mod absmax;
 use jax::{_src::core::CoreIrValue, Array};
 use ndarray::{ArrayD, IxDyn};
 use num_complex::Complex32;
@@ -57,13 +59,10 @@ pub fn check_host_eq(actual: &Array, expected: &Value, tol: f32) -> Result<(), S
     }
     let same = |a: f32, b: f32| a == b || (a.is_nan() && b.is_nan());
     let compare = |i: usize, a: Complex32, b: Complex32| {
-        let ok = if a.is_finite() && b.is_finite() {
-            (a - b).norm() <= tol + tol * b.norm()
-        } else {
-            same(a.re, b.re) && same(a.im, b.im)
-        };
-        if ok {
-            Ok(())
+        if same(a.re, b.re) && same(a.im, b.im) {
+            Ok((f64::default(), f64::INFINITY))
+        } else if a.is_finite() && b.is_finite() {
+            Ok(((a - b).norm().into(), (tol + tol * b.norm()).into()))
         } else {
             Err(format!("[{i}] {a} != {b}"))
         }
@@ -86,16 +85,12 @@ pub fn check_host_eq(actual: &Array, expected: &Value, tol: f32) -> Result<(), S
     match expected["dtype"].as_str().unwrap() {
         "bool" => exact!(bool),
         "i32" => exact!(i32),
-        "f32" => read!(f32)
-            .iter()
-            .zip(data)
-            .enumerate()
-            .try_for_each(|(i, (&a, b))| compare(i, a.into(), float(b).into())),
-        "c64" => read!(Complex32)
-            .iter()
-            .zip(data)
-            .enumerate()
-            .try_for_each(|(i, (&a, b))| compare(i, a, complex(b))),
+        "f32" => absmax::check(
+            read!(f32).iter().zip(data).map(|(&a, b)| (a.into(), float(b).into())),
+            Some(tol.into()), Some(tol.into()),
+        ),
+        "c64" => absmax::check_errors(read!(Complex32).iter().zip(data).enumerate()
+            .map(|(i, (&a, b))| compare(i, a, complex(b)))),
         other => Err(format!("unexpected dtype {other}")),
     }
 }

@@ -4,17 +4,22 @@ pub fn check(
     atol: Option<f64>,
     rtol: Option<f64>,
 ) -> Result<(), String> {
-    let mut peak = (f64::default(), usize::default(), f64::INFINITY);
-    let mut violation = None;
-    for (i, (x, y)) in pairs.enumerate() {
+    check_errors(pairs.enumerate().map(|(i, (x, y))| {
         if x == y || (x.is_nan() && y.is_nan()) {
-            continue;
+            return Ok((f64::default(), f64::INFINITY));
         }
         let Some(epsilon) = atol.filter(|_| x.is_finite() && y.is_finite()) else {
             return Err(format!("[{i}] actual {x}, expected {y}"));
         };
-        let error = (x - y).abs();
-        let bound = epsilon + rtol.unwrap_or_default() * y.abs();
+        Ok(((x - y).abs(), epsilon + rtol.unwrap_or_default() * y.abs()))
+    }))
+}
+
+pub fn check_errors(errors: impl Iterator<Item = Result<(f64, f64), String>>) -> Result<(), String> {
+    let mut peak = (f64::default(), usize::default(), f64::INFINITY);
+    let mut violation = None;
+    for (i, pair) in errors.enumerate() {
+        let (error, bound) = pair?;
         if error > peak.0 {
             peak = (error, i, bound);
         }
