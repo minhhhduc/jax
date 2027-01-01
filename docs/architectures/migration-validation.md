@@ -81,9 +81,16 @@ Coverage in `tests/numpy_lax_test.rs`:
   float32 results, including the smallest subnormal for spacing at zero.
 - Generated creation cases cover array views, fills, arange diagnostics,
   fractional steps and linspace/logspace endpoints in float32 and float64.
-- Remaining hand-written cases include creation from templates,
-  set operations, statistics, signal processing, further linear
-  algebra and polynomial roots.
+- For square float32 matrices, QR and SVD must also reconstruct the recorded
+  input and satisfy the orthogonality checks in JAX's `tests/linalg_test.py`.
+  With machine epsilon e and matrix order n, QR requires Frobenius residuals
+  below 60ne for reconstruction and 10ne for orthogonality. SVD requires
+  relative reconstruction error below 200e and checks both Gram matrices
+  against identity with absolute and relative tolerances of 300e.
+  Direct comparisons of previously shape-only decompositions additionally
+  use relative tolerance ne. The generator records the limits in JSON.
+- Remaining hand-written cases include set operations, statistics, signal
+  processing and polynomial roots.
 
 ## A separate GitNexus index for Rust
 

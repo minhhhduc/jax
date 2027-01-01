@@ -161,7 +161,8 @@ fn verify_output(
                 if y.is_nan() {
                     assert!(x.is_nan(), "{name}: {x} != NaN");
                 } else if let Some(tol) = spec["atol"].as_f64().filter(|_| y.is_finite()) {
-                    assert!((x - y).abs() < tol, "{name}: {x} != {y}");
+                    let bound = tol + out["rtol"].as_f64().unwrap_or_default() * y.abs();
+                    assert!((x - y).abs() < bound, "{name}: {x} != {y}");
                 } else {
                     assert_eq!(*x, y, "{name}");
                 }
@@ -169,6 +170,61 @@ fn verify_output(
         }
         dt => panic!("unsupported output {dt}"),
     }
+}
+
+fn check_factors(call: &serde_json::Value, spec: &serde_json::Value, result: &[CoreIrValue]) {
+    use ndarray::{Array2, Ix2};
+    let op = call["op"].as_str().unwrap();
+    let limit = |key: &str| call["limits"][key].as_f64().unwrap();
+    let input = |key: &str| {
+        float_input(&spec["inputs"][key], key)
+            .into_dimensionality::<Ix2>()
+            .unwrap()
+    };
+    let matrix = |x| {
+        array_of(x)
+            .to_host::<f32>()
+            .unwrap()
+            .into_dimensionality::<Ix2>()
+            .unwrap()
+    };
+    let check = |label: &str, delta: Array2<f32>, bound: f64| {
+        let norm = delta
+            .iter()
+            .map(|&v| f64::from(v) * f64::from(v))
+            .sum::<f64>()
+            .sqrt();
+        assert!(norm < bound, "{op} {label}: {norm} >= {bound}");
+    };
+    let eye = input("eye");
+    let reconstructed = match (op, result) {
+        ("linalg.qr", [q, r]) => {
+            let q = matrix(q);
+            check("Q.T Q", q.t().dot(&q) - &eye, limit("orthogonality"));
+            q.dot(&matrix(r))
+        }
+        ("linalg.svd", [u, s, vt]) => {
+            let (u, vt) = (matrix(u), matrix(vt));
+            for (label, x) in [("U", &u), ("Vt", &vt)] {
+                let gram = x.t().dot(x);
+                for (&v, &target) in gram.iter().zip(&eye) {
+                    let error = f64::from((v - target).abs());
+                    let bound = limit("unitary") + limit("unitary") * f64::from(target.abs());
+                    assert!(
+                        error <= bound,
+                        "{op} {label} orthogonality: {error} > {bound}"
+                    );
+                }
+            }
+            (u * ndarray::Array1::from(f32_data(s))).dot(&vt)
+        }
+        _ => panic!("unexpected factors for {op}"),
+    };
+    check(
+        "reconstruction",
+        reconstructed - input("spd"),
+        limit("residual"),
+    );
 }
 
 fn run_group(group: &str) {
@@ -211,6 +267,7 @@ fn run_group(group: &str) {
                 };
             }
             use jax::_src::numpy::{lax_numpy as np, reductions as red, ufuncs as uf};
+            use jax::_src::numpy::{linalg as la, tensor_contractions as tc};
             macro_rules! dispatch {
                 ($($module:ident { $($name:ident),+ $(,)? })+) => {
                     match op {
@@ -220,6 +277,13 @@ fn run_group(group: &str) {
                 };
             }
             let output_r = match (op, args.as_slice()) {
+                ("linalg.qr", [x]) => {
+                    la::qr(x, opts["mode"].as_str().unwrap()).map(|(q, r)| vec![q.unwrap(), r])
+                }
+                ("linalg.svd", [x]) => la::svd(x, option!("full_matrices"), option!("compute_uv"))
+                    .map(|(u, s, vt)| vec![u.unwrap(), s, vt.unwrap()]),
+                ("linalg.eigh", [x]) => la::eigh(x).map(|(w, v)| vec![w, v.unwrap()]),
+                ("linalg.slogdet", [x]) => la::slogdet(x).map(|(s, l)| vec![s, l]),
                 ("broadcast_shapes", []) => {
                     let shapes: Vec<Vec<usize>> = option!("shapes");
                     let refs: Vec<_> = shapes.iter().map(Vec::as_slice).collect();
@@ -274,6 +338,19 @@ fn run_group(group: &str) {
                     np::tril_indices(option!("n"), option!("k"), None).map(|(r, c)| vec![r, c])
                 }
                 key => match key {
+                    ("linalg.cholesky", [x]) => la::cholesky(x),
+                    ("linalg.eigvalsh", [x]) => la::eigvalsh(x),
+                    ("linalg.trace", [x]) => la::trace(x),
+                    ("linalg.diagonal", [x]) => la::diagonal(x, option!("offset")),
+                    ("linalg.matrix_transpose", [x]) => la::matrix_transpose(x),
+                    ("linalg.cross", [x, y]) => la::cross(x, y),
+                    ("linalg.outer", [x, y]) => la::outer(x, y),
+                    ("linalg.vecdot", [x, y]) => la::vecdot(x, y),
+                    ("vecdot", [x, y]) => tc::vecdot(x, y),
+                    ("tensordot", [x, y]) => {
+                        let (a, b): (Vec<_>, Vec<_>) = option!("axes");
+                        tc::tensordot(x, y, &a, &b)
+                    }
                     ("indices", []) => np::indices(
                         &serde_json::from_value::<Vec<_>>(opts["dimensions"].clone()).unwrap(),
                     ),
@@ -459,6 +536,9 @@ fn run_group(group: &str) {
                     .unwrap_or_else(|| std::slice::from_ref(&call["output"]));
                 let output_r = output_r.unwrap_or_else(|e| panic!("{op}: {e}"));
                 assert_eq!(output_py.len(), output_r.len(), "{op}");
+                if matches!(op, "linalg.qr" | "linalg.svd") {
+                    check_factors(call, spec, &output_r);
+                }
                 for (expected, actual) in output_py.iter().zip(output_r) {
                     verify_output(spec, expected, op, actual);
                 }
@@ -734,48 +814,7 @@ fn batch_setops_stats_signal_and_grid() {
 
 #[test]
 fn batch_linalg_and_tensor_contractions() {
-    use jax::_src::numpy::{linalg, tensor_contractions};
-
-    let spd = arr(&[2, 2], vec![4.0, 2.0, 2.0, 3.0]);
-    let l = linalg::cholesky(&spd).unwrap();
-    assert_eq!(array_of(&l).shape(), &[2, 2]);
-    let (q, r) = linalg::qr(&spd, "reduced").unwrap();
-    assert!(q.is_some());
-    assert_eq!(array_of(&r).shape(), &[2, 2]);
-    let (u, s, vt) = linalg::svd(&spd, false, true).unwrap();
-    assert!(u.is_some() && vt.is_some());
-    assert_eq!(array_of(&s).shape(), &[2]);
-    let (w, v) = linalg::eigh(&spd).unwrap();
-    assert_eq!(array_of(&w).shape(), &[2]);
-    assert!(v.is_some());
-    let w_only = linalg::eigvalsh(&spd).unwrap();
-    assert_eq!(array_of(&w_only).shape(), &[2]);
-    let (sign, logabs) = linalg::slogdet(&spd).unwrap();
-    close(&f32_data(&sign), &[1.0]);
-    close(&f32_data(&logabs), &[8.0_f32.ln()]);
-    close(&f32_data(&linalg::trace(&spd).unwrap()), &[7.0]);
-    close(&f32_data(&linalg::diagonal(&spd, 0).unwrap()), &[4.0, 3.0]);
-    close(&f32_data(&linalg::matrix_transpose(&arr(&[2, 2], vec![1.0, 2.0, 3.0, 4.0])).unwrap()), &[1.0, 3.0, 2.0, 4.0]);
-    close(
-        &f32_data(&linalg::cross(&arr(&[3], vec![1.0, 0.0, 0.0]), &arr(&[3], vec![0.0, 1.0, 0.0])).unwrap()),
-        &[0.0, 0.0, 1.0],
-    );
-    close(
-        &f32_data(&linalg::outer(&arr(&[2], vec![1.0, 2.0]), &arr(&[2], vec![3.0, 4.0])).unwrap()),
-        &[3.0, 4.0, 6.0, 8.0],
-    );
-    close(
-        &f32_data(&linalg::vecdot(&arr(&[2], vec![1.0, 2.0]), &arr(&[2], vec![3.0, 4.0])).unwrap()),
-        &[11.0],
-    );
-    close(
-        &f32_data(&tensor_contractions::tensordot(&arr(&[2, 2], vec![1.0, 2.0, 3.0, 4.0]), &arr(&[2, 2], vec![1.0, 0.0, 0.0, 1.0]), &[1], &[0]).unwrap()),
-        &[1.0, 2.0, 3.0, 4.0],
-    );
-    close(
-        &f32_data(&tensor_contractions::vecdot(&arr(&[2], vec![1.0, 2.0]), &arr(&[2], vec![3.0, 4.0])).unwrap()),
-        &[11.0],
-    );
+    run_group("linalg");
 }
 
 #[test]

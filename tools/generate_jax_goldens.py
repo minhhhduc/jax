@@ -453,6 +453,8 @@ def _call(inputs, call):
             if op == "packbits":
                 packed = jnp.packbits(*args, **kwargs)
                 result = packed, jnp.unpackbits(packed, **kwargs)
+            elif op.startswith("linalg."):
+                result = getattr(jnp.linalg, op.removeprefix("linalg."))(*args, **kwargs)
             else:
                 result = getattr(jnp, op)(*args, **kwargs)
     except (TypeError, ValueError, IndexError, OverflowError, ZeroDivisionError) as exc:
@@ -461,11 +463,28 @@ def _call(inputs, call):
         return dict(entry, error={"class": type(exc).__name__, "message": str(exc)})
     if invalid:
         fail(f"invalid {op} case unexpectedly succeeded")
+    # tests/linalg_test.py testQr and testSVD, expressed as absolute limits.
+    if op in ("linalg.qr", "linalg.svd"):
+        a, = args
+        eps = float(np.finfo(a.dtype).eps)
+        if op == "linalg.qr":
+            scale = max(a.shape) * eps
+            entry["limits"] = dict(residual=60*scale, orthogonality=10*scale)
+        else:
+            entry["limits"] = dict(residual=200*eps*float(jnp.linalg.norm(a)), unitary=300*eps)
+
+    def record(x):
+        out = _record_array(x)
+        # New comparisons for formerly shape-only factors. Scale by float32
+        # epsilon as in tests/linalg_test.py testQr and testSVD.
+        if op in ("linalg.qr", "linalg.svd", "linalg.eigh", "linalg.eigvalsh", "linalg.cholesky"):
+            out["rtol"] = float(args[0].shape[-1] * np.finfo(args[0].dtype).eps)
+        return out
     if op in ("shape", "size", "ndim", "broadcast_shapes", "isscalar"):
         return dict(entry, metadata=result)
     if isinstance(result, (tuple, list)):
-        return dict(entry, outputs=[_record_array(x) for x in result])
-    return dict(entry, output=_record_array(result))
+        return dict(entry, outputs=[record(x) for x in result])
+    return dict(entry, output=record(result))
 
 
 def _generated_groups(seed):
@@ -518,6 +537,18 @@ def _generated_groups(seed):
             *calls("vsplit hsplit", "matrix", dict(indices_or_sections=2)),
             ["dsplit", "cube", dict(indices_or_sections=2)],
             ["split", "matrix", dict(indices_or_sections=n+1, axis=0, error=True)]])
+
+    n = 2 if seed == SEED else int(_rng("linalg_shape", seed).randint(2, 5))
+    yield "linalg", dict(
+        dtype="float32", atol=1e-6,
+        shapes=dict(matrix=[n, n], eye=[n, n], x=[3], y=[3]), samplers=dict(eye="identity"),
+        calls=[
+            *calls("linalg.cholesky linalg.eigh linalg.eigvalsh linalg.slogdet linalg.trace", "spd"),
+            ["linalg.qr", "spd", dict(mode="reduced")],
+            ["linalg.svd", "spd", dict(full_matrices=False, compute_uv=True)],
+            ["linalg.diagonal", "spd", dict(offset=0)], ["linalg.matrix_transpose", "matrix"],
+            *calls("linalg.cross linalg.outer linalg.vecdot vecdot", "x", "y"),
+            ["tensordot", "matrix", "eye", dict(axes=((1,), (0,)))]])
 
     rng = _rng("filter_shapes", seed)
     n, m = rng.randint(2, 6, 2).tolist()
@@ -652,6 +683,9 @@ def _numeric_cases(specs: dict, seed=SEED) -> dict:
                     inputs["zero"] = jnp.zeros((), dtype=jnp.int32)
                 else:
                     inputs.update(x=ordered, reverse=ordered[::-1])
+            if name == "linalg":
+                m = inputs["matrix"]
+                inputs["spd"] = m @ m.T + inputs["eye"]
             if name == "filters":
                 x = inputs["x"]
                 inputs.update(mask=x.at[::2].set(0), rows=inputs["rows"].at[::2].set(0),
