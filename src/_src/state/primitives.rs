@@ -173,7 +173,7 @@ fn write_shape_mismatch(
     ))
 }
 
-use crate::_src::mesh::python_tuple;
+use crate::_src::util::python_tuple;
 
 /// Source `_get_abstract_eval`.
 pub fn get_abstract_eval(

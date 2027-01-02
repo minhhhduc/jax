@@ -39,7 +39,7 @@ fn usize_shape(values: &[BigInt]) -> Vec<usize> {
         .collect()
 }
 
-use crate::_src::mesh::python_tuple;
+use crate::_src::util::python_tuple;
 
 /// Source `padtype_to_pads` adapter over host-sized shapes.
 pub fn padtype_to_pads(

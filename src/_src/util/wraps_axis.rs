@@ -560,7 +560,7 @@ where
             {
                 return Err(AxisError::value_error(format!(
                     "repeated axis: {}",
-                    axis_tuple_repr(&canonical)
+                    python_tuple(&canonical)
                 )));
             }
         }

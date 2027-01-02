@@ -155,11 +155,10 @@ pub fn gather_abstract_eval(
         ("start_index_map", &numbers.start_index_map),
     ] {
         if dims.iter().any(|d| batch.contains(d)) {
-            use crate::_src::numpy::linalg::py_shape;
             return Err(SourceError::new(
                 SourceErrorClass::TypeError,
                 format!("{name} and operand_batching_dims in gather op must be disjoint; got: {} and {}.",
-                        py_shape(dims), py_shape(batch)),
+                        python_tuple(dims), python_tuple(batch)),
             ));
         }
     }

@@ -1260,14 +1260,15 @@ where
     x.source_transpose(&permutation)
 }
 
-/// Format a canonical axis tuple using Python's tuple spelling.
-fn axis_tuple_repr(axes: &[BigInt]) -> String {
-    match axes {
+/// Format a slice using Python's tuple spelling (`()`, `(0,)`, `(0, 0)`).
+pub(crate) fn python_tuple<T: fmt::Display>(items: &[T]) -> String {
+    match items {
         [] => "()".to_owned(),
-        [axis] => format!("({},)", axis),
-        _ => format!(
+        [single] => format!("({single},)"),
+        items => format!(
             "({})",
-            axes.iter()
+            items
+                .iter()
                 .map(ToString::to_string)
                 .collect::<Vec<_>>()
                 .join(", ")

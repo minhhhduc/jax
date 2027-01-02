@@ -104,21 +104,6 @@ pub(super) fn operand_comparison(
     })
 }
 
-pub(super) fn python_tuple(values: &[BigInt]) -> String {
-    match values {
-        [] => "()".to_owned(),
-        [single] => format!("({single},)"),
-        values => format!(
-            "({})",
-            values
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-    }
-}
-
 pub(super) fn shaped_with(
     comparison: &crate::_src::core::AvalComparison,
     shape: Vec<BigInt>,

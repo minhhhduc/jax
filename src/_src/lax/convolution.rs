@@ -92,7 +92,7 @@ impl PaddingSpec<'_> {
     }
 }
 
-use crate::_src::mesh::python_tuple;
+use crate::_src::util::python_tuple;
 
 fn take_permutation(shape: &[usize], permutation: &[usize]) -> Vec<usize> {
     permutation

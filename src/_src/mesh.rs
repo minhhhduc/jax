@@ -21,6 +21,7 @@ use std::hash::{Hash, Hasher};
 use num_bigint::BigInt;
 
 use super::core::SourceError;
+use super::util::python_tuple;
 
 /// Source `AxisType`.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -46,22 +47,6 @@ impl fmt::Display for AxisType {
     }
 }
 
-
-/// Python tuple repr for already-rendered items (singletons keep a comma).
-pub(crate) fn python_tuple<T: std::fmt::Display>(items: &[T]) -> String {
-    match items {
-        [] => "()".to_owned(),
-        [single] => format!("({single},)"),
-        items => format!(
-            "({})",
-            items
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-    }
-}
 
 fn python_str_tuple(items: &[String]) -> String {
     python_tuple(
