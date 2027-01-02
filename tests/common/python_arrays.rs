@@ -32,6 +32,8 @@ pub fn decode(v: &Value) -> CoreIrValue {
     }
     match v["dtype"].as_str().unwrap() {
         "f32" => put!(data.iter().map(float).collect()),
+        "f64" => put!(serde_json::from_value::<Vec<f64>>(v["data"].clone()).unwrap()),
+        "u32" => put!(serde_json::from_value::<Vec<u32>>(v["data"].clone()).unwrap()),
         "c64" => put!(data.iter().map(complex).collect()),
         "i32" => put!(serde_json::from_value::<Vec<i32>>(v["data"].clone()).unwrap()),
         "bool" => put!(serde_json::from_value::<Vec<bool>>(v["data"].clone()).unwrap()),
@@ -85,6 +87,7 @@ pub fn check_host_eq(actual: &Array, expected: &Value, tol: f32) -> Result<(), S
     match expected["dtype"].as_str().unwrap() {
         "bool" => exact!(bool),
         "i32" => exact!(i32),
+        "u32" => exact!(u32),
         "f32" => absmax::check(
             read!(f32).iter().zip(data).map(|(&a, b)| (a.into(), float(b).into())),
             Some(tol.into()), Some(tol.into()),
