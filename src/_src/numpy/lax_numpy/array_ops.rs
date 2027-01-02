@@ -128,10 +128,11 @@ pub fn average(
     match weights {
         None => reductions::mean(a, axis, keepdims),
         Some(w) => {
-            let a_shape = shape(a)?;
-            let w_shape = shape(w)?;
+            let (a, w) = ufuncs::promote_pair_inexact(a, w)?;
+            let a_shape = shape(&a)?;
+            let w_shape = shape(&w)?;
             let w_aligned = if w_shape == a_shape {
-                w.clone()
+                w
             } else {
                 match axis {
                     None => {
@@ -143,14 +144,13 @@ pub fn average(
                         let norm = canonicalize_axis(*ax, a_shape.len())?;
                         let mut target = vec![1isize; a_shape.len()];
                         target[norm] = w_shape[0] as isize;
-                        reshape(w, &target)?
+                        reshape(&w, &target)?
                     }
-                    Some(_) => w.clone(),
+                    Some(_) => w,
                 }
             };
-            let num =
-                reductions::sum(&ufuncs::multiply(a, &w_aligned)?, axis, keepdims)?;
             let den = reductions::sum(&w_aligned, axis, keepdims)?;
+            let num = reductions::sum(&ufuncs::multiply(&a, &w_aligned)?, axis, keepdims)?;
             ufuncs::true_divide(&num, &den)
         }
     }

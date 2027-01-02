@@ -2793,6 +2793,15 @@ def _public_cases():
         records["simpson_empty"] = dict(inputs=dict(x=_record_array(y[:0])), dx=dx)
 
         _one_hot_cases(record)
+        rng_avg = _rng("average_axis")
+        shape = tuple(rng_avg.randint(2, 6, size=2))
+        values = rng_avg.randint(-8, 9, size=shape, dtype=np.int32)
+        weights = rng_avg.permutation(np.arange(1, shape[0] + 1, dtype=np.int32))
+        for mode in ("x32", "x64"):
+            with jax.enable_x64(mode == "x64"):
+                x, w = jnp.asarray(values), jnp.asarray(weights)
+                record(f"average_axis_{mode}", jnp.average(x, axis=0, weights=w),
+                       x=x, weights=w, options=dict(axis=[0]))
         _window_cases(record, reject)
         _lax_utility_cases(records, record, reject)
         _stats_core_cases(record, reject)

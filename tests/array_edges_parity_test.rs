@@ -1,4 +1,6 @@
 //! JAX 0.12.1 indexing, packing and array manipulation edge cases.
+#[path = "common/numeric.rs"]
+mod numeric;
 use jax::Array;
 use jax::_src::array::PjrtElement;
 use jax::_src::core::{CoreIrError, CoreIrValue, SourceErrorClass};
@@ -716,13 +718,10 @@ mod shapes_and_values {
     }
     #[test]
     fn average_aligns_weights_to_axis() {
-        let out = values::<f32>(np::average(
-            &matrix(),
-            Some(&[0]),
-            Some(&ints(&[1, 2])),
-            false,
-        ));
-        assert_eq!(out, vec![3., 4., 5.]);
+        numeric::run_result(&format!("average_axis_{}", numeric::mode()), |x, s| {
+            let axis: Vec<isize> = serde_json::from_value(s["axis"].clone()).unwrap();
+            np::average(x, Some(&axis), Some(&numeric::operand(s, "weights")), false)
+        });
     }
     #[test]
     fn average_requires_axis_when_shapes_differ() {
