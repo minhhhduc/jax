@@ -1267,6 +1267,217 @@ def _hijax_cases(record, reject):
             record("blackman_"+mode, jnp.blackman(n+m), options=dict(length=n+m), atol=1e-6)
 
 
+def _creation_index_cases(record, reject):
+    """Array creation, spacing and update contracts of jax.numpy (issue #1025)."""
+    rng = _rng("creation_index")
+    n, m = rng.randint(2, 5, 2).tolist()
+    fill = float(rng.randint(1, 4)) + 0.75
+    with jax.enable_x64(False):
+        # lax_numpy_test.py::testZerosOnes: shape and dtype are the whole contract
+        # of `zeros`/`ones` and their `_like` forms, while `empty` leaves buffer
+        # contents backend-defined. testFullLike pins the cast of `fill_value`.
+        for key, shape in (("scalar", ()), ("matrix", (n, m)), ("empty", (n, 0, m))):
+            opts = dict(shape=list(shape))
+            for name in ("bool", "int8", "int16", "int32", "uint8", "uint16",
+                         "uint32", "float32", "complex64"):
+                dtype = np.dtype(name)
+                proto = jnp.zeros(shape, dtype)
+                tail = f"{key}_{name}"
+                record(f"creation_zeros_{tail}", jnp.zeros(shape, dtype), options=opts)
+                record(f"creation_ones_{tail}", jnp.ones(shape, dtype), options=opts)
+                record(f"creation_like_zeros_{tail}", jnp.zeros_like(proto), x=proto)
+                record(f"creation_like_ones_{tail}", jnp.ones_like(proto), x=proto)
+                record(f"creation_like_full_{tail}", jnp.full_like(proto, fill), x=proto,
+                       options=dict(fill=fill))
+        # testZerosOnesLike: an explicit dtype retypes the prototype, so the
+        # request is recorded next to the call instead of being read back from the
+        # golden output.
+        proto = jnp.zeros((n, m), np.dtype("int32"))
+        record("creation_like_ones_override_bool", jnp.ones_like(proto, dtype=bool), x=proto,
+               options=dict(dtype_override="bool"))
+        record("creation_like_zeros_override_float32", jnp.zeros_like(proto, dtype=np.float32),
+               x=proto, options=dict(dtype_override="float32"))
+        for name in ("bool", "int32", "uint8", "float32", "complex64"):
+            size = int(rng.randint(2, 5))
+            record(f"creation_identity_{name}", jnp.identity(size, np.dtype(name)),
+                   options=dict(n=size))
+
+        span = int(rng.randint(1, 3))
+        div = 1 << span
+        lo = int(rng.randint(1, 4))
+        hi = lo + div
+
+        def arange(tag, start, stop, step):
+            opts = dict(start=float(start), stop=float(stop), step=float(step))
+            record(f"creation_arange_{tag}", jnp.arange(**opts), options=opts)
+
+        # testArangeRandomValues: forward, reversed, stepped and sign-mismatched
+        # ranges over exactly representable integers.
+        arange("forward", lo, hi, 1)
+        arange("reversed", hi, lo - 1, -1)
+        arange("step", lo, hi + div, 2)
+        arange("empty", hi, lo - 1, 1)
+        arange("single", lo, lo + 1, 1)
+
+        def spacing(family, tag, op, *, dtype=None, **kwargs):
+            options = dict(kwargs) if dtype is None else dict(kwargs, dtype_override=dtype)
+            record(f"creation_{family}_{tag}", op(dtype=dtype, **kwargs), options=options)
+
+        # testLinspace: `_linspace` interpolates `start*(1-t) + (stop/div)*t` in the
+        # computation dtype, so integral bounds with a power-of-two `div` keep every
+        # float32 sample exact and no tolerance is recorded.
+        spacing("linspace", "endpoint", jnp.linspace, start=float(lo), stop=float(hi),
+                num=2 * div + 1, endpoint=True)
+        spacing("linspace", "open", jnp.linspace, start=float(lo), stop=float(hi),
+                num=2 * div, endpoint=False)
+        spacing("linspace", "singleton", jnp.linspace, start=float(lo), stop=float(hi),
+                num=1, endpoint=True)
+        spacing("linspace", "singleton_open", jnp.linspace, start=float(lo), stop=float(hi),
+                num=1, endpoint=False)
+        spacing("linspace", "empty", jnp.linspace, start=float(lo), stop=float(hi),
+                num=0, endpoint=True)
+        spacing("linspace", "empty_open", jnp.linspace, start=float(lo), stop=float(hi),
+                num=0, endpoint=False)
+        # testLinspaceInteger: the computation dtype floors before the cast, so the
+        # half-integral grid pins the rounding direction.
+        spacing("linspace", "integer", jnp.linspace, start=0., stop=float(div),
+                num=2 * div + 1, endpoint=True, dtype="int32")
+
+        # testLogspace: the exponents come from `linspace` and are raised to `base`,
+        # so integral exponents over an exactly representable base are the only
+        # tolerance-free goldens.
+        first = int(rng.randint(0, 2))
+        gap = int(rng.randint(1, 3))
+        spacing("logspace", "base_two", jnp.logspace, start=float(first),
+                stop=float(first + 2 * gap), num=3, base=2., endpoint=True)
+        spacing("logspace", "decades", jnp.logspace, start=0., stop=float(gap),
+                num=gap + 1, base=10., endpoint=True)
+        # `endpoint=False` divides the span by `num` rather than `num - 1`, so a
+        # power-of-two sample count of at least four keeps the exponents integral,
+        # leaves interior samples, and lands the excluded `stop` bound on a
+        # representable power of two.
+        samples = 1 << int(rng.randint(2, 4))
+        spacing("logspace", "base_two_open", jnp.logspace, start=float(first),
+                stop=float(first + gap * samples), num=samples, base=2., endpoint=False)
+        # testGeomspace: sign handling, including the real-dtype all-NaN interior of
+        # opposite signs, again restricted to exact powers of ten.
+        power = gap + 1
+        spacing("geomspace", "positive", jnp.geomspace, start=1., stop=10. ** power,
+                num=power + 1, endpoint=True)
+        spacing("geomspace", "negative", jnp.geomspace, start=-1., stop=-(10. ** power),
+                num=power + 1, endpoint=True)
+        # Opposite signs: `sign(start)` is fixed for the whole result and
+        # `log10(stop/sign)` is NaN, so every sample is NaN. The magnitude is one of
+        # the exact powers of ten above and `num >= 3` keeps a sample strictly
+        # between the two endpoints, which `num == 2` does not.
+        magnitude = 10. ** int(rng.randint(0, power + 1))
+        spacing("geomspace", "opposite_signs", jnp.geomspace, start=magnitude,
+                stop=-magnitude, num=int(rng.randint(3, 6)), endpoint=True)
+
+        # testPut/testPlace: unique in-bounds targets only, because a repeated
+        # index keeps an implementation-defined winner in both libraries.
+        size = int(rng.randint(4, 9))
+        base = jnp.asarray(rng.randint(-9, 10, size), dtype=jnp.int32)
+        picks = [int(i) for i in rng.permutation(size)]
+
+        def values(count):
+            return jnp.asarray(rng.randint(-9, 10, count), dtype=jnp.int32)
+
+        def put(tag, a, ind, v, mode=None, error=False):
+            targets = jnp.asarray(ind, dtype=jnp.int32)
+
+            def op(a, v):
+                return jnp.put(a, targets, v, mode=mode, inplace=False)
+
+            options = dict(indices=[int(i) for i in ind], mode=mode)
+            if error:
+                reject(f"update_put_{tag}", op, options, x=a, v=v)
+            else:
+                record(f"update_put_{tag}", op(a, v), x=a, v=v, options=options)
+
+        put("unique", base, picks[:3], values(3))
+        put("tiles_values", base, picks, values(2))
+        put("drops_values", base, picks[:2], values(4))
+        # The default mode runs `unravel_index`, which clips out-of-bound flats.
+        put("clips_default", base, [size + int(rng.randint(1, 3))], values(1))
+        put("clip", base, [size + int(rng.randint(1, 3)), -int(rng.randint(1, size))],
+            values(2), mode="clip")
+        # `wrap` folds both out-of-bound ends onto in-bounds positions that stay
+        # distinct by construction.
+        folded = int(rng.randint(1, 3))
+        wrapped = int(rng.choice([i for i in range(size) if i != folded]))
+        put("wrap", base, [size + folded, wrapped - size], values(2), mode="wrap")
+        grid_rows, grid_cols = (int(v) for v in rng.randint(3, 5, 2))
+        grid = jnp.asarray(rng.randint(-9, 10, (grid_rows, grid_cols)), dtype=jnp.int32)
+        put("flattens", grid, [int(i) for i in rng.permutation(grid.size)[:3]], values(3))
+        # Empty operands return the input before `mode` is validated, so an empty
+        # value array returns `base` unchanged under `raise` and under a bad mode,
+        # while a non-empty update with either mode is rejected below.
+        put("empty_values", base, picks[:2], values(0), mode="raise")
+        put("empty_values_bad_mode", base, picks[:2], values(0), mode="bogus")
+        put("empty_indices", base, [], values(3))
+        put("empty_array", base[:0], picks[:2], values(2))
+        put("bad_mode", base, picks[:2], values(2), mode="bogus", error=True)
+        put("raise_mode", base, picks[:2], values(2), mode="raise", error=True)
+
+        mask = jnp.zeros(size, dtype=bool).at[jnp.asarray(picks[:3], dtype=jnp.int32)].set(True)
+
+        def place(tag, a, m, v, error=False):
+            def op(a, m, v):
+                return jnp.place(a, m, v, inplace=False)
+
+            if error:
+                reject(f"update_place_{tag}", op, {}, x=a, mask=m, v=v)
+            else:
+                record(f"update_place_{tag}", op(a, m, v), x=a, mask=m, v=v)
+
+        place("repeats_values", base, mask, values(2))
+        place("truncates_values", base, mask, values(5))
+        place("scalar_value", base, mask, jnp.asarray(rng.randint(-9, 10), dtype=jnp.int32))
+        place("integer_mask", base, mask.astype(jnp.int32), values(2))
+        place("empty_array", base[:0], mask[:0], values(2))
+        place("mask_size", base, mask[:-1], values(2), error=True)
+        place("empty_values", base, mask, values(0), error=True)
+        place("size_before_values", base, mask[:-1], values(0), error=True)
+
+        # testPutAlongAxis: rows and columns broadcast, the indexed axis is
+        # parametric and `values` only has to be broadcastable to `indices`.
+        def along(tag, a, ind, v, axis, error=False):
+            def op(a, ind, v):
+                return jnp.put_along_axis(a, ind, v, axis=axis, inplace=False)
+
+            options = dict(axis=axis)
+            if error:
+                reject(f"update_along_axis_{tag}", op, options, x=a, indices=ind, v=v)
+            else:
+                record(f"update_along_axis_{tag}", op(a, ind, v), x=a, indices=ind, v=v,
+                       options=options)
+
+        # Every row targets a distinct subset of its own columns, taken from a
+        # permutation so no column is written twice; `grid_cols >= 3` keeps at least
+        # two distinct targets per row and leaves the rest untouched.
+        width = grid_cols - 1
+        rows = jnp.asarray([rng.permutation(grid_cols)[:width] for _ in range(grid_rows)],
+                           dtype=jnp.int32)
+        row_values = values(grid_rows).reshape(grid_rows, 1)
+        along("row_broadcast", grid, rows, row_values, 1)
+        along("negative_axis", grid, rows, row_values, -1)
+        columns = jnp.asarray(np.stack([rng.permutation(grid_rows) for _ in range(grid_cols)],
+                                      axis=1), dtype=jnp.int32)
+        along("column_axis", grid, columns, values(grid_cols).reshape(1, grid_cols), 0)
+        length = int(rng.randint(3, 6))
+        vector = values(length)
+        scatter = [int(i) for i in rng.permutation(length)[:2]]
+        targets = jnp.asarray([scatter[0] - length, scatter[1]], dtype=jnp.int32)
+        along("scalar_values", vector, targets,
+              jnp.asarray(rng.randint(-9, 10), dtype=jnp.int32), 0)
+        along("row_values", vector, targets, values(1), 0)
+        along("unbroadcastable", vector, jnp.asarray(scatter, dtype=jnp.int32), values(3), 0,
+              error=True)
+        along("rank_mismatch", grid, jnp.asarray(scatter, dtype=jnp.int32), values(2), 0,
+              error=True)
+
+
 def _public_cases():
     """Small public API checks using test_util-style samples and explicit edge conditions."""
     from jax.scipy import linalg, signal, special
@@ -1413,6 +1624,7 @@ def _public_cases():
         _sorting_cases(record, reject)
         _ordering_cases(record, reject)
         _transform_cases(record, reject)
+        _creation_index_cases(record, reject)
         host = _sample(_rng("array_metadata"), (2, 3), "float32", "default")
         for name, device in (("default_array", None), ("placed_array", jax.devices()[0])):
             arr = jax.device_put(host, device).block_until_ready()
