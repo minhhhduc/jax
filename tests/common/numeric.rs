@@ -95,16 +95,29 @@ pub fn run(name: &str, op: impl FnOnce(&CoreIrValue, &Value) -> CoreIrValue) {
     run_result(name, |x, spec| Ok(op(x, spec)));
 }
 
+pub fn mode() -> &'static str {
+    if jax::_src::abstract_arrays::dtype_config().enable_x64 {
+        "x64"
+    } else {
+        "x32"
+    }
+}
+
+pub fn names(prefix: &str) -> impl Iterator<Item = &'static str> + '_ {
+    let mut names = cases()
+        .keys()
+        .map(String::as_str)
+        .filter(move |name| name.starts_with(prefix))
+        .peekable();
+    assert!(names.peek().is_some(), "missing fixtures for {prefix}");
+    names
+}
+
 pub fn run_group(
     prefix: &str,
     op: impl Fn(&CoreIrValue, &Value) -> Result<CoreIrValue, jax::_src::core::CoreIrError>,
 ) {
-    let mut names = cases()
-        .keys()
-        .filter(|name| name.starts_with(prefix))
-        .peekable();
-    assert!(names.peek().is_some(), "missing fixtures for {prefix}");
-    for name in names {
+    for name in names(prefix) {
         eprintln!("{name}");
         run_result(name, &op);
     }
@@ -151,7 +164,13 @@ pub fn check_result(name: &str, value: CoreIrValue) {
                 serde_json::from_value(spec["output"]["values"].clone()).unwrap();
             assert_eq!(serde_json::json!(y.shape()), spec["output"]["shape"]);
             assert_eq!(y.len(), gold.len());
-            let epsilon = spec["atol"].as_f64().unwrap();
+            let Some(epsilon) = spec["atol"].as_f64() else {
+                assert!(
+                    y.iter().map(|z| (z.re, z.im)).eq(gold),
+                    "{name}: complex values differ"
+                );
+                return;
+            };
             absmax::check_errors(y.iter().zip(gold).map(|(z, (re, im))| {
                 let error = (z.re - re).hypot(z.im - im);
                 if !error.is_finite() {

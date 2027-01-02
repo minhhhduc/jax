@@ -7,7 +7,7 @@ use crate::_src::dtypes::DType;
 use crate::_src::lax::lax;
 
 use super::lax_numpy::{
-    astype, canonicalize_axis, ravel, reshape, scalar_i32_val, shape, value_dtype, where_,
+    astype, canonicalize_axis, ravel, reshape, shape, value_dtype,
 };
 
 /// `jnp.sort`.
@@ -36,6 +36,13 @@ pub fn sort(
     Ok(sorted)
 }
 
+fn sort_index_dtype(size: usize) -> DType {
+    match crate::_src::lax::utils::int_dtype_for_dim(&size.into(), true) {
+        DType::Int32 => crate::_src::dtypes::default_int_dtype(&crate::_src::abstract_arrays::dtype_config()),
+        dtype => dtype,
+    }
+}
+
 /// `jnp.argsort`.
 pub fn argsort(
     a: &CoreIrValue,
@@ -51,7 +58,7 @@ pub fn argsort(
         }
     };
     let shape = shape(&array)?;
-    let mut iota = lax::iota(DType::Int32, &shape, axis)?;
+    let mut iota = lax::iota(sort_index_dtype(shape[axis]), &shape, axis)?;
     let mut array = array;
     if descending && stable {
         array = lax::rev(&array, &[axis])?;
@@ -98,10 +105,10 @@ pub fn lexsort(
         )));
     }
     if shape.is_empty() {
-        return scalar_i32_val(0);
+        return super::array_creation::zeros(&[], sort_index_dtype(1));
     }
     let axis = canonicalize_axis(axis, shape.len())?;
-    let iota = lax::iota(DType::Int32, &shape, axis)?;
+    let iota = lax::iota(sort_index_dtype(shape[axis]), &shape, axis)?;
     let mut operands: Vec<CoreIrValue> = keys.iter().rev().cloned().collect();
     operands.push(iota);
     let mut sorted = lax::sort(&operands, axis as isize, true, keys.len())?;
@@ -133,19 +140,11 @@ pub fn searchsorted(
             format!("invalid argument side='{side}', expected 'left' or 'right'"),
         )));
     }
-    let n = a_shape[0];
     let v_shape = shape(v)?;
     let m: usize = v_shape.iter().product();
 
     let ordered = if let Some(s) = sorter {
-        let s_shape = shape(s)?;
         let s_dt = value_dtype(s)?;
-        if s_shape != a_shape {
-            return Err(CoreIrError::Source(SourceError::new(
-                crate::_src::core::SourceErrorClass::ValueError,
-                "searchsorted: sorter must have the same shape as a".to_string(),
-            )));
-        }
         if !matches!(
             s_dt,
             DType::Int8
@@ -159,37 +158,15 @@ pub fn searchsorted(
         ) {
             return Err(CoreIrError::Source(SourceError::new(
                 crate::_src::core::SourceErrorClass::TypeError,
-                "searchsorted: sorter must contain integer indices".to_string(),
+                format!("Indexer must have integer or boolean type, got indexer with type {}", s_dt.name()),
             )));
         }
-        if n == 0 {
-            Arc::clone(a)
-        } else {
-            let s_i32 = astype(s, DType::Int32)?;
-            let zero = super::array_creation::zeros(&[n], DType::Int32)?;
-            let n_s = scalar_i32_val(n as i32)?;
-            let n_v = lax::broadcast_in_dim(&n_s, &[n], &[])?;
-            let s_norm = where_(&lax::lt(&s_i32, &zero)?, &lax::add(&s_i32, &n_v)?, &s_i32)?;
-            let idx = reshape(&s_norm, &[n as isize, 1])?;
-            let dnums = crate::_src::lax::lax::GatherDimensionNumbers {
-                offset_dims: vec![],
-                collapsed_slice_dims: vec![0],
-                operand_batching_dims: vec![],
-                start_indices_batching_dims: vec![],
-                start_index_map: vec![0],
-            };
-            lax::gather(
-                a,
-                &idx,
-                dnums,
-                &[1],
-                crate::_src::lax::lax::GatherScatterMode::Clip,
-            )?
-        }
+        super::indexing::take_along_axis(a, s, Some(0), true, "clip", None)?
     } else {
         Arc::clone(a)
     };
 
+    let n = shape(&ordered)?[0];
     if n == 0 || m == 0 {
         return super::array_creation::zeros(&v_shape, DType::Int32);
     }

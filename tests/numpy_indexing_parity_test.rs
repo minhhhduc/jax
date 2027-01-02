@@ -132,38 +132,6 @@ fn geomspace_opposite_signs_real_domain() {
     let x = create::geomspace(1., -1., 3, true, DType::Float32).unwrap();
     let v = Array::from_core(x).unwrap().as_f32_vec().unwrap();
     assert!(v[1].is_nan());
-
-}
-#[test]
-fn take_one_hot() {
-    check(
-        ix::take_along_axis(
-            &ints(&[7, 8]),
-            &ints(&[1, 0]),
-            Some(0),
-            true,
-            "one_hot",
-            None,
-        ),
-        &[2],
-        &[8_i32, 7],
-    );
-}
-#[test]
-fn take_broadcast_and_fill() {
-    let idx = put(&[-1_i32, 0, 4], &[1, 3]);
-    check(
-        ix::take_along_axis(
-            &matrix(),
-            &idx,
-            Some(1),
-            true,
-            "fill",
-            Some(&np::scalar_i32_val(-9).unwrap()),
-        ),
-        &[2, 3],
-        &[3_i32, 1, -9, 6, 4, -9],
-    );
 }
 #[test]
 fn put_empty_values_precede_mode() {

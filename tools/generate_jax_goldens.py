@@ -902,6 +902,115 @@ def _transform_cases(record, reject):
         record(f"opposite_{i}", jnp.concatenate([neg.as_rotvec(), neg.as_mrp()]), x=vec, atol=1e-12)
 
 
+def _ordering_cases(record, reject):
+    rng = _rng("ordering")
+    x = jnp.asarray(rng.choice(30, 3, replace=False), dtype=jnp.int32)
+    repeated = jnp.append(x,x[:1])
+    for mode in ("x32", "x64"):
+        with jax.enable_x64(mode == "x64"):
+            for key, a, size, fill in (("matrix", repeated.reshape(2,2), None, None),
+                                       ("pad", repeated, 5, None), ("truncate", repeated, 2, None),
+                                       ("empty", x[:0], 2, int(rng.randint(1,10)))):
+                values, *metadata = jnp.unique(a, True, True, True, size=size, fill_value=fill)
+                name = f"unique_{mode}_{key}"
+                extra = {} if fill is None else dict(fill=jnp.int32(fill))
+                record(name, values, x=a, options=dict(size=size), **extra)
+                for attr, result in zip(("indices","inverse","counts"), metadata, strict=True):
+                    record(f"{attr}_{name}", result)
+            beta = float(rng.uniform(3,5))
+            for op in ("hamming","hanning","blackman","bartlett","kaiser"):
+                opts = dict(beta=beta) if op == "kaiser" else {}
+                for length in range(33):
+                    result = getattr(jnp,op)(length, **opts)
+                    record(f"window_{mode}_{op}_{length}", result, options=dict(op=op, length=length, **opts),
+                           atol=1e-6)
+
+    z = jnp.asarray(rng.uniform(1,2) + 1j * x, dtype=jnp.complex64)
+    a, b = z[:2], z[1:]
+    for op in ("partition", "argpartition"):
+        opts = dict(kth=0, axis=-1)
+        reject("complex_"+op, lambda a: getattr(jnp,op)(a, **opts), opts, x=a)
+    for invert in (False, True):
+        record(f"membership_{invert}", jnp.isin(a,b,invert=invert), x=a, y=b, options=dict(invert=invert))
+    for op in ("intersect1d","setdiff1d","setxor1d"):
+        record("complex_"+op, getattr(jnp,op)(a,b), x=a, y=b)
+    y = x[1:2].astype(jnp.float32)
+    record("mixed_setdiff", jnp.setdiff1d(x,y), x=x, y=y)
+
+
+def _sorting_cases(record, reject):
+    rng = _rng("numpy_sorting")
+    n = int(rng.randint(5, 10))
+    grid = jnp.asarray(rng.permutation(2*n).reshape(2,n), dtype=jnp.float32)
+    x = grid[0].at[-1].set(grid[0,0])
+    keys = x.astype(jnp.int32)
+    primary = jnp.asarray(rng.randint(0, 2, n), dtype=jnp.int32)
+    for mode in ("x32", "x64"):
+        with jax.enable_x64(mode == "x64"):
+            for desc in (False, True):
+                opts = dict(axis=-1, stable=True, descending=desc)
+                record(f"argsort_{mode}_{desc}", jnp.argsort(x, **opts), x=x, options=opts)
+            flat = jnp.stack([keys, keys])
+            opts = dict(axis=None, stable=True, descending=True)
+            record(f"argsort_{mode}_flat", jnp.argsort(flat, **opts), x=flat, options=opts)
+            for batch in (1, 2):
+                opts = dict(axis=-1, batch_size=batch)
+                record(f"lexsort_{mode}_batch{batch}", jnp.lexsort([keys,primary], **opts),
+                       x=keys, y=primary, options=opts)
+            for name, seq in (("single", [keys]), ("pair", [keys, primary]), ("scalar", [keys[0]])):
+                opts = dict(axis=-1, batch_size=16)
+                record(f"lexsort_{mode}_{name}", jnp.lexsort(seq, **opts), x=seq[0],
+                       options=opts, **({"y": seq[1]} if len(seq)>1 else {}))
+    for key, batch in (("empty", 1), ("zero", 0)):
+        opts = dict(axis=-1, batch_size=batch)
+        reject("lexsort_"+key, lambda: jnp.lexsort([], **opts), opts)
+    opts = dict(axis=-1, batch_size=16)
+    reject("lexsort_shapes", lambda x,y: jnp.lexsort([x,y], **opts), opts, x=keys, y=primary[:-1])
+
+    for name, a, axis, desc in (("asc", x, -1, False), ("desc", x, -1, True),
+                                ("flat", grid, None, False), ("rows", grid, 1, False),
+                                ("cols", grid, 0, False), ("bad", grid, grid.ndim+2, False)):
+        opts = dict(axis=axis, stable=True, descending=desc)
+        if name == "bad":
+            reject("sort_"+name, lambda a: jnp.sort(a, **opts), opts, x=a)
+        else:
+            record("sort_"+name, jnp.sort(a, **opts), x=a, options=opts)
+
+    for desc in (False, True):
+        a = x.at[1].set(jnp.nan)
+        opts = dict(axis=-1, stable=True, descending=desc)
+        record(f"sort_nan_{desc}", jnp.sort(a, **opts), x=a, options=opts)
+
+    ordered = jnp.sort(keys)
+    q = jnp.arange(ordered.min()-1, ordered.max()+2, dtype=jnp.int32)
+    for name, a in (("rank", grid), ("side", keys)):
+        reject("searchsorted_"+name, lambda a,v: jnp.searchsorted(a,v,side="bad"),
+               dict(side="bad"), x=a, query=q)
+    sorter = jnp.argsort(keys, dtype=jnp.int32)
+    for name, a, side, order in (("left", ordered, "left", None), ("right", ordered, "right", None),
+                                 ("permuted", keys, "left", sorter), ("permuted_right", keys, "right", sorter), ("short", keys, "left", sorter[:-1]),
+                                 ("wrapped", keys, "left", sorter-n), ("invalid", keys, "left", sorter.astype(jnp.float32))):
+        args = dict(x=a, query=q)
+        if order is not None:
+            args["sorter"] = order
+        if name == "invalid":
+            reject("searchsorted_"+name, lambda a,q,s: jnp.searchsorted(a,q,side,s), dict(side=side), **args)
+        else:
+            record("searchsorted_"+name, jnp.searchsorted(a,q,side,order), options=dict(side=side), **args)
+
+    outside = jnp.array([-1, 0, n+1], dtype=jnp.int32)
+    for name, a, idx, axis, mode, fill in (
+        ("ordered", grid, jnp.argsort(grid, dtype=jnp.int32), 1, "fill", None),
+        ("wrap", x, outside[:2], 0, "fill", None), ("fill", x, outside, 0, "fill", None),
+        ("clip", x, outside, 0, "clip", None), ("hot", keys, sorter, 0, "one_hot", None),
+        ("broadcast", grid.astype(jnp.int32), outside[None,:], 1, "fill", -int(rng.randint(1,n))),
+    ):
+        opts = dict(axis=axis, mode=mode, wrap_negative_indices=True)
+        extra = {} if fill is None else dict(fill=jnp.int32(fill))
+        record("take_along_"+name, jnp.take_along_axis(a, idx, fill_value=fill, **opts),
+               options=opts, x=a, indices=idx, **extra)
+
+
 def _numpy_index_cases(record, reject):
     rng = _rng("numpy_index")
     n, m = rng.randint(4, 8, 2).tolist()
@@ -1209,6 +1318,8 @@ def _public_cases():
         _hijax_cases(record, reject)
         _indexing_conv_cases(record, reject)
         _numpy_index_cases(record, reject)
+        _sorting_cases(record, reject)
+        _ordering_cases(record, reject)
         _transform_cases(record, reject)
         host = _sample(_rng("array_metadata"), (2, 3), "float32", "default")
         for name, device in (("default_array", None), ("placed_array", jax.devices()[0])):
