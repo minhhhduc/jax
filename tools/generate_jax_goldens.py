@@ -1554,6 +1554,131 @@ def _window_cases(record, reject):
     )
 
 
+def _distribution_cases(record, reject):
+    # jax/tests/scipy_stats_test.py: draw parameters inside each support;
+    # boundaries, poles and nonintegral counts are separate source contracts.
+    from jax.scipy import special, stats
+
+    rng = _rng("scipy_distributions")
+    loc, scale, a, b = rng.uniform(1.25, 2.5, 4)
+    p = rng.uniform(.25, .75)
+    k = int(rng.randint(1, 4))
+    midpoint = loc + scale / 2
+    shifted = loc + scale
+    extreme = rng.uniform(19, 22)
+    with jax.enable_x64(False):
+        def emit(group, ops, *args, tag="", **kwargs):
+            module = special if group == "special" else getattr(stats, group)
+            args = [jnp.asarray(x, dtype=jnp.float32) if np.isscalar(x) else x for x in args]
+            inputs = dict(zip("xyzwv"[:len(args)], args, strict=True))
+            for op in ops.split():
+                name = f"dist_{group}_{op}{tag}"
+                opts = dict(op=op, **kwargs)
+                fun = getattr(module, op)
+                if kwargs.get("exact") or "allow_singular" in kwargs or any(jnp.iscomplexobj(x) for x in args):
+                    reject(name, lambda *xs: fun(*xs, **kwargs), opts, **inputs)
+                else:
+                    record(name, fun(*args, **kwargs), atol=2e-6,
+                           options=dict(opts, rtol=2e-5), **inputs)
+
+        for group, args in dict(
+            bernoulli=(k+1, p, k), betabinom=(k, k+2, a, b, 0),
+            binom=(k, k+2, p, 0), geom=(k, p, 0), nbinom=(k, a, p, 0),
+            poisson=(k+1, a, 1),
+        ).items():
+            emit(group, "pmf logpmf", *args)
+            if group in ("geom", "nbinom", "poisson"):
+                emit(group, "pmf", args[0]+.5, *args[1:], tag="_fractional")
+        emit("bernoulli", "cdf", 0, p)
+        emit("bernoulli", "ppf", 1-p, p)
+        emit("poisson", "cdf", 0, a, 0)
+        for tag, offset in (("_base", 0), ("_shift", k)):
+            emit("poisson", "entropy", a, offset, tag=tag)
+
+        for group, args in dict(
+            beta=(midpoint, a, b, loc, scale), cauchy=(shifted, loc, scale),
+            chi2=(a, b, 0, 1), expon=(shifted, loc, scale),
+            gamma=(shifted, a, loc, scale), gennorm=(a, b),
+            gumbel_l=(loc, loc, scale), gumbel_r=(loc, loc, scale),
+            laplace=(shifted, loc, scale), logistic=(loc, loc, scale),
+            norm=(loc, loc, scale), pareto=(loc+2*scale, a, loc, scale),
+            t=(loc, a, loc, scale), truncnorm=(0, -a, a, 0, 1),
+            uniform=(midpoint, loc, scale), vonmises=(a, 0), wrapcauchy=(0, p),
+        ).items():
+            emit(group, "pdf logpdf", *args)
+            if group in ("beta", "cauchy", "chi2", "expon", "gamma", "gumbel_l",
+                         "gumbel_r", "norm", "pareto", "truncnorm"):
+                x = {"norm": shifted, "beta": loc+scale/4}.get(group, args[0])
+                emit(group, "cdf logcdf sf logsf", x, *args[1:])
+            if group in ("norm", "cauchy", "logistic"):
+                emit(group, "ppf isf", .5, loc, scale)
+            if group in ("expon", "uniform", "gumbel_l", "gumbel_r", "pareto"):
+                emit(group, "ppf", p, *args[1:])
+        emit("gennorm", "cdf", 0, b)
+        emit("uniform", "cdf", midpoint, loc, scale)
+        emit("laplace", "cdf", loc, loc, scale)
+        emit("logistic", "cdf sf", loc, loc, scale)
+        emit("norm", "logcdf", -extreme, 0, 1, tag="_extreme")
+        emit("norm", "logsf", extreme, 0, 1, tag="_extreme")
+
+        alpha = jnp.asarray(rng.uniform(1, 2, 3))
+        coords = jnp.asarray(rng.dirichlet(alpha))
+        emit("dirichlet", "pdf logpdf", coords, alpha)
+        emit("dirichlet", "pdf logpdf", coords[:-1], alpha, tag="_implicit")
+        probs = jnp.asarray([p, 1-p])
+        counts = jnp.asarray(rng.randint(1, 4, 2), dtype=jnp.int32)
+        emit("multinomial", "pmf", counts, counts.sum(), probs)
+        emit("multinomial", "logpmf", counts, counts.sum()+1, probs)
+        origin = jnp.zeros_like(probs)
+        cov = jnp.eye(origin.size)
+        emit("multivariate_normal", "pdf logpdf", origin, origin, cov)
+        for flag in (False, True):
+            emit("multivariate_normal", "logpdf", origin, origin, cov,
+                 tag=f"_{flag}", allow_singular=flag)
+
+        for op, values in dict(
+            logit=[0, 1], expit=[-extreme**3], ndtr=[0], ndtri=[1], log_ndtr=[-extreme],
+            erf=[0], erfc=[0], erfinv=[-1], gamma=[k+2, 0., -0., -1, -2, -3, -.5, jnp.int32(k+2)],
+            gammaln=[k+2], digamma=[1], entr=[-a, 0, p, jnp.int32(-k)],
+        ).items():
+            for i, x in enumerate(values):
+                emit("special", op, x, tag=f"_{i}")
+        emit("special", "beta betaln", a, b)
+        emit("special", "betainc", a, b, p)
+        emit("special", "gammainc gammaincc", a, a)
+        for i, (x, y) in enumerate([(-.5, 1), (1, -1.5), (-0., k+1), (-1, k+.5)]):
+            emit("special", "beta", x, y, tag=f"_edge{i}")
+        for i, x in enumerate([np.inf, a]):
+            emit("special", "betaln", x, np.inf, tag=f"_inf{i}")
+        for i, (x, y) in enumerate([(0, -a), (0, np.nan), (jnp.int32(0), np.nan)]):
+            emit("special", "xlogy xlog1py", x, y, tag=f"_{i}")
+        for i, x in enumerate([-k, k+1, -.5, 0]):
+            emit("special", "factorial", x, exact=x == 0, tag=f"_{i}")
+        for i, (n, r) in enumerate([(k, k+1), (np.nan, k), (k, np.nan)]):
+            emit("special", "comb", n, r, repetition=False, tag=f"_{i}")
+        emit("special", "comb", k, k+1, repetition=True, tag="_repeat")
+        for i, (n, r) in enumerate([(0, 0), (0, 1), (1, k+1), (k+1, k), (-k, 0)]):
+            emit("special", "comb", jnp.int32(n), jnp.int32(r), repetition=True, tag=f"_int{i}")
+        z = jnp.asarray([complex(a, b)])
+        emit("special", "beta betaln", z, a, tag="_complex")
+        emit("special", "entr", z, tag="_complex")
+
+    data, points = jnp.array([-a, a]), jnp.array([-shifted, shifted])
+    kde = stats.gaussian_kde(data)
+    record("kde_pdf", kde.pdf(points), x=data, points=points, atol=1e-12)
+    bounds = jnp.array([-jnp.inf, data.mean()])
+    record("kde_box", kde.integrate_box_1d(*bounds), x=data, bounds=bounds, atol=1e-10)
+    for op in ("xlogy", "xlog1py", "kl_div"):
+        pairs = [(0., np.nan)]
+        if op == "kl_div":
+            pairs += [(np.nan, a), (0., 0.), (0., b), (a, 0.), (-a, b), (b, b),
+                      (1. + 2.**-int(rng.randint(29, 32)), 1.)]
+        for i, pair in enumerate(pairs):
+            x, y = map(jnp.float64, pair)
+            tol = dict(atol=0., options=dict(rtol=1e-8)) if x > y > 0 else {}
+            record(f"helper_{op}_{i}", getattr(special, op)(x, y), x=x, y=y, **tol)
+
+
 def _stats_core_cases(record, reject):
     from jax.scipy import stats
 
@@ -1576,6 +1701,8 @@ def _stats_core_cases(record, reject):
         [rng.permutation([pool[0], pool[1], pool[1]]), np.repeat(pool[2], 3)], dtype=jnp.float32
     )
     nan_mode = jnp.asarray(rng.permutation([pool[0], np.nan, np.nan]), dtype=jnp.float32)
+    lanes = jnp.asarray([[pool[1], pool[2]], [pool[0], pool[2]], [pool[1], pool[0]]], jnp.int32)
+    nan_lane = jnp.stack([x, x[::-1]]).at[0, 1].set(jnp.nan)
 
     for mode in ("x32", "x64"):
         with jax.enable_x64(mode == "x64"):
@@ -1585,6 +1712,9 @@ def _stats_core_cases(record, reject):
                 ("nan", with_nan, "average", None),
                 ("axis", matrix, "average", 1),
                 ("int", sem_int, "average", None),
+                ("nan_lane", nan_lane, "average", -1),
+                *((f"lanes_{m}_{axis}", lanes, m, axis) for axis in (0, -2)
+                  for m in ("average", "ordinal", "dense", "max", "min")),
             ):
                 opts = dict(method=method, axis=axis)
                 record(f"stats_rankdata_{mode}_{key}", stats.rankdata(a, **opts), x=a, options=opts)
@@ -1596,7 +1726,14 @@ def _stats_core_cases(record, reject):
                 x=x,
             )
 
+            reject(f"stats_rankdata_{mode}_scalar_axis", lambda a: stats.rankdata(a, axis=0),
+                   dict(method="average", axis=0), x=x[0])
             for key, a, axis, keepdims in (
+                ("empty", lanes[:, :0], -1, True),
+                ("nan_tie", x.at[0].set(jnp.nan), None, False),
+                ("int_keep", jnp.tile(lanes[:, 0][:2], (2, 1)), None, True),
+                ("flat_nan", nan_mode, None, False),
+                ("flat_tied", tied, None, False),
                 ("vec", x_mode, 0, False),
                 ("tie", tied_mode, 0, False),
                 ("rows", mat_mode, 1, False),
@@ -1616,6 +1753,8 @@ def _stats_core_cases(record, reject):
             for key, a, axis, policy in (
                 ("bad_axis", mat_mode, 2, "propagate"),
                 ("omit", x_mode, 0, "omit"),
+                *((f"scalar_{policy}", x[0], -2, policy)
+                  for policy in ("propagate", "bad", "omit", "raise")),
             ):
                 opts = dict(axis=axis, nan_policy=policy, keepdims=False)
                 reject(
@@ -1639,6 +1778,18 @@ def _stats_core_cases(record, reject):
         ):
             opts = dict(axis=axis, ddof=1, nan_policy=policy, keepdims=keepdims)
             record("stats_sem_" + key, stats.sem(a, **opts), x=a, options=opts, atol=1e-5)
+        for key, a, ddof, policy in (
+            ("zero_df", x[:2], 2, "propagate"),
+            ("omit_zero_df", nan_lane[0], 2, "omit"),
+            ("negative_df", jnp.repeat(sem_int[:1], 2), 3, "propagate"),
+            ("all_nan", jnp.full_like(x, jnp.nan), 1, "omit"),
+        ):
+            opts = dict(axis=None, ddof=ddof, nan_policy=policy, keepdims=False)
+            record("stats_sem_" + key, stats.sem(a, **opts), x=a, options=opts)
+        for policy in ("propagate", "omit"):
+            opts = dict(axis=None, ddof=1, nan_policy=policy, keepdims=False)
+            record("stats_sem_pair_" + policy, stats.sem(nan_lane[0], **opts),
+                   x=nan_lane[0], options=dict(opts, rtol=2e-5), atol=2e-6)
     opts = dict(axis=None, ddof=1, nan_policy="propagate", keepdims=False)
     record("stats_sem_f64", stats.sem(sem_f64, **opts), x=sem_f64, options=opts, atol=1e-12)
     opts = dict(axis=None, ddof=1, nan_policy="raise", keepdims=False)
@@ -2052,6 +2203,7 @@ def _public_cases():
 
         _window_cases(record, reject)
         _stats_core_cases(record, reject)
+        _distribution_cases(record, reject)
         _hijax_cases(record, reject)
         _indexing_conv_cases(record, reject)
         _numpy_index_cases(record, reject)
