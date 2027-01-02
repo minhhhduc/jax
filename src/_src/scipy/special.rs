@@ -43,9 +43,15 @@ fn scalar_like_dtype(
     value: f64,
 ) -> Result<CoreIrValue, CoreIrError> {
     use crate::_src::dtypes::DType;
+    use crate::_src::lax::lax;
+    use crate::_src::numpy::lax_numpy as jnp;
     match dtype {
-        DType::Float64 => crate::_src::numpy::lax_numpy::scalar_f64(value),
-        _ => crate::_src::numpy::lax_numpy::scalar_f32(value as f32),
+        DType::Float64 => jnp::scalar_f64(value),
+        DType::Complex64 => {
+            lax::complex(&jnp::scalar_f32(value as f32)?, &jnp::scalar_f32(0.0)?)
+        }
+        DType::Complex128 => lax::complex(&jnp::scalar_f64(value)?, &jnp::scalar_f64(0.0)?),
+        _ => jnp::scalar_f32(value as f32),
     }
 }
 
@@ -68,7 +74,7 @@ pub fn expit<X: NumpyOperand + ?Sized>(x: &X) -> X::Output {
 /// `jax.scipy.special.logit` (matching `jax/_src/scipy/special.py:1539-1586`).
 fn logit_core(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     use crate::_src::lax::lax;
-    use crate::_src::numpy::lax_numpy as jnp;
+    use crate::_src::numpy::{lax_numpy as jnp, ufuncs};
     let x = promote_inexact_core(x)?;
     let dt = jnp::value_dtype(&x)?;
     let shape = jnp::shape(&x)?;
@@ -84,13 +90,13 @@ fn logit_core(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let one = scalar_bcast(1.0)?;
     let two = scalar_bcast(2.0)?;
     let quarter = scalar_bcast(0.25)?;
-    let lt_half = lax::lt(&x, &half)?;
+    let lt_half = ufuncs::less(&x, &half)?;
     let one_minus_x = lax::sub(&one, &x)?;
     let p = lax::select(&lt_half, &x, &one_minus_x)?;
     let half_minus_x = lax::sub(&half, &x)?;
     let x_minus_half = lax::sub(&x, &half)?;
     let d = lax::select(&lt_half, &half_minus_x, &x_minus_half)?;
-    let near_half = lax::le(&d, &quarter)?;
+    let near_half = ufuncs::less_equal(&d, &quarter)?;
     let two_d_over_p = lax::div(&lax::mul(&two, &d)?, &p)?;
     let neg_p = lax::neg(&p)?;
     let l1p = lax::log1p(&lax::select(&near_half, &two_d_over_p, &neg_p)?)?;

@@ -339,16 +339,29 @@ pub fn logsumexp(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
     if shape.iter().product::<usize>() == 0 {
         return scalar_of(dt, f64::NEG_INFINITY);
     }
-    let x_stop = crate::lax::stop_gradient(&x).map_err(source_error)?;
-    let x_max = jnp::max(&x_stop, None, false).map_err(source_error)?;
     if dt.kind() == dtypes::DTypeKind::ComplexFloating {
-        let shifted = jnp::subtract(&x, &x_max).map_err(source_error)?;
+        // Source `jax/_src/ops/special.py:121-131`: shift by finite real-part max so complex `log`
+        // stays on the principal branch rather than offsetting the imaginary phase by `imag(x_max)`.
+        let real_dt = match dt {
+            DType::Complex128 => DType::Float64,
+            _ => DType::Float32,
+        };
+        let amax = jnp::max(&lax::real(&x).map_err(source_error)?, None, false)
+            .map_err(source_error)?;
+        let finite = lax::is_finite(&amax).map_err(source_error)?;
+        let zero = scalar_of(real_dt, 0.0)?;
+        let safe_max = crate::lax::stop_gradient(&where_aligned(&finite, &amax, &zero)?)
+            .map_err(source_error)?;
+        let safe_max_c = jnp::astype(&safe_max, dt).map_err(source_error)?;
+        let shifted = jnp::subtract(&x, &safe_max_c).map_err(source_error)?;
         let sum_exp =
             jnp::sum(&lax::exp(&shifted).map_err(source_error)?, None, false)
                 .map_err(source_error)?;
         let log_sum = lax::log(&sum_exp).map_err(source_error)?;
-        return jnp::add(&log_sum, &x_max).map_err(source_error);
+        return jnp::add(&log_sum, &safe_max_c).map_err(source_error);
     }
+    let x_stop = crate::lax::stop_gradient(&x).map_err(source_error)?;
+    let x_max = jnp::max(&x_stop, None, false).map_err(source_error)?;
     let finite = lax::is_finite(&x_max).map_err(source_error)?;
     let zero = scalar_of(dt, 0.0)?;
     let safe_max = where_aligned(&finite, &x_max, &zero)?;

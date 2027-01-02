@@ -239,8 +239,9 @@ pub(super) fn lower(
             let (op, init) = reduction_op_and_init(reducer, elem_ty)?;
             let init_name = fresh_ssa(next_ssa);
             let scalar_ty = format!("tensor<{elem_ty}>");
+            let reducer_body = emit_reducer_body(op, elem_ty, &scalar_ty, next_ssa)?;
             format!(
-                "    {init_name} = stablehlo.constant dense<{init}> : {scalar_ty}\n    {out_name} = \"stablehlo.reduce_window\"({arg}, {init_name}) ({{\n    ^bb0(%lhs: {scalar_ty}, %rhs: {scalar_ty}):\n      %reduced = stablehlo.{op} %lhs, %rhs : {scalar_ty}\n      stablehlo.return %reduced : {scalar_ty}\n    }}) {attrs} : ({aty}, {scalar_ty}) -> {out_ty}"
+                "    {init_name} = stablehlo.constant dense<{init}> : {scalar_ty}\n    {out_name} = \"stablehlo.reduce_window\"({arg}, {init_name}) ({{\n    ^bb0(%lhs: {scalar_ty}, %rhs: {scalar_ty}):\n{reducer_body}\n      stablehlo.return %reduced : {scalar_ty}\n    }}) {attrs} : ({aty}, {scalar_ty}) -> {out_ty}"
             )
         }
         "square" => {

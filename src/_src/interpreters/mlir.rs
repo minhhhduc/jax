@@ -604,6 +604,56 @@ fn complex_component_type(ty: &str) -> String {
         .replace("complex<f64>", "f64")
 }
 
+/// Source `jax/_src/interpreters/mlir.py:3274-3288` (`_minmax_hlo`):
+/// lexicographic `(real, imag)` complex min/max via `FLOAT` comparisons.
+pub(super) fn emit_complex_minmax(
+    cmp: &str,
+    lhs: &str,
+    rhs: &str,
+    ty: &str,
+    out_name: &str,
+    next_ssa: &mut usize,
+    indent: &str,
+) -> Result<String, CoreIrError> {
+    let (dims, _) = parse_tensor_type(ty)?;
+    let real_ty = complex_component_type(ty);
+    let pred_ty = format_tensor_type(&dims, "i1");
+    let rx = fresh_ssa(next_ssa);
+    let ry = fresh_ssa(next_ssa);
+    let ix = fresh_ssa(next_ssa);
+    let iy = fresh_ssa(next_ssa);
+    let real_eq = fresh_ssa(next_ssa);
+    let real_cmp = fresh_ssa(next_ssa);
+    let imag_cmp = fresh_ssa(next_ssa);
+    let which = fresh_ssa(next_ssa);
+    Ok(format!(
+        "{indent}{rx} = stablehlo.real {lhs} : ({ty}) -> {real_ty}\n\
+         {indent}{ry} = stablehlo.real {rhs} : ({ty}) -> {real_ty}\n\
+         {indent}{real_eq} = stablehlo.compare EQ, {rx}, {ry}, FLOAT : ({real_ty}, {real_ty}) -> {pred_ty}\n\
+         {indent}{real_cmp} = stablehlo.compare {cmp}, {rx}, {ry}, FLOAT : ({real_ty}, {real_ty}) -> {pred_ty}\n\
+         {indent}{ix} = stablehlo.imag {lhs} : ({ty}) -> {real_ty}\n\
+         {indent}{iy} = stablehlo.imag {rhs} : ({ty}) -> {real_ty}\n\
+         {indent}{imag_cmp} = stablehlo.compare {cmp}, {ix}, {iy}, FLOAT : ({real_ty}, {real_ty}) -> {pred_ty}\n\
+         {indent}{which} = stablehlo.select {real_eq}, {imag_cmp}, {real_cmp} : {pred_ty}, {pred_ty}\n\
+         {indent}{out_name} = stablehlo.select {which}, {lhs}, {rhs} : {pred_ty}, {ty}"
+    ))
+}
+
+/// Emit the body of a scalar reducer block (`%lhs`, `%rhs` -> `%reduced`).
+pub(super) fn emit_reducer_body(
+    op: &str,
+    elem_ty: &str,
+    scalar_ty: &str,
+    next_ssa: &mut usize,
+) -> Result<String, CoreIrError> {
+    if elem_ty.starts_with("complex") && matches!(op, "maximum" | "minimum") {
+        let cmp = if op == "maximum" { "GT" } else { "LT" };
+        emit_complex_minmax(cmp, "%lhs", "%rhs", scalar_ty, "%reduced", next_ssa, "      ")
+    } else {
+        Ok(format!("      %reduced = stablehlo.{op} %lhs, %rhs : {scalar_ty}"))
+    }
+}
+
 
 /// Lowering target: CPU adds the LAPACK FFI custom calls (`jax/_src/lax/linalg.py` CPU
 /// lowerings); other targets keep the portable StableHLO operations.
@@ -1214,6 +1264,8 @@ fn reduction_op_and_init(reducer: &str, elem_ty: &str) -> Result<(&'static str, 
                 "bf16" => "0xFF80",
                 "f32" => "0xFF800000",
                 "f64" => "0xFFF0000000000000",
+                "complex<f32>" => "(0xFF800000, 0.0)",
+                "complex<f64>" => "(0xFFF0000000000000, 0.0)",
                 "i1" => "false",
                 "i8" => "-128",
                 "i16" => "-32768",
@@ -1234,6 +1286,8 @@ fn reduction_op_and_init(reducer: &str, elem_ty: &str) -> Result<(&'static str, 
                 "bf16" => "0x7F80",
                 "f32" => "0x7F800000",
                 "f64" => "0x7FF0000000000000",
+                "complex<f32>" => "(0x7F800000, 0.0)",
+                "complex<f64>" => "(0x7FF0000000000000, 0.0)",
                 "i1" => "true",
                 "i8" => "127",
                 "i16" => "32767",
