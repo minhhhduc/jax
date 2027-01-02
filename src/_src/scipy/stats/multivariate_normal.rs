@@ -16,7 +16,7 @@ fn not_implemented(message: impl Into<String>) -> CoreIrError {
 
 crate::scipy::stats::wrap_stats_ops! {
     /// `jax.scipy.stats.multivariate_normal.logpdf`.
-    logpdf => logpdf_core(x: X, mean: M, cov: C; allow_singular: bool),
+    logpdf => logpdf_core(x: X, mean: M, cov: C; allow_singular: impl Into<Option<bool>>),
     /// `jax.scipy.stats.multivariate_normal.pdf`.
     pdf => pdf_core(x: X, mean: M, cov: C),
 }
@@ -25,9 +25,9 @@ fn logpdf_core(
     x: &CoreIrValue,
     mean: &CoreIrValue,
     cov: &CoreIrValue,
-    allow_singular: bool,
+    allow_singular: impl Into<Option<bool>>,
 ) -> Result<CoreIrValue, CoreIrError> {
-    if allow_singular {
+    if allow_singular.into().is_some() {
         return Err(not_implemented(
             "allow_singular argument of multivariate_normal.logpdf",
         ));
@@ -125,5 +125,5 @@ fn pdf_core(
     mean: &CoreIrValue,
     cov: &CoreIrValue,
 ) -> Result<CoreIrValue, CoreIrError> {
-    jnp::exp(&logpdf(x, mean, cov, false)?)
+    jnp::exp(&logpdf_core(x, mean, cov, None)?)
 }

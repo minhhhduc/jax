@@ -1,103 +1,171 @@
+//! Golden-backed contracts for `jax._src.lax.{other,scaled_dot,utils}`.
+
+#[path = "common/numeric.rs"]
+mod numeric;
+
 use std::collections::BTreeSet;
-use std::sync::Arc;
 
-use num_bigint::BigInt;
-
-use jax::_src::core::{AbstractValueRef, CoreIrValue, ShapedArray, abstract_token};
-use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
-use jax::_src::lax::{other, scaled_dot, utils};
+use jax::_src::core::{AbstractValueRef, CoreIrError, ShapedArray, abstract_token};
+use jax::_src::dtypes::DType;
+use jax::_src::lax::{scaled_dot, utils};
 use jax::_src::partition_spec::{PartitionInput, PartitionSpec};
+use num_bigint::BigInt;
+use numeric::{case, check_error, dims, names, operand, run_group};
+use serde_json::{Value, from_value};
 
-fn f32_scalar(value: f32) -> CoreIrValue {
-    Arc::new(NdArrayValue::from_vec_f32(vec![value])) as CoreIrValue
+fn dtype(name: &str) -> DType {
+    DType::parse(name).unwrap_or_else(|| panic!("unknown dtype {name}"))
+}
+
+fn aval(spec: &Value) -> AbstractValueRef {
+    if spec.as_str() == Some("token") {
+        return abstract_token();
+    }
+    let shape = from_value::<Vec<u64>>(spec["shape"].clone())
+        .unwrap()
+        .into_iter()
+        .map(BigInt::from)
+        .collect();
+    AbstractValueRef::new(ShapedArray::new(
+        shape,
+        dtype(spec["dtype"].as_str().unwrap()),
+        spec["weak_type"].as_bool().unwrap(),
+    ))
 }
 
 #[test]
 fn lax_utility_contract_batch_preserves_stable_math_and_validation() {
-    let result = other::logaddexp(&f32_scalar(1.0), &f32_scalar(2.0)).unwrap();
-    let result = result
-        .downcast_ref::<NdArrayValue>()
-        .expect("logaddexp should keep the host-array boundary");
-    let NdArrayStorage::F32(values) = result.storage() else {
-        panic!("logaddexp should return f32 storage")
-    };
-    assert!((values[0] - 2.3132617).abs() < 1e-5);
+    run_group("lax_util_logaddexp_", |x, s| {
+        jax::lax::logaddexp(x, &operand(s, "y"))
+    });
 
-    let dimensions = ((vec![1], vec![1]), (vec![0], vec![0]));
-    assert!(scaled_dot::scaled_dot_validate_inputs(
-        &[2, 4],
-        &[2, 4],
-        Some(&[2, 2]),
-        Some(&[2, 2]),
-        &dimensions,
-    )
-    .is_ok());
-    let error = scaled_dot::scaled_dot_validate_inputs(
-        &[2, 3],
-        &[2, 4],
-        Some(&[2, 3]),
-        Some(&[2, 4]),
-        &dimensions,
-    )
-    .unwrap_err();
-    assert!(error.to_string().contains("contracting dim"));
+    for name in names("lax_util_scaled_dot_") {
+        let s = case(name);
+        let lhs_scale: Option<Vec<usize>> = from_value(s["lhs_scale_shape"].clone()).unwrap();
+        let rhs_scale: Option<Vec<usize>> = from_value(s["rhs_scale_shape"].clone()).unwrap();
+        let dnums = from_value(s["dimension_numbers"].clone()).unwrap();
+        let result = scaled_dot::scaled_dot_validate_inputs(
+            &dims(s, "lhs_shape"),
+            &dims(s, "rhs_shape"),
+            lhs_scale.as_deref(),
+            rhs_scale.as_deref(),
+            &dnums,
+        );
+        if s.get("error").is_some() {
+            check_error(s, result.unwrap_err());
+        } else {
+            result.unwrap();
+        }
+    }
 }
 
 #[test]
 fn lax_utils_dtype_shape_and_partition_contracts_match_source() {
-    let small = BigInt::from(16);
-    let large = BigInt::from(i32::MAX) + 1;
-    assert_eq!(
-        utils::int_dtype_for_dim(&small, true),
-        jax::_src::dtypes::DType::Int32
-    );
-    assert_eq!(
-        utils::int_dtype_for_dim(&large, true),
-        jax::_src::dtypes::DType::Int64
-    );
-    assert_eq!(
-        utils::int_dtype_for_shape(&[small.clone(), large.clone()], false),
-        jax::_src::dtypes::DType::Uint32
-    );
-    assert_eq!(
-        utils::index_dtype_for_axis_size(jax::_src::dtypes::DType::Int32, &large, true),
-        jax::_src::dtypes::DType::Int64
-    );
-    assert_eq!(
-        utils::index_dtype_for_axis_size(jax::_src::dtypes::DType::Uint32, &large, true),
-        jax::_src::dtypes::DType::Uint32
-    );
+    for name in names("lax_util_int_dtype_dim_") {
+        let s = case(name);
+        let dim = BigInt::from(s["dim"].as_u64().unwrap());
+        let signed = s["signed"].as_bool().unwrap();
+        assert_eq!(
+            utils::int_dtype_for_dim(&dim, signed),
+            dtype(s["expected"].as_str().unwrap()),
+            "{name}"
+        );
+    }
 
-    let weak = AbstractValueRef::new(ShapedArray::new(
-        vec![BigInt::from(2)],
-        jax::_src::dtypes::DType::Int32,
-        true,
-    ));
-    let strong = AbstractValueRef::new(ShapedArray::new(
-        vec![BigInt::from(2)],
-        jax::_src::dtypes::DType::Int32,
-        false,
-    ));
-    assert_eq!(
-        utils::input_dtype(&weak, None).unwrap(),
-        jax::_src::dtypes::DType::Int32
-    );
-    assert!(utils::argnum_weak_type(&[0], &[&weak, &strong]).unwrap());
-    assert!(!utils::argnum_weak_type(&[1], &[&weak, &strong]).unwrap());
-    let shaped = utils::ensure_shaped(&[&weak, &strong]).unwrap();
-    assert!(shaped[0].ptr_eq(&weak));
-    assert!(utils::ensure_shaped(&[&abstract_token()]).is_err());
+    for name in names("lax_util_int_dtype_shape_") {
+        let s = case(name);
+        let shape: Vec<BigInt> = from_value::<Vec<u64>>(s["shape"].clone())
+            .unwrap()
+            .into_iter()
+            .map(BigInt::from)
+            .collect();
+        let signed = s["signed"].as_bool().unwrap();
+        assert_eq!(
+            utils::int_dtype_for_shape(&shape, signed),
+            dtype(s["expected"].as_str().unwrap()),
+            "{name}"
+        );
+    }
 
-    let spec = PartitionSpec::new(
-        vec![
-            PartitionInput::None,
-            PartitionInput::Axes(vec!["x".to_owned(), "y".to_owned()]),
-        ],
-        BTreeSet::new(),
-        BTreeSet::new(),
-        None,
-    )
-    .unwrap();
-    assert_eq!(utils::axis_pos(&spec, "y"), Some((1, vec!["x".to_owned()])));
-    assert_eq!(utils::axis_pos(&spec, "z"), None);
+    for name in names("lax_util_index_dtype_") {
+        let s = case(name);
+        let indices = dtype(s["indices_dtype"].as_str().unwrap());
+        let axis_size = BigInt::from(s["axis_size"].as_u64().unwrap());
+        let wrap = s["wrap_negative_indices"].as_bool().unwrap();
+        assert_eq!(
+            utils::index_dtype_for_axis_size(indices, &axis_size, wrap),
+            dtype(s["expected"].as_str().unwrap()),
+            "{name}"
+        );
+    }
+
+    for name in names("lax_util_input_dtype_") {
+        let s = case(name);
+        let input = aval(&s["aval"]);
+        let out_dtype = s["out_dtype"].as_str().map(dtype);
+        assert_eq!(
+            utils::input_dtype(&input, out_dtype).unwrap(),
+            dtype(s["expected"].as_str().unwrap()),
+            "{name}"
+        );
+    }
+
+    for name in names("lax_util_argnum_weak_") {
+        let s = case(name);
+        let avals: Vec<AbstractValueRef> = s["avals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(aval)
+            .collect();
+        let refs: Vec<&AbstractValueRef> = avals.iter().collect();
+        assert_eq!(
+            utils::argnum_weak_type(&dims(s, "argnums"), &refs).unwrap(),
+            s["expected"].as_bool().unwrap(),
+            "{name}"
+        );
+    }
+
+    for name in names("lax_util_ensure_shaped_") {
+        let s = case(name);
+        let avals: Vec<AbstractValueRef> = s["avals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(aval)
+            .collect();
+        let refs: Vec<&AbstractValueRef> = avals.iter().collect();
+        let result = utils::ensure_shaped(&refs);
+        if s.get("error").is_some() {
+            check_error(s, CoreIrError::Source(result.unwrap_err()));
+        } else {
+            let shaped = result.unwrap();
+            assert_eq!(shaped.len(), refs.len(), "{name}");
+            for (actual, expected) in shaped.iter().zip(refs.iter()) {
+                assert!(actual.ptr_eq(expected), "{name}");
+            }
+        }
+    }
+
+    for name in names("lax_util_axis_pos_") {
+        let s = case(name);
+        let partitions = s["partitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| match entry {
+                Value::Null => PartitionInput::None,
+                Value::String(axis) => PartitionInput::Axis(axis.clone()),
+                Value::Array(_) => PartitionInput::Axes(from_value(entry.clone()).unwrap()),
+                other => panic!("unexpected partition entry {other}"),
+            })
+            .collect();
+        let spec = PartitionSpec::new(partitions, BTreeSet::new(), BTreeSet::new(), None).unwrap();
+        let expected: Option<(usize, Vec<String>)> = from_value(s["expected"].clone()).unwrap();
+        assert_eq!(
+            utils::axis_pos(&spec, s["axis"].as_str().unwrap()),
+            expected,
+            "{name}"
+        );
+    }
 }

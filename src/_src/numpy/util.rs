@@ -2,6 +2,7 @@
 
 use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
+use crate::_src::util::python_tuple;
 
 /// Normalizes a potentially negative axis index against `ndim`.
 pub fn canonicalize_axis(axis: isize, ndim: usize) -> Result<usize, String> {
@@ -42,7 +43,7 @@ pub fn checked_shape_size(shape: &[usize]) -> Result<usize, CoreIrError> {
 pub fn rank_promotion_error(fun_name: &str, shapes: &[&[usize]]) -> CoreIrError {
     let joined = shapes
         .iter()
-        .map(|s| format!("{s:?}"))
+        .map(|shape| python_tuple(shape))
         .collect::<Vec<_>>()
         .join(" ");
     CoreIrError::Source(SourceError::new(
@@ -74,7 +75,12 @@ pub fn check_no_float0s(fun_name: &str, dtypes: &[DType]) -> Result<(), CoreIrEr
             SourceErrorClass::TypeError,
             format!(
                 "Called {fun_name} with a float0 array. \
-float0s do not support any operations by design because they are not compatible with non-trivial vector spaces."
+float0s do not support any operations by design because they \
+are not compatible with non-trivial vector spaces. No implicit dtype \
+conversion is done. You can use np.zeros_like(arr, dtype=np.float) \
+to cast a float0 array to a regular zeros array. \n\
+If you didn't expect to get a float0 you might have accidentally \
+taken a gradient with respect to an integer argument."
             ),
         )));
     }

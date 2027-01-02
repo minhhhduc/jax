@@ -96,7 +96,7 @@ fn convolve_nd(
 }
 
 /// `(0,)` / `(3, 4)` — Python's `tuple.__repr__` for a shape.
-use crate::_src::mesh::python_tuple;
+use crate::_src::util::python_tuple;
 
 fn flip_all(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let rank = shape(x)?.len();

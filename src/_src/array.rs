@@ -46,6 +46,7 @@ pub fn dtype_to_pjrt_type(dtype: DType) -> Option<PjrtBufferType> {
         DType::Uint32 => PjrtBufferType::U32,
         DType::Uint64 => PjrtBufferType::U64,
         DType::Bfloat16 => PjrtBufferType::Bf16,
+        DType::Float8E8M0Fnu => PjrtBufferType::F8e8m0fn,
         DType::Float16 => PjrtBufferType::F16,
         DType::Float32 => PjrtBufferType::F32,
         DType::Float64 => PjrtBufferType::F64,
@@ -74,6 +75,7 @@ pub fn pjrt_type_to_dtype(ty: PjrtBufferType) -> Option<DType> {
         PjrtBufferType::U32 => DType::Uint32,
         PjrtBufferType::U64 => DType::Uint64,
         PjrtBufferType::Bf16 => DType::Bfloat16,
+        PjrtBufferType::F8e8m0fn => DType::Float8E8M0Fnu,
         PjrtBufferType::F16 => DType::Float16,
         PjrtBufferType::F32 => DType::Float32,
         PjrtBufferType::F64 => DType::Float64,
@@ -252,6 +254,7 @@ pub struct Array {
     buffer: PjrtBuffer,
     shape: Vec<usize>,
     dtype: DType,
+    pub(crate) committed: bool,
 }
 
 impl fmt::Debug for Array {
@@ -283,6 +286,7 @@ impl Array {
             buffer,
             shape,
             dtype,
+            committed: true,
         }
     }
 
@@ -304,6 +308,7 @@ impl Array {
             buffer,
             shape,
             dtype,
+            committed: true,
         })
     }
 
@@ -333,7 +338,7 @@ impl Array {
         self.shape
             .first()
             .copied()
-            .ok_or_else(|| value_error("len() of unsized object"))
+            .ok_or_else(|| crate::_src::core::type_error("len() of unsized object"))
     }
 
     /// Return the device-side byte size reported by PJRT.
@@ -350,7 +355,7 @@ impl Array {
 
     /// Return whether this array was explicitly placed on a device.
     pub fn committed(&self) -> bool {
-        self.is_on_device()
+        self.committed
     }
 
     /// A device array delegates the addressability decision to its PJRT device.

@@ -168,26 +168,6 @@ pub(crate) fn canonicalize_axis(axis: isize, rank: usize) -> Result<usize, CoreI
     Ok(axis as usize)
 }
 
-fn canonicalize_permutation(axes: &[isize], rank: usize) -> Result<Vec<usize>, CoreIrError> {
-    if axes.len() != rank {
-        return Err(shape_error(format!(
-            "transpose axes length {} does not match rank {rank}",
-            axes.len()
-        )));
-    }
-    let mut permutation = Vec::with_capacity(rank);
-    let mut seen = vec![false; rank];
-    for &axis in axes {
-        let axis = canonicalize_axis(axis, rank)?;
-        if seen[axis] {
-            return Err(shape_error("transpose axes must be a permutation"));
-        }
-        seen[axis] = true;
-        permutation.push(axis);
-    }
-    Ok(permutation)
-}
-
 pub(crate) fn is_tracing() -> bool {
     current_active_dynamic_trace().is_some()
 }
@@ -321,11 +301,11 @@ pub(crate) fn i0_impl(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
 pub fn reshape(x: &CoreIrValue, new_shape: &[isize]) -> Result<CoreIrValue, CoreIrError> {
     // NumPy/JAX allow one `-1` entry, inferred from the element count.
     let mut sizes = new_shape.to_vec();
-    if let Some(index) = sizes.iter().position(|&d| d < 0) {
-        if sizes.iter().filter(|&&d| d < 0).count() > 1 {
-            return Err(shape_error(
-                "reshape can only specify one unknown dimension".to_owned(),
-            ));
+    if let Some(index) = sizes.iter().position(|&d| d == -1) {
+        if sizes[index + 1..].contains(&-1) {
+            return Err(crate::_src::core::type_error(format!(
+                "can only specify one unknown axis size with a `-1` value, got {new_shape:?}"
+            )));
         }
         let total: usize = shape(x)?.iter().product();
         let known: usize = sizes.iter().filter(|&&d| d > 0).map(|&d| d as usize).product();
@@ -347,7 +327,7 @@ pub fn transpose(x: &CoreIrValue, axes: Option<&[isize]>) -> Result<CoreIrValue,
     let shape = shape(x)?;
     let permutation: Vec<usize> = match axes {
         None => (0..shape.len()).rev().collect(),
-        Some(axes) => canonicalize_permutation(axes, shape.len())?,
+        Some(axes) => axes.iter().map(|&a| canonicalize_axis(a, shape.len())).collect::<Result<_, _>>()?,
     };
     apply(
         lax::transpose_p(),
@@ -364,25 +344,7 @@ pub fn squeeze(x: &CoreIrValue, axis: Option<&[isize]>) -> Result<CoreIrValue, C
             .enumerate()
             .filter_map(|(index, &size)| (size == 1).then_some(index))
             .collect(),
-        Some(axes) => {
-            let mut dims = Vec::with_capacity(axes.len());
-            let mut seen = vec![false; shape.len()];
-            for value in axes {
-                let axis = canonicalize_axis(*value, shape.len())?;
-                if seen[axis] {
-                    return Err(shape_error("squeeze axes must be unique"));
-                }
-                seen[axis] = true;
-                if shape[axis] != 1 {
-                    return Err(shape_error(format!(
-                        "cannot select an axis to squeeze out which has size not equal to one, \
-                         got shape={shape:?} and dimensions={axes:?}"
-                    )));
-                }
-                dims.push(axis);
-            }
-            dims
-        }
+        Some(axes) => axes.iter().map(|&a| canonicalize_axis(a, shape.len())).collect::<Result<_, _>>()?,
     };
     apply(
         lax::squeeze_p(),
@@ -405,18 +367,15 @@ pub fn expand_dims(x: &CoreIrValue, axis: isize) -> Result<CoreIrValue, CoreIrEr
 
 pub fn broadcast_to(x: &CoreIrValue, shape: &[usize]) -> Result<CoreIrValue, CoreIrError> {
     let in_shape = array_ops::shape(x)?;
-    if in_shape.len() > shape.len() {
+    if in_shape.len() > shape.len()
+        || in_shape.iter().rev().zip(shape.iter().rev()).any(|(&d, &t)| d != t && d != 1)
+    {
+        let dtype = value_dtype(x)?;
+        let aval = |dims: &[usize]| format!("{dtype}{dims:?}").replace(' ', "");
         return Err(shape_error(format!(
-            "cannot broadcast array with shape {in_shape:?} to a shape with fewer dimensions {shape:?}"
+            "Incompatible types for broadcasting: input type={} and requested type={}",
+            aval(&in_shape), aval(shape)
         )));
-    }
-    for (index, &dim) in in_shape.iter().enumerate() {
-        let target = shape[shape.len() - in_shape.len() + index];
-        if dim != target && dim != 1 {
-            return Err(shape_error(format!(
-                "cannot broadcast array with shape {in_shape:?} to shape {shape:?}"
-            )));
-        }
     }
     let dims: Vec<usize> = (shape.len() - in_shape.len()..shape.len()).collect();
     apply(
@@ -451,25 +410,10 @@ pub(crate) fn broadcast_to_rank(
 
 pub fn concatenate(arrays: &[CoreIrValue], axis: isize) -> Result<CoreIrValue, CoreIrError> {
     if arrays.is_empty() {
-        return Err(shape_error(
-            "concatenate requires a non-empty sequence of arrays",
-        ));
+        return Err(shape_error("Need at least one array to concatenate."));
     }
     let shape = shape(&arrays[0])?;
     let axis = canonicalize_axis(axis, shape.len())?;
-    for array in &arrays[1..] {
-        let other = array_ops::shape(array)?;
-        if other.len() != shape.len()
-            || other
-                .iter()
-                .enumerate()
-                .any(|(dimension, &size)| dimension != axis && size != shape[dimension])
-        {
-            return Err(shape_error(format!(
-                "all input arrays must have the same shape except along axis {axis}"
-            )));
-        }
-    }
     apply(
         lax::concatenate_p(),
         arrays,
@@ -584,16 +528,14 @@ pub fn pad(
     constant_value: &CoreIrValue,
 ) -> Result<CoreIrValue, CoreIrError> {
     let rank = shape(x)?.len();
-    if pad_width.len() != rank {
-        return Err(shape_error(format!(
-            "pad_width must have one (before, after) pair per dimension, got {} pairs for rank {rank}",
-            pad_width.len()
-        )));
-    }
-    let config: Vec<(isize, isize, isize)> = pad_width
-        .iter()
-        .map(|(before, after)| (*before, *after, 0))
-        .collect();
+    let config = match pad_width {
+        &[(before, after)] => vec![(before, after, 0); rank],
+        pairs if pairs.len() == rank => pairs.iter().map(|&(a, b)| (a, b, 0)).collect(),
+        pairs => return Err(shape_error(format!(
+            "jnp.pad: pad_width with nd={rank} has unsupported shape ({}, 2). Valid shapes are ({rank}, 2), (1, 2), (2,), (1,), or ().",
+            pairs.len()
+        ))),
+    };
     crate::_src::lax::lax::pad(x, constant_value, &config)
 }
 
@@ -716,20 +658,35 @@ pub fn tile(x: &CoreIrValue, reps: &[usize]) -> Result<CoreIrValue, CoreIrError>
     Ok(current)
 }
 
+fn arg_reduction_input(
+    x: &CoreIrValue,
+    axis: Option<isize>,
+    op: &str,
+) -> Result<(CoreIrValue, isize), CoreIrError> {
+    let source = match axis {
+        Some(_) => x.clone(),
+        None => ravel(x)?,
+    };
+    // JAX indexes a.shape[axis] before calling lax.
+    let dims = shape(&source)?;
+    let axis = canonicalize_axis(axis.unwrap_or(0), dims.len()).map_err(|_| {
+        CoreIrError::Source(SourceError::new(
+            SourceErrorClass::IndexError,
+            "tuple index out of range",
+        ))
+    })?;
+    if dims[axis] == 0 {
+        return Err(shape_error(format!("attempt to get {op} of an empty sequence")));
+    }
+    Ok((source, axis as isize))
+}
+
 pub fn argmax(
     x: &CoreIrValue,
     axis: Option<isize>,
     index_dtype: DType,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let source = match axis {
-        Some(_) => x.clone(),
-        None => ravel(x)?,
-    };
-    // Python normalises a negative axis against the operand rank before reducing.
-    let axis = match axis {
-        Some(axis) => canonicalize_axis(axis, shape(&source)?.len())? as isize,
-        None => 0,
-    };
+    let (source, axis) = arg_reduction_input(x, axis, "argmax")?;
     crate::_src::lax::lax::argmax(&source, axis, index_dtype)
 }
 
@@ -738,14 +695,7 @@ pub fn argmin(
     axis: Option<isize>,
     index_dtype: DType,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let source = match axis {
-        Some(_) => x.clone(),
-        None => ravel(x)?,
-    };
-    let axis = match axis {
-        Some(axis) => canonicalize_axis(axis, shape(&source)?.len())? as isize,
-        None => 0,
-    };
+    let (source, axis) = arg_reduction_input(x, axis, "argmin")?;
     crate::_src::lax::lax::argmin(&source, axis, index_dtype)
 }
 
@@ -802,11 +752,6 @@ pub fn hstack(arrays: &[CoreIrValue]) -> Result<CoreIrValue, CoreIrError> {
 }
 
 pub fn vstack(arrays: &[CoreIrValue]) -> Result<CoreIrValue, CoreIrError> {
-    if arrays.is_empty() {
-        return Err(shape_error(
-            "vstack requires a non-empty sequence of arrays",
-        ));
-    }
     let promoted: Vec<CoreIrValue> = arrays.iter().map(atleast_2d).collect::<Result<_, _>>()?;
     concatenate(&promoted, 0)
 }
@@ -897,10 +842,6 @@ pub fn flipud(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
 
 /// `jnp.fliplr`: reverse the order of elements along axis 1 (left/right).
 pub fn fliplr(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let rank = shape(x)?.len();
-    if rank < 2 {
-        return Err(shape_error("fliplr requires at least a 2-D array"));
-    }
     super::indexing::flip(x, Some(&[1]))
 }
 
@@ -915,11 +856,6 @@ pub fn tri(n: usize, m: Option<usize>, k: isize, dtype: DType) -> Result<CoreIrV
     let cols = m.unwrap_or(n);
     let ones_mat = super::array_creation::ones(&[n, cols], dtype)?;
     tril(&ones_mat, k)
-}
-
-/// `jnp.row_stack`: stack arrays in sequence vertically (alias for `vstack`).
-pub fn row_stack(arrays: &[CoreIrValue]) -> Result<CoreIrValue, CoreIrError> {
-    vstack(arrays)
 }
 
 /// `jnp.column_stack`: stack 1-D arrays as columns into a 2-D array.

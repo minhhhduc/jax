@@ -10,6 +10,7 @@ use super::ufuncs::multiply;
 use crate::_src::core::{CoreIrError, CoreIrValue};
 use crate::_src::lax::lax::{self, DotDimensionNumbers};
 use crate::_src::tree_util::RustTreeTuple;
+use crate::_src::util::python_tuple;
 
 fn bind_dot_general(
     lhs: &CoreIrValue,
@@ -43,18 +44,6 @@ fn bind_dot_general_precise(
     )
 }
 
-fn py_shape(shape: &[usize]) -> String {
-    match shape.len() {
-        0 => "()".to_owned(),
-        1 => format!("({},)", shape[0]),
-        _ => {
-            let joined: Vec<String> = shape.iter().map(|d| d.to_string()).collect();
-            format!("({})", joined.join(", "))
-        }
-    }
-}
-
-
 pub fn validate_tensordot_axes(
     a_shape: &[usize],
     b_shape: &[usize],
@@ -62,27 +51,35 @@ pub fn validate_tensordot_axes(
     axes_b: &[usize],
 ) -> Result<(), CoreIrError> {
     if axes_a.len() != axes_b.len() {
-        return Err(type_error(
-            "tensordot requires axes lists to have equal length",
-        ));
+        return Err(type_error(format!(
+            "tensordot requires axes lists to have equal length, got {} and {}.",
+            python_tuple(axes_a),
+            python_tuple(axes_b),
+        )));
     }
-    let mut seen_a = vec![false; a_shape.len()];
-    let mut seen_b = vec![false; b_shape.len()];
-    for (&axis_a, &axis_b) in axes_a.iter().zip(axes_b) {
-        if axis_a >= a_shape.len() || axis_b >= b_shape.len() {
-            return Err(shape_error("tensordot axis is out of bounds"));
+    for (side, axes, shape) in [("lhs", axes_a, a_shape), ("rhs", axes_b, b_shape)] {
+        for (i, &axis) in axes.iter().enumerate() {
+            if axis >= shape.len() {
+                return Err(shape_error(format!(
+                    "axis {axis} is out of bounds for array of dimension {}", shape.len()
+                )));
+            }
+            if axes[..i].contains(&axis) {
+                return Err(type_error(format!(
+                    "dot_general requires {side} contracting dimensions to be distinct, got {side}_contracting {}.",
+                    python_tuple(axes)
+                )));
+            }
         }
-        if seen_a[axis_a] || seen_b[axis_b] {
-            return Err(shape_error("tensordot axes must be unique"));
-        }
-        seen_a[axis_a] = true;
-        seen_b[axis_b] = true;
-        if a_shape[axis_a] != b_shape[axis_b] {
-            return Err(shape_error(format!(
-                "tensordot contracted dimensions do not match: {} != {}",
-                a_shape[axis_a], b_shape[axis_b]
-            )));
-        }
+    }
+    if axes_a.iter().zip(axes_b).any(|(&i, &j)| a_shape[i] != b_shape[j]) {
+        let dims = |shape: &[usize], axes: &[usize]| {
+            python_tuple(&axes.iter().map(|&i| shape[i]).collect::<Vec<_>>())
+        };
+        return Err(type_error(format!(
+            "dot_general requires contracting dimensions to have the same shape, got {} and {}.",
+            dims(a_shape, axes_a), dims(b_shape, axes_b)
+        )));
     }
     Ok(())
 }
@@ -98,17 +95,7 @@ pub fn validate_matmul_shapes(a_shape: &[usize], b_shape: &[usize]) -> Result<()
             "matmul input operand 1 must have ndim at least 1, but it has ndim 0",
         ));
     }
-    let k_a = a_shape[a_shape.len() - 1];
-    let k_b = if b_shape.len() == 1 {
-        b_shape[0]
-    } else {
-        b_shape[b_shape.len() - 2]
-    };
-    if k_a != k_b {
-        return Err(shape_error(format!(
-            "matmul core dimensions do not match: {k_a} != {k_b}"
-        )));
-    }
+    validate_tensordot_axes(a_shape, b_shape, &[a_shape.len() - 1], &[b_shape.len().saturating_sub(2)])?;
     if a_shape.len() > 2 || b_shape.len() > 2 {
         let a_batch = if a_shape.len() > 2 {
             &a_shape[..a_shape.len() - 2]
@@ -317,8 +304,8 @@ pub fn vecdot(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrErr
     if a_shape.len() == 1 && b_shape.len() == 1 && a_shape[0] != b_shape[0] {
         return Err(shape_error(format!(
             "axes must match; got shapes {} and {} with axis=-1",
-            py_shape(&a_shape),
-            py_shape(&b_shape)
+            python_tuple(&a_shape),
+            python_tuple(&b_shape)
         )));
     }
     let a_last = a_shape.len() - 1;
@@ -326,8 +313,8 @@ pub fn vecdot(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrErr
     if a_shape[a_last] != b_shape[b_last] {
         return Err(shape_error(format!(
             "axes must match; got shapes {} and {} with axis=-1",
-            py_shape(&a_shape),
-            py_shape(&b_shape)
+            python_tuple(&a_shape),
+            python_tuple(&b_shape)
         )));
     }
     let batch_shape =

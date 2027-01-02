@@ -38,7 +38,7 @@ pub use array_api::{
     nonzero_arrays, not_equal, ones, ones_like, outer, packbits, pad, partition, percentile, place,
     positive, power, prod, ptp, put, put_along_axis, quantile, rad2deg, radians, ravel,
     ravel_multi_index, real, reciprocal, remainder, repeat, reshape, resize, right_shift, rint,
-    roll, rollaxis, rot90, round, row_stack, searchsorted, select_arrays, setdiff1d, setxor1d,
+    roll, rollaxis, rot90, round, searchsorted, select_arrays, setdiff1d, setxor1d, vstack,
     shape, sign, signbit, sin, sinc, sinh, size, sort, spacing, split_arrays, sqrt, square,
     squeeze, stack_arrays, std, subtract, sum, sum_axis, swapaxes, take, take_along_axis, tan,
     tanh, tensordot, tile, trace, transpose, trapezoid, tri_array, tril, tril_indices_array,

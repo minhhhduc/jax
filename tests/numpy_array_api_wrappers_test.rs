@@ -209,7 +209,6 @@ use jax::Array;
 
         // 7. All 52 lax_numpy ops
         assert_eq!(concatenate(&[&v1, &v2], 0).as_f32_vec().unwrap(), vec![1.0, 2.0, 3.0, 4.0]);
-        assert_eq!(row_stack(&[&v1, &v2]).shape(), &[2, 2]);
         assert_eq!(rot90(&m2, 1, (0, 1)).as_f32_vec().unwrap(), vec![2.0, 4.0, 1.0, 3.0]);
         assert_eq!(append(&v1, &v2, None).as_f32_vec().unwrap(), vec![1.0, 2.0, 3.0, 4.0]);
         assert_eq!(ndim(&m2), 2);

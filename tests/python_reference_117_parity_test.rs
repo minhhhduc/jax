@@ -1,15 +1,15 @@
 //! Full random-input parity reference recorded ONCE from Python JAX 0.12.1 (`jaxlib 0.12.1`, x64 disabled).
 //! Fixture: `tests/fixtures/python_reference_117_v12.json` (1 fixed seeded dataset, seed=20261225, 117 outputs).
 
-use std::sync::Arc;
 
 use jax::_src::core::CoreIrValue;
-use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
+#[path = "common/python_arrays.rs"]
+mod python_arrays;
+use python_arrays::{check_host_eq, decode};
 use jax::_src::nn::functions as nn;
 use jax::_src::numpy::{linalg as nla, reductions as red, setops, sorting};
 use jax::numpy::fft;
 use jax::scipy::{linalg as sla, special as sp, stats};
-use num_complex::Complex32;
 use serde_json::Value;
 
 fn fixture() -> Value {
@@ -19,121 +19,20 @@ fn fixture() -> Value {
     serde_json::from_str(&text).expect("parse python_reference_117_v12.json")
 }
 
-fn decode(v: &Value) -> NdArrayValue {
-    let shape: Vec<usize> = v["shape"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|d| d.as_u64().unwrap() as usize)
-        .collect();
-    let data = v["data"].as_array().unwrap();
-    let storage = match v["dtype"].as_str().unwrap() {
-        "f32" => NdArrayStorage::F32(
-            data.iter()
-                .map(|x| match x {
-                    Value::Null => f32::NAN,
-                    Value::String(s) if s == "inf" => f32::INFINITY,
-                    Value::String(s) if s == "-inf" => f32::NEG_INFINITY,
-                    other => other.as_f64().unwrap() as f32,
-                })
-                .collect(),
-        ),
-        "c64" => NdArrayStorage::C64(
-            data.iter()
-                .map(|p| {
-                    let arr = p.as_array().unwrap();
-                    Complex32::new(arr[0].as_f64().unwrap() as f32, arr[1].as_f64().unwrap() as f32)
-                })
-                .collect(),
-        ),
-        "i32" => NdArrayStorage::I32(data.iter().map(|x| x.as_i64().unwrap() as i32).collect()),
-        "bool" => NdArrayStorage::Bool(data.iter().map(|x| x.as_bool().unwrap()).collect()),
-        other => panic!("unexpected dtype: {other}"),
-    };
-    NdArrayValue::from_storage(shape, storage).unwrap()
-}
-
 fn val(fx: &Value, key: &str) -> CoreIrValue {
-    Arc::new(decode(&fx["inputs"][key])) as CoreIrValue
+    decode(&fx["inputs"][key])
 }
 
-fn exp(fx: &Value, key: &str) -> NdArrayValue {
-    decode(&fx["outputs"][key])
+fn exp<'a>(fx: &'a Value, key: &str) -> &'a Value {
+    &fx["outputs"][key]
 }
 
-fn check(
-    errors: &mut Vec<String>,
-    label: &str,
-    actual_res: Result<CoreIrValue, String>,
-    expected: &NdArrayValue,
-    tol: f32,
-) {
-    let actual_val = match actual_res {
-        Ok(v) => v,
-        Err(e) => {
-            errors.push(format!("{label}: ERR {e}"));
-            return;
-        }
-    };
-    let actual = match jax::Array::from_core(actual_val).and_then(|a| a.to_host()) {
-        Ok(h) => h,
-        Err(e) => {
-            errors.push(format!("{label}: not NdArrayValue ({e})"));
-            return;
-        }
-    };
-    if actual.shape() != expected.shape() {
-        errors.push(format!(
-            "{label}: shape {:?} != {:?}",
-            actual.shape(),
-            expected.shape()
-        ));
-        return;
-    }
-    match (actual.storage(), expected.storage()) {
-        (NdArrayStorage::F32(a), NdArrayStorage::F32(e)) => {
-            for (i, (&av, &ev)) in a.iter().zip(e.iter()).enumerate() {
-                if ev.is_nan() {
-                    if !av.is_nan() {
-                        errors.push(format!("{label}[{i}]: {av} != NaN"));
-                        return;
-                    }
-                } else if ev.is_infinite() {
-                    if av != ev {
-                        errors.push(format!("{label}[{i}]: {av} != {ev}"));
-                        return;
-                    }
-                } else {
-                    let diff = (av - ev).abs();
-                    if diff > tol + tol * ev.abs() {
-                        errors.push(format!("{label}[{i}]: {av} != {ev} (diff={diff:.3e})"));
-                        return;
-                    }
-                }
-            }
-        }
-        (NdArrayStorage::C64(a), NdArrayStorage::C64(e)) => {
-            for (i, (&av, &ev)) in a.iter().zip(e.iter()).enumerate() {
-                let diff = (av - ev).norm();
-                if diff > tol + tol * ev.norm() {
-                    errors.push(format!("{label}[{i}]: {av} != {ev} (diff={diff:.3e})"));
-                    return;
-                }
-            }
-        }
-        (NdArrayStorage::I32(a), NdArrayStorage::I32(e)) => {
-            if a != e {
-                let pos = a.iter().zip(e.iter()).position(|(x, y)| x != y).unwrap_or(0);
-                errors.push(format!("{label}[{pos}]: {} != {}", a[pos], e[pos]));
-            }
-        }
-        (NdArrayStorage::Bool(a), NdArrayStorage::Bool(e)) => {
-            if a != e {
-                let pos = a.iter().zip(e.iter()).position(|(x, y)| x != y).unwrap_or(0);
-                errors.push(format!("{label}[{pos}]: {} != {}", a[pos], e[pos]));
-            }
-        }
-        (a, e) => errors.push(format!("{label}: dtype mismatch {a:?} vs {e:?}")),
+fn check(errors: &mut Vec<String>, label: &str, result: Result<CoreIrValue, String>, expected: &Value, tol: f32) {
+    if let Err(error) = result
+        .and_then(|x| jax::Array::from_core(x).map_err(|e| e.to_string()))
+        .and_then(|a| check_host_eq(&a, expected, tol))
+    {
+        errors.push(format!("{label}: {error}"));
     }
 }
 

@@ -191,8 +191,8 @@ pub fn concatenate<A: NumpyOperand>(arrays: &[A], axis: isize) -> A::Output {
     A::finish(operands_to_cores(arrays).and_then(|v| core::concatenate(&v, axis)))
 }
 
-pub fn row_stack<A: NumpyOperand>(arrays: &[A]) -> A::Output {
-    A::finish(operands_to_cores(arrays).and_then(|v| core::row_stack(&v)))
+pub fn vstack<A: NumpyOperand>(arrays: &[A]) -> A::Output {
+    A::finish(operands_to_cores(arrays).and_then(|v| core::vstack(&v)))
 }
 
 pub fn ravel_multi_index<A: NumpyOperand>(multi_index: &[A], dims: &[usize]) -> A::Output {

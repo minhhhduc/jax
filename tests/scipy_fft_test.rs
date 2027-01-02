@@ -1,80 +1,49 @@
-use std::any::Any;
-use std::sync::Arc;
-
-use jax::_src::core::CoreIrValue;
-use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
+#[path = "common/numeric.rs"]
+mod numeric;
 use jax::scipy::fft;
-
-fn arr(shape: &[usize], data: Vec<f32>) -> CoreIrValue {
-    let dims: Vec<isize> = shape.iter().map(|dim| *dim as isize).collect();
-    Arc::new(NdArrayValue::from_vec_f32(data).reshape(&dims).unwrap()) as CoreIrValue
-}
-
-fn data(value: &CoreIrValue) -> Vec<f32> {
-    let host = (&**value as &dyn Any)
-        .downcast_ref::<NdArrayValue>()
-        .expect("expected NdArrayValue");
-    match host.storage() {
-        NdArrayStorage::F32(values) => values.clone(),
-        other => panic!("expected f32 storage, got {other:?}"),
-    }
-}
-
-fn close(actual: f32, expected: f32) {
-    assert!((actual - expected).abs() <= 1e-4, "{actual} != {expected}");
-}
+use numeric::run;
+use numeric::run_result;
 
 #[test]
 fn dct_and_idct_round_trip() {
-    // Unnormalised DCT-II: y_k = 2 * sum_n x_n cos(pi k (2n+1) / 2N), which is
-    // the transform the source's rfft construction evaluates.
-    let x = arr(&[4], vec![1.0, 2.0, 3.0, 4.0]);
-    let transformed = data(&fft::dct(&x, 2, None, -1, None).unwrap());
-    close(transformed[0], 20.0);
-    close(transformed[1], -6.308_644);
-    close(transformed[2], 0.0);
-    close(transformed[3], -0.448_341);
-    let restored =
-        data(&fft::idct(&fft::dct(&x, 2, None, -1, None).unwrap(), 2, None, -1, None).unwrap());
-    for (actual, expected) in restored.iter().zip([1.0, 2.0, 3.0, 4.0].iter()) {
-        close(*actual, *expected);
+    for name in [
+        "dct",
+        "idct",
+        "dct_ortho",
+        "idct_ortho",
+        "dct_long",
+        "dct_short",
+        "dct_padded",
+        "dct_bad_type",
+        "dct_bad_norm",
+        "dct_bad_none",
+    ] {
+        run_result(name, |x, s| {
+            let kind = s["type"].as_i64().unwrap() as i32;
+            let axis = s["axis"].as_i64().unwrap() as isize;
+            let n = s["n"].as_u64().map(|v| v as usize);
+            let norm = s["norm"].as_str();
+            let y = fft::dct(x, kind, n, axis, norm)?;
+            if name.starts_with("idct") {
+                fft::idct(&y, kind, n, axis, norm)
+            } else {
+                Ok(y)
+            }
+        });
     }
-
-    // Orthonormal transform is its own inverse (via the transpose).
-    let ortho = fft::dct(&x, 2, None, -1, Some("ortho")).unwrap();
-    let values = data(&ortho);
-    close(values[0], 10.0 / 2.0);
-    let restored = data(&fft::idct(&ortho, 2, None, -1, Some("ortho")).unwrap());
-    for (actual, expected) in restored.iter().zip([1.0, 2.0, 3.0, 4.0].iter()) {
-        close(*actual, *expected);
-    }
-
-    // n truncates or zero-pads.
-    let truncated = data(&fft::dct(&x, 2, Some(2), -1, None).unwrap());
-    close(truncated[0], 6.0);
-    let padded = data(&fft::dct(&x, 2, Some(6), -1, None).unwrap());
-    assert_eq!(padded.len(), 6);
-
-    // Invalid type and norm are rejected.
-    assert!(fft::dct(&x, 3, None, -1, None).is_err());
-    assert!(fft::dct(&x, 2, None, -1, Some("bogus")).is_err());
-    assert!(fft::dct(&x, 2, None, -1, Some("none")).is_err());
 }
 
 #[test]
 fn dctn_transforms_each_axis() {
-    let matrix = arr(&[2, 3], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
-    let transformed = fft::dctn(&matrix, 2, None, None, None).unwrap();
-    let host = (&*transformed as &dyn Any)
-        .downcast_ref::<NdArrayValue>()
-        .expect("expected NdArrayValue");
-    assert_eq!(host.shape(), &[2, 3]);
-    let values = data(&transformed);
-    // Axes compose in order (0 then 1): 2 * 2 * sum for entry 0.
-    close(values[0], 84.0);
-    let restored = data(&fft::idctn(&transformed, 2, None, None, None).unwrap());
-    for (actual, expected) in restored.iter().zip([1.0, 2.0, 3.0, 4.0, 5.0, 6.0].iter()) {
-        close(*actual, *expected);
+    for name in ["dctn", "idctn"] {
+        run(name, |x, s| {
+            let kind = s["type"].as_i64().unwrap() as i32;
+            let y = fft::dctn(x, kind, None, None, None).unwrap();
+            if name == "idctn" {
+                fft::idctn(&y, kind, None, None, None).unwrap()
+            } else {
+                y
+            }
+        });
     }
 }
-

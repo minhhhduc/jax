@@ -239,8 +239,9 @@ pub(super) fn lower(
             let (op, init) = reduction_op_and_init(reducer, elem_ty)?;
             let init_name = fresh_ssa(next_ssa);
             let scalar_ty = format!("tensor<{elem_ty}>");
+            let reducer_body = emit_reducer_body(op, elem_ty, &scalar_ty, next_ssa)?;
             format!(
-                "    {init_name} = stablehlo.constant dense<{init}> : {scalar_ty}\n    {out_name} = \"stablehlo.reduce_window\"({arg}, {init_name}) ({{\n    ^bb0(%lhs: {scalar_ty}, %rhs: {scalar_ty}):\n      %reduced = stablehlo.{op} %lhs, %rhs : {scalar_ty}\n      stablehlo.return %reduced : {scalar_ty}\n    }}) {attrs} : ({aty}, {scalar_ty}) -> {out_ty}"
+                "    {init_name} = stablehlo.constant dense<{init}> : {scalar_ty}\n    {out_name} = \"stablehlo.reduce_window\"({arg}, {init_name}) ({{\n    ^bb0(%lhs: {scalar_ty}, %rhs: {scalar_ty}):\n{reducer_body}\n      stablehlo.return %reduced : {scalar_ty}\n    }}) {attrs} : ({aty}, {scalar_ty}) -> {out_ty}"
             )
         }
         "square" => {
@@ -353,9 +354,24 @@ pub(super) fn lower(
                         .cloned();
                     let fill_lit = match custom_fill {
                         Some(value) => format_literal_dense(&value, &outvars[0].aval())?,
-                        None if matches!(out_elem, "f16" | "bf16" | "f32" | "f64") => "dense<0.0>".to_owned(),
-                        None if out_elem == "i1" => "dense<false>".to_owned(),
-                        None => "dense<0>".to_owned(),
+                        None => format!("dense<{}>", match out_elem {
+                            "f16" => "0x7E00".to_owned(),
+                            "bf16" => "0x7FC0".to_owned(),
+                            "f32" => nan_literal_for(DType::Float32).to_owned(),
+                            "f64" => nan_literal_for(DType::Float64).to_owned(),
+                            "complex<f32>" => "(0x7FC00000,0.0)".to_owned(),
+                            "complex<f64>" => "(0x7FF8000000000000,0.0)".to_owned(),
+                            "i1" => true.to_string(),
+                            "i8" => i8::MIN.to_string(),
+                            "i16" => i16::MIN.to_string(),
+                            "i32" => i32::MIN.to_string(),
+                            "i64" => i64::MIN.to_string(),
+                            "ui8" => u8::MAX.to_string(),
+                            "ui16" => u16::MAX.to_string(),
+                            "ui32" => u32::MAX.to_string(),
+                            "ui64" => u64::MAX.to_string(),
+                            _ => return Err(value_error(format!("Unsupported dtype for gather fill_value {out_elem}"))),
+                        }),
                     };
                     body.push(format!("    {fill_val} = stablehlo.constant {fill_lit} : {out_ty}"));
                     format!("    {out_name} = stablehlo.select {mask_bcast}, {gathered}, {fill_val} : {out_bool_ty}, {out_ty}")

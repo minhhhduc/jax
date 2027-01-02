@@ -342,6 +342,10 @@ pub trait AbstractValue: Send + Sync {
         None
     }
 
+    fn concrete_type_name(&self) -> &'static str {
+        std::any::type_name::<Self>()
+    }
+
     fn is_high(&self) -> bool {
         false
     }
@@ -553,6 +557,10 @@ impl AbstractValueRef {
 
     pub fn concrete_type_id(&self) -> Option<TypeId> {
         self.0.concrete_type_id()
+    }
+
+    pub fn concrete_type_name(&self) -> &'static str {
+        self.0.concrete_type_name()
     }
 
     pub fn comparison(&self) -> Option<AvalComparison> {

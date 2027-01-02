@@ -1,6 +1,9 @@
+#[path = "common/numeric.rs"]
+mod numeric;
+
 use jax::_src::core::{CoreIrError, CoreIrValue, ShapedArray};
 use jax::_src::dtypes::DType;
-use jax::numpy as jnp;
+use jax::numpy::{self as jnp, NumpyOperand};
 use jax::{
     Array, GradOptions, JaxCallable, JitOptions, RematOptions, VmapOptions, block_until_ready,
     checkpoint, clear_caches, custom_jvp, custom_vjp, disable_jit, eval_shape,
@@ -651,13 +654,10 @@ fn numpy_ndarray_ufunc_nn_and_array_readout_wrappers() {
     let probs = jax::nn::softmax(&jnp::array([1.0_f32, 2.0, 3.0])).as_f32_vec().unwrap();
     let prob_sum: f32 = probs.iter().sum();
     assert!((prob_sum - 1.0).abs() < 1e-5);
-    let oh = jax::nn::one_hot(&jnp::array([0_i32, 2, 1]), 3);
-    assert_eq!(oh.shape(), &[3, 3]);
-    assert_close(
-        &oh.as_f32_vec().unwrap(),
-        &[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0],
-        1e-6,
-    );
+    numeric::run_result(&format!("one_hot_{}_facade", numeric::mode()), |x, s| {
+        let classes = serde_json::from_value(s["classes"].clone()).unwrap();
+        jax::nn::one_hot(&Array::from_core(x.clone())?, classes).core_value()
+    });
 
     // Exhaustive check: remaining Array readout helpers & error checks
     let f64_arr = Array::from_core(

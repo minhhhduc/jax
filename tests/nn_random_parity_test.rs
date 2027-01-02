@@ -1,5 +1,8 @@
 //! Recorded from JAX f89b64d60e with jaxlib 0.12.1 on CPU, x64 disabled.
 //! JAX 0.12.1 _src/nn/functions.py and _src/random/core.py.
+#[path = "common/numeric.rs"]
+mod numeric;
+
 use jax::_src::core::{CoreIrError, CoreIrValue, SourceErrorClass};
 use jax::_src::dtypes::DType::*;
 use jax::Array;
@@ -48,29 +51,13 @@ fn glu_scalar() {
     );
 }
 #[test]
-fn one_hot_empty_classes() {
-    let x = array::<i32>(&[2, 1], vec![-1, 1]);
-    assert_eq!(
-        Array::from_core(nn::one_hot(&x, 0).unwrap())
-            .unwrap()
-            .to_host::<f32>()
-            .unwrap()
-            .shape(),
-        &[2, 1, 0]
-    );
-}
-#[test]
-fn one_hot_outside_class_range() {
-    let x = array::<i32>(&[4], vec![-1, 0, 1, 2]);
-    assert_eq!(
-        Array::from_core(nn::one_hot(&x, 2).unwrap())
-            .unwrap()
-            .to_host::<f32>()
-            .unwrap()
-            .as_slice()
-            .unwrap(),
-        vec![0., 0., 1., 0., 0., 1., 0., 0.]
-    );
+fn one_hot_empty_and_outside_class_range() {
+    for tag in ["empty", "outside"] {
+        numeric::run_result(&format!("one_hot_{}_{tag}", numeric::mode()), |x, s| {
+            let classes = serde_json::from_value(s["classes"].clone()).unwrap();
+            nn::one_hot(x, classes).map_err(CoreIrError::Source)
+        });
+    }
 }
 
 macro_rules! normalized {

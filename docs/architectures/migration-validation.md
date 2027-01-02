@@ -30,13 +30,35 @@ From the repository root with CPU JAX and jaxlib both at 0.12.1, run
 `python3 tools/generate_jax_goldens.py`. This manual step is the R-07 exception.
 Builds and tests consume the checked-in JSON without invoking Python.
 
-`tests/fixtures/jax_goldens_manifest_v1.json` specifies inputs, options and
-seed 1025. The generator writes `tests/fixtures/jax_goldens_v1.json` with x64
-disabled. Change the manifest and regenerate, never edit expected results.
+`tests/fixtures/jax_goldens_manifest_v1.json` describes shapes, dtypes, samplers,
+options and seed 1025. Like JAX's JaxTestCase, the generator initializes a
+NumPy RandomState using Adler-32 of a case name, prefixed here by the seed.
+Groups with a list of calls also run with two additional deterministic seeds.
+Python builds the helper and bitwise groups directly from these seeds,
+including compatible operand shapes and operation lists. Bitwise inputs
+follow JAX's `rand_fullrange` and shift counts use `rand_int(high=8)`.
+The generator follows the floating-point branches of `jax/_src/test_util.py`
+(`rand_default`, `rand_positive`, `rand_nonzero`). Named edge samplers force
+zeros, non-finite values or mixed signs to guarantee coverage on small shapes.
+The generator evaluates the sampled inputs with Python JAX and writes the
+inputs and Python results to `tests/fixtures/jax_goldens_v1.json`. Rust passes
+the recorded inputs and options to its own JAX implementation on PJRT. The
+comparator checks the Rust output against the recorded Python output.
+For finite floats with absolute tolerance only, the maximum absolute
+difference must be strictly below `atol`. With relative tolerance, each
+difference must be below `atol + rtol * abs(expected)`. Failures report
+the maximum absolute difference and its flat index. NaN positions and
+infinity signs must agree. Outputs without a tolerance require exact equality.
+Change the sampling specification and regenerate, never edit the recorded arrays.
 Compare two runs byte for byte before committing. The Rust runner requires
 a CPU PJRT plugin. It checks float32 values, shapes, dtypes, top-level
 `make_jaxpr` primitives and exception classes and messages. Regular cases
 also check the gradient of the output sum with respect to the first input.
+
+The elementwise cases use x64 disabled. The `numeric` section enables x64 for
+the float64 tests and preserves explicit float32 for SVD. It covers transpose
+and broadcast_to in `lax_test.rs`, expm, trace, norm and outer in
+`lax_scipy_test.rs`, and singular values in `svd_test.rs`.
 
 The same fixture records `operator_primitives` for `tests/core_ops_test.rs`.
 The generator traces five arithmetic expressions with x64 disabled and enabled.
@@ -50,12 +72,32 @@ Coverage in `tests/numpy_lax_test.rs`:
   `true_divide`, `maximum`, `minimum`, `negative`, `abs`, `square`,
   `positive`, `sin`, `log`, `sqrt` and `floor`. Extra cases exercise
   scalars, empty arrays, NaN, infinities and invalid broadcasting.
-- Other examples still use hand-written expectations, including comparisons,
-  logical and bitwise operations, array creation, shape changes, indexing,
-  reductions, scans, set operations, statistics, signal processing, linear
-  algebra and polynomial roots. This includes separate uses of `true_divide`.
-  To list direct calls in the hand-written tests, run
-  `rg -o --no-filename 'jnp::\w+' tests/numpy_lax_test.rs | sort -u`.
+- Generated groups also cover comparisons, logical operations, reshape,
+  transpose, squeeze, expand_dims, broadcast_to, concatenate, stack and
+  reductions (sum, prod, mean, max, min, any and all).
+- Randomized call groups cover dot, matmul, pad, eye, cumsum, cumprod, take,
+  ravel, moveaxis, swapaxes, repeat, tile, triu, tril, diag, trace, outer,
+  argmin, argmax, atleast_1d/2d/3d, hstack, vstack, isnan, isinf and isfinite.
+- The helpers group covers inverse hyperbolic functions, rounding, division,
+  interpolation, indexing, splitting and NaN reductions. For tuple and list
+  results Rust checks the output count, then compares each result in order.
+- Generated cases also check selection, clipping, bit packing, partitioning,
+  open meshes and float decomposition. Spacing and nextafter require exact
+  float32 results, including the smallest subnormal for spacing at zero.
+- Generated creation cases cover array views, fills, arange diagnostics,
+  fractional steps and linspace/logspace endpoints in float32 and float64.
+- For square float32 matrices, QR and SVD must also reconstruct the recorded
+  input and satisfy the orthogonality checks in JAX's `tests/linalg_test.py`.
+  With machine epsilon e and matrix order n, QR requires Frobenius residuals
+  below 60ne for reconstruction and 10ne for orthogonality. SVD requires
+  relative reconstruction error below 200e and checks both Gram matrices
+  against identity with absolute and relative tolerances of 300e.
+  Direct comparisons of previously shape-only decompositions additionally
+  use relative tolerance ne. The generator records the limits in JSON.
+- Generated statistics cases include set operations, signal processing,
+  histograms, index round trips and covariance. The updates group covers
+  indexed writes, complex division, integer arithmetic and cubic roots.
+  Root comparisons sort both outputs before comparing real and imaginary parts.
 
 ## A separate GitNexus index for Rust
 

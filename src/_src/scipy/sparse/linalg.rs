@@ -1,14 +1,14 @@
 //! Port of `jax/_src/scipy/sparse/linalg.py` (iterative solvers).
 //!
 //! The source accepts a linear operator as a callable; this crate represents
-//! the operator as a dense host matrix (`A @ x`), which covers the matrix case
+//! the operator as a dense matrix (`A @ x`), which covers the matrix case
 //! the source documents. Callable operators are a representation seam and are
 //! not accepted here.
 
 use std::sync::Arc;
 
 use crate::_src::dtypes::DType;
-use crate::_src::core::{value_error, CoreIrError, CoreIrValue};
+use crate::_src::core::{type_error, value_error, CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::lax::other::scalar_of_dtype as cg_scalar;
 
 
@@ -68,10 +68,13 @@ impl Default for IterativeSolveOptions {
 
 impl IterativeSolveOptions {
     pub fn restart_for(self, size: usize) -> Result<usize, CoreIrError> {
-        if self.restart == 0 {
-            return Err(value_error("gmres restart must be positive"));
+        let restart = self.restart.min(size);
+        if restart == 0 {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::IndexError, "index is out of bounds for axis 0 with size 0",
+            )));
         }
-        Ok(self.restart.min(size))
+        Ok(restart)
     }
 }
 
@@ -145,6 +148,27 @@ fn separate_loop_consts(
     })
 }
 
+// Dense _normalize_matvec and the contracting dimension checked by _dot.
+fn matvec_shape(a: &CoreIrValue, b: &CoreIrValue) -> Result<(usize, Vec<usize>), CoreIrError> {
+    use crate::_src::numpy::lax_numpy::shape;
+    let matrix = shape(a)?;
+    if matrix.len() != 2 || matrix[0] != matrix[1] {
+        return Err(value_error(format!(
+            "linear operator must be a square matrix, but has shape: {}",
+            crate::_src::util::python_tuple(&matrix)
+        )));
+    }
+    let n = matrix[0];
+    let rhs = shape(b)?;
+    let size: usize = rhs.iter().product();
+    if size != n {
+        return Err(type_error(format!(
+            "dot_general requires contracting dimensions to have the same shape, got ({n},) and ({size},)."
+        )));
+    }
+    Ok((n, rhs))
+}
+
 fn cg_core(
     a: &CoreIrValue,
     b: &CoreIrValue,
@@ -158,18 +182,7 @@ fn cg_core(
     // stops on `gamma <= atol2` or `k == maxiter`.
     use crate::_src::lax::lax;
     use crate::_src::numpy::lax_numpy as jnp;
-    let matrix_shape = crate::_src::numpy::lax_numpy::shape(a)?;
-    let rhs_shape = crate::_src::numpy::lax_numpy::shape(b)?;
-    if matrix_shape.len() != 2 || matrix_shape[0] != matrix_shape[1] {
-        return Err(value_error("cg requires a square matrix operator"));
-    }
-    let n = matrix_shape[0];
-    let vector_length: usize = rhs_shape.iter().product();
-    if vector_length != n {
-        return Err(value_error(format!(
-            "cg shapes are incompatible: A is {n}x{n}, b has shape {rhs_shape:?}"
-        )));
-    }
+    let (n, rhs_shape) = matvec_shape(a, b)?;
     let dtype = crate::_src::dtypes::to_inexact_dtype(
         crate::_src::numpy::lax_numpy::value_dtype(a)?
             .max(crate::_src::numpy::lax_numpy::value_dtype(b)?),
@@ -206,7 +219,7 @@ fn cg_core(
     let vector = aval(&[n], dtype);
     let scalar_aval = aval(&[], dtype);
     let counter_aval = aval(&[], DType::Int32);
-    let matrix_aval = aval(&matrix_shape, dtype);
+    let matrix_aval = aval(&[n, n], dtype);
     // Carry: (x, r, gamma, p, k, A, b, atol2)
     let avals = vec![
         vector.clone(),
@@ -341,18 +354,7 @@ fn bicgstab_core(
     // a `lax.while_loop`; breakdowns are signalled with the source's k = -10 / -11 sentinels.
     use crate::_src::lax::lax;
     use crate::_src::numpy::lax_numpy as jnp;
-    let matrix_shape = crate::_src::numpy::lax_numpy::shape(a)?;
-    let rhs_shape = crate::_src::numpy::lax_numpy::shape(b)?;
-    if matrix_shape.len() != 2 || matrix_shape[0] != matrix_shape[1] {
-        return Err(value_error("bicgstab requires a square matrix operator"));
-    }
-    let n = matrix_shape[0];
-    let vector_length: usize = rhs_shape.iter().product();
-    if vector_length != n {
-        return Err(value_error(format!(
-            "bicgstab shapes are incompatible: A is {n}x{n}, b has shape {rhs_shape:?}"
-        )));
-    }
+    let (n, rhs_shape) = matvec_shape(a, b)?;
     let dtype = crate::_src::dtypes::to_inexact_dtype(
         crate::_src::numpy::lax_numpy::value_dtype(a)?
             .max(crate::_src::numpy::lax_numpy::value_dtype(b)?),
@@ -385,7 +387,7 @@ fn bicgstab_core(
     let vector = aval(&[n], dtype);
     let scalar_aval = aval(&[], dtype);
     let counter_aval = aval(&[], DType::Int32);
-    let matrix_aval = aval(&matrix_shape, dtype);
+    let matrix_aval = aval(&[n, n], dtype);
     // Carry: (x, r, rhat, alpha, omega, rho, p, q, k, A, b, atol2)
     let avals = vec![
         vector.clone(),
@@ -580,7 +582,7 @@ pub fn bicgstab_with_options<
 ///
 /// Port of `jax/_src/scipy/sparse/linalg.py::_gmres_solve` / `_gmres_batched` over
 /// `lax::while_loop`, `lax::dynamic_slice`, `lax::dynamic_update_slice`, and
-/// `lax::linalg::solve_matrix`. Returns `(x, info)` with `info = None`.
+/// `lax::linalg::solve_matrix`. The status is -1 for a NaN norm and 0 otherwise.
 pub fn gmres<A: SparseLinalgOperand + ?Sized, B: crate::numpy::NumpyOperand + ?Sized>(
     a: &A,
     b: &B,
@@ -654,22 +656,12 @@ fn gmres_core(
 ) -> Result<(CoreIrValue, Option<CoreIrValue>), CoreIrError> {
     use crate::_src::lax::lax;
     use crate::_src::numpy::lax_numpy as jnp;
-    let matrix_shape = crate::_src::numpy::lax_numpy::shape(a)?;
-    let rhs_shape = crate::_src::numpy::lax_numpy::shape(b)?;
-    if matrix_shape.len() != 2 || matrix_shape[0] != matrix_shape[1] {
-        return Err(value_error("gmres requires a square matrix operator"));
+    let (n, rhs_shape) = matvec_shape(a, b)?;
+    let mut options = IterativeSolveOptions::default();
+    if let Some(restart) = restart {
+        options.restart = restart;
     }
-    let n = matrix_shape[0];
-    let vector_length: usize = rhs_shape.iter().product();
-    if vector_length != n {
-        return Err(value_error(format!(
-            "gmres shapes are incompatible: A is {n}x{n}, b has shape {rhs_shape:?}"
-        )));
-    }
-    let m = restart.unwrap_or(20).min(n.max(1));
-    if m == 0 {
-        return Err(value_error("gmres restart must be positive"));
-    }
+    let m = options.restart_for(n)?;
     let dtype = crate::_src::dtypes::to_inexact_dtype(
         jnp::value_dtype(a)?.max(jnp::value_dtype(b)?),
     );
@@ -870,10 +862,15 @@ fn gmres_core(
         &x,
         &rhs_shape.iter().map(|&d| d as isize).collect::<Vec<_>>(),
     )?;
-    Ok((solution, None))
+    let norm = crate::_src::numpy::linalg::norm(&solution, None, None, false)?;
+    let failed = crate::_src::numpy::ufuncs::isnan(&norm)?;
+    let dt = crate::_src::dtypes::default_int_dtype(&crate::_src::abstract_arrays::dtype_config());
+    use crate::_src::lax::double_word::iconst;
+    let info = jnp::where_(&failed, &iconst(dt, &[], -1)?, &iconst(dt, &[], 0)?)?;
+    Ok((solution, Some(info)))
 }
 
-/// Contract-shaped `gmres` entry point. The dense host seam uses the existing
+/// Contract-shaped `gmres` entry point. The dense matrix path uses the existing
 /// restarted implementation for both source solve-method descriptors.
 pub fn gmres_with_options<
     A: SparseLinalgOperand + ?Sized,
@@ -883,23 +880,7 @@ pub fn gmres_with_options<
     b: &B,
     options: IterativeSolveOptions,
 ) -> A::SolveOutput {
-    A::finish_solve((|| {
-        let a_core = a.core_value()?;
-        let b_core = b.core_value()?;
-        let n = crate::_src::numpy::lax_numpy::shape(&b_core)?
-            .iter()
-            .product();
-        let restart = options.restart_for(n)?;
-        let _ = options.solve_method;
-        gmres_core(
-            &a_core,
-            &b_core,
-            options.tol,
-            options.atol,
-            Some(restart),
-            options.maxiter,
-        )
-    })())
+    gmres(a, b, options.tol, options.atol, Some(options.restart), options.maxiter)
 }
 
 /// Jacobi iterative solver for diagonally dominant dense row-major `[n, n]` system `A x = b`.

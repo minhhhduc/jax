@@ -39,7 +39,7 @@ pub fn broadcast_shapes(shapes: &[&[usize]]) -> Result<Vec<usize>, CoreIrError> 
                 let rendered: Vec<String> = shapes
                     .iter()
                     .copied()
-                    .map(crate::_src::numpy::linalg::py_shape)
+                    .map(crate::_src::util::python_tuple)
                     .collect();
                 return Err(shape_error(format!(
                     "Incompatible shapes for broadcasting: shapes=[{}]",
@@ -128,10 +128,11 @@ pub fn average(
     match weights {
         None => reductions::mean(a, axis, keepdims),
         Some(w) => {
-            let a_shape = shape(a)?;
-            let w_shape = shape(w)?;
+            let (a, w) = ufuncs::promote_pair_inexact(a, w)?;
+            let a_shape = shape(&a)?;
+            let w_shape = shape(&w)?;
             let w_aligned = if w_shape == a_shape {
-                w.clone()
+                w
             } else {
                 match axis {
                     None => {
@@ -143,14 +144,13 @@ pub fn average(
                         let norm = canonicalize_axis(*ax, a_shape.len())?;
                         let mut target = vec![1isize; a_shape.len()];
                         target[norm] = w_shape[0] as isize;
-                        reshape(w, &target)?
+                        reshape(&w, &target)?
                     }
-                    Some(_) => w.clone(),
+                    Some(_) => w,
                 }
             };
-            let num =
-                reductions::sum(&ufuncs::multiply(a, &w_aligned)?, axis, keepdims)?;
             let den = reductions::sum(&w_aligned, axis, keepdims)?;
+            let num = reductions::sum(&ufuncs::multiply(&a, &w_aligned)?, axis, keepdims)?;
             ufuncs::true_divide(&num, &den)
         }
     }
@@ -502,42 +502,57 @@ pub fn trapezoid(
     x: Option<&CoreIrValue>,
     dx: f32,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let shape = shape(y)?;
-    let len = *shape
-        .last()
-        .ok_or_else(|| shape_error("trapezoid requires at least 1-D input"))?;
-    if len < 2 {
-        return scalar_f32(0.0);
-    }
-    let last_ax = shape.len() - 1;
-    let mut s1 = vec![0usize; shape.len()];
-    let l1 = shape.clone();
-    s1[last_ax] = 1;
-    let s0 = vec![0usize; shape.len()];
-    let mut l0 = shape.clone();
-    l0[last_ax] = len - 1;
-    let y0 = crate::_src::lax::lax::slice(y, &s0, &l0, None)?;
-    let y1 = crate::_src::lax::lax::slice(y, &s1, &l1, None)?;
-    let half = scalar_f32(0.5)?;
-    let avg = ufuncs::multiply(&half, &ufuncs::add(&y0, &y1)?)?;
-    let d = match x {
-        None => scalar_f32(dx)?,
-        Some(xv) => {
-            let xs = self::shape(xv)?;
-            let xax = xs.len().saturating_sub(1);
-            let mut xs1 = vec![0usize; xs.len()];
-            let xl1 = xs.clone();
-            xs1[xax] = 1;
-            let xs0 = vec![0usize; xs.len()];
-            let mut xl0 = xs.clone();
-            xl0[xax] = xs[xax].saturating_sub(1);
-            let x0 = crate::_src::lax::lax::slice(xv, &xs0, &xl0, None)?;
-            let x1 = crate::_src::lax::lax::slice(xv, &xs1, &xl1, None)?;
-            ufuncs::subtract(&x1, &x0)?
-        }
+    trapezoid_axis(y, x, dx.into(), -1)
+}
+
+pub(crate) fn trapezoid_axis(
+    y: &CoreIrValue,
+    x: Option<&CoreIrValue>,
+    dx: f64,
+    axis: isize,
+) -> Result<CoreIrValue, CoreIrError> {
+    let (y, spacing) = if let Some(x) = x {
+        let (y, x) = ufuncs::promote_pair_inexact(y, x)?;
+        let d = if shape(&x)?.len() == 1 {
+            indexing::diff(&x, 1, -1, None, None)?
+        } else {
+            moveaxis(&indexing::diff(&x, 1, axis, None, None)?, axis, -1)?
+        };
+        (y, d)
+    } else {
+        let y = crate::_src::numpy::linalg::promote_inexact(y)?;
+        let d = astype(&scalar_f64(dx)?, value_dtype(&y)?)?;
+        (y, d)
     };
-    let prod = ufuncs::multiply(&avg, &d)?;
-    reductions::sum(&prod, Some(&[last_ax as isize]), false)
+    let y = moveaxis(&y, axis, -1)?;
+    let dims = shape(&y)?;
+    let last = dims.len() - 1;
+    let n = dims[last];
+    let slice = |start, end| {
+        let mut starts = vec![0; dims.len()];
+        let mut limits = dims.clone();
+        starts[last] = start;
+        limits[last] = end;
+        lax::slice(&y, &starts, &limits, None)
+    };
+    let half = astype(&scalar_f64(0.5)?, value_dtype(&y)?)?;
+    let ds = shape(&spacing)?;
+    if ds.is_empty() || ds.last() == Some(&1) {
+        if n == 0 {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::IndexError,
+                format!("index is out of bounds for axis {last} with size 0"),
+            )));
+        }
+        let d = if ds.is_empty() { spacing } else { squeeze(&spacing, Some(&[-1]))? };
+        let ends = ufuncs::add(&slice(0, 1)?, &slice(n-1, n)?)?;
+        let correction = ufuncs::multiply(&half, &squeeze(&ends, Some(&[-1]))?)?;
+        let total = reductions::sum(&y, Some(&[-1]), false)?;
+        return ufuncs::multiply(&d, &ufuncs::subtract(&total, &correction)?);
+    }
+    let pair = ufuncs::add(&slice(n.min(1), n)?, &slice(0, n.saturating_sub(1))?)?;
+    let scaled = ufuncs::multiply(&spacing, &pair)?;
+    ufuncs::multiply(&half, &reductions::sum(&scaled, Some(&[-1]), false)?)
 }
 
 /// Upstream `jax/_src/numpy/lax_numpy.py::_triu_size`.
@@ -559,7 +574,8 @@ fn triu_size(n: usize, m: usize, k: i128) -> usize {
 /// `jnp.diag_indices`: return the indices to access the main diagonal of an array
 /// (upstream `jax/_src/numpy/lax_numpy.py::diag_indices`).
 pub fn diag_indices(n: usize, ndim: usize) -> Result<Vec<CoreIrValue>, CoreIrError> {
-    let arr = crate::_src::lax::lax::iota(DType::Int32, &[n], 0)?;
+    let dtype = crate::_src::numpy::sorting::sort_index_dtype(n);
+    let arr = crate::_src::lax::lax::iota(dtype, &[n], 0)?;
     Ok(vec![arr; ndim])
 }
 
@@ -572,10 +588,6 @@ pub fn triu_indices(
 ) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
     let cols = m.unwrap_or(n);
     let size = triu_size(n, cols, k as i128);
-    if size == 0 {
-        let empty = array_creation::zeros(&[0], DType::Int32)?;
-        return Ok((empty.clone(), empty));
-    }
     let mask = triu(&array_creation::ones(&[n, cols], DType::Bool)?, k)?;
     let mut coords = indexing::nonzero(&mask, Some(size), None)?;
     let c = coords
@@ -596,10 +608,6 @@ pub fn tril_indices(
 ) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
     let cols = m.unwrap_or(n);
     let size = triu_size(cols, n, -(k as i128));
-    if size == 0 {
-        let empty = array_creation::zeros(&[0], DType::Int32)?;
-        return Ok((empty.clone(), empty));
-    }
     let mask = tril(&array_creation::ones(&[n, cols], DType::Bool)?, k)?;
     let mut coords = indexing::nonzero(&mask, Some(size), None)?;
     let c = coords
@@ -807,27 +815,50 @@ pub fn unwrap(p: &CoreIrValue, discont: Option<f64>, period: f64) -> Result<Core
 
 /// `jnp.convolve`: discrete, linear convolution of two 1-D sequences (`mode`: "full", "same", "valid").
 pub fn convolve(a: &CoreIrValue, v: &CoreIrValue, mode: &str) -> Result<CoreIrValue, CoreIrError> {
-    use crate::_src::lax::{convolution, lax};
-    let a_shape = shape(a)?;
-    let v_shape = shape(v)?;
-    let n: usize = a_shape.iter().product();
-    let m: usize = v_shape.iter().product();
+    conv(a, v, mode, "convolve")
+}
+
+pub fn correlate(a: &CoreIrValue, v: &CoreIrValue, mode: &str) -> Result<CoreIrValue, CoreIrError> {
+    conv(a, v, mode, "correlate")
+}
+
+fn conv(a: &CoreIrValue, v: &CoreIrValue, mode: &str, op: &str) -> Result<CoreIrValue, CoreIrError> {
+    use crate::_src::lax::convolution;
+    use crate::_src::numpy::linalg::promote_inexact;
+
+    let (&[mut n], &[mut m]) = (shape(a)?.as_slice(), shape(v)?.as_slice()) else {
+        return Err(shape_error(format!("{op}() only support 1-dimensional inputs.")));
+    };
+    let (a, v) = promote_binary_args(a, v)?;
+    let (mut x, mut y) = (promote_inexact(&a)?, promote_inexact(&v)?);
     if n == 0 || m == 0 {
-        return Err(shape_error("convolve inputs cannot be empty"));
+        return Err(shape_error(format!(
+            "{op}: inputs cannot be empty, got shapes ({n},) and ({m},)."
+        )));
     }
-    if !matches!(mode, "full" | "same" | "valid") {
-        return Err(shape_error(format!("unsupported convolve mode: {mode}")));
+    let reverse = op == "correlate" && n < m;
+    if op == "correlate" {
+        y = ufuncs::conj(&y)?;
     }
-    let a_f = astype(&ravel(a)?, DType::Float32)?;
-    let v_rev = indexing::flip(&astype(&ravel(v)?, DType::Float32)?, None)?;
-    let lhs = reshape(&a_f, &[1, 1, n as isize])?;
-    let rhs = reshape(&v_rev, &[1, 1, m as isize])?;
-    let pad = (m - 1) as isize;
-    let conv = convolution::conv_general_dilated(
-        &lhs,
-        &rhs,
+    if n < m {
+        std::mem::swap(&mut x, &mut y);
+        std::mem::swap(&mut n, &mut m);
+    }
+    if op == "convolve" {
+        y = indexing::flip(&y, None)?;
+    }
+    let k = m as isize;
+    let padding = match mode {
+        "valid" => (0, 0),
+        "same" => (k / 2, k - k / 2 - 1),
+        "full" => (k - 1, k - 1),
+        _ => return Err(shape_error("mode must be one of ['full', 'same', 'valid']")),
+    };
+    let out = convolution::conv_general_dilated(
+        &reshape(&x, &[1, 1, n as isize])?,
+        &reshape(&y, &[1, 1, k])?,
         &[1],
-        &convolution::PaddingSpec::Explicit(&[(pad, pad)]),
+        &convolution::PaddingSpec::Explicit(&[padding]),
         None,
         None,
         None,
@@ -835,28 +866,8 @@ pub fn convolve(a: &CoreIrValue, v: &CoreIrValue, mode: &str) -> Result<CoreIrVa
         1,
         None,
     )?;
-    let full_len = n + m - 1;
-    let full = reshape(&conv, &[full_len as isize])?;
-    match mode {
-        "full" => Ok(full),
-        "same" => {
-            let out_len = n.max(m);
-            let start = (full_len - out_len) / 2;
-            lax::slice(&full, &[start], &[start + out_len], None)
-        }
-        "valid" => {
-            let out_len = n.max(m) - n.min(m) + 1;
-            let start = n.min(m) - 1;
-            lax::slice(&full, &[start], &[start + out_len], None)
-        }
-        _ => unreachable!(),
-    }
-}
-
-/// `jnp.correlate`: cross-correlation of two 1-D sequences (`mode`: "full", "same", "valid").
-pub fn correlate(a: &CoreIrValue, v: &CoreIrValue, mode: &str) -> Result<CoreIrValue, CoreIrError> {
-    let v_rev = indexing::flip(v, None)?;
-    convolve(a, &v_rev, mode)
+    let out = ravel(&out)?;
+    if reverse { indexing::flip(&out, None) } else { Ok(out) }
 }
 
 /// `jnp.cross`: cross product of two 3-D vectors (broadcast across leading batch dimensions).

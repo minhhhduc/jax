@@ -1,6 +1,7 @@
 //! Port of `jax/_src/lax/fft.py` (`fft_p` primitive; executes via StableHLO/PJRT).
 
 use crate::_src::core::value_error;
+use crate::_src::util::python_tuple;
 use std::sync::{Arc, LazyLock};
 
 use super::super::core::{
@@ -134,9 +135,6 @@ fn validate_shape(
     fft_type: FftType,
     fft_lengths: &[usize],
 ) -> Result<(), CoreIrError> {
-    if fft_lengths.is_empty() {
-        return Ok(());
-    }
     if fft_lengths.iter().any(|length| *length == 0) {
         return Err(value_error(format!(
             "FFT lengths must be positive, got {fft_lengths:?}"
@@ -144,7 +142,8 @@ fn validate_shape(
     }
     if fft_lengths.len() > input_shape.len() {
         return Err(value_error(format!(
-            "FFT input shape {input_shape:?} must have at least as many input dimensions as fft_lengths {fft_lengths:?}."
+            "FFT input shape {} must have at least as many input dimensions as fft_lengths {}.",
+            python_tuple(input_shape), python_tuple(fft_lengths)
         )));
     }
     let start = input_shape.len() - fft_lengths.len();
@@ -152,14 +151,17 @@ fn validate_shape(
         FftType::RFFT | FftType::FFT | FftType::IFFT => {
             if input_shape[start..] != fft_lengths[..] {
                 return Err(value_error(format!(
-                    "FFT input shape {input_shape:?} minor dimensions must be equal to fft_lengths {fft_lengths:?}"
+                    "{} input shape {} minor dimensions must be equal to fft_lengths {}",
+                    if fft_type == FftType::RFFT { "RFFT" } else { "FFT" },
+                    python_tuple(input_shape), python_tuple(fft_lengths)
                 )));
             }
         }
         FftType::IRFFT => {
             if input_shape[start..input_shape.len() - 1] != fft_lengths[..fft_lengths.len() - 1] {
                 return Err(value_error(format!(
-                    "IRFFT input shape {input_shape:?} minor dimensions must be equal to all except the last fft_length, got {fft_lengths:?}"
+                    "IRFFT input shape {} minor dimensions must be equal to all except the last fft_length, got fft_lengths={}",
+                    python_tuple(input_shape), python_tuple(fft_lengths)
                 )));
             }
         }
@@ -173,10 +175,11 @@ pub fn fft(
     fft_type: FftType,
     fft_lengths: &[usize],
 ) -> Result<CoreIrValue, CoreIrError> {
-    let input_shape = crate::_src::numpy::lax_numpy::shape(x)?;
-    validate_shape(&input_shape, fft_type, fft_lengths)?;
     let input_dtype = crate::_src::numpy::lax_numpy::value_dtype(x)?;
     let target_dtype = if fft_type == FftType::RFFT {
+        if matches!(input_dtype, DType::Complex64 | DType::Complex128) {
+            return Err(value_error("only real valued inputs supported for rfft"));
+        }
         crate::_src::dtypes::to_inexact_dtype(input_dtype)
     } else {
         crate::_src::dtypes::to_complex_dtype(input_dtype)
@@ -186,6 +189,10 @@ pub fn fft(
     } else {
         crate::_src::numpy::lax_numpy::astype(x, target_dtype)?
     };
+    if fft_lengths.is_empty() {
+        return Ok(x);
+    }
+    validate_shape(&crate::_src::numpy::lax_numpy::shape(&x)?, fft_type, fft_lengths)?;
     let params: JaxprParams = Arc::new(std::sync::RwLock::new(indexmap::IndexMap::new()));
     {
         let mut guard = params.write().expect("fft params lock poisoned");

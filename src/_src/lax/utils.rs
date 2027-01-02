@@ -8,7 +8,7 @@
 //! unported sharding layer; identical opaque sharding handles are propagated
 //! and mixed handles report the provider boundary.
 
-use crate::_src::core::{source_type_error};
+use crate::_src::core::{source_type_error, source_value_error};
 use num_bigint::BigInt;
 
 use super::super::abstract_arrays::dtype_config;
@@ -160,6 +160,13 @@ pub fn int_dtype_for_shape(shape: &[BigInt], signed: bool) -> DType {
     }
 }
 
+fn python_class_repr(name: &str) -> String {
+    let path = name
+        .replace("::types::transforms::", "::types::")
+        .replace("::", ".");
+    format!("<class '{path}'>")
+}
+
 /// Source `ensure_shaped`; refs are accepted because they carry an inner aval.
 pub fn ensure_shaped(avals: &[&AbstractValueRef]) -> Result<Vec<AbstractValueRef>, SourceError> {
     if avals
@@ -168,13 +175,11 @@ pub fn ensure_shaped(avals: &[&AbstractValueRef]) -> Result<Vec<AbstractValueRef
     {
         let rendered = avals
             .iter()
-            .map(|aval| {
-                aval.source_repr()
-                    .unwrap_or_else(|_| "<unknown>".to_owned())
-            })
-            .collect::<Vec<_>>();
-        return Err(source_type_error(format!(
-            "Expected ShapedArray; got {rendered:?}"
+            .map(|aval| python_class_repr(aval.concrete_type_name()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(source_value_error(format!(
+            "Expected ShapedArray; got [{rendered}]"
         )));
     }
     Ok(avals.iter().map(|aval| (*aval).clone()).collect())

@@ -1283,8 +1283,8 @@ pub(crate) fn rsf2csf_primitives(
     if n != z_shape[z_shape.len() - 1] {
         return Err(value_error(format!(
             "Input array shapes must match: Z: {} vs. T: {}",
-            crate::_src::numpy::linalg::py_shape(&z_shape),
-            crate::_src::numpy::linalg::py_shape(&t_shape),
+            crate::_src::util::python_tuple(&z_shape),
+            crate::_src::util::python_tuple(&t_shape),
         )));
     }
     // `vectorize(_rsf2csf_2d, signature="(n,n),(n,n)->(n,n),(n,n)")` broadcasts the

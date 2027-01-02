@@ -136,7 +136,10 @@ impl NonzeroContract {
         };
         let mut seen = BTreeSet::new();
         if axes.iter().any(|axis| !seen.insert(*axis)) {
-            return Err(value_error(format!("duplicate axes are not allowed: {axes:?}")));
+            return Err(value_error(format!(
+                "duplicate axes are not allowed: axes={}",
+                crate::_src::util::python_tuple(&axes)
+            )));
         }
         if !fill_values.is_empty() && fill_values.len() != axes.len() {
             return Err(value_error(format!(

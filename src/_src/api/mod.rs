@@ -149,6 +149,17 @@ pub(crate) mod device_put_sealed {
 /// [`ArrayViewD`] for a [`PjrtElement`] or an existing device-backed [`Array`].
 pub trait DevicePutInput: device_put_sealed::Sealed {
     #[doc(hidden)]
+    fn put_default(self) -> Result<Array, CoreIrError>
+    where
+        Self: Sized,
+    {
+        let (client, device) = default_device_or_cpu()?;
+        let mut result = self.put_on_device(&client, &device)?;
+        result.committed = false;
+        Ok(result)
+    }
+
+    #[doc(hidden)]
     fn put_on_device(
         self,
         client: &PjrtClient,
@@ -169,6 +180,10 @@ impl<T: PjrtElement> DevicePutInput for ArrayViewD<'_, T> {
 
 impl device_put_sealed::Sealed for &Array {}
 impl DevicePutInput for &Array {
+    fn put_default(self) -> Result<Array, CoreIrError> {
+        Ok(self.clone())
+    }
+
     fn put_on_device(
         self,
         client: &PjrtClient,
@@ -178,11 +193,9 @@ impl DevicePutInput for &Array {
     }
 }
 
-/// Transfer a host [`ArrayViewD`] or device [`Array`] onto the active default
-/// device (or device 0 of [`default_cpu_backend`]).
+/// Place host data on the default device, preserving existing device arrays.
 pub fn device_put_default(input: impl DevicePutInput) -> Result<Array, CoreIrError> {
-    let (client, device) = default_device_or_cpu()?;
-    device_put(&client, &device, input)
+    with_explicit_device_put(|| input.put_default())
 }
 
 /// Uniform callable contract shared by all JAX transformations (`jit`, `grad`,
@@ -537,7 +550,9 @@ pub fn device_put(
     device: &PjrtDevice,
     input: impl DevicePutInput,
 ) -> Result<Array, CoreIrError> {
-    with_explicit_device_put(|| input.put_on_device(client, device))
+    let mut result = with_explicit_device_put(|| input.put_on_device(client, device))?;
+    result.committed = true;
+    Ok(result)
 }
 
 /// Copy a device-backed [`Array`] back to host storage as an [`ArrayD`] of `T`

@@ -1,11 +1,14 @@
-use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
+#[path = "common/numeric.rs"]
+mod numeric;
+use numeric::run;
 use jax::{Array, block_until_ready, device_get};
 
 #[test]
-fn ndarray_host_api_helpers_work_without_backend() {
-    let host = NdArrayValue::from_vec_f32(vec![2.0, 4.0, 6.0]);
-    let arr = Array::from_host(host);
-    block_until_ready(&arr).unwrap();
-    let back = device_get(&arr).unwrap();
-    assert_eq!(back.storage(), &NdArrayStorage::F32(vec![2.0, 4.0, 6.0]));
+fn device_get_after_block_until_ready() {
+    run("device_get", |x, _| {
+        let arr = Array::from_core(x.clone()).unwrap();
+        block_until_ready(&arr).unwrap();
+        let host = device_get::<f32>(&arr).unwrap();
+        jax::numpy::asarray(host).unwrap()
+    });
 }

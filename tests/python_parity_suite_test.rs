@@ -5,10 +5,12 @@
 //! (`op`, `shape`, `dtype`, `data`, or `error`) keyed by fixture case index for metric analysis.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 
 use jax::_src::core::{CoreIrError, CoreIrValue};
-use jax::_src::ndarray_host::{NdArrayValue, NdArrayStorage};
+#[path = "common/python_arrays.rs"]
+mod python_arrays;
+use python_arrays::{check_host_eq, decode};
 use jax::Array;
 use jax::_src::lax::lax;
 use jax::_src::nn::functions as nn;
@@ -119,19 +121,19 @@ fn encode_f32(v: f32) -> Value {
     }
 }
 
-fn encode_host(op: &str, h: &NdArrayValue) -> Value {
-    let (dtype, data) = match h.storage() {
-        NdArrayStorage::F32(v) => ("f32", Value::Array(v.iter().map(|&x| encode_f32(x)).collect())),
-        NdArrayStorage::C64(v) => (
+fn encode_host(op: &str, h: &Array) -> Value {
+    let (dtype, data) = match h.dtype() {
+        jax::dtypes::DType::Float32 => ("f32", Value::Array(h.to_host::<f32>().unwrap().iter().map(|&x| encode_f32(x)).collect())),
+        jax::dtypes::DType::Complex64 => (
             "c64",
             Value::Array(
-                v.iter()
+                h.to_host::<Complex32>().unwrap().iter()
                     .map(|z| json!([encode_f32(z.re), encode_f32(z.im)]))
                     .collect(),
             ),
         ),
-        NdArrayStorage::I32(v) => ("i32", Value::Array(v.iter().map(|&x| json!(x)).collect())),
-        NdArrayStorage::Bool(v) => ("bool", Value::Array(v.iter().map(|&x| json!(x)).collect())),
+        jax::dtypes::DType::Int32 => ("i32", Value::Array(h.to_host::<i32>().unwrap().iter().map(|&x| json!(x)).collect())),
+        jax::dtypes::DType::Bool => ("bool", Value::Array(h.to_host::<bool>().unwrap().iter().map(|&x| json!(x)).collect())),
         other => {
             return json!({
                 "op": op,
@@ -147,7 +149,7 @@ fn encode_host(op: &str, h: &NdArrayValue) -> Value {
     })
 }
 
-fn record_dump_ok(idx: usize, op: &str, h: &NdArrayValue) {
+fn record_dump_ok(idx: usize, op: &str, h: &Array) {
     if let Some(store) = dump_store() {
         store.lock().unwrap().insert(idx, encode_host(op, h));
     }
@@ -183,40 +185,6 @@ fn flush_dump() {
     }
     std::fs::write(&path, serde_json::to_string(&payload).unwrap())
         .unwrap_or_else(|e| panic!("failed to write {}: {e}", path.to_string_lossy()));
-}
-
-fn decode(v: &Value) -> NdArrayValue {
-    let shape: Vec<usize> = v["shape"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|d| d.as_u64().unwrap() as usize)
-        .collect();
-    let data = v["data"].as_array().unwrap();
-    let storage = match v["dtype"].as_str().unwrap() {
-        "f32" => NdArrayStorage::F32(data.iter().map(decode_f32).collect()),
-        "c64" => NdArrayStorage::C64(
-            data.iter()
-                .map(|p| {
-                    let arr = p.as_array().unwrap();
-                    Complex32::new(decode_f32(&arr[0]), decode_f32(&arr[1]))
-                })
-                .collect(),
-        ),
-        "i32" => NdArrayStorage::I32(data.iter().map(|x| x.as_i64().unwrap() as i32).collect()),
-        "bool" => NdArrayStorage::Bool(data.iter().map(|x| x.as_bool().unwrap()).collect()),
-        other => panic!("unexpected dtype: {other}"),
-    };
-    NdArrayValue::from_storage(shape, storage).unwrap()
-}
-
-fn decode_f32(x: &Value) -> f32 {
-    match x {
-        Value::Null => f32::NAN,
-        Value::String(s) if s == "inf" => f32::INFINITY,
-        Value::String(s) if s == "-inf" => f32::NEG_INFINITY,
-        other => other.as_f64().unwrap() as f32,
-    }
 }
 
 fn p_f64(params: &Value, key: &str) -> f64 {
@@ -291,7 +259,7 @@ fn eval_op(op: &str, a: &[CoreIrValue], params: &Value) -> Result<CoreIrValue, S
         "ew_clamp" => {
             let lo = p_f64(params, "lo") as f32;
             let hi = p_f64(params, "hi") as f32;
-            lax::clamp(&jnp::scalar_f32(lo), &a[0], &jnp::scalar_f32(hi)).map_err(err_str)
+            lax::clamp(&jnp::scalar_f32(lo).map_err(err_str)?, &a[0], &jnp::scalar_f32(hi).map_err(err_str)?).map_err(err_str)
         }
 
         // 2) Integer i32
@@ -474,7 +442,7 @@ fn eval_op(op: &str, a: &[CoreIrValue], params: &Value) -> Result<CoreIrValue, S
             let p0 = (cfg[0], cfg[1], cfg[2]);
             let p1 = (cfg[3], cfg[4], cfg[5]);
             run_jit_host(a, move |x: &[CoreIrValue]| {
-                Ok(vec![lax::pad(&x[0], &jnp::scalar_f32(-1.5), &[p0, p1])?])
+                Ok(vec![lax::pad(&x[0], &jnp::scalar_f32(-1.5)?, &[p0, p1])?])
             })
         }
         "rev_2d" => run_jit_host(a, |x: &[CoreIrValue]| Ok(vec![lax::rev(&x[0], &[0, 1])?])),
@@ -486,10 +454,10 @@ fn eval_op(op: &str, a: &[CoreIrValue], params: &Value) -> Result<CoreIrValue, S
             a,
             grad(|x: &[CoreIrValue]| {
                 let x2 = jnp::multiply(&x[0], &x[0])?;
-                let e = jnp::exp(&jnp::multiply(&jnp::scalar_f32(-0.1), &x2)?)?;
+                let e = jnp::exp(&jnp::multiply(&jnp::scalar_f32(-0.1)?, &x2)?)?;
                 let t1 = jnp::multiply(&jnp::sin(&x[0])?, &e)?;
                 let x3 = jnp::multiply(&x2, &x[0])?;
-                let t2 = jnp::multiply(&jnp::scalar_f32(0.25), &x3)?;
+                let t2 = jnp::multiply(&jnp::scalar_f32(0.25)?, &x3)?;
                 Ok(vec![lax::reduce_sum(&jnp::add(&t1, &t2)?, &[0, 1])?])
             }),
         ),
@@ -528,111 +496,6 @@ fn eval_op(op: &str, a: &[CoreIrValue], params: &Value) -> Result<CoreIrValue, S
     }
 }
 
-fn check_host_eq(actual: &NdArrayValue, expected: &NdArrayValue, tol: f32) -> Result<(), String> {
-    if actual.shape() != expected.shape() {
-        return Err(format!(
-            "shape {:?} != {:?}",
-            actual.shape(),
-            expected.shape()
-        ));
-    }
-    match (actual.storage(), expected.storage()) {
-        (NdArrayStorage::F32(a), NdArrayStorage::F32(e)) => {
-            let mut bad = 0usize;
-            let mut first = String::new();
-            let mut max_err = 0.0_f32;
-            for (i, (&av, &ev)) in a.iter().zip(e.iter()).enumerate() {
-                let ok = if ev.is_nan() {
-                    av.is_nan()
-                } else if ev.is_infinite() {
-                    av == ev
-                } else {
-                    let diff = (av - ev).abs();
-                    if diff > max_err {
-                        max_err = diff;
-                    }
-                    diff <= tol + tol * ev.abs()
-                };
-                if !ok {
-                    if bad == 0 {
-                        first = format!("idx={i} actual={av} expected={ev} tol={tol:.1e}");
-                    }
-                    bad += 1;
-                }
-            }
-            if bad > 0 {
-                Err(format!(
-                    "{bad}/{} f32 mismatches (max_err={max_err:.3e}, first: {first})",
-                    e.len()
-                ))
-            } else {
-                Ok(())
-            }
-        }
-        (NdArrayStorage::C64(a), NdArrayStorage::C64(e)) => {
-            let mut bad = 0usize;
-            let mut first = String::new();
-            let mut max_err = 0.0_f32;
-            for (i, (&av, &ev)) in a.iter().zip(e.iter()).enumerate() {
-                let ok = if ev.re.is_nan() || ev.im.is_nan() || ev.re.is_infinite() || ev.im.is_infinite() {
-                    let re_ok = if ev.re.is_nan() { av.re.is_nan() } else { av.re == ev.re };
-                    let im_ok = if ev.im.is_nan() { av.im.is_nan() } else { av.im == ev.im };
-                    re_ok && im_ok
-                } else {
-                    let diff = (av - ev).norm();
-                    if diff > max_err {
-                        max_err = diff;
-                    }
-                    diff <= tol + tol * ev.norm()
-                };
-                if !ok {
-                    if bad == 0 {
-                        first = format!("idx={i} actual={av} expected={ev} tol={tol:.1e}");
-                    }
-                    bad += 1;
-                }
-            }
-            if bad > 0 {
-                Err(format!(
-                    "{bad}/{} c64 mismatches (max_err={max_err:.3e}, first: {first})",
-                    e.len()
-                ))
-            } else {
-                Ok(())
-            }
-        }
-        (NdArrayStorage::I32(a), NdArrayStorage::I32(e)) => {
-            if a != e {
-                let bad = a.iter().zip(e.iter()).filter(|(x, y)| x != y).count();
-                let pos = a.iter().zip(e.iter()).position(|(x, y)| x != y).unwrap_or(0);
-                Err(format!(
-                    "{bad}/{} i32 mismatches (first idx={pos}: {} != {})",
-                    e.len(),
-                    a[pos],
-                    e[pos]
-                ))
-            } else {
-                Ok(())
-            }
-        }
-        (NdArrayStorage::Bool(a), NdArrayStorage::Bool(e)) => {
-            if a != e {
-                let bad = a.iter().zip(e.iter()).filter(|(x, y)| x != y).count();
-                let pos = a.iter().zip(e.iter()).position(|(x, y)| x != y).unwrap_or(0);
-                Err(format!(
-                    "{bad}/{} bool mismatches (first idx={pos}: {} != {})",
-                    e.len(),
-                    a[pos],
-                    e[pos]
-                ))
-            } else {
-                Ok(())
-            }
-        }
-        (a, e) => Err(format!("dtype mismatch {a:?} vs {e:?}")),
-    }
-}
-
 fn run_group(group_name: &str, ops: &[&str]) {
     let op_set: BTreeSet<&str> = ops.iter().copied().collect();
     let cases = fixture()["cases"].as_array().expect("fixture cases array");
@@ -652,19 +515,19 @@ fn run_group(group_name: &str, ops: &[&str]) {
             .as_array()
             .expect("case inputs array")
             .iter()
-            .map(|v| Arc::new(decode(v)) as CoreIrValue)
+            .map(decode)
             .collect();
-        let expected = decode(&case["output"]);
+        let expected = &case["output"];
         let tol = case["tol"].as_f64().unwrap_or(1e-4) as f32;
         let params = case.get("params").unwrap_or(&Value::Null);
-        let label = format!("{op}#{idx} shape={:?}", expected.shape());
+        let label = format!("{op}#{idx} shape={:?}", expected["shape"]);
 
         match eval_op(op, &inputs, params)
-            .and_then(|v| Array::from_core(v).and_then(|a| a.to_host()).map_err(err_str))
+            .and_then(|v| Array::from_core(v).map_err(err_str))
         {
             Ok(actual) => {
                 record_dump_ok(idx, op, &actual);
-                match check_host_eq(&actual, &expected, tol) {
+                match check_host_eq(&actual, expected, tol) {
                     Ok(()) => passed += 1,
                     Err(msg) => failures.push(format!("{label}: {msg}")),
                 }

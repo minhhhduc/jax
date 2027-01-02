@@ -1,309 +1,179 @@
-//! JAX 0.12.1 array creation, indexing and update contracts (inplace=False).
-use jax::Array;
-use jax::_src::{
-    array::PjrtElement,
-    core::{CoreIrError, CoreIrValue, SourceErrorClass},
-    dtypes::DType,
-    numpy::{array_creation as create, indexing as ix, lax_numpy as np},
+//! Array creation, spacing and update contracts from JAX 0.12.1.
+//!
+//! Goldens come from `tools/generate_jax_goldens.py::_creation_index_cases`.
+#[path = "common/numeric.rs"]
+mod numeric;
+use jax::{
+    _src::{
+        core::{CoreIrError, CoreIrValue},
+        dtypes::DType,
+        numpy::{array_creation as create, indexing as ix},
+    },
+    Array,
 };
-use ndarray::{ArrayD, IxDyn};
-type Output = Result<CoreIrValue, CoreIrError>;
-fn put<T: PjrtElement>(v: &[T], shape: &[usize]) -> CoreIrValue {
-    let host = ArrayD::from_shape_vec(IxDyn(shape), v.to_vec()).unwrap();
-    np::asarray(jax::device_put_default(host.view()).unwrap()).unwrap()
+use numeric::{case, check_result, dims, names, operand, run_group};
+use serde_json::Value;
+
+/// `zeros`/`ones`/`identity` return exactly the dtype they were asked for, so the
+/// recorded dtype is also the argument to pass.
+fn dtype(s: &Value) -> DType {
+    DType::parse(s["dtype"].as_str().unwrap()).unwrap()
 }
-fn ints(v: &[i32]) -> CoreIrValue {
-    np::asarray(v).unwrap()
+
+/// Explicit dtype overrides are recorded with the call that requested them, never
+/// read back from the golden output.
+fn dtype_override(s: &Value) -> Option<DType> {
+    s.get("dtype_override")
+        .map(|name| DType::parse(name.as_str().unwrap()).unwrap())
 }
-fn matrix() -> CoreIrValue {
-    put(&[1_i32, 2, 3, 4, 5, 6], &[2, 3])
+
+/// `linspace`/`logspace`/`geomspace` default to float32 when nothing is requested.
+fn spacing_dtype(s: &Value) -> DType {
+    dtype_override(s).unwrap_or(DType::Float32)
 }
+
+/// `empty` leaves buffer contents backend-defined in JAX 0.12.1, so the recorded
+/// shape and dtype are its whole observable contract.
 #[track_caller]
-fn check<T: PjrtElement + PartialEq + std::fmt::Debug>(
-    out: Output,
-    shape: &[usize],
-    expected: &[T],
-) {
-    let h = Array::from_core(out.unwrap()).unwrap().to_host::<T>().unwrap();
-    assert_eq!(h.shape(), shape);
-    assert_eq!(h.iter().copied().collect::<Vec<T>>(), expected);
-}
-#[track_caller]
-fn error(e: CoreIrError, msg: &str) {
-    let CoreIrError::Source(e) = e else {
-        panic!("expected a source error")
-    };
-    assert_eq!(e.class, SourceErrorClass::ValueError);
-    assert_eq!(e.message, msg);
-}
-#[test]
-fn full_like_uses_prototype_dtype() {
-    check(create::full_like(&matrix(), 1.75_f32), &[2, 3], &[1_i32; 6]);
-}
-// JAX 0.12.1 leaves empty buffer contents backend-dependent.
-macro_rules! creation {
-    ($name:ident, $dtype:ident) => {
-        #[test]
-        fn $name() {
-            let dtype = DType::$dtype;
-            for shape in [&[][..], &[2, 3], &[2, 0, 3]] {
-                let x = create::zeros(shape, dtype).unwrap();
-                for y in [
-                    Ok(x.clone()),
-                    create::empty(shape, dtype),
-                    create::zeros_like(&x, None),
-                    create::empty_like(&x, None),
-                    create::ones(shape, dtype),
-                    create::ones_like(&x, None),
-                ] {
-                    let a = Array::from_core(y.unwrap()).unwrap();
-                    assert_eq!(a.shape(), shape);
-                    assert_eq!(a.dtype(), dtype);
-                }
-            }
-        }
-    };
-}
-creation!(boolean, Bool);
-creation!(int8, Int8);
-creation!(int16, Int16);
-creation!(int32, Int32);
-creation!(uint8, Uint8);
-creation!(uint16, Uint16);
-creation!(uint32, Uint32);
-creation!(float32, Float32);
-creation!(complex64, Complex64);
-#[test]
-fn like_dtype_override() {
-    check(
-        create::ones_like(&matrix(), Some(DType::Bool)),
-        &[2, 3],
-        &[true; 6],
+fn check_meta(name: &str, value: CoreIrValue) {
+    let s = case(name);
+    let actual = Array::from_core(value).unwrap();
+    assert_eq!(
+        s["dtype"].as_str().unwrap(),
+        actual.dtype().name(),
+        "{name}"
     );
-    check(
-        create::zeros_like(&matrix(), Some(DType::Float32)),
-        &[2, 3],
-        &[0.0_f32; 6],
+    assert_eq!(
+        s["output"]["shape"],
+        serde_json::json!(actual.shape()),
+        "{name}"
     );
 }
-#[test]
-fn identity_integer_matrix() {
-    check(create::identity(2, DType::Int32), &[2, 2], &[1_i32, 0, 0, 1]);
-}
-#[test]
-fn reversed_arange_stops_before_limit() {
-    check(create::arange(3., -1., -1.), &[4], &[3.0_f32, 2., 1., 0.]);
-    check::<f32>(create::arange(3., -1., 1.), &[0], &[]);
-}
-#[test]
-fn linspace_endpoint_and_singleton() {
-    check(
-        create::linspace(1., 5., 4, false, DType::Float32),
-        &[4],
-        &[1.0_f32, 2., 3., 4.],
-    );
-    for end in [false, true] {
-        check(
-            create::linspace(2., 7., 1, end, DType::Float32),
-            &[1],
-            &[2.0_f32],
-        );
-        check::<f32>(create::linspace(2., 7., 0, end, DType::Float32), &[0], &[]);
+
+/// Every record under `prefix` builds its result from the recorded call options.
+fn created(prefix: &str, op: impl Fn(&Value) -> Result<CoreIrValue, CoreIrError>) {
+    for name in names(prefix) {
+        check_result(name, op(case(name)).unwrap());
     }
 }
+
 #[test]
-fn logspace_base_and_endpoint() {
-    check(
-        create::logspace(0., 4., 4, 2., false, DType::Float32),
-        &[4],
-        &[1.0_f32, 2., 4., 8.],
-    );
+fn creation_fills_match_jax() {
+    created("creation_zeros_", |s| {
+        create::zeros(&dims(s, "shape"), dtype(s))
+    });
+    created("creation_ones_", |s| {
+        create::ones(&dims(s, "shape"), dtype(s))
+    });
 }
+
 #[test]
-fn geomspace_negative_interval() {
-    check(
-        create::geomspace(-1., -100., 3, true, DType::Float32),
-        &[3],
-        &[-1.0_f32, -10., -100.],
-    );
-}
-#[test]
-fn geomspace_opposite_signs_real_domain() {
-    let x = create::geomspace(1., -1., 3, true, DType::Float32).unwrap();
-    let v = Array::from_core(x).unwrap().as_f32_vec().unwrap();
-    assert!(v[1].is_nan());
-}
-#[test]
-fn scalar_nonzero_rejected() {
-    error(
-        ix::nonzero(&np::scalar_i32_val(1).unwrap(), None, None).unwrap_err(),
-        "Calling nonzero on 0d arrays is not allowed. Use jnp.atleast_1d(scalar).nonzero() instead.",
-    );
-}
-#[test]
-fn scalar_argwhere_retains_count() {
-    for i in [0, 1] {
-        check::<i32>(ix::argwhere(&np::scalar_i32_val(i).unwrap()), &[i as usize, 0], &[]);
+fn creation_empties_keep_the_recorded_shape_and_dtype() {
+    for name in names("creation_zeros_") {
+        let s = case(name);
+        let (shape, kind) = (dims(s, "shape"), dtype(s));
+        check_meta(name, create::empty(&shape, kind).unwrap());
+        let source = create::zeros(&shape, kind).unwrap();
+        check_meta(name, create::empty_like(&source, None).unwrap());
     }
 }
+
 #[test]
-fn nonzero_pads_each_axis() {
-    let x = put(&[0_i32, 1, 1, 0], &[2, 2]);
-    let v = ix::nonzero(&x, Some(3), Some(-1)).unwrap();
-    assert_eq!(v.len(), 2);
-    check(Ok(v[0].clone()), &[3], &[0_i32, 1, -1]);
-    check(Ok(v[1].clone()), &[3], &[1_i32, 0, -1]);
+fn creation_like_helpers_follow_the_prototype() {
+    run_group("creation_like_zeros_", |x, s| {
+        create::zeros_like(x, dtype_override(s))
+    });
+    run_group("creation_like_ones_", |x, s| {
+        create::ones_like(x, dtype_override(s))
+    });
+    run_group("creation_like_full_", |x, s| {
+        create::full_like(x, s["fill"].as_f64().unwrap() as f32)
+    });
 }
+
 #[test]
-fn diff_order_zero_ignores_extensions() {
-    check(
-        ix::diff(&ints(&[2, 4]), 0, 0, Some(&ints(&[1])), Some(&ints(&[9]))),
-        &[2],
-        &[2_i32, 4],
-    );
+fn creation_identity_matches_jax() {
+    created("creation_identity_", |s| {
+        create::identity(s["n"].as_u64().unwrap() as usize, dtype(s))
+    });
 }
+
 #[test]
-fn diff_repeated_past_extent() {
-    for n in [2, 3, 4] {
-        check::<i32>(ix::diff(&ints(&[1, 3]), n, -1, None, None), &[0], &[]);
-    }
+fn creation_arange_matches_jax() {
+    created("creation_arange_", |s| {
+        let arg = |key: &str| s[key].as_f64().unwrap() as f32;
+        create::arange(arg("start"), arg("stop"), arg("step"))
+    });
 }
+
 #[test]
-fn diff_broadcasts_scalar_prepend() {
-    check(
-        ix::diff(&matrix(), 1, 1, Some(&np::scalar_i32_val(0).unwrap()), None),
-        &[2, 3],
-        &[1_i32, 1, 1, 4, 1, 1],
-    );
+fn creation_linspace_matches_jax() {
+    created("creation_linspace_", |s| {
+        create::linspace(
+            s["start"].as_f64().unwrap(),
+            s["stop"].as_f64().unwrap(),
+            s["num"].as_u64().unwrap() as usize,
+            s["endpoint"].as_bool().unwrap(),
+            spacing_dtype(s),
+        )
+    });
 }
+
 #[test]
-fn diff_boolean_compares_neighbors() {
-    let x = np::asarray(&[true, false, false, true][..]).unwrap();
-    check(ix::diff(&x, 1, 0, None, None), &[3], &[true, false, true]);
+fn creation_logspace_matches_jax() {
+    created("creation_logspace_", |s| {
+        create::logspace(
+            s["start"].as_f64().unwrap(),
+            s["stop"].as_f64().unwrap(),
+            s["num"].as_u64().unwrap() as usize,
+            s["base"].as_f64().unwrap(),
+            s["endpoint"].as_bool().unwrap(),
+            spacing_dtype(s),
+        )
+    });
 }
+
 #[test]
-fn diff_unsigned_wraps() {
-    let x = put(&[1_u8, 0], &[2]);
-    check(ix::diff(&x, 1, 0, None, None), &[1], &[255_u8]);
+fn creation_geomspace_matches_jax() {
+    created("creation_geomspace_", |s| {
+        create::geomspace(
+            s["start"].as_f64().unwrap(),
+            s["stop"].as_f64().unwrap(),
+            s["num"].as_u64().unwrap() as usize,
+            s["endpoint"].as_bool().unwrap(),
+            spacing_dtype(s),
+        )
+    });
 }
+
 #[test]
-fn roll_flattens_before_restoring_shape() {
-    check(
-        ix::roll(&matrix(), &[1], None),
-        &[2, 3],
-        &[6_i32, 1, 2, 3, 4, 5],
-    );
+fn put_matches_jax() {
+    run_group("update_put_", |x, s| {
+        let indices: Vec<isize> = serde_json::from_value(s["indices"].clone()).unwrap();
+        ix::put(
+            x,
+            &indices,
+            &operand(s, "v"),
+            s["mode"].as_str().unwrap_or_default(),
+        )
+    });
 }
+
 #[test]
-fn roll_scalar() {
-    check(ix::roll(&np::scalar_i32_val(1).unwrap(), &[1], None), &[], &[1_i32]);
+fn place_matches_jax() {
+    run_group("update_place_", |x, s| {
+        ix::place(x, &operand(s, "mask"), &operand(s, "v"))
+    });
 }
+
 #[test]
-fn roll_broadcasts_one_shift_to_both_axes() {
-    check(
-        ix::roll(&matrix(), &[1], Some(&[0, 1])),
-        &[2, 3],
-        &[6_i32, 4, 5, 3, 1, 2],
-    );
-}
-#[test]
-fn flip_all_and_last() {
-    check(
-        ix::flip(&matrix(), None),
-        &[2, 3],
-        &[6_i32, 5, 4, 3, 2, 1],
-    );
-    check(
-        ix::flip(&matrix(), Some(&[-1])),
-        &[2, 3],
-        &[3_i32, 2, 1, 6, 5, 4],
-    );
-}
-#[test]
-fn take_one_hot() {
-    check(
-        ix::take_along_axis(
-            &ints(&[7, 8]),
-            &ints(&[1, 0]),
-            Some(0),
-            true,
-            "one_hot",
-            None,
-        ),
-        &[2],
-        &[8_i32, 7],
-    );
-}
-#[test]
-fn take_broadcast_and_fill() {
-    let idx = put(&[-1_i32, 0, 4], &[1, 3]);
-    check(
-        ix::take_along_axis(
-            &matrix(),
-            &idx,
-            Some(1),
-            true,
-            "fill",
-            Some(&np::scalar_i32_val(-9).unwrap()),
-        ),
-        &[2, 3],
-        &[3_i32, 1, -9, 6, 4, -9],
-    );
-}
-#[test]
-fn put_empty_values_precede_mode() {
-    check(
-        ix::put(&ints(&[1]), &[0], &ints(&[]), "raise"),
-        &[1],
-        &[1_i32],
-    );
-}
-#[test]
-fn put_wrap_and_clip() {
-    for (mode, v) in [("clip", [4_i32, 2, 5]), ("wrap", [1_i32, 5, 4])] {
-        check(
-            ix::put(&ints(&[1, 2, 3]), &[-1, 4], &ints(&[4, 5]), mode),
-            &[3],
-            &v,
-        );
-    }
-}
-#[test]
-fn place_empty_values() {
-    error(
-        ix::place(&ints(&[1]), &ints(&[1]), &ints(&[])).unwrap_err(),
-        "Cannot place values from an empty array",
-    );
-}
-#[test]
-fn place_wrong_mask_size() {
-    error(
-        ix::place(&ints(&[1]), &ints(&[]), &ints(&[2])).unwrap_err(),
-        "place: arr and mask must be the same size",
-    );
-}
-#[test]
-fn place_repeats_replacements() {
-    check(
-        ix::place(&ints(&[1, 2, 3, 4]), &ints(&[1, 0, 1, 1]), &ints(&[5, 6])),
-        &[4],
-        &[5_i32, 2, 6, 5],
-    );
-}
-#[test]
-fn put_along_axis_broadcasts_values_by_row() {
-    let idx = put(&[0_i32, 1, 1, 2], &[2, 2]);
-    let vals = put(&[8_i32, 9], &[2, 1]);
-    check(
-        ix::put_along_axis(&matrix(), &idx, &vals, 1),
-        &[2, 3],
-        &[8_i32, 8, 3, 4, 9, 9],
-    );
-}
-#[test]
-fn put_along_axis_rejects_unbroadcastable_values() {
-    error(
-        ix::put_along_axis(&ints(&[1, 2]), &ints(&[0, 1]), &ints(&[4, 5, 6]), 0).unwrap_err(),
-        "put_along_axis argument 'values' must be broadcastable to 'indices'. Got values.shape=(3,) and indices.shape=(2,).",
-    );
+fn put_along_axis_matches_jax() {
+    run_group("update_along_axis_", |x, s| {
+        ix::put_along_axis(
+            x,
+            &operand(s, "indices"),
+            &operand(s, "v"),
+            s["axis"].as_i64().unwrap() as isize,
+        )
+    });
 }

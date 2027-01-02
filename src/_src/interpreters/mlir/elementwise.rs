@@ -81,6 +81,9 @@ pub(super) fn lower(
             };
             if name == "nextafter" {
                 emit_chlo_binary("next_after", &out_name, &lhs, &rhs, &lty)
+            } else if elem_ty.starts_with("complex") && matches!(op, "maximum" | "minimum") {
+                let cmp = if op == "maximum" { "GT" } else { "LT" };
+                emit_complex_minmax(cmp, &lhs, &rhs, &lty, out_name, next_ssa, "    ")?
             } else {
                 emit_binary_same_type(op, &out_name, &lhs, &rhs, &lty)
             }

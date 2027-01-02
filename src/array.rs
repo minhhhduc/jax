@@ -146,7 +146,7 @@ impl Array {
         self.shape
             .first()
             .copied()
-            .ok_or_else(|| error(SourceErrorClass::ValueError, "len() of unsized object"))
+            .ok_or_else(|| error(SourceErrorClass::TypeError, "len() of unsized object"))
     }
     pub fn is_empty(&self) -> bool {
         self.shape.contains(&0)
@@ -155,7 +155,7 @@ impl Array {
         self.as_native().is_some_and(NativeArray::is_on_device)
     }
     pub fn committed(&self) -> bool {
-        self.is_on_device()
+        self.as_native().is_some_and(NativeArray::committed)
     }
     pub fn is_fully_replicated(&self) -> bool {
         true

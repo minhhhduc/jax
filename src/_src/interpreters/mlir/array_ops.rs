@@ -144,8 +144,9 @@ pub(super) fn lower(
             *next_ssa += 1;
             let axes_str = format_i64_array(&dimensions);
             let scalar_ty = format!("tensor<{elem_ty}>");
+            let reducer_body = emit_reducer_body(op, elem_ty, &scalar_ty, next_ssa)?;
             format!(
-                "    {init_name} = stablehlo.constant dense<{init}> : {scalar_ty}\n    {out_name} = \"stablehlo.reduce\"({arg}, {init_name}) ({{\n    ^bb0(%lhs: {scalar_ty}, %rhs: {scalar_ty}):\n      %reduced = stablehlo.{op} %lhs, %rhs : {scalar_ty}\n      stablehlo.return %reduced : {scalar_ty}\n    }}) {{dimensions = {axes_str}}} : ({aty}, {scalar_ty}) -> {out_ty}"
+                "    {init_name} = stablehlo.constant dense<{init}> : {scalar_ty}\n    {out_name} = \"stablehlo.reduce\"({arg}, {init_name}) ({{\n    ^bb0(%lhs: {scalar_ty}, %rhs: {scalar_ty}):\n{reducer_body}\n      stablehlo.return %reduced : {scalar_ty}\n    }}) {{dimensions = {axes_str}}} : ({aty}, {scalar_ty}) -> {out_ty}"
             )
         }
         "custom_call" => {
@@ -231,6 +232,123 @@ pub(super) fn lower(
             } else {
                 format!("    {out_name} = stablehlo.dot {lhs}, {rhs} : ({lty}, {rty}) -> {out_ty}")
             }
+        }
+        "scaled_dot" => {
+            // Source `jax/_src/lax/scaled_dot.py::_scaled_dot_impl`:
+            // broadcast each scale along contracting dims, convert operands and
+            // scales to bf16, multiply, then contract via `stablehlo.dot_general`.
+            if invars.len() != 4 {
+                return Err(value_error(
+                    "scaled_dot expects 4 operands (lhs, rhs, lhs_scale, rhs_scale)",
+                ));
+            }
+            let (lhs, lty) = resolve_atom(&invars[0], env, body, next_ssa)?;
+            let (rhs, rty) = resolve_atom(&invars[1], env, body, next_ssa)?;
+            let (lhs_scale, lsty) = resolve_atom(&invars[2], env, body, next_ssa)?;
+            let (rhs_scale, rsty) = resolve_atom(&invars[3], env, body, next_ssa)?;
+            let ((lhs_contract, rhs_contract), (lhs_batch, rhs_batch)) =
+                crate::_src::lax::lax::param_dimension_numbers(&eqn.params())
+                    .map_err(CoreIrError::Source)?;
+            let mut scale_operand = |operand: String,
+                                     op_ty: String,
+                                     scale: String,
+                                     sc_ty: String,
+                                     contracting: &[usize]|
+             -> Result<(String, String), CoreIrError> {
+                let (op_shape, op_elem) = parse_tensor_type(&op_ty)?;
+                let (mut sc_shape, sc_elem) = parse_tensor_type(&sc_ty)?;
+                let op_elem = op_elem.to_owned();
+                let sc_elem = sc_elem.to_owned();
+                let mut cur_scale = scale;
+                let mut cur_sc_ty = sc_ty;
+                for &axis in contracting {
+                    if axis >= op_shape.len() || axis >= sc_shape.len() {
+                        return Err(value_error(format!(
+                            "scaled_dot contracting dim {axis} out of range"
+                        )));
+                    }
+                    if sc_shape[axis] != op_shape[axis] {
+                        if sc_shape[axis] <= 0 || op_shape[axis] % sc_shape[axis] != 0 {
+                            return Err(value_error(format!(
+                                "scaled_dot contracting dim {axis} ({}) not divisible by scale dim ({})",
+                                op_shape[axis], sc_shape[axis]
+                            )));
+                        }
+                        let multiplier = op_shape[axis] / sc_shape[axis];
+                        let mut bcast_shape = sc_shape.clone();
+                        bcast_shape.insert(axis + 1, multiplier);
+                        let bcast_dims: Vec<String> = (0..sc_shape.len())
+                            .map(|d| (if d <= axis { d } else { d + 1 }).to_string())
+                            .collect();
+                        let bcast_ty = format_tensor_type(&bcast_shape, &sc_elem);
+                        let bcast_name = fresh_ssa(next_ssa);
+                        body.push(format!(
+                            "    {bcast_name} = stablehlo.broadcast_in_dim {cur_scale}, dims = [{}] : ({cur_sc_ty}) -> {bcast_ty}",
+                            bcast_dims.join(", ")
+                        ));
+                        sc_shape[axis] = op_shape[axis];
+                        let reshaped_ty = format_tensor_type(&sc_shape, &sc_elem);
+                        let reshaped_name = fresh_ssa(next_ssa);
+                        body.push(format!(
+                            "    {reshaped_name} = stablehlo.reshape {bcast_name} : ({bcast_ty}) -> {reshaped_ty}"
+                        ));
+                        cur_scale = reshaped_name;
+                        cur_sc_ty = reshaped_ty;
+                    }
+                }
+                let bf16_ty = format_tensor_type(&op_shape, "bf16");
+                let op_bf16 = if op_elem == "bf16" {
+                    operand
+                } else {
+                    let v = fresh_ssa(next_ssa);
+                    body.push(format!(
+                        "    {v} = stablehlo.convert {operand} : ({op_ty}) -> {bf16_ty}"
+                    ));
+                    v
+                };
+                let sc_bf16_ty = format_tensor_type(&sc_shape, "bf16");
+                let sc_bf16 = if sc_elem == "bf16" {
+                    cur_scale
+                } else {
+                    let v = fresh_ssa(next_ssa);
+                    body.push(format!(
+                        "    {v} = stablehlo.convert {cur_scale} : ({cur_sc_ty}) -> {sc_bf16_ty}"
+                    ));
+                    v
+                };
+                let scaled = fresh_ssa(next_ssa);
+                body.push(format!(
+                    "    {scaled} = stablehlo.multiply {op_bf16}, {sc_bf16} : {bf16_ty}"
+                ));
+                Ok((scaled, bf16_ty))
+            };
+            let (lhs_scaled, lhs_bf16_ty) =
+                scale_operand(lhs, lty, lhs_scale, lsty, &lhs_contract)?;
+            let (rhs_scaled, rhs_bf16_ty) =
+                scale_operand(rhs, rty, rhs_scale, rsty, &rhs_contract)?;
+            let fmt_dims = |dims: &[usize]| {
+                dims.iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let mut clauses = Vec::new();
+            if !lhs_batch.is_empty() || !rhs_batch.is_empty() {
+                clauses.push(format!(
+                    "batching_dims = [{}] x [{}]",
+                    fmt_dims(&lhs_batch),
+                    fmt_dims(&rhs_batch)
+                ));
+            }
+            clauses.push(format!(
+                "contracting_dims = [{}] x [{}]",
+                fmt_dims(&lhs_contract),
+                fmt_dims(&rhs_contract)
+            ));
+            format!(
+                "    {out_name} = stablehlo.dot_general {lhs_scaled}, {rhs_scaled}, {} : ({lhs_bf16_ty}, {rhs_bf16_ty}) -> {out_ty}",
+                clauses.join(", ")
+            )
         }
         "iota" => {
             if !invars.is_empty() {

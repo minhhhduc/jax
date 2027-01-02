@@ -632,8 +632,9 @@ mod indexing_conv;
 
 use self::ops::{read_ints, tuple_items};
 use self::params_shapes::{
-    operand_comparison, python_tuple, read_param, register_single_param_primitive, shaped_with,
+    operand_comparison, read_param, register_single_param_primitive, shaped_with,
 };
+use crate::_src::util::python_tuple;
 pub use self::params_shapes::*;
 pub use self::ops::*;
 pub use self::indexing_conv::*;

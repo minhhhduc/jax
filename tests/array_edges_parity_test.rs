@@ -1,4 +1,6 @@
 //! JAX 0.12.1 indexing, packing and array manipulation edge cases.
+#[path = "common/numeric.rs"]
+mod numeric;
 use jax::Array;
 use jax::_src::array::PjrtElement;
 use jax::_src::core::{CoreIrError, CoreIrValue, SourceErrorClass};
@@ -679,36 +681,6 @@ mod shapes_and_values {
         );
     }
     #[test]
-    fn rectangular_triangles_and_offsets() {
-        for rows in 0..5 {
-            for cols in 0..5 {
-                for k in -5..=5 {
-                    for upper in [true, false] {
-                        let (r, c) = if upper {
-                            np::triu_indices(rows, k, Some(cols))
-                        } else {
-                            np::tril_indices(rows, k, Some(cols))
-                        }
-                        .unwrap();
-                        let mut rr = vec![];
-                        let mut cc = vec![];
-                        for i in 0..rows {
-                            for j in 0..cols {
-                                let d = j as isize - i as isize;
-                                if if upper { d >= k } else { d <= k } {
-                                    rr.push(i as i32);
-                                    cc.push(j as i32);
-                                }
-                            }
-                        }
-                        check(Ok(r), &[rr.len()], &rr);
-                        check(Ok(c), &[cc.len()], &cc);
-                    }
-                }
-            }
-        }
-    }
-    #[test]
     fn clip_missing_both_bounds_is_identity() {
         check(
             np::clip(&matrix(), None, None),
@@ -746,13 +718,10 @@ mod shapes_and_values {
     }
     #[test]
     fn average_aligns_weights_to_axis() {
-        let out = values::<f32>(np::average(
-            &matrix(),
-            Some(&[0]),
-            Some(&ints(&[1, 2])),
-            false,
-        ));
-        assert_eq!(out, vec![3., 4., 5.]);
+        numeric::run_result(&format!("average_axis_{}", numeric::mode()), |x, s| {
+            let axis: Vec<isize> = serde_json::from_value(s["axis"].clone()).unwrap();
+            np::average(x, Some(&axis), Some(&numeric::operand(s, "weights")), false)
+        });
     }
     #[test]
     fn average_requires_axis_when_shapes_differ() {

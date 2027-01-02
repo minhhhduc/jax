@@ -13,6 +13,7 @@ use super::lax_numpy::{
 };
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
+use crate::_src::lax::double_word::iconst;
 use crate::_src::literals::{TypedComplex, TypedInt};
 
 fn row_major_strides(shape: &[usize]) -> Vec<usize> {
@@ -339,6 +340,7 @@ pub fn nonzero(
         let zero = super::array_creation::zeros(&[], dtype)?;
         super::lax_numpy::binary(crate::_src::lax::lax::ne_p(), &flat, &zero)?
     };
+    let index_dtype = crate::_src::dtypes::default_int_dtype(&crate::_src::abstract_arrays::dtype_config());
     let size = match size {
         Some(size) => size,
         None => {
@@ -351,31 +353,30 @@ pub fn nonzero(
             if n == 0 {
                 0
             } else {
-                let count =
-                    crate::_src::lax::lax::reduce_sum(&astype(&mask, DType::Int32)?, &[0])?;
-                *device_to_ndarray::<i32>(&count)?
-                    .iter()
-                    .next()
-                    .ok_or_else(|| value_error("nonzero count reduction returned empty result"))?
-                    as usize
+                let count = crate::_src::lax::lax::reduce_sum(&astype(&mask, index_dtype)?, &[0])?;
+                if index_dtype == DType::Int64 {
+                    device_to_ndarray::<i64>(&count)?[[]] as usize
+                } else {
+                    device_to_ndarray::<i32>(&count)?[[]] as usize
+                }
             }
         }
     };
     if size == 0 {
-        let empty = super::array_creation::zeros(&[0], DType::Int32)?;
+        let empty = super::array_creation::zeros(&[0], index_dtype)?;
         return Ok(vec![empty; rank]);
     }
-    let int_scalar = |value: usize| -> Result<CoreIrValue, CoreIrError> {
-        scalar_i32_val(value as i32)
-    };
+    // Host counts stay `usize` down to `iconst`, which converts to the index
+    // dtype once; `default_int_dtype` yields only `Int32`/`Int64`, the dtypes
+    // it builds exactly.
     let mut keys = if n == 0 {
-        super::lax_numpy::broadcast_to(&int_scalar(0)?, &[size])?
+        iconst(index_dtype, &[size], 0)?
     } else {
-        let positions = crate::_src::lax::lax::iota(DType::Int32, &[n], 0)?;
-        let sentinel = super::lax_numpy::broadcast_to(&int_scalar(n)?, &[n])?;
+        let positions = crate::_src::lax::lax::iota(index_dtype, &[n], 0)?;
+        let sentinel = iconst(index_dtype, &[n], n)?;
         let mut keys = super::lax_numpy::where_(&mask, &positions, &sentinel)?;
         if size > n {
-            let padding = super::lax_numpy::broadcast_to(&int_scalar(n)?, &[size - n])?;
+            let padding = iconst(index_dtype, &[size - n], n)?;
             keys = super::lax_numpy::concatenate(&[keys, padding], 0)?;
         }
         keys
@@ -388,28 +389,27 @@ pub fn nonzero(
     let valid = super::lax_numpy::binary(
         crate::_src::lax::lax::lt_p(),
         &selected,
-        &int_scalar(n)?,
+        &iconst(index_dtype, &[], n)?,
     )?;
-    let fill = fill_value.unwrap_or(0) as i32;
+    let fill = iconst(index_dtype, &[size], fill_value.unwrap_or(0))?;
     let mut results = Vec::with_capacity(rank);
     for dim in 0..rank {
         let stride: usize = shape[dim + 1..].iter().product();
         let coordinate = if stride == 0 {
-            super::lax_numpy::broadcast_to(&int_scalar(0)?, &[size])?
+            iconst(index_dtype, &[size], 0)?
         } else if stride == 1 {
             CoreIrValue::clone(&selected)
         } else {
-            super::ufuncs::floor_divide(&selected, &int_scalar(stride)?)?
+            super::ufuncs::floor_divide(&selected, &iconst(index_dtype, &[], stride)?)?
         };
         let wrapped = if shape[dim] == 0 {
             coordinate
         } else if shape[dim] == 1 {
-            super::lax_numpy::broadcast_to(&int_scalar(0)?, &[size])?
+            iconst(index_dtype, &[size], 0)?
         } else {
-            super::ufuncs::remainder(&coordinate, &int_scalar(shape[dim])?)?
+            super::ufuncs::remainder(&coordinate, &iconst(index_dtype, &[], shape[dim])?)?
         };
-        let fill_array = super::lax_numpy::broadcast_to(&int_scalar(fill as usize)?, &[size])?;
-        results.push(super::lax_numpy::where_(&valid, &wrapped, &fill_array)?);
+        results.push(super::lax_numpy::where_(&valid, &wrapped, &fill)?);
     }
     Ok(results)
 }
@@ -429,7 +429,8 @@ pub fn argwhere(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
             .copied()
             .unwrap_or(false);
         let rows = usize::from(truthy);
-        return super::array_creation::zeros(&[rows, 0], DType::Int32);
+        let dtype = crate::_src::dtypes::default_int_dtype(&crate::_src::abstract_arrays::dtype_config());
+        return super::array_creation::zeros(&[rows, 0], dtype);
     }
     let columns = nonzero(a, None, None)?;
     let count = crate::_src::numpy::lax_numpy::shape(&columns[0])?[0];
@@ -615,16 +616,11 @@ pub fn put(
             "clip" => idx.clamp(0, (n - 1) as isize) as i32,
             _ => {
                 let p = if idx < 0 { idx + n as isize } else { idx };
-                if p < 0 || p >= n as isize {
-                    continue;
-                }
-                p as i32
+                // JAX unravels flat indices before scatter, clipping both ends.
+                p.clamp(0, (n - 1) as isize) as i32
             }
         };
         last_write.insert(pos, (k % v_len) as i32);
-    }
-    if last_write.is_empty() {
-        return Ok(Arc::clone(a));
     }
     let m = last_write.len();
     let (positions, src_indices): (Vec<i32>, Vec<i32>) = last_write.into_iter().unzip();
@@ -730,36 +726,12 @@ pub fn put_along_axis(
     use crate::_src::lax::lax;
     let shape = shape(arr)?;
     let rank = shape.len();
-    let ax = canonicalize_axis(axis, rank)?;
-    let idx_dt = value_dtype(indices)?;
-    if !matches!(
-        idx_dt,
-        DType::Int8
-            | DType::Int16
-            | DType::Int32
-            | DType::Int64
-            | DType::Uint8
-            | DType::Uint16
-            | DType::Uint32
-            | DType::Uint64
-    ) {
-        return Err(CoreIrError::Source(SourceError::new(
-            SourceErrorClass::TypeError,
-            format!("put_along_axis indices must be of integer type, got {idx_dt}"),
-        )));
-    }
     let idx_shape = crate::_src::numpy::lax_numpy::shape(indices)?;
     if idx_shape.len() != rank {
-        return Err(value_error("indices and arr must have the same number of dimensions"));
-    }
-    if idx_shape
-        .iter()
-        .enumerate()
-        .any(|(dim, &size)| dim != ax && shape[dim] != 1 && size > shape[dim])
-    {
-        return Err(value_error(
-            "indices shape cannot exceed arr shape outside the indexed axis",
-        ));
+        return Err(value_error(format!(
+            "put_along_axis arguments 'arr' and 'indices' must have same ndim. Got arr.ndim={rank} and indices.ndim={}.",
+            idx_shape.len()
+        )));
     }
     let val_shape = crate::_src::numpy::lax_numpy::shape(values)?;
     let format_shape = |s: &[usize]| match s {
@@ -777,6 +749,33 @@ pub fn put_along_axis(
             format_shape(&val_shape),
             format_shape(&idx_shape),
         )));
+    }
+    let ax = canonicalize_axis(axis, rank)?;
+    let idx_dt = value_dtype(indices)?;
+    if !matches!(
+        idx_dt,
+        DType::Int8
+            | DType::Int16
+            | DType::Int32
+            | DType::Int64
+            | DType::Uint8
+            | DType::Uint16
+            | DType::Uint32
+            | DType::Uint64
+    ) {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::TypeError,
+            format!("Indexer must have integer or boolean type, got indexer with type {idx_dt}"),
+        )));
+    }
+    if idx_shape
+        .iter()
+        .enumerate()
+        .any(|(dim, &size)| dim != ax && shape[dim] != 1 && size > shape[dim])
+    {
+        return Err(value_error(
+            "indices shape cannot exceed arr shape outside the indexed axis",
+        ));
     }
     let idx_size: usize = idx_shape.iter().product();
     let arr_size: usize = shape.iter().product();

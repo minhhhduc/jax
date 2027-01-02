@@ -2,14 +2,14 @@ use super::*;
 
 /// _check_shape requires broadcasting to preserve the requested result shape.
 fn check_shape(name: &str, shape: &[usize], params: &[&[usize]]) -> Result<(), CoreIrError> {
-    use crate::_src::numpy::linalg::py_shape;
+    use crate::_src::util::python_tuple;
     let shapes = std::iter::once(shape)
         .chain(params.iter().copied())
         .collect::<Vec<_>>();
     let result = jnp::broadcast_shapes(&shapes).map_err(|_| {
         let list = shapes
             .iter()
-            .map(|s| py_shape(s))
+            .map(|s| python_tuple(s))
             .collect::<Vec<_>>()
             .join(", ");
         value_error(format!(
@@ -19,8 +19,8 @@ fn check_shape(name: &str, shape: &[usize], params: &[&[usize]]) -> Result<(), C
     if result != shape {
         return Err(value_error(format!(
             "{name} parameter shapes must be broadcast-compatible with shape argument, and the result of broadcasting the shapes must equal the shape argument, but got result {} for shape argument {}.",
-            py_shape(&result),
-            py_shape(shape)
+            python_tuple(&result),
+            python_tuple(shape)
         )));
     }
     Ok(())
@@ -558,7 +558,7 @@ pub fn multivariate_normal(
             format!(
                 "multivariate_normal requires cov.shape == (..., n, n) for n={n}, but got \
                  cov.shape == {}.",
-                linalg::py_shape(&cov_shape)
+                crate::_src::util::python_tuple(&cov_shape)
             ),
         )));
     }

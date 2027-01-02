@@ -131,7 +131,7 @@ fn check_single_key(key: &CoreIrValue, op: &str) -> Result<(), CoreIrError> {
     if shape.len() != 1 {
         return Err(value_error(format!(
             "{op} accepts a single key, but was given a key array of shape {} != (). Use jax.vmap for batching.",
-            crate::_src::numpy::linalg::py_shape(&shape)
+            crate::_src::util::python_tuple(&shape)
         )));
     }
     Ok(())

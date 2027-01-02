@@ -2,9 +2,9 @@
 //! input validation, abstract evaluation, host implementation, batching rule
 //! and the `scaled_dot` entry point.
 //!
-//! Provider boundary: `scaled_dot` has no native lowering in this port; the
-//! host implementation composes `lax.convert_element_type`, `lax.mul` and
-//! `lax.dot_general` exactly like the source `_scaled_dot_impl`.
+//! Native lowering lowers `scaled_dot` to StableHLO (`broadcast_in_dim`,
+//! `reshape`, `convert` to `bf16`, `multiply`, `dot_general`) matching the
+//! source `_scaled_dot_impl`.
 
 use crate::_src::core::{type_error};
 use std::sync::{Arc, LazyLock};
@@ -15,7 +15,7 @@ use crate::_src::core::{
     AbstractValueRef, CoreIrError, CoreIrValue, JaxprParams, Primitive, PrimitiveRef, ShapedArray,
     SourceError, SourceErrorClass,
 };
-use crate::_src::dtypes::{self, DType, DtypeConfig, DynDType};
+use crate::_src::dtypes::{self, DType, DynDType};
 use crate::_src::interpreters::batching::{self, BatchDim};
 use crate::_src::numpy::lax_numpy as jnp;
 
@@ -424,7 +424,7 @@ pub fn scaled_dot(
         None => DType::Bfloat16,
     };
     let canonical = dtypes::check_and_canonicalize_user_dtype(
-        &DtypeConfig::default(),
+        &crate::_src::abstract_arrays::dtype_config(),
         Some(&DynDType::Builtin(element_type)),
         Some("scaled_dot"),
     )
