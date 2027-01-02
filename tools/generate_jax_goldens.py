@@ -1052,6 +1052,203 @@ def _numpy_index_cases(record, reject):
         record("flip_"+key, jnp.flip(grid, axis), x=grid, options=dict(axis=axis))
 
 
+def _numpy_extras_cases(records, record):
+    """Values for `jax/_src/numpy/{einsum,index_tricks,util,array_constructors}.py`.
+
+    Dyadic operands keep contractions, concatenations and arange exact in both
+    dtype configurations, so no tolerance is recorded. Rejections raised by the
+    Rust-only helpers (`slice_range`, `c_concat`, shape-size overflow) are
+    recorded with their operands only: their diagnostics do not exist upstream.
+    The error-checking contracts come from the pinned helpers, which only record
+    an error code: `error_checking_behavior` enables one category and
+    `raise_if_error` turns that record into the error the Rust helpers mirror.
+    """
+    from jax._src import core, dtypes, error_check
+    from jax._src import util as jax_util
+    from jax._src.numpy import error as jnp_error, util as jnp_util
+
+    rng = _rng("numpy_extras")
+    n, k = rng.randint(2, 4, 2).tolist()
+
+    def dyadic(*shape):
+        return rng.randint(-8, 9, shape) / 2.0
+
+    for mode in ("x32", "x64"):
+        with jax.enable_x64(mode == "x64"):
+            matrix, kernel = jnp.asarray(dyadic(n, k)), jnp.asarray(dyadic(k, n + 1))
+            square = jnp.asarray(dyadic(n, n))
+            record(f"numpy_extras_einsum_{mode}_matmul", jnp.einsum("ij,jk->ik", matrix, kernel),
+                   x=matrix, y=kernel, options=dict(subscripts="ij,jk->ik"))
+            record(f"numpy_extras_einsum_{mode}_trace", jnp.einsum("ii->", square),
+                   x=square, options=dict(subscripts="ii->"))
+    for key, subscripts in (("expression", ""), ("operands", "ij->ij")):
+        name = f"numpy_extras_einsum_invalid_{key}"
+        records[name] = dict(
+            inputs={}, subscripts=subscripts,
+            error=_capture_error(name, lambda subscripts=subscripts: jnp.einsum(subscripts), []))
+
+    left = jnp.asarray(dyadic(int(rng.randint(2, 5))))
+    right = jnp.asarray(dyadic(int(left.size) + int(rng.randint(1, 4))))
+    record("numpy_extras_r_concat", jnp.r_[left, right], x=left, y=right)
+    rows = int(rng.randint(2, 5))
+    parts = [jnp.asarray(dyadic(rows)) for _ in range(int(rng.randint(3, 5)))]
+    record("numpy_extras_c_concat", jnp.c_[tuple(parts)], **dict(zip("abcdef", parts)))
+    records["numpy_extras_c_concat_mismatch"] = dict(
+        inputs=dict(a=_record_array(parts[0]), b=_record_array(jnp.asarray(dyadic(rows + 1)))))
+
+    step = rng.randint(1, 6) / 4.0
+    start = rng.randint(-8, 9) / 4.0
+    stop = start + step * int(rng.randint(4, 9))
+    record("numpy_extras_slice_range", jnp.arange(start, stop, step),
+           options=dict(start=start, stop=stop, step=step))
+    record("numpy_extras_slice_range_reverse", jnp.arange(stop, start, -step),
+           options=dict(start=stop, stop=start, step=-step))
+    # The four rejections `slice_range` documents: a non-finite bound at either
+    # end, a NaN stop and a zero step, on seeded finite neighbours.
+    records["numpy_extras_slice_bounds_invalid"] = dict(inputs=dict(x=_record_array(jnp.asarray([
+        [np.inf, start, step], [-np.inf, start, step],
+        [start, np.nan, step], [start, stop, 0.0]]))))
+
+    rank = int(rng.randint(2, 4))
+    target = rng.choice([2, 3], size=rank).tolist()
+    widths = (rank, int(rng.randint(1, rank - 1)))
+    shapes = [list(target)] + [
+        [1 if rng.rand() < .5 else dim for dim in target[rank - width:]]
+        for width in widths]
+    records["numpy_extras_broadcast_shapes"] = dict(
+        inputs={}, shapes=shapes,
+        metadata=[int(dim) for dim in jnp.broadcast_shapes(*[tuple(s) for s in shapes])])
+    wide = int(rng.randint(2, 4))
+    incompatible = [[wide, 2], [wide + 1, 2]]
+    records["numpy_extras_broadcast_shapes_incompatible"] = dict(
+        inputs={}, shapes=incompatible,
+        error=_capture_error("numpy_extras_broadcast_shapes_incompatible",
+                             lambda: jnp.broadcast_shapes(*incompatible), []))
+
+    shape = rng.choice([1, 2, 3], size=int(rng.randint(1, 4))).tolist()
+    records["numpy_extras_shape_size"] = dict(
+        inputs={}, shape=shape, metadata=int(jnp.zeros(shape, dtype=jnp.float32).size))
+    # `usize` is 64 bits wide here: `bits // count + 1` per dimension overflows.
+    count = int(rng.randint(4, 7))
+    overflow = [2 ** (64 // count + 1)] * count
+    records["numpy_extras_shape_size_overflow"] = dict(inputs={}, shape=overflow)
+
+    pairs = [[int(rng.randint(-ndim, ndim)), ndim] for ndim in rng.randint(1, 6, 4).tolist()]
+    records["numpy_extras_canonicalize_axis"] = dict(
+        inputs={}, pairs=pairs, axes=[jax_util.canonicalize_axis(*pair) for pair in pairs])
+    ndim = int(rng.randint(1, 4))
+    for key, axis in (("low", -ndim - 1), ("high", ndim)):
+        name = f"numpy_extras_canonicalize_axis_{key}"
+        records[name] = dict(
+            inputs={}, axis=axis, ndim=ndim,
+            error=_capture_error(name,
+                                 lambda a=axis, d=ndim: jax_util.canonicalize_axis(a, d), []))
+
+    extent = [int(rng.randint(2, 4)), int(rng.randint(2, 4))]
+    values = jnp.asarray(_sample(rng, extent, "float32", "default"))
+    record("numpy_extras_array_with_shape", jnp.reshape(values, extent), x=values,
+           options=dict(shape=extent))
+    records["numpy_extras_array_with_shape_mismatch"] = dict(
+        inputs=dict(x=_record_array(values)), shape=[int(values.size) + 1])
+    records["numpy_extras_array_with_shape_overflow"] = dict(
+        inputs=dict(x=_record_array(jnp.zeros((0,), jnp.float32))), shape=overflow)
+
+    def verdict(name, behavior, call, **fields):
+        """Record the verdict of `call` and, when it raises, JAX's own error."""
+        records[name] = dict(fields, behavior=behavior)
+        try:
+            call()
+        except ValueError as error:
+            records[name]["error"] = {"class": type(error).__name__, "message": str(error)}
+
+    nan_values = jnp.asarray(dyadic(int(rng.randint(2, 6))))
+    nan_hit = nan_values.at[int(rng.randint(nan_values.size))].set(jnp.nan)
+    denominators = jnp.asarray(rng.randint(1, 9, int(rng.randint(2, 6))) / 2.0)
+    zero_hit = denominators.at[int(rng.randint(denominators.size))].set(0.0)
+    for check_category, check, candidates in (
+            ("nan", jnp_error._set_error_if_nan,
+             (("clean", nan_values), ("hit", nan_hit))),
+            ("divide", jnp_error._set_error_if_divide_by_zero,
+             (("clean", denominators), ("hit", zero_hit)))):
+        for key, candidate in candidates:
+            for behavior in ("ignore", "raise"):
+                def call(candidate=candidate, behavior=behavior, check=check,
+                         check_category=check_category):
+                    with jnp_error.error_checking_behavior(**{check_category: behavior}):
+                        check(candidate)
+                        error_check.raise_if_error()
+                verdict(f"numpy_extras_check_{check_category}_{key}_{behavior}", behavior, call,
+                        inputs=dict(x=_record_array(candidate)))
+
+    gather_dim = int(rng.randint(3, 7))
+    inside = np.sort(rng.choice(gather_dim, size=int(rng.randint(1, gather_dim)), replace=False))
+    for key, indices in (
+            ("inside", inside),
+            ("high", np.append(inside[1:], gather_dim)),
+            ("low", np.append(inside[1:], -gather_dim - 1)),
+            ("empty", np.asarray([], dtype=np.int64))):
+        recorded = jnp.asarray(indices, dtype=jnp.int64)
+        for behavior in ("ignore", "raise"):
+            def call(recorded=recorded, behavior=behavior):
+                with jnp_error.error_checking_behavior(oob=behavior):
+                    jnp_error._check_precondition_oob_gather((gather_dim,), recorded)
+                    error_check.raise_if_error()
+            verdict(f"numpy_extras_check_oob_{key}_{behavior}", behavior, call,
+                    inputs=dict(indices=_record_array(recorded)), shape=[gather_dim])
+
+    base = ("ignore", "raise")[int(rng.randint(2))]
+    other = "raise" if base == "ignore" else "ignore"
+    overridden = ("nan", "divide", "oob")[int(rng.randint(3))]
+    for slug, settings in (
+            ("all", dict(all=base)),
+            ("all_override", dict(all=base, **{overridden: other})),
+            ("category", {overridden: base}),
+            ("empty", {})):
+        resolved = jnp_error.error_checking_behavior(**settings).new_settings
+        records[f"numpy_extras_error_settings_{slug}"] = dict(
+            inputs={}, settings={key: settings.get(key) for key in ("all", "nan", "divide", "oob")},
+            resolved={key: resolved.get(key) for key in ("nan", "divide", "oob")})
+
+    promoted = [jnp.asarray(dyadic(int(rng.randint(2, 5)))),
+                jnp.asarray(dyadic(int(rng.randint(2, 4)), int(rng.randint(2, 5))))]
+    name = "numpy_extras_rank_promotion"
+    with jax.numpy_rank_promotion("raise"):
+        records[name] = dict(
+            inputs={}, shapes=[list(operand.shape) for operand in promoted],
+            fun_name=jnp.add.__name__, error=_capture_error(name, jnp.add, promoted))
+
+    # `_ref_arg_error` is raised from inside a numpy call, so the position and the
+    # Ref aval come out of the pinned message rather than from this generator.
+    ref = core.new_ref(jnp.asarray(dyadic(int(rng.randint(2, 5)))))
+    for key, op, args in (("first", jnp.sin, (ref,)),
+                          ("second", jnp.add, (promoted[0], ref)),
+                          ("array", jnp.asarray, (ref,))):
+        name = f"numpy_extras_ref_arg_{key}"
+        error = _capture_error(name, op, list(args))
+        fun_name, _, tail = error["message"].partition(" got a Ref of type ")
+        ref_type, _, _ = tail.partition(", but a Ref")
+        pos = None
+        if " at position " in ref_type:
+            ref_type, _, position = ref_type.partition(" at position ")
+            pos = int(position)
+        records[name] = dict(inputs={}, fun_name=fun_name, ref_type=ref_type, pos=pos, error=error)
+
+    dtype_pool = ("bool", "int32", "float64")
+    dtypes_by_name = dict(zip(dtype_pool, (jnp.bool_, jnp.int32, jnp.float64)),
+                          float0=dtypes.float0)
+    clean = sorted(rng.choice(dtype_pool, int(rng.randint(1, 4)), replace=False).tolist())
+    fun_name = jnp.add.__name__
+    for key, recorded_dtypes in (("clean", clean), ("float0", clean[:1] + ["float0"])):
+        name = f"numpy_extras_check_float0_{key}"
+        args = [dtypes.dtype(dtypes_by_name[index]) for index in recorded_dtypes]
+        records[name] = dict(inputs={}, fun_name=fun_name, dtypes=recorded_dtypes)
+        if "float0" in recorded_dtypes:
+            records[name]["error"] = _capture_error(
+                name, lambda *args: jnp_util.check_no_float0s(fun_name, *args), args)
+        else:
+            jnp_util.check_no_float0s(fun_name, *args)
+
+
 def _indexing_conv_cases(record, reject):
     lax = jax.lax
     rng = _rng("indexing_conv")
@@ -1825,6 +2022,7 @@ def _public_cases():
         _hijax_cases(record, reject)
         _indexing_conv_cases(record, reject)
         _numpy_index_cases(record, reject)
+        _numpy_extras_cases(records, record)
         _sorting_cases(record, reject)
         _ordering_cases(record, reject)
         _transform_cases(record, reject)
