@@ -904,19 +904,52 @@ def _transform_cases(record, reject):
 
 def _ordering_cases(record, reject):
     rng = _rng("ordering")
+    setops = _rng("ordering_setops")
     x = jnp.asarray(rng.choice(30, 3, replace=False), dtype=jnp.int32)
     repeated = jnp.append(x,x[:1])
+    # `equal_nan` keeps a NaN pair as one value; without it each NaN is distinct.
+    with_nan = jnp.append(repeated, jnp.full((2,), np.float32(np.nan)))
+    # Rows 0 and 2 coincide, so `axis=0` collapses this to two slices.
+    rows = jnp.stack([x[:2], x[1:], x[:2]])
+    other = jnp.asarray(setops.choice(30, 3, replace=False), dtype=jnp.int32)
+    wide = jnp.asarray(setops.uniform(1, 3, 3))
     for mode in ("x32", "x64"):
         with jax.enable_x64(mode == "x64"):
-            for key, a, size, fill in (("matrix", repeated.reshape(2,2), None, None),
-                                       ("pad", repeated, 5, None), ("truncate", repeated, 2, None),
-                                       ("empty", x[:0], 2, int(rng.randint(1,10)))):
-                values, *metadata = jnp.unique(a, True, True, True, size=size, fill_value=fill)
-                name = f"unique_{mode}_{key}"
+            def unique_case(name, ar, *, flags=(True, True, True), axis=None,
+                            equal_nan=True, size=None, fill=None):
+                options = dict(return_index=flags[0], return_inverse=flags[1],
+                               return_counts=flags[2], axis=axis, equal_nan=equal_nan, size=size)
+                out = jnp.unique(ar, *flags, axis=axis, equal_nan=equal_nan,
+                                 size=size, fill_value=fill)
+                values, *metadata = out if isinstance(out, tuple) else (out,)
                 extra = {} if fill is None else dict(fill=jnp.int32(fill))
-                record(name, values, x=a, options=dict(size=size), **extra)
-                for attr, result in zip(("indices","inverse","counts"), metadata, strict=True):
+                record(name, values, x=ar, options=options, **extra)
+                wanted = [attr for attr, flag in
+                          zip(("indices","inverse","counts"), flags, strict=True) if flag]
+                for attr, result in zip(wanted, metadata, strict=True):
                     record(f"{attr}_{name}", result)
+
+            unique_case(f"unique_{mode}_matrix", repeated.reshape(2,2))
+            unique_case(f"unique_{mode}_pad", repeated, size=5)
+            unique_case(f"unique_{mode}_explicit_pad", repeated, size=5,
+                        flags=(False, False, False), fill=int(setops.randint(-9, 0)))
+            unique_case(f"unique_{mode}_empty_counts", x[:0], flags=(False, False, True))
+            unique_case(f"unique_{mode}_truncate", repeated, size=2)
+            unique_case(f"unique_{mode}_empty", x[:0], size=2, fill=int(rng.randint(1,10)))
+            unique_case(f"unique_{mode}_values", repeated, flags=(False, False, False))
+            unique_case(f"unique_{mode}_nan", with_nan)
+            unique_case(f"unique_{mode}_nan_distinct", with_nan, equal_nan=False)
+            unique_case(f"unique_{mode}_axis", rows, axis=0, flags=(True, False, True))
+            reject(f"unique_{mode}_missing_fill",
+                   lambda ar: jnp.unique(ar, True, True, True, size=2),
+                   dict(return_index=True, return_inverse=True, return_counts=True,
+                        axis=None, equal_nan=True, size=2), x=x[:0])
+            # Set constructors promote their inputs instead of round-tripping a host dtype.
+            for op in ("union1d", "intersect1d", "setdiff1d", "setxor1d"):
+                record(f"setops_{mode}_{op}_int32", getattr(jnp,op)(x, other), x=x, y=other,
+                       options=dict(op=op))
+            record(f"setops_{mode}_setdiff1d_float64", jnp.setdiff1d(wide, wide[:1]),
+                   x=wide, y=wide[:1], options=dict(op="setdiff1d"))
             beta = float(rng.uniform(3,5))
             for op in ("hamming","hanning","blackman","bartlett","kaiser"):
                 opts = dict(beta=beta) if op == "kaiser" else {}

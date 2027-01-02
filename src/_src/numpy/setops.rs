@@ -17,15 +17,15 @@ use std::sync::Arc;
 
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue};
 use crate::_src::dtypes::{DType, DTypeKind};
+use crate::_src::lax::double_word::iconst;
 use crate::_src::lax::lax;
 use crate::_src::lax::other::scalar_of_dtype;
 
-use super::array_creation::{empty, full, ones, zeros};
+use super::array_creation::{empty, ones, zeros};
 use super::indexing::{diff, nonzero};
 use super::lax_numpy::{
     append, astype, binary, canonicalize_axis, concatenate, is_dynamic_tracer, moveaxis,
-    promote_binary_args, ravel, reshape, scalar_i32_val, scalar_i64, shape, unary, value_dtype,
-    where_,
+    promote_binary_args, ravel, reshape, shape, unary, value_dtype, where_,
 };
 use super::reductions::{all, any, cumsum, sum};
 use super::sorting::{lexsort, sort};
@@ -46,14 +46,6 @@ fn const_scalar(value: f64, dtype: DType) -> Result<CoreIrValue, CoreIrError> {
 
 fn default_int_dtype() -> DType {
     crate::_src::dtypes::default_int_dtype(&crate::_src::abstract_arrays::dtype_config())
-}
-
-fn int_scalar(value: i64, dtype: DType) -> Result<CoreIrValue, CoreIrError> {
-    match dtype {
-        DType::Int64 => scalar_i64(value),
-        DType::Int32 => scalar_i32_val(value as i32),
-        _ => const_scalar(value as f64, dtype),
-    }
 }
 
 fn first_index(mut indexes: Vec<CoreIrValue>) -> Result<CoreIrValue, CoreIrError> {
@@ -79,12 +71,12 @@ fn gather_rows(
         return lax::broadcast_in_dim(fill, &out_shape, &[]);
     }
     let idx_dtype = value_dtype(indices)?;
-    let zero = int_scalar(0, idx_dtype)?;
+    let zero = iconst(idx_dtype, &[], 0)?;
     let in_bounds = lax::bitwise_and(
         &lax::ge(indices, &zero)?,
-        &lax::lt(indices, &int_scalar(row_count as i64, idx_dtype)?)?,
+        &lax::lt(indices, &iconst(idx_dtype, &[], row_count)?)?,
     )?;
-    let clipped = lax::clamp(&zero, indices, &int_scalar(row_count as i64 - 1, idx_dtype)?)?;
+    let clipped = lax::clamp(&zero, indices, &iconst(idx_dtype, &[], row_count - 1)?)?;
     let mut slice_sizes = vec![1usize];
     slice_sizes.extend_from_slice(&rows_shape[1..]);
     let gathered = lax::gather(
@@ -345,7 +337,7 @@ fn unique_axis(
         Some(if aux_size == 0 {
             CoreIrValue::clone(&perm)
         } else {
-            gather_rows(&perm, &ind, &int_scalar(0, value_dtype(&perm)?)?)?
+            gather_rows(&perm, &ind, &iconst(value_dtype(&perm)?, &[], 0)?)?
         })
     } else {
         None
@@ -357,7 +349,7 @@ fn unique_axis(
             // `zeros(mask.shape, dtype=int).at[perm].set(cumsum(mask) - 1)`.
             let group = lax::sub(
                 &cumsum(&mask, Some(-1), Some(int_dtype))?,
-                &int_scalar(1, int_dtype)?,
+                &iconst(int_dtype, &[], 1)?,
             )?;
             lax::scatter(
                 &zeros(&[slices], int_dtype)?,
@@ -378,24 +370,27 @@ fn unique_axis(
     };
     let counts = if return_counts {
         Some(if aux_size != 0 {
-            let last = int_scalar(slices as i64, int_dtype)?;
             let boundaries = match size {
-                None => append(&first_index(nonzero(&mask, None, None)?)?, &last, None)?,
+                None => append(
+                    &first_index(nonzero(&mask, None, None)?)?,
+                    &iconst(int_dtype, &[], slices)?,
+                    None,
+                )?,
                 Some(size) => {
                     let found = first_index(nonzero(&mask, Some(size + 1), None)?)?;
                     // `.at[1:].set(where(idx[1:], idx[1:], mask.size))`.
                     let tail = slice_rows(&found, 1, size + 1)?;
                     let tail = where_(
-                        &lax::ne(&tail, &int_scalar(0, int_dtype)?)?,
+                        &lax::ne(&tail, &iconst(int_dtype, &[], 0)?)?,
                         &tail,
-                        &lax::broadcast_in_dim(&last, &[size], &[])?,
+                        &iconst(int_dtype, &[size], slices)?,
                     )?;
                     concatenate(&[slice_rows(&found, 0, 1)?, tail], 0)?
                 }
             };
             diff(&boundaries, 1, -1, None, None)?
         } else if ar_shape[axis] != 0 {
-            full(&[1], int_scalar(ar_shape[axis] as i64, int_dtype)?)?
+            iconst(int_dtype, &[1], ar_shape[axis])?
         } else {
             empty(&[0], int_dtype)?
         })

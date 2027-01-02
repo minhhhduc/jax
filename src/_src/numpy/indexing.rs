@@ -13,6 +13,7 @@ use super::lax_numpy::{
 };
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
+use crate::_src::lax::double_word::iconst;
 use crate::_src::literals::{TypedComplex, TypedInt};
 
 fn row_major_strides(shape: &[usize]) -> Vec<usize> {
@@ -365,22 +366,17 @@ pub fn nonzero(
         let empty = super::array_creation::zeros(&[0], index_dtype)?;
         return Ok(vec![empty; rank]);
     }
-    let scalar = |value: i64| {
-        if index_dtype == DType::Int64 {
-            scalar_i64(value)
-        } else {
-            scalar_i32_val(value as i32)
-        }
-    };
-    let int_scalar = |value: usize| scalar(value as i64);
+    // Host counts stay `usize` down to `iconst`, which converts to the index
+    // dtype once; `default_int_dtype` yields only `Int32`/`Int64`, the dtypes
+    // it builds exactly.
     let mut keys = if n == 0 {
-        super::lax_numpy::broadcast_to(&int_scalar(0)?, &[size])?
+        iconst(index_dtype, &[size], 0)?
     } else {
         let positions = crate::_src::lax::lax::iota(index_dtype, &[n], 0)?;
-        let sentinel = super::lax_numpy::broadcast_to(&int_scalar(n)?, &[n])?;
+        let sentinel = iconst(index_dtype, &[n], n)?;
         let mut keys = super::lax_numpy::where_(&mask, &positions, &sentinel)?;
         if size > n {
-            let padding = super::lax_numpy::broadcast_to(&int_scalar(n)?, &[size - n])?;
+            let padding = iconst(index_dtype, &[size - n], n)?;
             keys = super::lax_numpy::concatenate(&[keys, padding], 0)?;
         }
         keys
@@ -393,25 +389,25 @@ pub fn nonzero(
     let valid = super::lax_numpy::binary(
         crate::_src::lax::lax::lt_p(),
         &selected,
-        &int_scalar(n)?,
+        &iconst(index_dtype, &[], n)?,
     )?;
-    let fill = super::lax_numpy::broadcast_to(&scalar(fill_value.unwrap_or(0))?, &[size])?;
+    let fill = iconst(index_dtype, &[size], fill_value.unwrap_or(0))?;
     let mut results = Vec::with_capacity(rank);
     for dim in 0..rank {
         let stride: usize = shape[dim + 1..].iter().product();
         let coordinate = if stride == 0 {
-            super::lax_numpy::broadcast_to(&int_scalar(0)?, &[size])?
+            iconst(index_dtype, &[size], 0)?
         } else if stride == 1 {
             CoreIrValue::clone(&selected)
         } else {
-            super::ufuncs::floor_divide(&selected, &int_scalar(stride)?)?
+            super::ufuncs::floor_divide(&selected, &iconst(index_dtype, &[], stride)?)?
         };
         let wrapped = if shape[dim] == 0 {
             coordinate
         } else if shape[dim] == 1 {
-            super::lax_numpy::broadcast_to(&int_scalar(0)?, &[size])?
+            iconst(index_dtype, &[size], 0)?
         } else {
-            super::ufuncs::remainder(&coordinate, &int_scalar(shape[dim])?)?
+            super::ufuncs::remainder(&coordinate, &iconst(index_dtype, &[], shape[dim])?)?
         };
         results.push(super::lax_numpy::where_(&valid, &wrapped, &fill)?);
     }

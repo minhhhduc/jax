@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::_src::core::{CoreIrError, CoreIrValue};
+use crate::_src::core::{value_error, CoreIrError, CoreIrValue};
 use crate::_src::dtypes::DType;
 use crate::_src::lax::lax;
 use crate::_src::lax::other::scalar_of_dtype;
@@ -195,13 +195,27 @@ pub(crate) fn fconst(dt: DType, shape: &[usize], value: f64) -> Result<CoreIrVal
     }
 }
 
-pub(crate) fn iconst(int_dt: DType, shape: &[usize], value: i64) -> Result<CoreIrValue, CoreIrError> {
-    // Bit-pattern constants exceed `f64`'s exact range, so keep the integer
-    // value in its own dtype instead of routing it through `f64`.
-    let s = if int_dt == DType::Int64 {
-        jnp::scalar_i64(value)?
-    } else {
-        jnp::scalar_i32_val(value as i32)?
+/// Integer constant of `int_dt`, broadcast to `shape`.
+///
+/// Bit patterns exceed `f64`'s exact range, so the value is converted once,
+/// straight into the selected dtype's own integer type.
+pub(crate) fn iconst(
+    int_dt: DType,
+    shape: &[usize],
+    value: impl TryInto<i32> + TryInto<i64>,
+) -> Result<CoreIrValue, CoreIrError> {
+    let s = match int_dt {
+        DType::Int32 => jnp::scalar_i32_val(
+            value
+                .try_into()
+                .map_err(|_| value_error("iconst value does not fit in Int32"))?,
+        )?,
+        DType::Int64 => jnp::scalar_i64(
+            value
+                .try_into()
+                .map_err(|_| value_error("iconst value does not fit in Int64"))?,
+        )?,
+        other => return Err(value_error(format!("iconst unsupported dtype {other:?}"))),
     };
     if shape.is_empty() {
         Ok(s)

@@ -5,7 +5,7 @@ use jax::{
     _src::numpy::{setops as set, sorting as sort, window_functions as w},
     Array,
 };
-use numeric::{case, check, check_result, mode, names, operand, run_group, run_result};
+use numeric::{case, check, check_error, check_result, mode, names, operand, run_group, run_result};
 use std::collections::HashMap;
 
 #[test]
@@ -29,25 +29,34 @@ fn unique_metadata() {
     let prefix = format!("unique_{}_", mode());
     for name in names(&prefix) {
         let s = case(name);
+        let flag = |key: &str| s[key].as_bool().unwrap();
         let fill = s["inputs"].get("fill").map(|_| operand(s, "fill"));
-        let out = set::unique(
+        let result = set::unique(
             &operand(s, "x"),
-            true,
-            true,
-            true,
-            None,
-            true,
+            flag("return_index"),
+            flag("return_inverse"),
+            flag("return_counts"),
+            s["axis"].as_i64().map(|v| v as isize),
+            flag("equal_nan"),
             s["size"].as_u64().map(|v| v as usize),
             fill.as_ref(),
-        )
-        .unwrap();
+        );
+        if s.get("error").is_some() {
+            check_error(s, result.err().expect(name));
+            continue;
+        }
+        let out = result.unwrap();
         check_result(name, out.values);
-        for (attr, value) in [
-            ("indices", out.indices),
-            ("inverse", out.inverse),
-            ("counts", out.counts),
+        for (key, attr, value) in [
+            ("return_index", "indices", out.indices),
+            ("return_inverse", "inverse", out.inverse),
+            ("return_counts", "counts", out.counts),
         ] {
-            check_result(&format!("{attr}_{name}"), value.unwrap());
+            if flag(key) {
+                check_result(&format!("{attr}_{name}"), value.unwrap());
+            } else {
+                assert!(value.is_none(), "{name}: unexpected {attr}");
+            }
         }
     }
 }
