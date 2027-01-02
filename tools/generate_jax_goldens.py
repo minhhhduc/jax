@@ -245,7 +245,7 @@ def _capture_error(case_id: str, op, arrays: list) -> dict:
     """Record the real validation failure class and message, verbatim."""
     try:
         result = op(*arrays)
-    except (TypeError, ValueError, NotImplementedError) as error:
+    except (TypeError, ValueError, IndexError, NotImplementedError) as error:
         recorded = {"class": type(error).__name__, "message": str(error)}
     except Exception as error:  # noqa: BLE001 - any other class breaks the contract
         fail(f"{case_id}: expected a source validation error, got {type(error).__name__}: {error}")
@@ -253,7 +253,7 @@ def _capture_error(case_id: str, op, arrays: list) -> dict:
         fail(f"{case_id}: expected an error, but the op returned {np.asarray(result).shape}")
     try:
         jax.make_jaxpr(op)(*arrays)
-    except (TypeError, ValueError, NotImplementedError):
+    except (TypeError, ValueError, IndexError, NotImplementedError):
         pass
     else:
         fail(f"{case_id}: expected jax.make_jaxpr to reject the same inputs")
@@ -1554,6 +1554,57 @@ def _window_cases(record, reject):
     )
 
 
+def _sparse_solve_cases(record, reject):
+    from inspect import signature
+    from jax.scipy.sparse import linalg
+
+    rng = _rng("sparse_solve")
+    defaults = {key: p.default for key, p in signature(linalg.gmres).parameters.items()
+                if key in ("tol", "atol", "maxiter", "restart", "solve_method")}
+    for mode in ("x32", "x64"):
+        with jax.enable_x64(mode == "x64"):
+            for op in ("cg", "bicgstab", "gmres"):
+                solve = getattr(linalg, op)
+                n = 3 if op == "gmres" else 2
+                raw = jnp.asarray(rng.normal(size=(n, n)), jnp.float32)
+                a = (raw.T @ raw if op == "cg" else raw) + n * jnp.eye(n, dtype=raw.dtype)
+                b = a @ jnp.asarray(rng.uniform(.5, 2., n), a.dtype)
+                prefix = f"sparse_{mode}_{op}_"
+                base = {key: defaults[key] for key in ("tol", "atol", "maxiter")}
+                def run(tag, **kwargs):
+                    name = prefix + tag
+                    opts = dict(base, **kwargs)
+                    x, info = solve(a, b, **opts)
+                    if info is not None:
+                        record("info_" + name, info)
+                    record(name, x, x=a, b=b, atol=1e-4,
+                           options=dict(op=op, params=opts, info="info_" + name if info is not None else None,
+                                        residual=op == "cg" and opts["maxiter"] is None))
+                    return x
+
+                run("solve", tol=1e-7, **({"restart": n} if op == "gmres" else {}))
+                run("default")
+                run("array", tol=1e-6, **({"restart": n} if op == "gmres" else {}))
+                if op == "cg":
+                    partial = run("partial", tol=1e-12, maxiter=1)
+                    full = run("full", tol=1e-12)
+                    assert not jnp.allclose(partial, full, atol=2e-4)
+
+                def invalid(tag, matrix, rhs, **kwargs):
+                    opts = dict(base, **kwargs)
+                    reject(prefix + tag, lambda x, y: solve(x, y, **opts),
+                           dict(op=op, params=opts), x=matrix, b=rhs)
+
+                invalid("rhs", a, jnp.append(b, b[:1]))
+                if op != "bicgstab":
+                    invalid("rectangular", a[:, :-1], b)
+                if op == "gmres":
+                    invalid("restart", a, b, restart=0)
+                    invalid("method", a, b, solve_method="other")
+                    record("gmres_defaults_" + mode, jnp.asarray(min(defaults["restart"], n)),
+                           options=dict(params=defaults, size=n))
+
+
 def _distribution_cases(record, reject):
     # jax/tests/scipy_stats_test.py: draw parameters inside each support;
     # boundaries, poles and nonintegral counts are separate source contracts.
@@ -2119,6 +2170,7 @@ def _public_cases():
             records[name] = dict(error=_capture_error(name, op, list(inputs.values())),
                                  inputs={k: _record_array(v) for k, v in inputs.items()}, **options)
 
+        _sparse_solve_cases(record, reject)
         b = matrix[0]
         shape = [1, n]
         expanded = jnp.reshape(a, shape)
