@@ -1,7 +1,7 @@
 //! Port of `jax/_src/lax/fft.py` (`fft_p` primitive; executes via StableHLO/PJRT).
 
 use crate::_src::core::value_error;
-use crate::_src::numpy::linalg::py_shape;
+use crate::_src::util::python_tuple;
 use std::sync::{Arc, LazyLock};
 
 use super::super::core::{
@@ -143,7 +143,7 @@ fn validate_shape(
     if fft_lengths.len() > input_shape.len() {
         return Err(value_error(format!(
             "FFT input shape {} must have at least as many input dimensions as fft_lengths {}.",
-            py_shape(input_shape), py_shape(fft_lengths)
+            python_tuple(input_shape), python_tuple(fft_lengths)
         )));
     }
     let start = input_shape.len() - fft_lengths.len();
@@ -153,7 +153,7 @@ fn validate_shape(
                 return Err(value_error(format!(
                     "{} input shape {} minor dimensions must be equal to fft_lengths {}",
                     if fft_type == FftType::RFFT { "RFFT" } else { "FFT" },
-                    py_shape(input_shape), py_shape(fft_lengths)
+                    python_tuple(input_shape), python_tuple(fft_lengths)
                 )));
             }
         }
@@ -161,7 +161,7 @@ fn validate_shape(
             if input_shape[start..input_shape.len() - 1] != fft_lengths[..fft_lengths.len() - 1] {
                 return Err(value_error(format!(
                     "IRFFT input shape {} minor dimensions must be equal to all except the last fft_length, got fft_lengths={}",
-                    py_shape(input_shape), py_shape(fft_lengths)
+                    python_tuple(input_shape), python_tuple(fft_lengths)
                 )));
             }
         }

@@ -39,7 +39,7 @@ pub fn broadcast_shapes(shapes: &[&[usize]]) -> Result<Vec<usize>, CoreIrError> 
                 let rendered: Vec<String> = shapes
                     .iter()
                     .copied()
-                    .map(crate::_src::numpy::linalg::py_shape)
+                    .map(crate::_src::util::python_tuple)
                     .collect();
                 return Err(shape_error(format!(
                     "Incompatible shapes for broadcasting: shapes=[{}]",

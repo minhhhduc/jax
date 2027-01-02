@@ -2166,6 +2166,288 @@ def _creation_index_cases(record, reject):
               error=True)
 
 
+def _tensor_contractions_cases(record, reject):
+    """Tensor contraction, einsum and numpy.linalg contracts (issue #1025)."""
+    la = jnp.linalg
+    rng = _rng("tensor_contractions")
+    n = int(rng.randint(2, 5))
+    m = n + 1
+    b = int(rng.randint(2, 4))
+
+    def dyadic(*shape):
+        return rng.randint(-4, 5, shape) / 2.0
+
+    # Reuse the `numpy_extras_einsum_{mode}_` group exercised by tests/numpy_extras_test.rs.
+    for mode in ("x32", "x64"):
+        with jax.enable_x64(mode == "x64"):
+            rect_e = jnp.asarray(dyadic(n, m))
+            sq_e = jnp.asarray(dyadic(n, n))
+            vec_e = jnp.asarray(dyadic(n))
+            sc_e = jnp.asarray(dyadic())
+            col_e = jnp.asarray(dyadic(n, 1))
+            row_e = jnp.asarray(dyadic(1, m))
+            for tag, subs, args in (
+                ("transpose", "ij->ji", (rect_e,)),
+                ("ellipsis", "...i,i->...", (sq_e, vec_e)),
+                ("diagonal", "ii->i", (sq_e,)),
+                ("implicit_trace", "ii", (sq_e,)),
+                ("scalar_identity", "", (sc_e,)),
+                ("broadcast_named", "ij,ij->ij", (col_e, row_e)),
+            ):
+                inputs = dict(zip(("x", "y"), args))
+                record(
+                    f"numpy_extras_einsum_{mode}_{tag}",
+                    jnp.einsum(subs, *args),
+                    options=dict(subscripts=subs),
+                    **inputs,
+                )
+
+    with jax.enable_x64(False):
+        def f32(*shape):
+            return jnp.asarray(dyadic(*shape), dtype=jnp.float32)
+
+        scalar = f32()
+        vector = f32(n)
+        vector2 = f32(n)
+        short = f32(1)
+        matrix = f32(n, n)
+        matrix2 = f32(n, n)
+        flat = f32(n * n)
+        bx = f32(b, 1, n)
+        by = f32(b, n, 1)
+        empty_l = jnp.zeros((n, 0), dtype=jnp.float32)
+        empty_r = jnp.zeros((0, m), dtype=jnp.float32)
+
+        # Tensor contractions (dyadic float32 keeps every contraction exact).
+        record("tc_dot_scalar_left", jnp.dot(scalar, matrix), x=scalar, y=matrix)
+        record("tc_dot_scalar_right", jnp.dot(vector, scalar), x=vector, y=scalar)
+        record("tc_dot_stacks_batch", jnp.dot(bx, by), x=bx, y=by)
+        record("tc_matmul_batch", jnp.matmul(bx, by), x=bx, y=by)
+        record("tc_matmul_broadcast_batch", jnp.matmul(matrix, by), x=matrix, y=by)
+        record("tc_matmul_vec_vec", jnp.matmul(vector, vector2), x=vector, y=vector2)
+        record("tc_matmul_vec_mat", jnp.matmul(vector, matrix), x=vector, y=matrix)
+        record("tc_matmul_mat_vec", jnp.matmul(matrix, vector), x=matrix, y=vector)
+        record("tc_matmul_empty_contract", jnp.matmul(empty_l, empty_r), x=empty_l, y=empty_r)
+        reject("tc_matmul_scalar_left", jnp.matmul, {}, x=scalar, y=vector)
+        reject("tc_matmul_scalar_right", jnp.matmul, {}, x=vector, y=scalar)
+        record("tc_outer_flatten", jnp.outer(matrix, scalar), x=matrix, y=scalar)
+        record("tc_inner_last_axes", jnp.inner(matrix, matrix2), x=matrix, y=matrix2)
+        record("tc_vdot_unequal_ranks", jnp.vdot(matrix, flat), x=matrix, y=flat)
+        record("tc_vecdot_broadcast", jnp.vecdot(matrix, vector), x=matrix, y=vector)
+        reject("tc_vecdot_mismatch", jnp.vecdot, {}, x=vector, y=short)
+        record("tc_linalg_vecdot_rows", la.vecdot(matrix, matrix2), x=matrix, y=matrix2)
+        cvec = jnp.asarray(
+            rng.choice([-1, 1], n) * rng.randint(1, 5, n)
+            + 1j * (rng.choice([-1, 1], n) * rng.randint(1, 5, n)),
+            dtype=jnp.complex64,
+        )
+        record("tc_linalg_vecdot_complex", la.vecdot(cvec, cvec), x=cvec, y=cvec)
+        record("tc_kron_prepend", jnp.kron(vector, matrix), x=vector, y=matrix)
+        record("tc_kron_scalar", jnp.kron(scalar, vector), x=scalar, y=vector)
+        for tag, a_op, b_op, ax_a, ax_b, err in (
+            ("order", matrix, matrix2, [0, 1], [1, 0], False),
+            ("empty", vector, vector2, [], [], False),
+            ("mismatch", matrix, matrix2, [0, 1], [0], True),
+        ):
+            opts = dict(axes_a=ax_a, axes_b=ax_b)
+            fn = lambda a, b, aa=tuple(ax_a), ab=tuple(ax_b): jnp.tensordot(a, b, axes=(aa, ab))
+            if err:
+                reject(f"tc_tensordot_{tag}", fn, opts, x=a_op, y=b_op)
+            else:
+                record(f"tc_tensordot_{tag}", fn(a_op, b_op), x=a_op, y=b_op, options=opts)
+
+        # numpy.linalg submodule cases.
+        batch = f32(b, n, n)
+        # Rectangular matrix with seeded positive integer singular values and a zero row
+        # so spectral/least-singular/nuclear/min-row norms and SVD stay exact.
+        s_vals = np.sort(rng.choice(np.arange(1, 9), size=2, replace=False)).astype(np.float32)
+        rect_np = np.zeros((3, 2), dtype=np.float32)
+        rect_np[0, 0], rect_np[1, 1] = s_vals[0], s_vals[1]
+        rect = jnp.asarray(rect_np)
+        # Diagonally dominant rectangular matrix keeps Householder QR factors well-conditioned.
+        qr_rect = f32(m, n) + jnp.eye(m, n, dtype=jnp.float32) * 4.0
+
+        record("nl_trace_batch", la.trace(batch), x=batch)
+        for tag, offset in (("pos", 1), ("neg", -1)):
+            record(
+                f"nl_diagonal_{tag}",
+                la.diagonal(batch, offset=offset),
+                x=batch,
+                options=dict(offset=offset),
+            )
+        reject("nl_diagonal_vec_error", lambda a: la.diagonal(a, offset=0), dict(offset=0), x=vector)
+        record("nl_matrix_transpose_batch", la.matrix_transpose(batch), x=batch)
+        reject("nl_matrix_transpose_rank_error", la.matrix_transpose, {}, x=vector)
+        reject("nl_outer_rank_error", la.outer, {}, x=matrix, y=vector)
+
+        record("nl_matrix_power_zero", la.matrix_power(batch, 0), x=batch, options=dict(n=0))
+        # Seeded unit upper-triangular matrix has exact inverse and powers in float32.
+        shear = float(int(rng.choice([-1, 1])) * int(rng.randint(1, 4)))
+        unimodular = jnp.asarray([[1.0, shear], [0.0, 1.0]], dtype=jnp.float32)
+        for exp in (-5, -2, -1, 1, 2, 5):
+            tag = f"neg{abs(exp)}" if exp < 0 else f"pos{exp}"
+            record(
+                f"nl_matrix_power_{tag}",
+                la.matrix_power(unimodular, exp),
+                x=unimodular,
+                options=dict(n=exp),
+            )
+        cmat = jnp.asarray(
+            [[complex(0.0, float(int(rng.choice([-1, 1])) * int(rng.randint(1, 5))))]],
+            dtype=jnp.complex64,
+        )
+        record("nl_matrix_power_complex", la.matrix_power(cmat, 2), x=cmat, options=dict(n=2))
+        reject("nl_matrix_power_rank_error", lambda a: la.matrix_power(a, 0), dict(n=0), x=vector)
+        reject("nl_matrix_power_square_error", lambda a: la.matrix_power(a, 1), dict(n=1), x=rect)
+
+        scale_c = int(rng.randint(1, 5))
+        c_pyth = jnp.asarray([[complex(3 * scale_c, 4 * scale_c)]], dtype=jnp.complex64)
+        record(
+            "nl_norm_complex",
+            la.norm(c_pyth),
+            x=c_pyth,
+            options=dict(ord=None, axis=None, keepdims=False),
+        )
+        scale_i = int(rng.randint(1, 5))
+        i_pyth = jnp.asarray([3 * scale_i, 4 * scale_i], dtype=jnp.int32)
+        record(
+            "nl_norm_int32",
+            la.norm(i_pyth),
+            x=i_pyth,
+            options=dict(ord=None, axis=None, keepdims=False),
+        )
+        for tag, py_ord, rust_ord in (("one", 1, "1"), ("inf", np.inf, "inf")):
+            record(
+                f"nl_norm_mat_{tag}",
+                la.norm(matrix, ord=py_ord, keepdims=True),
+                x=matrix,
+                options=dict(ord=rust_ord, axis=None, keepdims=True),
+            )
+        for tag, py_ord, rust_ord in (
+            ("spectral", 2, "2"),
+            ("least_singular", -2, "-2"),
+            ("nuclear", "nuc", "nuc"),
+            ("min_col", -1, "-1"),
+            ("min_row", -np.inf, "-inf"),
+        ):
+            record(
+                f"nl_norm_rect_{tag}",
+                la.norm(rect, ord=py_ord, axis=(0, 1), keepdims=False),
+                x=rect,
+                options=dict(ord=rust_ord, axis=[0, 1], keepdims=False),
+            )
+        reject(
+            "nl_norm_invalid_order",
+            lambda a: la.norm(a, ord="bad", axis=None, keepdims=False),
+            dict(ord="bad", axis=None, keepdims=False),
+            x=matrix,
+        )
+
+        # Asymmetric matrices whose symmetric part (A + A^T)/2 is exact SPD / symmetric.
+        l00, l11 = (int(v) for v in rng.randint(1, 5, size=2))
+        l10 = int(rng.choice([-1, 1])) * int(rng.randint(1, 4))
+        skew_c = int(rng.choice([-1, 1])) * int(rng.randint(1, 5))
+        spd_off = l00 * l10
+        chol_asym = jnp.asarray(
+            [[l00 * l00, spd_off + skew_c], [spd_off - skew_c, l10 * l10 + l11 * l11]],
+            dtype=jnp.float32,
+        )
+        record("nl_cholesky_symmetrizes", la.cholesky(chol_asym), x=chol_asym)
+
+        diag_e = int(rng.randint(2, 7))
+        off_e = int(rng.randint(1, 4))
+        skew_e = int(rng.choice([-1, 1])) * int(rng.randint(1, 4))
+        eigh_asym = jnp.asarray(
+            [[diag_e, off_e + skew_e], [off_e - skew_e, diag_e]],
+            dtype=jnp.float32,
+        )
+        record("nl_eigvalsh_symmetrizes", la.eigvalsh(eigh_asym), x=eigh_asym, atol=1e-5)
+
+        reject("nl_inv_shape_error", la.inv, {}, x=rect)
+        reject("nl_cholesky_shape_error", la.cholesky, {}, x=rect)
+        reject("nl_eigh_shape_error", la.eigh, {}, x=rect)
+
+        unit_imag = jnp.asarray(
+            [[complex(0.0, float(rng.choice([-1, 1])))]],
+            dtype=jnp.complex64,
+        )
+        sign_c, log_c = la.slogdet(unit_imag)
+        record(
+            "nl_slogdet_complex",
+            sign_c,
+            x=unit_imag,
+            options=dict(second="nl_slogdet_complex_log"),
+        )
+        record("nl_slogdet_complex_log", log_c)
+
+        exp_big = int(rng.randint(18, 22))
+        big_diag = jnp.diag(
+            jnp.asarray(
+                rng.choice([-1.0, 1.0], size=3)
+                * rng.choice([1.0, 2.0, 4.0], size=3)
+                * (10.0 ** exp_big),
+                dtype=jnp.float32,
+            )
+        )
+        sign_b, log_b = la.slogdet(big_diag)
+        record(
+            "nl_slogdet_large",
+            sign_b,
+            x=big_diag,
+            options=dict(second="nl_slogdet_large_log"),
+        )
+        record("nl_slogdet_large_log", log_b, atol=1e-4)
+
+        reject("nl_solve_vec_lhs", la.solve, {}, x=vector, y=vector2)
+        legacy_a = f32(n + 1, n, n)
+        legacy_b = f32(n + 1, n)
+        reject("nl_solve_legacy_batched", la.solve, {}, x=legacy_a, y=legacy_b)
+        scales = (2.0 ** rng.randint(0, 3, size=b)).astype(np.float32)
+        lhs_solve = jnp.asarray(scales[:, None, None] * np.eye(n, dtype=np.float32))
+        record(
+            "nl_solve_broadcast_shared_vec",
+            la.solve(lhs_solve, vector),
+            x=lhs_solve,
+            y=vector,
+        )
+
+        # QR tuple outputs: record both factors so values, shapes and dtypes are verified.
+        qr_rtol = float(qr_rect.shape[-1] * np.finfo(np.float32).eps)
+        q_full, r_full = la.qr(qr_rect, mode="full")
+        record(
+            "nl_qr_full",
+            q_full,
+            x=qr_rect,
+            atol=1e-6,
+            options=dict(mode="full", second="nl_qr_full_r", rtol=qr_rtol),
+        )
+        record("nl_qr_full_r", r_full, atol=1e-6, options=dict(rtol=qr_rtol))
+
+        h_raw, tau_raw = la.qr(qr_rect, mode="raw")
+        record(
+            "nl_qr_raw",
+            h_raw,
+            x=qr_rect,
+            atol=1e-6,
+            options=dict(mode="raw", second="nl_qr_raw_tau", rtol=qr_rtol),
+        )
+        record("nl_qr_raw_tau", tau_raw, atol=1e-6, options=dict(rtol=qr_rtol))
+
+        reject(
+            "nl_qr_invalid_mode",
+            lambda a: la.qr(a, mode="economic"),
+            dict(mode="economic"),
+            x=matrix,
+        )
+
+        record(
+            "nl_svd_values_only",
+            la.svd(rect, full_matrices=False, compute_uv=False),
+            x=rect,
+            options=dict(full_matrices=False, compute_uv=False),
+        )
+
+
 def _public_cases():
     """Small public API checks using test_util-style samples and explicit edge conditions."""
     from jax.scipy import linalg, signal, special
@@ -2320,6 +2602,7 @@ def _public_cases():
         _ordering_cases(record, reject)
         _transform_cases(record, reject)
         _creation_index_cases(record, reject)
+        _tensor_contractions_cases(record, reject)
         host = _sample(_rng("array_metadata"), (2, 3), "float32", "default")
         for name, device in (("default_array", None), ("placed_array", jax.devices()[0])):
             arr = jax.device_put(host, device).block_until_ready()

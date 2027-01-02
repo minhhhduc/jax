@@ -10,20 +10,8 @@ use std::sync::Arc;
 use crate::_src::abstract_arrays::dtype_config;
 use crate::_src::core::{value_error, CoreIrError, CoreIrValue};
 use crate::_src::dtypes::{DType, DTypeKind, issubdtype};
+use crate::_src::util::python_tuple;
 use crate::scipy::linalg as scipy_linalg;
-
-
-
-pub(crate) fn py_shape(shape: &[usize]) -> String {
-    match shape.len() {
-        0 => "()".to_owned(),
-        1 => format!("({},)", shape[0]),
-        _ => {
-            let joined: Vec<String> = shape.iter().map(|d| d.to_string()).collect();
-            format!("({})", joined.join(", "))
-        }
-    }
-}
 
 pub(crate) fn promote_inexact(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     // Dtype-driven so it works for host values, native buffers and tracers; promotion follows
@@ -304,7 +292,7 @@ pub fn det(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     if shape.len() < 2 || shape[shape.len() - 2] != shape[shape.len() - 1] {
         return Err(value_error(format!(
             "Argument to _det() must have shape [..., n, n], got {}",
-            py_shape(&shape)
+            python_tuple(&shape)
         )));
     }
     let promoted = promote_inexact(a)?;
@@ -320,7 +308,7 @@ pub fn inv(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     if shape.len() < 2 || shape[shape.len() - 2] != shape[shape.len() - 1] {
         return Err(value_error(format!(
             "Argument to inv must have shape [..., n, n], got {}.",
-            py_shape(&shape)
+            python_tuple(&shape)
         )));
     }
     let promoted = promote_inexact(a)?;
@@ -356,7 +344,7 @@ pub fn solve(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrErro
     if a_shape.len() < 2 {
         return Err(value_error(format!(
             "left hand array must be at least two dimensional; got a.shape={}",
-            py_shape(&a_shape)
+            python_tuple(&a_shape)
         )));
     }
     if a_shape.len() >= 3
@@ -366,8 +354,8 @@ pub fn solve(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrErro
     {
         return Err(value_error(format!(
             "Invalid shapes for solve: {}, {}. Prior to JAX v0.5.0, this would have been treated as a batched 1-dimensional solve. To recover this behavior, use solve(a, b[..., None]).squeeze(-1).",
-            py_shape(&a_shape),
-            py_shape(&b_shape)
+            python_tuple(&a_shape),
+            python_tuple(&b_shape)
         )));
     }
     let n = a_shape[a_shape.len() - 1];
@@ -387,8 +375,8 @@ pub fn solve(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrErro
     } else {
         return Err(value_error(format!(
             "solve shapes are incompatible: {} and {}",
-            py_shape(&a_shape),
-            py_shape(&b_shape)
+            python_tuple(&a_shape),
+            python_tuple(&b_shape)
         )));
     };
     let pa = promote_inexact(a)?;
@@ -499,7 +487,7 @@ pub fn cholesky(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     if shape.len() < 2 || shape[shape.len() - 2] != shape[shape.len() - 1] {
         return Err(value_error(format!(
             "Argument to linalg.cholesky must have shape [..., n, n], got {}.",
-            py_shape(&shape)
+            python_tuple(&shape)
         )));
     }
     let promoted = promote_inexact(a)?;
@@ -550,7 +538,7 @@ pub fn eigh(a: &CoreIrValue) -> Result<(CoreIrValue, Option<CoreIrValue>), CoreI
     if shape.len() < 2 || shape[shape.len() - 2] != shape[shape.len() - 1] {
         return Err(value_error(format!(
             "Argument to linalg.eigh must have shape [..., n, n], got {}.",
-            py_shape(&shape)
+            python_tuple(&shape)
         )));
     }
     let (v, w) = crate::_src::lax::linalg::eigh(&promoted, true, true)?;
@@ -564,7 +552,7 @@ pub fn eigvalsh(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     if shape.len() < 2 || shape[shape.len() - 2] != shape[shape.len() - 1] {
         return Err(value_error(format!(
             "Argument to linalg.eigh must have shape [..., n, n], got {}.",
-            py_shape(&shape)
+            python_tuple(&shape)
         )));
     }
     let (_v, w) = crate::_src::lax::linalg::eigh(&promoted, true, true)?;
@@ -577,7 +565,7 @@ pub fn slogdet(a: &CoreIrValue) -> Result<(CoreIrValue, CoreIrValue), CoreIrErro
     if shape.len() < 2 || shape[shape.len() - 2] != shape[shape.len() - 1] {
         return Err(value_error(format!(
             "Argument to slogdet() must have shape [..., n, n], got {}",
-            py_shape(&shape)
+            python_tuple(&shape)
         )));
     }
     let promoted = promote_inexact(a)?;
@@ -655,9 +643,9 @@ pub fn diagonal(a: &CoreIrValue, offset: isize) -> Result<CoreIrValue, CoreIrErr
     let shape = crate::_src::numpy::lax_numpy::shape(a)?;
     let rank = shape.len();
     if rank < 2 {
-        return Err(value_error(format!(
-            "diagonal requires at least 2 dimensions; got ndim={rank}"
-        )));
+        return Err(value_error(
+            "diagonal requires an array of at least two dimensions.",
+        ));
     }
     let rows = shape[rank - 2];
     let cols = shape[rank - 1];
@@ -802,7 +790,7 @@ pub fn pinv(a: &CoreIrValue, rcond: Option<f64>) -> Result<CoreIrValue, CoreIrEr
     if shape.len() < 2 {
         return Err(value_error(format!(
             "Argument to pinv must be at least 2-dimensional, got {}.",
-            py_shape(&shape)
+            python_tuple(&shape)
         )));
     }
     let m = shape[shape.len() - 2];
@@ -1096,13 +1084,13 @@ pub fn cond(x: &CoreIrValue, p: Option<&str>) -> Result<CoreIrValue, CoreIrError
     if shape.len() < 2 {
         return Err(value_error(format!(
             "jnp.linalg.cond: input array must be at least 2D; got arr.shape={}",
-            py_shape(&shape)
+            python_tuple(&shape)
         )));
     }
     if shape[shape.len() - 1] == 0 || shape[shape.len() - 2] == 0 {
         return Err(value_error(format!(
             "jnp.linalg.cond: input array must not be empty; got arr.shape={}",
-            py_shape(&shape)
+            python_tuple(&shape)
         )));
     }
     let dtype = crate::_src::numpy::lax_numpy::value_dtype(x)?;
@@ -1146,7 +1134,7 @@ pub fn cond(x: &CoreIrValue, p: Option<&str>) -> Result<CoreIrValue, CoreIrError
             if shape[shape.len() - 2] != shape[shape.len() - 1] {
                 return Err(value_error(format!(
                     "jnp.linalg.cond: for p={ord}, array must be square; got arr.shape={}",
-                    py_shape(&shape)
+                    python_tuple(&shape)
                 )));
             }
             let n_x = norm(x, Some(ord), Some(&[-2, -1]), false)?;
@@ -1334,8 +1322,8 @@ pub fn tensorsolve(
     if prod != leading_prod || prod != b_prod {
         return Err(value_error(format!(
             "Input arrays must be square for tensorsolve: a.shape={}, b.shape={}",
-            py_shape(&a_shape),
-            py_shape(&b_shape)
+            python_tuple(&a_shape),
+            python_tuple(&b_shape)
         )));
     }
     let a2d = crate::_src::numpy::lax_numpy::reshape(&a_moved, &[prod as isize, prod as isize])?;
