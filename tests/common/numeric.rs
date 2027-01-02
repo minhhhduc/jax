@@ -74,9 +74,13 @@ pub fn operand(spec: &Value, key: &str) -> CoreIrValue {
     match x["dtype"].as_str().unwrap() {
         "float32" => jax::numpy::asarray(input(spec, key).mapv(|v| v as f32)),
         "float64" => jax::numpy::asarray(input(spec, key)),
+        "int8" => array!(i8),
+        "int16" => array!(i16),
         "int32" => array!(i32),
         "bool" => array!(bool),
         "uint8" => array!(u8),
+        "uint16" => array!(u16),
+        "uint32" => array!(u32),
         "complex64" => {
             let shape: Vec<usize> = serde_json::from_value(x["shape"].clone()).unwrap();
             let pairs: Vec<(f32, f32)> = serde_json::from_value(x["values"].clone()).unwrap();
@@ -148,6 +152,17 @@ pub fn check_error(spec: &Value, err: jax::_src::core::CoreIrError) {
 pub fn check_result(name: &str, value: CoreIrValue) {
     let spec = case(name);
     let actual = jax::Array::from_core(value).unwrap();
+    macro_rules! exact {
+        ($t:ty) => {{
+            let y = actual.to_host::<$t>().unwrap();
+            assert_eq!(serde_json::json!(y.shape()), spec["output"]["shape"]);
+            assert_eq!(
+                serde_json::json!(y.as_slice().unwrap()),
+                spec["output"]["values"]
+            );
+            return;
+        }};
+    }
     let y = match spec["output"]["dtype"].as_str().unwrap() {
         "float32" => actual.to_host::<f32>().unwrap().mapv(f64::from),
         "float64" => actual.to_host::<f64>().unwrap(),
@@ -181,25 +196,14 @@ pub fn check_result(name: &str, value: CoreIrValue) {
             .unwrap();
             return;
         }
-        kind @ ("bool" | "int32" | "int64" | "uint8") => {
-            macro_rules! exact {
-                ($t:ty) => {{
-                    let y = actual.to_host::<$t>().unwrap();
-                    assert_eq!(serde_json::json!(y.shape()), spec["output"]["shape"]);
-                    assert_eq!(
-                        serde_json::json!(y.as_slice().unwrap()),
-                        spec["output"]["values"]
-                    );
-                }};
-            }
-            match kind {
-                "uint8" => exact!(u8),
-                "int32" => exact!(i32),
-                "int64" => exact!(i64),
-                _ => exact!(bool),
-            }
-            return;
-        }
+        "bool" => exact!(bool),
+        "int8" => exact!(i8),
+        "int16" => exact!(i16),
+        "int32" => exact!(i32),
+        "int64" => exact!(i64),
+        "uint8" => exact!(u8),
+        "uint16" => exact!(u16),
+        "uint32" => exact!(u32),
         dtype => panic!("{name}: unsupported output {dtype}"),
     };
     check(spec, y.as_slice().unwrap(), y.shape());
