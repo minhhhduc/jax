@@ -1121,6 +1121,97 @@ def _indexing_conv_cases(record, reject):
         scatter(mode, vector, outside, mode=mode)
 
 
+def _stats_core_cases(record, reject):
+    from jax.scipy import stats
+
+    rng = _rng("scipy_stats_core")
+    n = int(rng.randint(4, 7))
+    distinct = rng.choice(np.arange(-20, 21), size=n, replace=False).astype(np.float32)
+    ordered = np.sort(distinct[:4])
+    x = jnp.asarray(distinct[:3], dtype=jnp.float32)
+    tied = jnp.asarray(
+        rng.permutation([ordered[0], ordered[1], ordered[1], ordered[2]]), dtype=jnp.float32
+    )
+    with_nan = jnp.asarray(_sample(rng, [n], "float32", "nan_middle"))
+    matrix = jnp.asarray(_sample(rng, [2, n], "float32", "default"))
+    sem_int = jnp.asarray(rng.randint(-10, 11, size=n), dtype=jnp.int32)
+
+    pool = rng.choice(np.arange(-10, 11), size=4, replace=False).astype(np.float32)
+    x_mode = jnp.asarray(rng.permutation(np.repeat(pool, [2, 2, 2, 3])), dtype=jnp.float32)
+    tied_mode = jnp.asarray(rng.permutation(np.repeat(pool[:3], [2, 2, 1])), dtype=jnp.float32)
+    mat_mode = jnp.asarray(
+        [rng.permutation([pool[0], pool[1], pool[1]]), np.repeat(pool[2], 3)], dtype=jnp.float32
+    )
+    nan_mode = jnp.asarray(rng.permutation([pool[0], np.nan, np.nan]), dtype=jnp.float32)
+
+    for mode in ("x32", "x64"):
+        with jax.enable_x64(mode == "x64"):
+            for key, a, method, axis in (
+                ("basic", x, "average", None),
+                *((f"tied_{m}", tied, m, None) for m in ("average", "min", "max", "dense", "ordinal")),
+                ("nan", with_nan, "average", None),
+                ("axis", matrix, "average", 1),
+                ("int", sem_int, "average", None),
+            ):
+                opts = dict(method=method, axis=axis)
+                record(f"stats_rankdata_{mode}_{key}", stats.rankdata(a, **opts), x=a, options=opts)
+            opts = dict(method="bogus", axis=None)
+            reject(
+                f"stats_rankdata_{mode}_bad_method",
+                lambda a, o=opts: stats.rankdata(a, **o),
+                opts,
+                x=x,
+            )
+
+            for key, a, axis, keepdims in (
+                ("vec", x_mode, 0, False),
+                ("tie", tied_mode, 0, False),
+                ("rows", mat_mode, 1, False),
+                ("rows_keep", mat_mode, 1, True),
+                ("flat", mat_mode, None, False),
+                ("flat_keep", mat_mode, None, True),
+                ("scalar", x_mode[0], 0, False),
+                ("nan", nan_mode, 0, False),
+                ("int", x_mode.astype(jnp.int32), 0, False),
+            ):
+                opts = dict(axis=axis, nan_policy="propagate", keepdims=keepdims)
+                out = stats.mode(a, **opts)
+                name = f"stats_mode_{mode}_{key}"
+                count = f"count_{name}"
+                record(name, out.mode, x=a, options=dict(opts, count=count))
+                record(count, out.count)
+            for key, a, axis, policy in (
+                ("bad_axis", mat_mode, 2, "propagate"),
+                ("omit", x_mode, 0, "omit"),
+            ):
+                opts = dict(axis=axis, nan_policy=policy, keepdims=False)
+                reject(
+                    f"stats_mode_{mode}_{key}",
+                    lambda a, o=opts: stats.mode(a, **o),
+                    opts,
+                    x=a,
+                )
+
+    sem_vec = jnp.asarray(_sample(rng, [n + 3], "float32", "default"))
+    sem_rows = jnp.asarray(_sample(rng, [2, n], "float32", "default"))
+    sem_f64 = jnp.asarray(_sample(rng, [n], "float64", "default"))
+    with jax.enable_x64(False):
+        for key, a, axis, policy, keepdims in (
+            ("full", sem_vec, None, "propagate", False),
+            ("rows", sem_rows, 1, "propagate", False),
+            ("rows_keep", sem_rows, 1, "propagate", True),
+            ("nan_propagate", with_nan, None, "propagate", False),
+            ("nan_omit", with_nan, None, "omit", False),
+            ("int", sem_int, None, "propagate", False),
+        ):
+            opts = dict(axis=axis, ddof=1, nan_policy=policy, keepdims=keepdims)
+            record("stats_sem_" + key, stats.sem(a, **opts), x=a, options=opts, atol=1e-5)
+    opts = dict(axis=None, ddof=1, nan_policy="propagate", keepdims=False)
+    record("stats_sem_f64", stats.sem(sem_f64, **opts), x=sem_f64, options=opts, atol=1e-12)
+    opts = dict(axis=None, ddof=1, nan_policy="raise", keepdims=False)
+    reject("stats_sem_raise", lambda a, o=opts: stats.sem(a, **o), opts, x=sem_rows)
+
+
 def _hijax_cases(record, reject):
     from jax._src.numpy import hijax, util
 
@@ -1315,6 +1406,7 @@ def _public_cases():
             record("simpson_"+key, trapezoid(y[:size], dx=.5), x=y[:size], options=dict(dx=.5))
         records["simpson_empty"] = dict(inputs=dict(x=_record_array(y[:0])), dx=dx)
 
+        _stats_core_cases(record, reject)
         _hijax_cases(record, reject)
         _indexing_conv_cases(record, reject)
         _numpy_index_cases(record, reject)
