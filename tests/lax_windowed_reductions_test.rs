@@ -1,192 +1,250 @@
 //! Port checks for `jax/_src/lax/windowed_reductions.py`.
 
-use std::any::Any;
-use std::sync::Arc;
+#[path = "common/numeric.rs"]
+mod numeric;
 
-use jax::_src::core::{CoreIrValue, SourceError};
-use jax::_src::ndarray_host::{NdArrayValue, NdArrayScalar, NdArrayStorage};
+use std::sync::{Arc, RwLock};
+
+use jax::_src::api::{JaxCallable, jit, make_jaxpr};
+use jax::_src::core::{
+    AbstractValueRef, CoreIrError, CoreIrValue, Jaxpr, JaxprParams, ShapedArray,
+};
+use jax::_src::dtypes::DType;
 use jax::_src::lax::convolution::PaddingSpec;
+use jax::_src::lax::lax::PaddingType;
 use jax::_src::lax::windowed_reductions as wr;
-use jax::_src::lax::lax;
+use jax::_src::tree_util::RustTreeTuple;
+use num_bigint::BigInt;
+use numeric::{case, check_error, check_result, dims, names, operand, run_group, run_result};
+use serde_json::{Value, from_value};
 
-fn f32_arr(shape: &[usize], data: Vec<f32>) -> CoreIrValue {
-    let dims: Vec<isize> = shape.iter().map(|dim| *dim as isize).collect();
-    Arc::new(NdArrayValue::from_vec_f32(data).reshape(&dims).unwrap()) as CoreIrValue
+fn pads(s: &Value) -> Vec<(isize, isize)> {
+    from_value(s["padding"].clone()).unwrap()
 }
 
-fn f32_scalar(value: f32) -> CoreIrValue {
-    Arc::new(NdArrayValue::scalar(NdArrayScalar::F32(value)).unwrap()) as CoreIrValue
+fn opt_dims(s: &Value, key: &str) -> Option<Vec<usize>> {
+    from_value(s[key].clone()).unwrap()
 }
 
-fn f32_data(value: &CoreIrValue) -> Vec<f32> {
-    let host = (&**value as &dyn Any)
-        .downcast_ref::<NdArrayValue>()
-        .expect("expected NdArrayValue");
-    match host.storage() {
-        NdArrayStorage::F32(values) => values.clone(),
-        other => panic!("expected f32 storage, got {other:?}"),
+fn reduce_computation(s: &Value) -> wr::ReduceComputation {
+    match s["computation"].as_str().unwrap() {
+        "add" => wr::ReduceComputation::Add,
+        "max" => wr::ReduceComputation::Max,
+        "min" => wr::ReduceComputation::Min,
+        other => panic!("unexpected computation {other}"),
     }
 }
 
-fn shape_of(value: &CoreIrValue) -> Vec<usize> {
-    let host = (&**value as &dyn Any)
-        .downcast_ref::<NdArrayValue>()
-        .expect("expected NdArrayValue");
-    host.shape().to_vec()
+fn input_aval(s: &Value, key: &str) -> ShapedArray {
+    let input = &s["inputs"][key];
+    let shape = dims(input, "shape").into_iter().map(BigInt::from).collect();
+    let dtype = match input["dtype"].as_str().unwrap() {
+        "float32" => DType::Float32,
+        "float64" => DType::Float64,
+        "int32" => DType::Int32,
+        "bool" => DType::Bool,
+        other => panic!("unexpected dtype {other}"),
+    };
+    ShapedArray::new(shape, dtype, false)
 }
 
-fn source_error(error: jax::_src::core::CoreIrError) -> SourceError {
-    match error {
-        jax::_src::core::CoreIrError::Source(error) => error,
-        other => panic!("expected a source error, got {other:?}"),
-    }
+fn prim_names(jaxpr: &Jaxpr) -> Vec<String> {
+    jaxpr
+        .eqns()
+        .read()
+        .unwrap()
+        .iter()
+        .map(|eqn| eqn.primitive().name().unwrap())
+        .collect()
+}
+
+fn run_dispatch(x: &CoreIrValue, s: &Value) -> Result<CoreIrValue, CoreIrError> {
+    let strides = opt_dims(s, "window_strides");
+    let kind = PaddingType::parse(s["padding"].as_str().unwrap()).unwrap();
+    let mut out = wr::reduce_window(
+        std::slice::from_ref(x),
+        &[operand(s, "init")],
+        &reduce_computation(s),
+        &dims(s, "window_dimensions"),
+        strides.as_deref(),
+        &PaddingSpec::Type(kind),
+        None,
+        None,
+    )?;
+    assert_eq!(out.len(), 1);
+    Ok(out.pop().unwrap())
 }
 
 #[test]
 fn reduce_window_sum_and_choosers_fold_each_window() {
-    let operand = f32_arr(&[10], (0..10).map(|value| value as f32).collect());
-    let sums = wr::reduce_window_sum(&operand, &[2], &[1], &[(0, 0)], None, None).unwrap();
-    assert_eq!(shape_of(&sums), vec![9]);
-    assert_eq!(
-        f32_data(&sums),
-        vec![1.0, 3.0, 5.0, 7.0, 9.0, 11.0, 13.0, 15.0, 17.0]
-    );
-
-    let operand = f32_arr(&[5], vec![3.0, 1.0, 4.0, 1.0, 5.0]);
-    let maxima = wr::reduce_window_max(&operand, &[2], &[1], &[(0, 0)], None, None).unwrap();
-    assert_eq!(f32_data(&maxima), vec![3.0, 4.0, 4.0, 5.0]);
-    let minima = wr::reduce_window_min(&operand, &[2], &[1], &[(0, 0)], None, None).unwrap();
-    assert_eq!(f32_data(&minima), vec![1.0, 1.0, 1.0, 1.0]);
-
-    // Explicit low/high padding feeds the identity into clipped windows.
-    let operand = f32_arr(&[3], vec![1.0, 2.0, 3.0]);
-    let padded = wr::reduce_window_max(&operand, &[2], &[1], &[(1, 1)], None, None).unwrap();
-    assert_eq!(f32_data(&padded), vec![1.0, 2.0, 3.0, 3.0]);
+    run_group("lax_window_op_", |x, s| {
+        let base_dilation = opt_dims(s, "base_dilation");
+        let window_dilation = opt_dims(s, "window_dilation");
+        let op = match s["op"].as_str().unwrap() {
+            "sum" => wr::reduce_window_sum,
+            "max" => wr::reduce_window_max,
+            "min" => wr::reduce_window_min,
+            other => panic!("unexpected op {other}"),
+        };
+        op(
+            x,
+            &dims(s, "window_dimensions"),
+            &dims(s, "window_strides"),
+            &pads(s),
+            base_dilation.as_deref(),
+            window_dilation.as_deref(),
+        )
+    });
 }
 
 #[test]
 fn reduce_window_dispatches_monoid_fast_paths() {
-    let operand = f32_arr(&[10], (0..10).map(|value| value as f32).collect());
-    // `lax.add` with the additive identity selects `reduce_window_sum`.
-    let out = wr::reduce_window(
-        std::slice::from_ref(&operand),
-        &[f32_scalar(0.0)],
-        &wr::ReduceComputation::Add,
-        &[3],
-        Some(&[2]),
-        &PaddingSpec::Type(lax::PaddingType::Same),
-        None,
-        None,
-    )
-    .unwrap();
-    assert_eq!(out.len(), 1);
-    // `SAME` padding for size 10, window 3, stride 2: (0, 1).
-    assert_eq!(f32_data(&out[0]), vec![3.0, 9.0, 15.0, 21.0, 17.0]);
+    run_group("lax_window_dispatch_", run_dispatch);
 
-    // `lax.max` with the maximum identity selects `reduce_window_max`.
-    let out = wr::reduce_window(
-        std::slice::from_ref(&operand),
-        &[f32_scalar(f32::NEG_INFINITY)],
-        &wr::ReduceComputation::Max,
-        &[4],
-        Some(&[2]),
-        &PaddingSpec::Type(lax::PaddingType::Valid),
-        None,
-        None,
-    )
-    .unwrap();
-    assert_eq!(f32_data(&out[0]), vec![3.0, 5.0, 7.0, 9.0]);
-
-    // A non-identity init value cannot take the monoid path without a jaxpr.
+    let empty = case("lax_window_empty");
+    let kind = PaddingType::parse(empty["padding"].as_str().unwrap()).unwrap();
     let error = wr::reduce_window(
-        std::slice::from_ref(&operand),
-        &[f32_scalar(1.0)],
-        &wr::ReduceComputation::Add,
-        &[2],
+        &[],
+        &[],
+        &reduce_computation(empty),
+        &dims(empty, "window_dimensions"),
         None,
-        &PaddingSpec::Type(lax::PaddingType::Valid),
+        &PaddingSpec::Type(kind),
         None,
         None,
     )
     .unwrap_err();
-    assert!(source_error(error)
-        .message()
-        .contains("monoid fast path requires a single concrete scalar init_value"));
+    check_error(empty, error);
+}
 
-    // Operand/init arity and emptiness checks.
-    let error = wr::reduce_window(
-        &[],
-        &[],
-        &wr::ReduceComputation::Add,
-        &[2],
-        None,
-        &PaddingSpec::Type(lax::PaddingType::Valid),
-        None,
-        None,
-    )
-    .unwrap_err();
-    assert!(source_error(error)
-        .message()
-        .contains("reduce_window must have at least one operand."));
+#[test]
+fn reduce_window_nonidentity_init_matches_jax() {
+    run_group("lax_window_nonidentity_", run_dispatch);
+}
+
+#[test]
+fn reduce_window_preserves_dynamic_tracing_and_identity_path() {
+    for name in names("lax_window_dispatch_") {
+        let s = case(name);
+        let init = operand(s, "init");
+        let strides = opt_dims(s, "window_strides");
+        let kind = PaddingType::parse(s["padding"].as_str().unwrap()).unwrap();
+        let wdims = dims(s, "window_dimensions");
+        let comp = reduce_computation(s);
+        let jaxpr = make_jaxpr(
+            |args| {
+                wr::reduce_window(
+                    std::slice::from_ref(&args[0]),
+                    std::slice::from_ref(&init),
+                    &comp,
+                    &wdims,
+                    strides.as_deref(),
+                    &PaddingSpec::Type(kind),
+                    None,
+                    None,
+                )
+            },
+            &[input_aval(s, "x")],
+        )
+        .unwrap();
+        let expected: Vec<String> = from_value(s["primitives"].clone()).unwrap();
+        assert_eq!(prim_names(&jaxpr), expected, "{name}");
+    }
+
+    for name in names("lax_window_nonidentity_") {
+        let s = case(name);
+        if s.get("error").is_some() {
+            continue;
+        }
+        let strides = opt_dims(s, "window_strides");
+        let kind = PaddingType::parse(s["padding"].as_str().unwrap()).unwrap();
+        let wdims = dims(s, "window_dimensions");
+        let comp = reduce_computation(s);
+        let run_traced = |args: &[CoreIrValue]| {
+            wr::reduce_window(
+                std::slice::from_ref(&args[0]),
+                std::slice::from_ref(&args[1]),
+                &comp,
+                &wdims,
+                strides.as_deref(),
+                &PaddingSpec::Type(kind),
+                None,
+                None,
+            )
+        };
+        let jaxpr = make_jaxpr(&run_traced, &[input_aval(s, "x"), input_aval(s, "init")]).unwrap();
+        let expected: Vec<String> = from_value(s["primitives"].clone()).unwrap();
+        assert_eq!(prim_names(&jaxpr), expected, "{name}");
+
+        let mut out = jit(run_traced)
+            .call_values(&[operand(s, "x"), operand(s, "init")])
+            .unwrap();
+        assert_eq!(out.len(), 1);
+        check_result(name, out.pop().unwrap());
+    }
 }
 
 #[test]
 fn reduce_window_shape_tuple_and_common_rule_check_geometry() {
-    assert_eq!(
-        wr::reduce_window_shape_tuple(&[10], &[3], &[2], &[(0, 1)], None, None).unwrap(),
-        vec![5]
-    );
-    // Base dilation widens the operand, window dilation widens the window:
-    // operand 5 -> 9, window 2 -> 3, so 9 - 3 + 1 = 7 windows.
-    assert_eq!(
-        wr::reduce_window_shape_tuple(&[5], &[2], &[1], &[(0, 0)], Some(&[2]), Some(&[2]))
-            .unwrap(),
-        vec![7]
-    );
-    assert!(wr::common_reduce_window_shape_rule(
-        &[4, 4],
-        &[2],
-        &[1],
-        &[(0, 0)],
-        &[1],
-        &[1]
-    )
-    .is_err());
-    let error = wr::common_reduce_window_shape_rule(&[4], &[0], &[1], &[(0, 0)], &[1], &[1])
+    for name in names("lax_window_shape_") {
+        let s = case(name);
+        let base_dilation = opt_dims(s, "base_dilation");
+        let window_dilation = opt_dims(s, "window_dilation");
+        let actual = wr::reduce_window_shape_tuple(
+            &dims(s, "operand_shape"),
+            &dims(s, "window_dimensions"),
+            &dims(s, "window_strides"),
+            &pads(s),
+            base_dilation.as_deref(),
+            window_dilation.as_deref(),
+        )
+        .unwrap();
+        assert_eq!(actual, dims(&s["output"], "values"), "{name}");
+    }
+    for name in names("lax_window_rule_") {
+        let s = case(name);
+        let error = wr::common_reduce_window_shape_rule(
+            &dims(s, "operand_shape"),
+            &dims(s, "window_dimensions"),
+            &dims(s, "window_strides"),
+            &pads(s),
+            &dims(s, "base_dilation"),
+            &dims(s, "window_dilation"),
+        )
         .unwrap_err();
-    assert!(source_error(error)
-        .message()
-        .contains("must have every element be strictly positive"));
-    let error =
-        wr::common_reduce_window_shape_rule(&[4], &[2], &[1], &[(0, 0)], &[1], &[1, 1])
-            .unwrap_err();
-    assert!(source_error(error)
-        .message()
-        .contains("inconsistent window_dilation"));
+        check_error(s, error);
+    }
 }
 
 #[test]
 fn windowed_reduction_abstract_rules_check_dtypes() {
-    // `reduce_window_sum` rejects boolean operands (not a number dtype).
-    let aval = jax::_src::core::AbstractValueRef::new(jax::_src::core::ShapedArray::new(
-        vec![num_bigint::BigInt::from(4)],
-        jax::_src::dtypes::DType::Bool,
+    let s = case("lax_window_abstract_bool");
+    let aval = AbstractValueRef::new(ShapedArray::new(
+        dims(&s["inputs"]["x"], "shape")
+            .into_iter()
+            .map(BigInt::from)
+            .collect(),
+        DType::Bool,
         false,
     ));
-    let int_tuple = |values: &[usize]| {
-        Arc::new(jax::_src::tree_util::RustTreeTuple(
+    let int_tuple = |values: &[usize]| -> CoreIrValue {
+        Arc::new(RustTreeTuple(
             values
                 .iter()
-                .map(|&value| {
-                    Arc::new(num_bigint::BigInt::from(value)) as CoreIrValue
-                })
+                .map(|&v| Arc::new(BigInt::from(v)) as CoreIrValue)
                 .collect(),
-        )) as CoreIrValue
+        ))
     };
-    let params: jax::_src::core::JaxprParams = Arc::new(std::sync::RwLock::new(
+    let params: JaxprParams = Arc::new(RwLock::new(
         [
-            ("window_dimensions".to_owned(), int_tuple(&[2])),
-            ("window_strides".to_owned(), int_tuple(&[1])),
+            (
+                "window_dimensions".to_owned(),
+                int_tuple(&dims(s, "window_dimensions")),
+            ),
+            (
+                "window_strides".to_owned(),
+                int_tuple(&dims(s, "window_strides")),
+            ),
         ]
         .into_iter()
         .collect(),
@@ -196,7 +254,16 @@ fn windowed_reduction_abstract_rules_check_dtypes() {
         .expect("concrete primitive")
         .abstract_eval(&[Arc::new(aval) as CoreIrValue], &params)
         .unwrap_err();
-    assert!(source_error(error)
-        .message()
-        .contains("must have a number dtype"));
+    check_error(s, error);
+
+    run_result("lax_window_abstract_bool", |x, s| {
+        wr::reduce_window_sum(
+            x,
+            &dims(s, "window_dimensions"),
+            &dims(s, "window_strides"),
+            &pads(s),
+            None,
+            None,
+        )
+    });
 }

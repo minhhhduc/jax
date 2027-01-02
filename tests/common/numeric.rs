@@ -151,7 +151,7 @@ pub fn check_error(spec: &Value, err: jax::_src::core::CoreIrError) {
 
 pub fn check_result(name: &str, value: CoreIrValue) {
     let spec = case(name);
-    let actual = jax::Array::from_core(value).unwrap();
+    let actual = jax::Array::from_core(value.clone()).unwrap();
     macro_rules! exact {
         ($t:ty) => {{
             let y = actual.to_host::<$t>().unwrap();
@@ -164,6 +164,17 @@ pub fn check_result(name: &str, value: CoreIrValue) {
         }};
     }
     let y = match spec["output"]["dtype"].as_str().unwrap() {
+        "bfloat16" => {
+            assert_eq!(actual.dtype(), jax::dtypes::DType::Bfloat16);
+            jax::Array::from_core(
+                jax::_src::lax::lax::convert_element_type(&value, jax::dtypes::DType::Float32)
+                    .unwrap(),
+            )
+            .unwrap()
+            .to_host::<f32>()
+            .unwrap()
+            .mapv(f64::from)
+        }
         "float32" => actual.to_host::<f32>().unwrap().mapv(f64::from),
         "float64" => actual.to_host::<f64>().unwrap(),
         dtype @ ("complex64" | "complex128") => {

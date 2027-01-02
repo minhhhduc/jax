@@ -476,6 +476,7 @@ fn is_identity_value(value: &CoreIrValue, maximum: bool) -> Result<bool, CoreIrE
             Ok(arr.to_host::<u64>()?.first() == Some(&expected))
         }
         DType::Bool => Ok(arr.to_host::<bool>()?.first() == Some(&!maximum)),
+        DType::Float16 | DType::Bfloat16 => Ok(false),
         dtype => Err(value_error(format!(
             "Unsupported dtype for {}: {}",
             if maximum { "max" } else { "min" },
@@ -686,6 +687,44 @@ fn resolve_padding(
     })
 }
 
+/// Cached scalar reducer `Jaxpr` for built-in binary reducers (`lax.add`/`max`/`min`).
+/// Keeping each `CoreIrValue` alive in a static map gives `param_fingerprint`'s pointer
+/// identity a stable address across calls instead of aliasing freed allocations.
+fn monoid_reducer_jaxpr(
+    name: &'static str,
+    op: fn(&CoreIrValue, &CoreIrValue) -> Result<CoreIrValue, CoreIrError>,
+    dtype: DType,
+) -> Result<CoreIrValue, CoreIrError> {
+    static CACHE: LazyLock<
+        std::sync::RwLock<std::collections::HashMap<(&'static str, DType), CoreIrValue>>,
+    > = LazyLock::new(Default::default);
+    if let Some(cached) = CACHE
+        .read()
+        .expect("monoid reducer jaxpr cache lock poisoned")
+        .get(&(name, dtype))
+    {
+        return Ok(Arc::clone(cached));
+    }
+    let scalar = ShapedArray::new(Vec::new(), dtype, false);
+    let jaxpr = crate::_src::api::make_jaxpr(
+        |args| Ok(vec![op(&args[0], &args[1])?]),
+        &[scalar.clone(), scalar],
+    )?;
+    let value: CoreIrValue = Arc::new(jaxpr);
+    let mut cache = CACHE
+        .write()
+        .expect("monoid reducer jaxpr cache lock poisoned");
+    Ok(Arc::clone(cache.entry((name, dtype)).or_insert(value)))
+}
+
+fn fmt_dtype_list(dtypes: &[DType]) -> String {
+    let items: Vec<String> = dtypes
+        .iter()
+        .map(|&d| format!("dtype('{}')", super::utils::dtype_to_string(d)))
+        .collect();
+    format!("[{}]", items.join(", "))
+}
+
 /// Source `_reduce_window`.
 #[allow(clippy::too_many_arguments)]
 pub fn reduce_window(
@@ -771,14 +810,46 @@ pub fn reduce_window(
         return Ok(vec![out]);
     }
 
-    let jaxpr = match computation {
-        ReduceComputation::Generic(jaxpr) => jaxpr,
-        _ => {
-            return Err(value_error(
-                "reduce_window monoid fast path requires a single concrete scalar init_value \
-                 equal to the reducer identity",
-            ))
+    let operand_dtypes = operands
+        .iter()
+        .map(dtype_of)
+        .collect::<Result<Vec<_>, _>>()?;
+    let init_dtypes = init_values
+        .iter()
+        .map(dtype_of)
+        .collect::<Result<Vec<_>, _>>()?;
+    if operand_dtypes != init_dtypes {
+        return Err(type_error(format!(
+            "reduce_window got inconsistent dtypes for operands and init_values: \
+             got operand dtypes {} and init_value dtypes {}.",
+            fmt_dtype_list(&operand_dtypes),
+            fmt_dtype_list(&init_dtypes)
+        )));
+    }
+    let init_shapes = init_values
+        .iter()
+        .map(crate::_src::numpy::lax_numpy::shape)
+        .collect::<Result<Vec<_>, _>>()?;
+    if init_shapes.iter().any(|shape| !shape.is_empty()) {
+        let shapes: Vec<String> = init_shapes.iter().map(|s| python_tuple(s)).collect();
+        return Err(type_error(format!(
+            "reduce_window expected init_values to be scalars but init_values have shapes [{}].",
+            shapes.join(", ")
+        )));
+    }
+
+    let jaxpr_value: CoreIrValue = match computation {
+        ReduceComputation::Generic(jaxpr) => Arc::new(jaxpr.clone()),
+        ReduceComputation::Add | ReduceComputation::Max | ReduceComputation::Min
+            if operands.len() != 1 =>
+        {
+            return Err(type_error(
+                "reduce_window built-in binary reducer expects a single operand",
+            ));
         }
+        ReduceComputation::Add => monoid_reducer_jaxpr("add", lax::add, init_dtypes[0])?,
+        ReduceComputation::Max => monoid_reducer_jaxpr("max", lax::max, init_dtypes[0])?,
+        ReduceComputation::Min => monoid_reducer_jaxpr("min", lax::min, init_dtypes[0])?,
     };
     let params = window_params(
         window_dimensions,
@@ -790,10 +861,7 @@ pub fn reduce_window(
     params
         .write()
         .expect("JaxprParams lock poisoned")
-        .insert(
-            "jaxpr".to_owned(),
-            Arc::new(jaxpr.clone()) as CoreIrValue,
-        );
+        .insert("jaxpr".to_owned(), jaxpr_value);
     let mut args = Vec::with_capacity(operands.len() + init_values.len());
     args.extend(operands.iter().cloned());
     args.extend(init_values.iter().cloned());

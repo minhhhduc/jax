@@ -48,6 +48,7 @@ pub fn dtype_to_ir_type(dtype: DType) -> Result<&'static str, CoreIrError> {
         DType::Uint32 => "ui32",
         DType::Uint64 => "ui64",
         DType::Bfloat16 => "bf16",
+        DType::Float8E8M0Fnu => "f8E8M0FNU",
         DType::Float16 => "f16",
         DType::Float32 => "f32",
         DType::Float64 => "f64",

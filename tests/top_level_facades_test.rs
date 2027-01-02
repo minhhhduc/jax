@@ -1,9 +1,17 @@
+#[path = "common/numeric.rs"]
+mod numeric;
+
+use jax::_src::lax::convolution::PaddingSpec;
 use jax::custom_batching::CustomVmapOptions;
 use jax::distributed::is_initialized;
 use jax::dlpack::is_supported_dtype;
 use jax::dtypes::DType;
 use jax::ffi::FfiCallOptions;
+use jax::lax::{AxisName, AxisSizes, PaddingType};
 use jax::profiler::ProfileOptions;
+use num_bigint::BigInt;
+use numeric::{case, dims, operand, run_result};
+use serde_json::from_value;
 
 #[test]
 fn top_level_facades_compile_and_reexport() {
@@ -16,71 +24,73 @@ fn top_level_facades_compile_and_reexport() {
 
 #[test]
 fn lax_facade_reexports_translated_module_api() {
-    use std::sync::Arc;
-
-    use jax::_src::ndarray_host::NdArrayValue;
-    use jax::_src::lax::convolution::PaddingSpec;
-    use jax::lax::{AxisName, AxisSizes, PaddingType};
-
-    // `jax.lax.reduce_window_shape_tuple` and `jax.lax.padtype_to_pads`.
+    // `jax.lax.reduce_window_shape_tuple`
+    let s = case("lax_facade_reduce_window_shape");
+    let padding: Vec<(isize, isize)> = from_value(s["padding"].clone()).unwrap();
     assert_eq!(
-        jax::lax::reduce_window_shape_tuple(&[5], &[2], &[1], &[(0, 0)], None, None).unwrap(),
-        vec![4]
-    );
-    assert_eq!(
-        jax::lax::padtype_to_pads(
-            &[num_bigint::BigInt::from(5)],
-            &[num_bigint::BigInt::from(2)],
-            &[num_bigint::BigInt::from(2)],
-            PaddingType::Same,
+        jax::lax::reduce_window_shape_tuple(
+            &dims(s, "operand_shape"),
+            &dims(s, "window_dimensions"),
+            &dims(s, "window_strides"),
+            &padding,
+            None,
+            None,
         )
         .unwrap(),
-        vec![(num_bigint::BigInt::from(0), num_bigint::BigInt::from(1))]
+        dims(&s["output"], "values"),
+    );
+
+    // `jax.lax.padtype_to_pads`
+    let s = case("lax_facade_padtype_to_pads");
+    let bigints = |key: &str| dims(s, key).into_iter().map(BigInt::from).collect::<Vec<_>>();
+    let expected: Vec<(BigInt, BigInt)> = from_value::<Vec<i64>>(s["output"]["values"].clone())
+        .unwrap()
+        .chunks_exact(2)
+        .map(|pair| (BigInt::from(pair[0]), BigInt::from(pair[1])))
+        .collect();
+    assert_eq!(
+        jax::lax::padtype_to_pads(
+            &bigints("in_shape"),
+            &bigints("window_shape"),
+            &bigints("window_strides"),
+            PaddingType::parse(s["padding"].as_str().unwrap()).unwrap(),
+        )
+        .unwrap(),
+        expected,
     );
 
     // `jax.lax.psum` through the facade.
-    let x = Arc::new(NdArrayValue::from_vec_f32(vec![1.0, 2.0])) as jax::_src::core::CoreIrValue;
-    let sizes = AxisSizes::new().with("i", 3);
-    let out = jax::lax::psum(&x, &[AxisName::named("i")], None, &sizes).unwrap();
-    let host = (&*out as &dyn std::any::Any)
-        .downcast_ref::<NdArrayValue>()
-        .expect("host array");
-    assert_eq!(host.shape(), &[2]);
+    run_result("lax_facade_psum", |x, s| {
+        let axis = s["axis_name"].as_str().unwrap();
+        let size = s["axis_size"].as_u64().unwrap() as usize;
+        jax::lax::psum(
+            x,
+            &[AxisName::named(axis)],
+            None,
+            &AxisSizes::new().with(axis, size),
+        )
+    });
 
-    // `jax.lax.conv_general_dilated_patches` and `jax.lax.scaled_dot` resolve.
-    let lhs = Arc::new(
-        NdArrayValue::from_vec_f32(vec![1.0, 2.0])
-            .reshape(&[1, 1, 2])
-            .unwrap(),
-    ) as jax::_src::core::CoreIrValue;
-    let patches = jax::lax::conv_general_dilated_patches(
-        &lhs,
-        &[1],
-        &[1],
-        &PaddingSpec::Type(PaddingType::Valid),
-        None,
-        None,
-        None,
-        None,
-        None,
-    )
-    .unwrap();
-    assert_eq!(
-        (&*patches as &dyn std::any::Any)
-            .downcast_ref::<NdArrayValue>()
-            .expect("host array")
-            .shape(),
-        &[1, 1, 2]
-    );
-    // Numeric execution stops at the documented bfloat16 host-storage boundary.
-    let matrix = Arc::new(
-        NdArrayValue::from_vec_f32(vec![1.0, 2.0, 3.0, 4.0])
-            .reshape(&[2, 2])
-            .unwrap(),
-    ) as jax::_src::core::CoreIrValue;
-    let error = jax::lax::scaled_dot(&matrix, &matrix, None, None, None, None).unwrap_err();
-    assert!(
-        error.to_string().contains("bfloat16"),
-        "unexpected scaled_dot error: {error}"
-    );
+    // `jax.lax.conv_general_dilated_patches` through the facade.
+    run_result("lax_facade_conv_patches", |x, s| {
+        let kind = PaddingType::parse(s["padding"].as_str().unwrap()).unwrap();
+        jax::lax::conv_general_dilated_patches(
+            x,
+            &dims(s, "filter_shape"),
+            &dims(s, "window_strides"),
+            &PaddingSpec::Type(kind),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+    });
+}
+
+#[test]
+fn lax_facade_scaled_dot_matches_jax() {
+    run_result("lax_facade_scaled_dot", |x, s| {
+        jax::lax::scaled_dot(x, &operand(s, "rhs"), None, None, None, None)
+    });
 }

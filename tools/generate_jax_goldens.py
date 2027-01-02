@@ -424,7 +424,7 @@ def _record_array(x):
     values = x.ravel().tolist()
     if np.issubdtype(x.dtype, np.complexfloating):
         values = [[_json_number(z.real), _json_number(z.imag)] for z in values]
-    if np.issubdtype(x.dtype, np.floating):
+    if jnp.issubdtype(x.dtype, jnp.floating):
         values = [_json_number(v) for v in values]
     return {"shape": list(x.shape), "dtype": x.dtype.name, "values": values}
 
@@ -1121,6 +1121,209 @@ def _indexing_conv_cases(record, reject):
         scatter(mode, vector, outside, mode=mode)
 
 
+def _window_cases(record, reject):
+    from jax._src.lax import windowed_reductions as wr
+
+    lax = jax.lax
+    rng = _rng("lax_window")
+    n = int(rng.randint(7, 13))
+    m = int(rng.randint(5, 9))
+    w = int(rng.randint(2, 4))
+    stride = int(rng.randint(1, 3))
+    same_w = int(rng.randint(2, 5))
+    same_s = int(rng.randint(2, 4))
+    pad_lo, pad_hi = rng.randint(1, 3, 2).tolist()
+    base_dil, win_dil = rng.randint(2, 4, 2).tolist()
+
+    def int_f32(size):
+        arr = rng.randint(-8, 9, size=size).astype(np.float32)
+        arr[0], arr[1] = -int(rng.randint(1, 9)), int(rng.randint(1, 9))
+        return jnp.asarray(arr)
+
+    def shape_opts(shape, wd, ws, pad, bd, wdil):
+        return dict(
+            operand_shape=list(shape),
+            window_dimensions=list(wd),
+            window_strides=list(ws),
+            padding=[list(p) for p in pad],
+            base_dilation=None if bd is None else list(bd),
+            window_dilation=None if wdil is None else list(wdil),
+        )
+
+    x = int_f32(n)
+    chooser = jnp.asarray(_sample(rng, [m], "float32", "mixed_sign"))
+    padded = int_f32(m)
+
+    for key, op, arr, pad, bd, wdil in (
+        ("sum", "sum", x, ((0, 0),), None, None),
+        ("max", "max", chooser, ((0, 0),), None, None),
+        ("min", "min", chooser, ((0, 0),), None, None),
+        ("max_padded", "max", padded, ((pad_lo, pad_hi),), None, None),
+        ("sum_dilated", "sum", padded, ((0, 0),), (base_dil,), (win_dil,)),
+    ):
+        fn = getattr(wr, "_reduce_window_" + op)
+        opts = dict(
+            op=op,
+            window_dimensions=[w],
+            window_strides=[1],
+            padding=[list(p) for p in pad],
+            base_dilation=None if bd is None else list(bd),
+            window_dilation=None if wdil is None else list(wdil),
+        )
+        record("lax_window_op_" + key, fn(arr, (w,), (1,), pad, bd, wdil), x=arr, options=opts)
+
+    for key, op_name, init, wd, pad in (
+        ("add_same", "add", 0.0, same_w, "SAME"),
+        ("max_valid", "max", -np.inf, same_w + 1, "VALID"),
+        ("min_same_lower", "min", np.inf, same_w, "SAME_LOWER"),
+    ):
+        op = getattr(lax, op_name)
+        init_val = np.float32(init)
+        opts = dict(
+            computation=op_name,
+            window_dimensions=[wd],
+            window_strides=[same_s],
+            padding=pad,
+            primitives=[
+                eqn.primitive.name
+                for eqn in jax.make_jaxpr(
+                    lambda a: lax.reduce_window(a, init_val, op, (wd,), (same_s,), pad)
+                )(x).eqns
+            ],
+        )
+        record(
+            "lax_window_dispatch_" + key,
+            lax.reduce_window(x, init_val, op, (wd,), (same_s,), pad),
+            x=x,
+            init=init_val,
+            options=opts,
+        )
+
+    init_nonzero = jnp.float32(int(rng.randint(1, 9)))
+    nonid_opts = dict(computation="add", window_dimensions=[w], window_strides=None, padding="VALID")
+    for op_name in ("add", "max", "min"):
+        op = getattr(lax, op_name)
+        opts = dict(
+            nonid_opts,
+            computation=op_name,
+            primitives=[
+                eqn.primitive.name
+                for eqn in jax.make_jaxpr(
+                    lambda a, iv: lax.reduce_window(a, iv, op, (w,), None, "VALID")
+                )(x, init_nonzero).eqns
+            ],
+        )
+        record(
+            "lax_window_nonidentity_" + op_name,
+            lax.reduce_window(x, init_nonzero, op, (w,), None, "VALID"),
+            x=x,
+            init=init_nonzero,
+            options=opts,
+        )
+    for key, bad_init in (
+        ("bad_dtype", init_nonzero.astype(jnp.int32)),
+        ("nonscalar_init", x[:w]),
+    ):
+        reject(
+            "lax_window_nonidentity_" + key,
+            lambda a, iv: lax.reduce_window(a, iv, lax.add, (w,), None, "VALID"),
+            nonid_opts,
+            x=x,
+            init=bad_init,
+        )
+    reject(
+        "lax_window_empty",
+        lambda: lax.reduce_window([], [], lax.add, (w,), None, "VALID"),
+        nonid_opts,
+    )
+
+    for key, shape, wd, ws, pad, bd, wdil in (
+        ("strided", (n,), (same_w,), (same_s,), ((0, pad_hi),), None, None),
+        ("dilated", (m,), (w,), (1,), ((0, 0),), (base_dil,), (win_dil,)),
+    ):
+        out = lax.reduce_window_shape_tuple(shape, wd, ws, pad, bd, wdil)
+        record(
+            "lax_window_shape_" + key,
+            jnp.asarray(out, dtype=jnp.int32),
+            options=shape_opts(shape, wd, ws, pad, bd, wdil),
+        )
+
+    for key, shape, wd, ws, pad, bd, wdil in (
+        ("rank", (m, m), (w,), (1,), ((0, 0),), (1,), (1,)),
+        ("zero_window", (m,), (0,), (1,), ((0, 0),), (1,), (1,)),
+        ("bad_dilation", (m,), (w,), (1,), ((0, 0),), (1,), (1, 1)),
+    ):
+        reject(
+            "lax_window_rule_" + key,
+            lambda shape=shape, wd=wd, ws=ws, pad=pad, bd=bd, wdil=wdil: wr._common_reduce_window_shape_rule(
+                jax.core.ShapedArray(shape, np.float32), wd, ws, pad, bd, wdil
+            ),
+            shape_opts(shape, wd, ws, pad, bd, wdil),
+        )
+
+    bool_x = jnp.asarray(rng.randint(0, 2, size=[m]), dtype=jnp.bool_)
+    reject(
+        "lax_window_abstract_bool",
+        lambda a: wr._reduce_window_sum(a, (w,), (1,), ((0, 0),)),
+        dict(window_dimensions=[w], window_strides=[1], padding=[[0, 0]]),
+        x=bool_x,
+    )
+
+    f_shape, f_wd, f_ws, f_pad = (m,), (w,), (stride,), ((0, 0),)
+    record(
+        "lax_facade_reduce_window_shape",
+        jnp.asarray(lax.reduce_window_shape_tuple(f_shape, f_wd, f_ws, f_pad), dtype=jnp.int32),
+        options=dict(
+            operand_shape=list(f_shape),
+            window_dimensions=list(f_wd),
+            window_strides=list(f_ws),
+            padding=[list(p) for p in f_pad],
+        ),
+    )
+
+    pads = lax.padtype_to_pads((n, m), (same_w, w), (same_s, stride), "SAME")
+    record(
+        "lax_facade_padtype_to_pads",
+        jnp.asarray(pads, dtype=jnp.int32),
+        options=dict(
+            in_shape=[n, m],
+            window_shape=[same_w, w],
+            window_strides=[same_s, stride],
+            padding="SAME",
+        ),
+    )
+
+    axis_size = int(rng.randint(2, 6))
+    psum_x = int_f32(m)
+    psum_out = jax.vmap(
+        lambda _, y: lax.psum(y, "i"), in_axes=(0, None), out_axes=None, axis_name="i"
+    )(jnp.arange(axis_size), psum_x)
+    record("lax_facade_psum", psum_out, x=psum_x, options=dict(axis_name="i", axis_size=axis_size))
+
+    channels = int(rng.randint(1, 3))
+    patch_w = int(rng.randint(4, 8))
+    filt = int(rng.randint(2, min(4, patch_w)))
+    patch_stride = int(rng.randint(1, 3))
+    lhs_patches = jnp.asarray(_sample(rng, [1, channels, patch_w], "float32", "default"))
+    record(
+        "lax_facade_conv_patches",
+        lax.conv_general_dilated_patches(lhs_patches, (filt,), (patch_stride,), "VALID"),
+        x=lhs_patches,
+        options=dict(filter_shape=[filt], window_strides=[patch_stride], padding="VALID"),
+    )
+
+    sd_m, sd_k, sd_n = rng.randint(2, 5, 3).tolist()
+    sd_lhs = jnp.asarray(_sample(rng, [sd_m, sd_k], "float32", "default"))
+    sd_rhs = jnp.asarray(_sample(rng, [sd_k, sd_n], "float32", "default"))
+    record(
+        "lax_facade_scaled_dot",
+        lax.scaled_dot(sd_lhs, sd_rhs),
+        x=sd_lhs,
+        rhs=sd_rhs,
+        atol=float(jnp.finfo(jnp.bfloat16).eps),
+    )
+
+
 def _stats_core_cases(record, reject):
     from jax.scipy import stats
 
@@ -1617,6 +1820,7 @@ def _public_cases():
             record("simpson_"+key, trapezoid(y[:size], dx=.5), x=y[:size], options=dict(dx=.5))
         records["simpson_empty"] = dict(inputs=dict(x=_record_array(y[:0])), dx=dx)
 
+        _window_cases(record, reject)
         _stats_core_cases(record, reject)
         _hijax_cases(record, reject)
         _indexing_conv_cases(record, reject)
