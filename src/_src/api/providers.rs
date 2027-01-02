@@ -16,6 +16,10 @@ impl AbstractValue for AdShapedAval {
         Some(TypeId::of::<AdShapedAval>())
     }
 
+    fn concrete_type_name(&self) -> &'static str {
+        AbstractValue::concrete_type_name(&self.0)
+    }
+
     fn to_tangent_aval(&self) -> Result<AbstractValueRef, CoreIrError> {
         Ok(AbstractValueRef::new(AdShapedAval(self.0.tangent_aval())))
     }

@@ -1607,6 +1607,183 @@ def _reduction_cases(record, reject):
             add("infinite", "median", x[:2].at[0].set(-jnp.inf))
 
 
+def _lax_utility_cases(records, record, reject):
+    from jax._src import core
+    from jax._src.lax import other as lax_other, utils as lax_utils
+    from jax._src.lax.scaled_dot import _scaled_dot_validate_inputs
+    from jax._src.partition_spec import PartitionSpec as P
+
+    rng = _rng("lax_utility")
+
+    # logaddexp: singleton (preserving original [1] f32), mixed/signed-zero vector,
+    # overflow-avoiding large magnitudes, and NaN/infinity select edges.
+    n = int(rng.randint(4, 9))
+    for tag, x, y in (
+        (
+            "singleton",
+            jnp.asarray(_sample(rng, [1], "float32", "default")),
+            jnp.asarray(_sample(rng, [1], "float32", "default")),
+        ),
+        (
+            "vector",
+            jnp.asarray(_sample(rng, [n], "float32", "mixed_sign")),
+            jnp.asarray(_sample(rng, [n], "float32", "signed_zero")),
+        ),
+        (
+            "overflow",
+            jnp.asarray(rng.uniform(500.0, 1000.0, size=[n]), dtype=jnp.float32),
+            jnp.asarray(rng.uniform(-1000.0, -500.0, size=[n]), dtype=jnp.float32),
+        ),
+    ):
+        record(f"lax_util_logaddexp_{tag}", lax_other.logaddexp(x, y), x=x, y=y, atol=1e-5)
+
+    sx = _sample(rng, [5], "float32", "default")
+    sy = _sample(rng, [5], "float32", "default")
+    sx[0], sy[0] = np.inf, np.inf
+    sx[1], sy[1] = -np.inf, -np.inf
+    sx[2], sy[2] = np.inf, -np.inf
+    sx[3] = np.nan
+    sy[4] = np.nan
+    sx, sy = jnp.asarray(sx), jnp.asarray(sy)
+    record("lax_util_logaddexp_specials", lax_other.logaddexp(sx, sy), x=sx, y=sy, atol=1e-5)
+
+    # scaled_dot_validate_inputs: valid subchannel layout + upstream TypeError contracts.
+    batch = int(rng.randint(2, 6))
+    scale_k = int(rng.randint(1, 4))
+    subchannel = int(rng.randint(2, 5))
+    k = scale_k * subchannel
+    batched_dims = (((1,), (1,)), ((0,), (0,)))
+    plain_dims = (((1,), (1,)), ((), ()))
+
+    def sd_aval(shape):
+        return None if shape is None else core.ShapedArray(tuple(shape), np.float32)
+
+    for tag, lhs_s, rhs_s, ls_s, rs_s, dnums, error in (
+        ("valid", [batch, k], [batch, k], [batch, scale_k], [batch, scale_k], batched_dims, False),
+        ("contracting_mismatch", [batch, k - 1], [batch, k], [batch, k - 1], [batch, k], batched_dims, True),
+        ("rank_mismatch", [batch, k, 1], [batch, k], None, None, batched_dims, True),
+        ("batch_count", [batch, k], [batch, k], [batch, scale_k], [batch, scale_k], (((1,), (1,)), ((0,), ())), True),
+        ("contracting_count", [batch, k], [batch, k], [batch, scale_k], [batch, scale_k], (((0, 1), (1,)), ((), ())), True),
+        ("batch_size", [batch, k], [batch + 1, k], [batch, scale_k], [batch + 1, scale_k], batched_dims, True),
+        ("scale_divisibility", [batch, k + 1], [batch, k + 1], [batch, k], [batch, k], batched_dims, True),
+        ("scale_ratio", [batch, k], [batch, k], [batch, k], [batch, scale_k], batched_dims, True),
+        ("scale_non_contracting", [batch, k], [batch, k], [batch, scale_k], [batch + 1, scale_k], plain_dims, True),
+    ):
+        opts = dict(
+            lhs_shape=lhs_s,
+            rhs_shape=rhs_s,
+            lhs_scale_shape=ls_s,
+            rhs_scale_shape=rs_s,
+            dimension_numbers=[[list(c) for c in dnums[0]], [list(b) for b in dnums[1]]],
+        )
+        call = (
+            lambda lhs_s=lhs_s, rhs_s=rhs_s, ls_s=ls_s, rs_s=rs_s, dnums=dnums: _scaled_dot_validate_inputs(
+                sd_aval(lhs_s),
+                sd_aval(rhs_s),
+                sd_aval(ls_s),
+                sd_aval(rs_s),
+                dimension_numbers=dnums,
+                preferred_element_type=None,
+            )
+        )
+        name = f"lax_util_scaled_dot_{tag}"
+        if error:
+            reject(name, call, opts)
+        else:
+            assert call() is None
+            records[name] = dict(inputs={}, **opts)
+
+    # jax._src.lax.utils: int_dtype_for_dim, int_dtype_for_shape, index_dtype_for_axis_size.
+    small = int(rng.randint(2, 64))
+    small2 = int(rng.randint(2, 64))
+    i32_max = int(np.iinfo(np.int32).max)
+    large = i32_max + 1
+    u32_over = int(np.iinfo(np.uint32).max) + 1
+
+    for tag, dim, signed in (
+        ("small_signed", small, True),
+        ("i32_max_signed", i32_max, True),
+        ("large_signed", large, True),
+        ("large_unsigned", large, False),
+        ("u32_over_unsigned", u32_over, False),
+    ):
+        out = lax_utils.int_dtype_for_dim(dim, signed=signed)
+        records[f"lax_util_int_dtype_dim_{tag}"] = dict(
+            inputs={}, dim=dim, signed=signed, expected=out.name
+        )
+
+    for tag, shape, signed in (
+        ("unsigned_within_u32", [small, large], False),
+        ("signed_over_i32", [small, large], True),
+        ("signed_small", [small, small2], True),
+        ("unsigned_over_u32", [small, u32_over], False),
+    ):
+        out = lax_utils.int_dtype_for_shape(tuple(shape), signed=signed)
+        records[f"lax_util_int_dtype_shape_{tag}"] = dict(
+            inputs={}, shape=shape, signed=signed, expected=out.name
+        )
+
+    for tag, idx_dtype, axis_size, wrap in (
+        ("signed_large_wrap", "int32", large, True),
+        ("unsigned_large_wrap", "uint32", large, True),
+        ("signed_small_wrap", "int32", small, True),
+        ("signed_large_nowrap", "int32", large, False),
+    ):
+        out = lax_utils.index_dtype_for_axis_size(np.dtype(idx_dtype), axis_size, wrap)
+        records[f"lax_util_index_dtype_{tag}"] = dict(
+            inputs={},
+            indices_dtype=idx_dtype,
+            axis_size=axis_size,
+            wrap_negative_indices=wrap,
+            expected=out.name,
+        )
+
+    # input_dtype, _argnum_weak_type, ensure_shaped.
+    aval_shape = [int(rng.randint(2, 8))]
+    weak = core.ShapedArray(tuple(aval_shape), np.dtype("int32"), weak_type=True)
+    strong = core.ShapedArray(tuple(aval_shape), np.dtype("int32"), weak_type=False)
+    aval_specs = [
+        dict(shape=list(a.shape), dtype=a.dtype.name, weak_type=bool(a.weak_type))
+        for a in (weak, strong)
+    ]
+
+    for tag, out_dt in (("default", None), ("override", "float32")):
+        out = lax_utils.input_dtype(weak, out_dtype=None if out_dt is None else np.dtype(out_dt))
+        records[f"lax_util_input_dtype_{tag}"] = dict(
+            inputs={}, aval=aval_specs[0], out_dtype=out_dt, expected=out.name
+        )
+
+    for tag, argnums in (("weak", [0]), ("strong", [1]), ("both", [0, 1])):
+        out = bool(lax_utils._argnum_weak_type(*argnums)(weak, strong))
+        records[f"lax_util_argnum_weak_{tag}"] = dict(
+            inputs={}, argnums=argnums, avals=aval_specs, expected=out
+        )
+
+    shaped = lax_utils.ensure_shaped(weak, strong)
+    assert len(shaped) == 2 and shaped[0] is weak and shaped[1] is strong
+    records["lax_util_ensure_shaped_ok"] = dict(inputs={}, avals=aval_specs)
+    for tag, items, specs in (
+        ("token", (core.abstract_token,), ["token"]),
+        ("mixed", (weak, core.abstract_token), [aval_specs[0], "token"]),
+    ):
+        reject(
+            f"lax_util_ensure_shaped_{tag}",
+            lambda items=items: lax_utils.ensure_shaped(*items),
+            dict(avals=specs),
+        )
+
+    # _axis_pos on a seeded PartitionSpec.
+    a0, a1, missing = rng.choice(["a", "b", "c", "x", "y", "z"], size=3, replace=False).tolist()
+    pspec = P(None, (a0, a1))
+    partitions = [None, [a0, a1]]
+    for tag, axis in (("subaxis", a1), ("first_subaxis", a0), ("missing", missing)):
+        pos = lax_utils._axis_pos(pspec, axis)
+        expected = None if pos is None else [int(pos[0]), list(pos[1])]
+        records[f"lax_util_axis_pos_{tag}"] = dict(
+            inputs={}, partitions=partitions, axis=axis, expected=expected
+        )
+
+
 def _sparse_solve_cases(record, reject):
     from inspect import signature
     from jax.scipy.sparse import linalg
@@ -2592,6 +2769,7 @@ def _public_cases():
         records["simpson_empty"] = dict(inputs=dict(x=_record_array(y[:0])), dx=dx)
 
         _window_cases(record, reject)
+        _lax_utility_cases(records, record, reject)
         _stats_core_cases(record, reject)
         _distribution_cases(record, reject)
         _hijax_cases(record, reject)
