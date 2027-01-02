@@ -1023,11 +1023,6 @@ fn latency_report() {
 #[test]
 #[ignore]
 fn latency_report_xla() {
-    if std::env::var_os(jax::PJRT_CPU_PLUGIN_PATH_ENV).is_none() {
-        println!("SKIP: {}{} is not set", "PJRT plugin env ", jax::PJRT_CPU_PLUGIN_PATH_ENV);
-        return;
-    }
-
     fn put(data: Vec<f32>, shape: Vec<usize>) -> Array {
         let host = ArrayD::from_shape_vec(IxDyn(&shape), data).unwrap();
         jax::device_put_default(host.view()).unwrap()

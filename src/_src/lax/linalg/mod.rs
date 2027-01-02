@@ -407,6 +407,7 @@ pub fn eigh_p() -> &'static PrimitiveRef {
                         "Argument to symmetric eigendecomposition must have shape [..., n, n], got shape {shape:?}"
                     ))));
                 }
+                let batch = &shape[..shape.len() - 2];
                 let n = shape[shape.len() - 1].clone();
                 let subset = params
                     .read()
@@ -421,8 +422,23 @@ pub fn eigh_p() -> &'static PrimitiveRef {
                     .as_ref()
                     .filter(|range| range.len() == 2)
                     .map(|range| BigInt::from(range[1] - range[0]))
-                    .unwrap_or(n);
-                let mut w_shape: Vec<BigInt> = shape[..shape.len() - 2].to_vec();
+                    .unwrap_or_else(|| n.clone());
+                let v_aval = if d == n {
+                    aval
+                } else {
+                    let mut v_shape = comparison.shape.clone();
+                    let last = v_shape.len() - 1;
+                    v_shape[last] = d.clone();
+                    let dims = v_shape
+                        .into_iter()
+                        .map(|dim| Arc::new(dim) as CoreIrValue)
+                        .collect();
+                    aval.update(&[(
+                        "shape".to_owned(),
+                        Arc::new(crate::_src::tree_util::RustTreeTuple(dims)) as CoreIrValue,
+                    )])?
+                };
+                let mut w_shape: Vec<BigInt> = batch.to_vec();
                 w_shape.push(d);
                 let w_aval = AbstractValueRef::new(ShapedArray::new(
                     w_shape,
@@ -430,7 +446,7 @@ pub fn eigh_p() -> &'static PrimitiveRef {
                     false,
                 ));
                 let outputs: Vec<CoreIrValue> = vec![
-                    Arc::new(aval.clone()) as CoreIrValue,
+                    Arc::new(v_aval) as CoreIrValue,
                     Arc::new(w_aval) as CoreIrValue,
                 ];
                 Ok(Arc::new(JaxprTuple::new(outputs)) as CoreIrValue)

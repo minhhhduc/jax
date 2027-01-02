@@ -2633,6 +2633,141 @@ def _tensor_contractions_cases(record, reject):
         )
 
 
+def _linalg_options_cases(records, record, reject):
+    """`lax.linalg.{eigh,svd}` keyword option contracts (issue #1025)."""
+    import re
+
+    rng = _rng("linalg_options")
+    n = int(rng.randint(3, 6))
+    eigh_stop = int(rng.randint(1, n))
+    svd_n = int(rng.randint(2, 5))
+    svd_m = svd_n + int(rng.randint(1, 3))
+    svd_stop = int(rng.randint(1, svd_n))
+
+    def out_avals(fn, x):
+        return [[list(a.shape), a.dtype.name] for a in jax.make_jaxpr(fn)(x).out_avals]
+
+    def lapack_target(fn, x):
+        text = jax.jit(fn).lower(x).as_text()
+        match = re.search(r"lapack_[a-z]+_ffi\b", text)
+        if not match:
+            fail(f"expected a LAPACK FFI custom call in lowered MLIR:\n{text}")
+        return "@" + match.group(0)
+
+    def lower_error(name, fn, x):
+        try:
+            jax.jit(fn).lower(x)
+        except (TypeError, ValueError, NotImplementedError) as error:
+            return {"class": type(error).__name__, "message": str(error)}
+        fail(f"{name}: expected CPU lowering to fail")
+
+    with jax.enable_x64(False):
+        raw = _sample(rng, [n, n], "float32", "default")
+        sym = jnp.asarray((raw + raw.T) * np.float32(0.5), dtype=jnp.float32)
+        rect = jnp.asarray(_sample(rng, [svd_m, svd_n], "float32", "default"), dtype=jnp.float32)
+
+        eigh_full_fn = lambda a: jax.lax.linalg.eigh(
+            a, lower=True, symmetrize_input=True, sort_eigenvalues=True, subset_by_index=(0, n)
+        )
+        _, eigh_def_w = jax.lax.linalg.eigh(
+            sym, lower=True, symmetrize_input=True, sort_eigenvalues=True, subset_by_index=None
+        )
+        eigh_sub_v, eigh_sub_w = eigh_full_fn(sym)
+        eigh_recon = (eigh_sub_v * eigh_sub_w) @ eigh_sub_v.T
+        assert jnp.allclose(eigh_recon, sym, atol=1e-4)
+        record(
+            "linalg_opt_eigh_full",
+            eigh_sub_w,
+            x=sym,
+            atol=1e-4,
+            options=dict(
+                lower=True,
+                symmetrize_input=True,
+                sort_eigenvalues=True,
+                subset_by_index=[0, n],
+                out_avals=out_avals(eigh_full_fn, sym),
+                target=lapack_target(eigh_full_fn, sym),
+                delta="linalg_opt_eigh_full_delta",
+                recon="linalg_opt_eigh_full_recon",
+            ),
+        )
+        record("linalg_opt_eigh_full_delta", eigh_sub_w - eigh_def_w, atol=1e-4)
+        record("linalg_opt_eigh_full_recon", eigh_recon, atol=1e-3)
+
+        eigh_unsorted_fn = lambda a: jax.lax.linalg.eigh(
+            a, lower=True, symmetrize_input=True, sort_eigenvalues=False, subset_by_index=None
+        )
+        records["linalg_opt_eigh_sort_false"] = dict(
+            inputs=dict(x=_record_array(sym)),
+            lower=True,
+            symmetrize_input=True,
+            sort_eigenvalues=False,
+            subset_by_index=None,
+            out_avals=out_avals(eigh_unsorted_fn, sym),
+        )
+
+        eigh_partial_fn = lambda a: jax.lax.linalg.eigh(
+            a, lower=True, symmetrize_input=True, sort_eigenvalues=True, subset_by_index=(0, eigh_stop)
+        )
+        records["linalg_opt_eigh_partial"] = dict(
+            inputs=dict(x=_record_array(sym)),
+            lower=True,
+            symmetrize_input=True,
+            sort_eigenvalues=True,
+            subset_by_index=[0, eigh_stop],
+            out_avals=out_avals(eigh_partial_fn, sym),
+            error=lower_error("linalg_opt_eigh_partial", eigh_partial_fn, sym),
+        )
+
+        svd_full_fn = lambda a: jax.lax.linalg.svd(
+            a, full_matrices=False, compute_uv=True, subset_by_index=(0, svd_n)
+        )
+        _, svd_def_s, _ = jax.lax.linalg.svd(
+            rect, full_matrices=False, compute_uv=True, subset_by_index=None
+        )
+        svd_sub_u, svd_sub_s, svd_sub_vt = svd_full_fn(rect)
+        svd_recon = (svd_sub_u * svd_sub_s) @ svd_sub_vt
+        assert jnp.allclose(svd_recon, rect, atol=1e-4)
+        record(
+            "linalg_opt_svd_full",
+            svd_sub_s,
+            x=rect,
+            atol=1e-4,
+            options=dict(
+                full_matrices=False,
+                compute_uv=True,
+                subset_by_index=[0, svd_n],
+                out_avals=out_avals(svd_full_fn, rect),
+                target=lapack_target(svd_full_fn, rect),
+                delta="linalg_opt_svd_full_delta",
+                recon="linalg_opt_svd_full_recon",
+            ),
+        )
+        record("linalg_opt_svd_full_delta", svd_sub_s - svd_def_s, atol=1e-4)
+        record("linalg_opt_svd_full_recon", svd_recon, atol=1e-3)
+
+        svd_partial_fn = lambda a: jax.lax.linalg.svd(
+            a, full_matrices=False, compute_uv=True, subset_by_index=(0, svd_stop)
+        )
+        records["linalg_opt_svd_partial"] = dict(
+            inputs=dict(x=_record_array(rect)),
+            full_matrices=False,
+            compute_uv=True,
+            subset_by_index=[0, svd_stop],
+            out_avals=out_avals(svd_partial_fn, rect),
+            error=lower_error("linalg_opt_svd_partial", svd_partial_fn, rect),
+        )
+
+        reject(
+            "linalg_opt_svd_full_matrices_partial",
+            lambda a: jax.lax.linalg.svd(
+                a, full_matrices=True, compute_uv=True, subset_by_index=(0, svd_stop)
+            ),
+            dict(full_matrices=True, compute_uv=True, subset_by_index=[0, svd_stop]),
+            x=rect,
+        )
+
+
 def _one_hot_cases(record):
     rng = _rng("one_hot")
     n = int(rng.randint(3, 7))
@@ -2815,6 +2950,7 @@ def _public_cases():
         _transform_cases(record, reject)
         _creation_index_cases(record, reject)
         _tensor_contractions_cases(record, reject)
+        _linalg_options_cases(records, record, reject)
         host = _sample(_rng("array_metadata"), (2, 3), "float32", "default")
         for name, device in (("default_array", None), ("placed_array", jax.devices()[0])):
             arr = jax.device_put(host, device).block_until_ready()
