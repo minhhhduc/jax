@@ -1,25 +1,23 @@
 #[path = "common/numeric.rs"]
 mod numeric;
 use jax::scipy::cluster::vq;
-use numeric::{case, check, input, operand, run_result};
+use numeric::{case, check, check_result, input, mode, operand, run_result};
 
 #[test]
 fn vq_matches_upstream_example() {
-    for name in ["vq", "vq_unchecked", "vq_rank"] {
-        run_result(name, |obs, s| {
+    let m = mode();
+    for name in [
+        format!("vq_{m}"),
+        format!("vq_unchecked_{m}"),
+        "vq_rank".into(),
+    ] {
+        run_result(&name, |obs, s| {
             let book = operand(s, "book");
             let (codes, dist) = match s["check_finite"].as_bool() {
                 Some(flag) => vq::vq_with_options(obs, &book, flag),
                 None => vq::vq(obs, &book),
             }?;
-            let d = jax::Array::from_core(dist)?
-                .to_host::<f32>()?
-                .mapv(f64::from);
-            check(
-                case(&format!("{name}_distance")),
-                d.as_slice().unwrap(),
-                d.shape(),
-            );
+            check_result(&format!("{name}_distance"), dist);
             Ok(codes)
         });
     }

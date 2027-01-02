@@ -1554,6 +1554,59 @@ def _window_cases(record, reject):
     )
 
 
+def _reduction_cases(record, reject):
+    # jax/_src/numpy/reductions.py: identities, canonical axes, ddof,
+    # cumulative dtype selection, and quantile gather clipping.
+    rng = _rng("numpy_reductions")
+    step = int(rng.randint(2, 6))
+    rows = jnp.asarray(np.arange(3) * step + np.array([[0], [-1]]), jnp.int32)
+    x = jnp.asarray(rng.choice(20, 4, replace=False), jnp.float32)
+    missing = x.at[-1].set(jnp.nan)
+    z = complex(*rng.randint(1, 5, 2))
+    nonfinite = jnp.asarray([z, -z, complex(np.nan, z.imag)], jnp.complex64)
+    for mode in ("x32", "x64"):
+        with jax.enable_x64(mode == "x64"):
+            def add(tag, ops, a, **kwargs):
+                for op in ops.split():
+                    result = getattr(jnp, op)(a, **kwargs)
+                    options = dict(kwargs, op=op)
+                    if "dtype" in options:
+                        options["out_dtype"] = options.pop("dtype")
+                    if "q" in options:
+                        options["q"] = _json_number(options["q"])
+                    record(f"reduce_{mode}_{op}_{tag}", result, x=a, options=options)
+
+            ops = "sum prod mean min max ptp any all count_nonzero nansum nanprod nanmax nanmin nanmean"
+            for axis, keep in ((1, True), (-1, False)):
+                add(f"rows{axis}", ops, rows, axis=(axis,), keepdims=keep)
+            add("sample", "var std nanvar nanstd", rows, axis=(-1,), ddof=1, keepdims=True)
+            add("empty", "sum prod any all", rows[:, :0], axis=(1,))
+            axes = (0, -1)
+            reject(f"reduce_{mode}_sum_duplicate", lambda a: jnp.sum(a, axis=axes),
+                   dict(op="sum", axis=axes), x=rows[0])
+            add("missing", "nansum nanprod nanmean nanmin nanmax", jnp.full_like(x, jnp.nan))
+            add("complex", "nanvar", nonfinite, ddof=0)
+            add("zero_df", "nanvar nanstd", missing, ddof=x.size-1)
+            add("negative_df", "nanvar", missing, ddof=x.size)
+            for op, dtype, limit, target in (
+                ("cumsum", jnp.int8, np.iinfo(np.int8).max, "int32"),
+                ("cumprod", jnp.uint8, np.iinfo(np.uint8).max // 2 + 1, "uint32"),
+            ):
+                values = jnp.asarray([limit, rng.randint(1, 4) if op == "cumsum" else 2], dtype)
+                add("overflow", op, values)
+                add("wide", op, values, dtype=target)
+            add("cancel", "cumsum", jnp.asarray([-step, step], jnp.int32), dtype="bool")
+            add("integer", "nancumsum nancumprod", rows[1])
+            add("nan", "nancumsum nancumprod", x.at[::2].set(jnp.nan))
+            for tag, q in (("low", -rng.rand()), ("high", 1+rng.rand())):
+                add(tag, "quantile", rows[0], q=q)
+                add(tag, "nanpercentile", missing, q=q*100)
+            add("nan", "quantile", x, q=np.nan)
+            add("mixed", "median nanmedian", jnp.append(x, jnp.float32(jnp.nan)))
+            add("empty", "nanmedian", x[:0])
+            add("infinite", "median", x[:2].at[0].set(-jnp.inf))
+
+
 def _sparse_solve_cases(record, reject):
     from inspect import signature
     from jax.scipy.sparse import linalg
@@ -2170,6 +2223,7 @@ def _public_cases():
             records[name] = dict(error=_capture_error(name, op, list(inputs.values())),
                                  inputs={k: _record_array(v) for k, v in inputs.items()}, **options)
 
+        _reduction_cases(record, reject)
         _sparse_solve_cases(record, reject)
         b = matrix[0]
         shape = [1, n]
@@ -2205,14 +2259,16 @@ def _public_cases():
         from jax.scipy.integrate import trapezoid
 
         rng = _rng("cluster")
-        with jax.enable_x64(False):
-            book = jnp.asarray(rng.randn(4, 3), dtype=jnp.float32)
-            obs = book[::3] + jnp.asarray(rng.normal(scale=.05, size=(2, 3)), dtype=jnp.float32)
-            for key, opts in (("vq", {}), ("vq_unchecked", dict(check_finite=False))):
-                codes, distances = vq(obs, book, **opts)
-                record(key, codes, x=obs, book=book, options=opts)
-                record(key+"_distance", distances, atol=1e-4)
-            reject("vq_rank", vq, {}, x=obs[0], book=book)
+        book = jnp.asarray(rng.randn(4, 3), dtype=jnp.float32)
+        obs = book[::3] + jnp.asarray(rng.normal(scale=.05, size=(2, 3)), dtype=jnp.float32)
+        for mode in ("x32", "x64"):
+            with jax.enable_x64(mode == "x64"):
+                for key, opts in (("vq", {}), ("vq_unchecked", dict(check_finite=False))):
+                    codes, distances = vq(obs, book, **opts)
+                    name = f"{key}_{mode}"
+                    record(name, codes, x=obs, book=book, options=opts)
+                    record(name+"_distance", distances, atol=1e-4)
+        reject("vq_rank", vq, {}, x=obs[0], book=book)
 
         # Rust-only helpers: two separated clusters with a constant feature.
         centers = jnp.asarray(rng.uniform(5, 10, 2)) * jnp.array([-1., 1.])

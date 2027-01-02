@@ -116,20 +116,6 @@ fn sum_prod_acc_dtype(in_dt: DType) -> DType {
     }
 }
 
-fn mean_acc_dtype(in_dt: DType) -> DType {
-    let raw = match in_dt {
-        DType::Float32 => DType::Float32,
-        DType::Complex64 => DType::Complex64,
-        DType::Complex128 => DType::Complex128,
-        _ => DType::Float64,
-    };
-    if in_dt.is_x64() {
-        raw
-    } else {
-        canonical_dtype(raw)
-    }
-}
-
 fn var_out_dtype(in_dt: DType) -> DType {
     match in_dt {
         DType::Float32 | DType::Complex64 => DType::Float32,
@@ -231,31 +217,41 @@ pub fn mean(
     let shape = shape(x)?;
     let axes = canonical_reduction_axes(&shape, axis)?;
     let in_dt = value_dtype(x)?;
-    let acc_dt = mean_acc_dtype(in_dt);
+    let result_dt = dtypes::to_inexact_dtype(in_dt);
+    let comp_dt = match result_dt {
+        DType::Float16 | DType::Bfloat16 => DType::Float32,
+        other => other,
+    };
     let count: usize = axes.iter().map(|&d| shape[d]).product();
-    if count == 0 {
+    let result = if count == 0 {
         let out_shape = reduction_out_shape(&shape, &axes, keepdims);
-        let nan = scalar_of(acc_dt, f64::NAN)?;
-        return if out_shape.is_empty() {
-            Ok(nan)
+        let nan = scalar_of(comp_dt, f64::NAN)?;
+        if out_shape.is_empty() {
+            nan
         } else {
-            lax::broadcast_in_dim(&nan, &out_shape, &[])
+            lax::broadcast_in_dim(&nan, &out_shape, &[])?
+        }
+    } else {
+        let prepared = if in_dt == comp_dt {
+            std::sync::Arc::clone(x)
+        } else {
+            astype(x, comp_dt)?
         };
+        let total = trace_reduce(&prepared, axis, keepdims, lax::reduce_sum)?;
+        let out_shape = super::lax_numpy::shape(&total)?;
+        let denom = scalar_of(comp_dt, count as f64)?;
+        let denom_b = if out_shape.is_empty() {
+            denom
+        } else {
+            lax::broadcast_in_dim(&denom, &out_shape, &[])?
+        };
+        lax::div(&total, &denom_b)?
+    };
+    if comp_dt == result_dt {
+        Ok(result)
+    } else {
+        astype(&result, result_dt)
     }
-    let prepared = if in_dt == acc_dt {
-        std::sync::Arc::clone(x)
-    } else {
-        astype(x, acc_dt)?
-    };
-    let total = trace_reduce(&prepared, axis, keepdims, lax::reduce_sum)?;
-    let out_shape = super::lax_numpy::shape(&total)?;
-    let denom = scalar_of(acc_dt, count as f64)?;
-    let denom_b = if out_shape.is_empty() {
-        denom
-    } else {
-        lax::broadcast_in_dim(&denom, &out_shape, &[])?
-    };
-    lax::div(&total, &denom_b)
 }
 
 pub fn any(
@@ -640,6 +636,12 @@ pub fn nanmean(
     axis: Option<&[isize]>,
     keepdims: bool,
 ) -> Result<CoreIrValue, CoreIrError> {
+    let in_dt = value_dtype(x)?;
+    if dtypes::issubdtype(in_dt, dtypes::DTypeKind::Bool)
+        || dtypes::issubdtype(in_dt, dtypes::DTypeKind::Integral)
+    {
+        return mean(x, axis, keepdims);
+    }
     let mask = super::ufuncs::isnan(x)?;
     let valid = super::lax_numpy::where_(
         &mask,

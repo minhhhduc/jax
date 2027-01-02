@@ -30,22 +30,23 @@ pub fn index_mode(s: &Value) -> jax::_src::lax::lax::GatherScatterMode {
 
 pub fn input(spec: &Value, index: &str) -> ArrayD<f64> {
     let x = &spec["inputs"][index];
-    let shape: Vec<usize> = serde_json::from_value(x["shape"].clone()).unwrap();
-    ArrayD::from_shape_vec(IxDyn(&shape), values(x)).unwrap()
+    ArrayD::from_shape_vec(IxDyn(&dims(x, "shape")), values(x)).unwrap()
 }
 
-fn values(x: &Value) -> Vec<f64> {
-    x["values"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| match v.as_str() {
-            Some("NaN") => f64::NAN,
-            Some("Infinity") => f64::INFINITY,
-            Some("-Infinity") => f64::NEG_INFINITY,
-            _ => v.as_f64().unwrap(),
-        })
-        .collect()
+// serde_json's arbitrary_precision retains the decimal token. Parse it once
+// at the target precision, including JAX's nonfinite string encodings.
+pub fn float<T: std::str::FromStr<Err = std::num::ParseFloatError>>(v: &Value) -> T {
+    match v {
+        Value::Number(n) => n.as_str(),
+        Value::String(s) if matches!(s.as_str(), "NaN" | "Infinity" | "-Infinity") => s,
+        _ => panic!("invalid float {v}"),
+    }
+    .parse()
+    .unwrap()
+}
+
+fn values<T: std::str::FromStr<Err = std::num::ParseFloatError>>(x: &Value) -> Vec<T> {
+    x["values"].as_array().unwrap().iter().map(float).collect()
 }
 
 pub fn check(spec: &Value, actual: &[f64], shape: &[usize]) {
@@ -72,7 +73,9 @@ pub fn operand(spec: &Value, key: &str) -> CoreIrValue {
         }};
     }
     match x["dtype"].as_str().unwrap() {
-        "float32" => jax::numpy::asarray(input(spec, key).mapv(|v| v as f32)),
+        "float32" => jax::numpy::asarray(
+            ArrayD::<f32>::from_shape_vec(IxDyn(&dims(x, "shape")), values(x)).unwrap(),
+        ),
         "float64" => jax::numpy::asarray(input(spec, key)),
         "int8" => array!(i8),
         "int16" => array!(i16),
@@ -82,13 +85,18 @@ pub fn operand(spec: &Value, key: &str) -> CoreIrValue {
         "uint16" => array!(u16),
         "uint32" => array!(u32),
         "complex64" => {
-            let shape: Vec<usize> = serde_json::from_value(x["shape"].clone()).unwrap();
-            let pairs: Vec<(f32, f32)> = serde_json::from_value(x["values"].clone()).unwrap();
-            let values = pairs
-                .into_iter()
-                .map(|(r, i)| num_complex::Complex32::new(r, i))
+            let values = x["values"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| {
+                    let [r, i] = v.as_array().unwrap().as_slice() else {
+                        panic!("invalid complex pair {v}")
+                    };
+                    num_complex::Complex32::new(float(r), float(i))
+                })
                 .collect();
-            jax::numpy::asarray(ArrayD::from_shape_vec(IxDyn(&shape), values).unwrap())
+            jax::numpy::asarray(ArrayD::from_shape_vec(IxDyn(&dims(x, "shape")), values).unwrap())
         }
         dtype => panic!("{key}: unsupported input {dtype}"),
     }
