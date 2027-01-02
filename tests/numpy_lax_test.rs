@@ -116,6 +116,7 @@ fn verify_output(
             "{name}"
         ),
         "int32" => assert_eq!(serde_json::json!(i32_data(&value)), out["values"], "{name}"),
+        "int64" => assert_eq!(serde_json::json!(to_vec::<i64>(&value)), out["values"], "{name}"),
         "bool" => assert_eq!(
             serde_json::json!(bool_data(&value)),
             out["values"],
@@ -341,10 +342,10 @@ fn run_group(group: &str) {
                 ("unstack", [x]) => np::unstack(x, option!("axis")),
                 ("diag_indices", []) => np::diag_indices(option!("n"), option!("ndim")),
                 ("triu_indices", []) => {
-                    np::triu_indices(option!("n"), option!("k"), None).map(|(r, c)| vec![r, c])
+                    np::triu_indices(option!("n"), option!("k"), option!("m")).map(|(r, c)| vec![r, c])
                 }
                 ("tril_indices", []) => {
-                    np::tril_indices(option!("n"), option!("k"), None).map(|(r, c)| vec![r, c])
+                    np::tril_indices(option!("n"), option!("k"), option!("m")).map(|(r, c)| vec![r, c])
                 }
                 key => match key {
                     ("add", [x, y]) => jax::numpy::add(x, y),
@@ -585,7 +586,14 @@ fn run_group(group: &str) {
                 );
                 assert_eq!(actual.to_string(), error["message"], "{call}");
             } else {
-                let output_py = call["outputs"]
+                let key = if jax::_src::abstract_arrays::dtype_config().enable_x64
+                    && call.get("outputs_x64").is_some()
+                {
+                    "outputs_x64"
+                } else {
+                    "outputs"
+                };
+                let output_py = call[key]
                     .as_array()
                     .map(Vec::as_slice)
                     .unwrap_or_else(|| std::slice::from_ref(&call["output"]));

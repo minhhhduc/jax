@@ -476,6 +476,10 @@ def _call(inputs, call):
         args = [args]
     entry = dict(op=op, args=names, options=opts)
     try:
+        if "indices" in op or op in ("flatnonzero", "count_nonzero"):
+            with jax.enable_x64(True):
+                result = getattr(jnp, op)(*args, **kwargs)
+                entry["outputs_x64"] = [_record_array(x) for x in jax.tree.leaves(result)]
         use_x64 = op not in ("argmax", "argmin", "digitize", "float_power", "flatnonzero", "true_divide",
                              "count_nonzero", "bincount", "ravel_multi_index", "nanargmax", "nanargmin")
         with jax.enable_x64(use_x64 and "indices" not in op):
@@ -808,6 +812,10 @@ def _generated_groups(seed):
             ["broadcast_arrays", "row", "col"], ["array_split", "v", dict(indices_or_sections=cols, axis=0)],
             ["unstack", "m", dict(axis=0)], ["trapezoid", "y", dict(dx=1.)],
             ["diag_indices", dict(n=cols, ndim=2)], *calls("triu_indices tril_indices", dict(n=rows, k=0)),
+            *([op, dict(n=i, m=j, k=k)]
+              for i in (_rng("triangle", seed).permutation(5).tolist() if seed == SEED else ())
+              for j in range(5) for k in range(-5, 6)
+              for op in ("triu_indices", "tril_indices")),
             ["digitize", "query", "bins", dict(right=False)],
             ["interp", "query", "bins", "y", dict(left="left", right="right")],
             ["unwrap", "phase", dict(period=2*np.pi)],
@@ -2625,6 +2633,22 @@ def _tensor_contractions_cases(record, reject):
         )
 
 
+def _one_hot_cases(record):
+    rng = _rng("one_hot")
+    n = int(rng.randint(3, 7))
+    for tag, labels, classes in (
+        ("facade", rng.permutation(n).astype(np.int32), n),
+        ("fractional", rng.randint([0, -1], [n - 1, 0]).astype(np.float32) + np.float32(.5), n),
+        ("empty", rng.randint(1, n, (2, 1), dtype=np.int32) * np.int32([[-1], [1]]), 0),
+        ("outside", rng.permutation(np.arange(-1, n + 1, dtype=np.int32)), n),
+    ):
+        for mode in ("x32", "x64"):
+            with jax.enable_x64(mode == "x64"):
+                x = jnp.asarray(labels)
+                record(f"one_hot_{mode}_{tag}", jax.nn.one_hot(x, classes),
+                       x=x, options=dict(classes=classes))
+
+
 def _public_cases():
     """Small public API checks using test_util-style samples and explicit edge conditions."""
     from jax.scipy import linalg, signal, special
@@ -2768,6 +2792,7 @@ def _public_cases():
             record("simpson_"+key, trapezoid(y[:size], dx=.5), x=y[:size], options=dict(dx=.5))
         records["simpson_empty"] = dict(inputs=dict(x=_record_array(y[:0])), dx=dx)
 
+        _one_hot_cases(record)
         _window_cases(record, reject)
         _lax_utility_cases(records, record, reject)
         _stats_core_cases(record, reject)

@@ -36,7 +36,7 @@ pub fn sort(
     Ok(sorted)
 }
 
-fn sort_index_dtype(size: usize) -> DType {
+pub(super) fn sort_index_dtype(size: usize) -> DType {
     match crate::_src::lax::utils::int_dtype_for_dim(&size.into(), true) {
         DType::Int32 => crate::_src::dtypes::default_int_dtype(&crate::_src::abstract_arrays::dtype_config()),
         dtype => dtype,

@@ -574,7 +574,8 @@ fn triu_size(n: usize, m: usize, k: i128) -> usize {
 /// `jnp.diag_indices`: return the indices to access the main diagonal of an array
 /// (upstream `jax/_src/numpy/lax_numpy.py::diag_indices`).
 pub fn diag_indices(n: usize, ndim: usize) -> Result<Vec<CoreIrValue>, CoreIrError> {
-    let arr = crate::_src::lax::lax::iota(DType::Int32, &[n], 0)?;
+    let dtype = crate::_src::numpy::sorting::sort_index_dtype(n);
+    let arr = crate::_src::lax::lax::iota(dtype, &[n], 0)?;
     Ok(vec![arr; ndim])
 }
 
@@ -587,10 +588,6 @@ pub fn triu_indices(
 ) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
     let cols = m.unwrap_or(n);
     let size = triu_size(n, cols, k as i128);
-    if size == 0 {
-        let empty = array_creation::zeros(&[0], DType::Int32)?;
-        return Ok((empty.clone(), empty));
-    }
     let mask = triu(&array_creation::ones(&[n, cols], DType::Bool)?, k)?;
     let mut coords = indexing::nonzero(&mask, Some(size), None)?;
     let c = coords
@@ -611,10 +608,6 @@ pub fn tril_indices(
 ) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
     let cols = m.unwrap_or(n);
     let size = triu_size(cols, n, -(k as i128));
-    if size == 0 {
-        let empty = array_creation::zeros(&[0], DType::Int32)?;
-        return Ok((empty.clone(), empty));
-    }
     let mask = tril(&array_creation::ones(&[n, cols], DType::Bool)?, k)?;
     let mut coords = indexing::nonzero(&mask, Some(size), None)?;
     let c = coords

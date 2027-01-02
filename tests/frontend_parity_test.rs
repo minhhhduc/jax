@@ -1,5 +1,8 @@
 //! Behavioral checks against the JAX 0.12.1 frontend, without a Python runtime.
 
+#[path = "common/numeric.rs"]
+mod numeric;
+
 use jax::Array;
 use jax::_src::api::{self, GradOptions, JitOptions};
 use jax::_src::array::PjrtElement;
@@ -186,9 +189,10 @@ fn union_preserves_distinct_imaginary_parts() {
 
 #[test]
 fn one_hot_compares_labels_without_truncation() {
-    let out = to_host::<f32>(&nn::one_hot(&floats(&[2], &[1.5, -0.5]), 3).unwrap());
-    assert_eq!(out.shape(), &[2, 3]);
-    assert_eq!(out.iter().copied().collect::<Vec<_>>(), vec![0.; 6]);
+    numeric::run_result(&format!("one_hot_{}_fractional", numeric::mode()), |x, s| {
+        let classes = serde_json::from_value(s["classes"].clone()).unwrap();
+        nn::one_hot(x, classes).map_err(CoreIrError::Source)
+    });
 }
 
 #[test]

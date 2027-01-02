@@ -215,13 +215,13 @@ pub fn flatnonzero(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
 
 /// `jnp.indices`: return an array representing the indices of a grid.
 pub fn indices(dimensions: &[usize]) -> Result<CoreIrValue, CoreIrError> {
-    // Upstream `jax/_src/numpy/lax_numpy.py::indices`: compose `lax.iota` + `broadcast_in_dim` + `stack`.
+    let dtype = crate::_src::dtypes::default_int_dtype(&crate::_src::abstract_arrays::dtype_config());
     if dimensions.is_empty() {
-        return array_creation::zeros(&[0], DType::Int32);
+        return array_creation::zeros(&[0], dtype);
     }
     let mut output = Vec::with_capacity(dimensions.len());
     for (axis, &dim) in dimensions.iter().enumerate() {
-        let idx = lax::iota(DType::Int32, &[dim], 0)?;
+        let idx = lax::iota(dtype, &[dim], 0)?;
         output.push(lax::broadcast_in_dim(&idx, dimensions, &[axis])?);
     }
     stack(&output, 0)

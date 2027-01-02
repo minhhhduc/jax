@@ -679,36 +679,6 @@ mod shapes_and_values {
         );
     }
     #[test]
-    fn rectangular_triangles_and_offsets() {
-        for rows in 0..5 {
-            for cols in 0..5 {
-                for k in -5..=5 {
-                    for upper in [true, false] {
-                        let (r, c) = if upper {
-                            np::triu_indices(rows, k, Some(cols))
-                        } else {
-                            np::tril_indices(rows, k, Some(cols))
-                        }
-                        .unwrap();
-                        let mut rr = vec![];
-                        let mut cc = vec![];
-                        for i in 0..rows {
-                            for j in 0..cols {
-                                let d = j as isize - i as isize;
-                                if if upper { d >= k } else { d <= k } {
-                                    rr.push(i as i32);
-                                    cc.push(j as i32);
-                                }
-                            }
-                        }
-                        check(Ok(r), &[rr.len()], &rr);
-                        check(Ok(c), &[cc.len()], &cc);
-                    }
-                }
-            }
-        }
-    }
-    #[test]
     fn clip_missing_both_bounds_is_identity() {
         check(
             np::clip(&matrix(), None, None),
